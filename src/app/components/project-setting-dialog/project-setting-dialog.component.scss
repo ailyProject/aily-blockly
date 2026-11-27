@@ -251,28 +251,32 @@
         padding: 20px;
     }
 
-    // 滚动条样式
-    &::-webkit-scrollbar,
-    .config-list::-webkit-scrollbar,
-    .dependency-list::-webkit-scrollbar {
-        width: 8px;
-    }
+    &,
+    textarea.form-control,
+    .config-list,
+    .dependency-list {
+        @supports not selector(::-webkit-scrollbar) {
+            scrollbar-width: thin;
+            scrollbar-color: var(--aily-scrollbar-thumb) var(--aily-scrollbar-track);
+        }
 
-    &::-webkit-scrollbar-track,
-    .config-list::-webkit-scrollbar-track,
-    .dependency-list::-webkit-scrollbar-track {
-        background: var(--aily-bg-primary);
-        border-radius: 4px;
-    }
+        &::-webkit-scrollbar {
+            width: 8px;
+            height: 8px;
+        }
 
-    &::-webkit-scrollbar-thumb,
-    .config-list::-webkit-scrollbar-thumb,
-    .dependency-list::-webkit-scrollbar-thumb {
-        background: var(--aily-border-input);
-        border-radius: 4px;
+        &::-webkit-scrollbar-track,
+        &::-webkit-scrollbar-corner {
+            background: var(--aily-scrollbar-track);
+        }
 
-        &:hover {
-            background: var(--aily-border-tertiary);
+        &::-webkit-scrollbar-thumb {
+            background: var(--aily-scrollbar-thumb);
+            border-radius: 4px;
+
+            &:hover {
+                background: var(--aily-scrollbar-thumb-hover);
+            }
         }
     }
 }
