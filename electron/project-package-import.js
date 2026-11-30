@@ -3,8 +3,7 @@ const path = require('node:path');
 const os = require('node:os');
 const { spawn, execFile } = require('node:child_process');
 const { promisify } = require('node:util');
-const { Transform } = require('node:stream');
-const { pipeline } = require('node:stream/promises');
+const { crc32 } = require('node:zlib');
 const { importProjectDirectory } = require('./project-file-copy');
 const { MAX_PROJECT_FILE_BYTES } = require('./project-file-access');
 
@@ -43,7 +42,12 @@ function parseArchiveListing(output) {
     const size = Number(fields.Size);
     if (!Number.isSafeInteger(size) || size < 0) throw new Error('工程归档大小无效。');
     total += size;
-    entries.push({ name, size, directory });
+    const entry = { name, size, directory };
+    if (fields.CRC) {
+      if (!/^[0-9a-f]{8}$/i.test(fields.CRC)) throw new Error('工程归档校验值无效。');
+      entry.crc = Number.parseInt(fields.CRC, 16);
+    }
+    entries.push(entry);
     if (total > MAX_EXPANDED_SIZE || entries.length > MAX_ENTRIES) throw new Error('工程解压后超过资源限制。');
   }
   // A file cannot also be an ancestor directory, including case aliases on Windows.
@@ -58,37 +62,65 @@ function parseArchiveListing(output) {
   return entries;
 }
 
+// Both the 7z listing and a full stdout extraction traverse archive indices in order.
+// Keep this order (including empty files); only our process interprets paths or writes files.
+async function writeArchiveEntries(entries, stdout, destination, checkTime) {
+  const chunks = stdout[Symbol.asyncIterator]();
+  let pending = Buffer.alloc(0);
+  for (const entry of entries) {
+    checkTime();
+    const target = path.join(destination, ...entry.name.split('/'));
+    if (entry.directory) { fs.mkdirSync(target, { recursive: true }); continue; }
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    const file = await fs.promises.open(target, 'wx');
+    try {
+      let remaining = entry.size;
+      let checksum = 0;
+      while (remaining > 0) {
+        checkTime();
+        if (!pending.length) {
+          const next = await chunks.next();
+          if (next.done) throw new Error('工程归档文件不完整。');
+          pending = next.value;
+        }
+        const part = pending.subarray(0, remaining);
+        await file.writeFile(part);
+        checksum = crc32(part, checksum);
+        remaining -= part.length;
+        pending = pending.subarray(part.length);
+      }
+      if (entry.crc !== undefined && checksum !== entry.crc) throw new Error('工程归档文件校验失败。');
+    } finally { await file.close(); }
+  }
+  if (pending.length || !(await chunks.next()).done) throw new Error('工程解压大小与归档声明不一致。');
+  checkTime();
+}
+
 async function extractArchive(archivePath, destination, sevenZipPath) {
   const { stdout } = await runFile(sevenZipPath, ['l', '-slt', '-ba', '-sccUTF-8', '-t7z', '--', archivePath], {
     encoding: 'utf8', timeout: 30000, maxBuffer: 4 * 1024 * 1024, windowsHide: true,
   });
   const entries = parseArchiveListing(stdout);
+  const child = spawn(sevenZipPath, ['x', '-so', '-spd', '-y', '-t7z', '--', archivePath], {
+    stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true,
+  });
+  const completion = new Promise((resolve, reject) => {
+    child.once('error', reject);
+    child.once('close', code => code === 0 ? resolve() : reject(new Error('工程归档已损坏，无法解压。')));
+  });
+  completion.catch(() => {}); // Observe process failures while stdout is being consumed.
   const deadline = Date.now() + 120000;
-  for (const entry of entries) {
-    const target = path.join(destination, ...entry.name.split('/'));
-    if (entry.directory) { fs.mkdirSync(target, { recursive: true }); continue; }
-    if (Date.now() >= deadline) throw new Error('工程解压超时。');
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    // Only this process writes paths. 7-Zip emits bytes and cannot create archive links.
-    const child = spawn(sevenZipPath, ['x', '-so', '-spd', '-y', '-t7z', '--', archivePath, entry.name], {
-      stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true,
-    });
-    const completion = new Promise((resolve, reject) => {
-      child.once('error', reject);
-      child.once('close', code => code === 0 ? resolve() : reject(new Error('工程归档已损坏，无法解压。')));
-    });
-    // Observe early child failures while the bounded stream is draining.
-    completion.catch(() => {});
-    const timer = setTimeout(() => child.kill(), Math.max(1, deadline - Date.now()));
-    let bytes = 0;
-    try {
-      await pipeline(child.stdout, new Transform({ transform(chunk, _encoding, callback) {
-        bytes += chunk.length;
-        callback(bytes > entry.size ? new Error('工程解压大小与归档声明不一致。') : null, chunk);
-      } }), fs.createWriteStream(target, { flags: 'wx' }));
-      await completion;
-      if (bytes !== entry.size) throw new Error('工程归档文件不完整。');
-    } finally { clearTimeout(timer); child.kill(); await completion.catch(() => {}); }
+  const checkTime = () => { if (Date.now() >= deadline) throw new Error('工程解压超时。'); };
+  const timer = setTimeout(() => child.kill(), 120000);
+  try {
+    await writeArchiveEntries(entries, child.stdout, destination, checkTime);
+    await completion;
+    checkTime();
+  } finally {
+    clearTimeout(timer);
+    child.stdout.destroy();
+    child.kill();
+    await completion.catch(() => {});
   }
 }
 

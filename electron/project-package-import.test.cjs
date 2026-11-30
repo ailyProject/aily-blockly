@@ -5,13 +5,18 @@ const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 const { execFileSync } = require('node:child_process');
+const { Readable } = require('node:stream');
+const { crc32 } = require('node:zlib');
 const { importProjectPackage } = require('./project-package-import');
 const { MAX_PROJECT_FILE_BYTES } = require('./project-file-access');
 
 const sevenZipPath = process.env.AILY_7ZA_PATH;
-// Exercise the internal parser without exposing a production API solely for tests.
+// Exercise the internal reader without exposing a production API solely for tests.
 const source = fs.readFileSync(path.join(__dirname, 'project-package-import.js'), 'utf8');
-const { parseArchiveListing, validateProject } = vm.runInNewContext(source + '\n({ parseArchiveListing, validateProject })', { require, module: { exports: {} } });
+const { parseArchiveListing, writeArchiveEntries, validateProject } = vm.runInNewContext(
+  source + '\n({ parseArchiveListing, writeArchiveEntries, validateProject })',
+  { require, Buffer, module: { exports: {} } },
+);
 
 function temporaryDirectory(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'project-package-import-test-'));
@@ -23,7 +28,7 @@ function temporaryDirectory(t) {
   return root;
 }
 
-function fixture(t, product, { wrapper = false, update = () => {} } = {}) {
+function fixture(t, product, { wrapper = false, update = () => {}, archiveOptions = [] } = {}) {
   const root = temporaryDirectory(t);
   const archiveRoot = path.join(root, 'source');
   const source = wrapper ? path.join(archiveRoot, 'wrapper') : archiveRoot;
@@ -45,7 +50,7 @@ function fixture(t, product, { wrapper = false, update = () => {} } = {}) {
   fs.writeFileSync(path.join(source, '.aily', 'project-open.lock'), 'source owner');
   update(source, archiveRoot);
   const archivePath = path.join(root, 'archive.7z');
-  execFileSync(sevenZipPath, ['a', '-t7z', archivePath, '.'], { cwd: archiveRoot, windowsHide: true, stdio: 'ignore' });
+  execFileSync(sevenZipPath, ['a', '-t7z', ...archiveOptions, archivePath, '.'], { cwd: archiveRoot, windowsHide: true, stdio: 'ignore' });
   return { root, source, options: { archivePath, destination: path.join(root, 'projects', 'imported'), product, sevenZipPath, tempRoot: root } };
 }
 
@@ -90,6 +95,51 @@ for (const product of ['blockly', 'coder']) {
     assertTemporaryFilesRemoved(f.root);
   });
 }
+
+test('non-solid import preserves stream boundaries, zero-length files and empty directories', { skip: !sevenZipPath }, async t => {
+  const assets = [
+    ['part-a.bin', Buffer.alloc(256 * 1024 + 3, 0x5a)],
+    ['part-b.bin', Buffer.alloc(256 * 1024 + 3, 0xa5)],
+    ['empty.bin', Buffer.alloc(0)],
+    ['tail.bin', Buffer.from([15, 25, 35])],
+  ];
+  const f = fixture(t, 'blockly', {
+    archiveOptions: ['-ms=off'],
+    update(source) {
+      const dir = path.join(source, 'data');
+      for (const [name, bytes] of assets) fs.writeFileSync(path.join(dir, name), bytes);
+      fs.mkdirSync(path.join(dir, 'empty-dir'));
+    },
+  });
+  const result = await importProjectPackage(f.options);
+  for (const [name, bytes] of assets) assert.deepEqual(fs.readFileSync(path.join(result, 'data', name)), bytes);
+  assert.deepEqual(fs.readdirSync(path.join(result, 'data', 'empty-dir')), []);
+  assertTemporaryFilesRemoved(f.root);
+});
+
+test('a damaged file payload leaves no partial import', { skip: !sevenZipPath }, async t => {
+  const marker = Buffer.from('fixture payload for checksum verification');
+  const f = fixture(t, 'blockly', {
+    archiveOptions: ['-mx=0'],
+    update(source) { fs.writeFileSync(path.join(source, 'data', 'damaged.bin'), marker); },
+  });
+  const archive = fs.readFileSync(f.options.archivePath);
+  const offset = archive.indexOf(marker);
+  assert.ok(offset >= 0, 'uncompressed fixture contains the test payload');
+  archive[offset] ^= 1;
+  fs.writeFileSync(f.options.archivePath, archive);
+  await assert.rejects(importProjectPackage(f.options), /校验失败|损坏/);
+  assert.equal(fs.existsSync(f.options.destination), false);
+  assertTemporaryFilesRemoved(f.root);
+});
+
+test('streamed contents must match the listed entry sizes and checksums', async t => {
+  const entries = ['a', 'b'].map(name => ({ name, size: 1, directory: false, crc: crc32(Buffer.from(name)) }));
+  for (const [data, error] of [['ba', /校验失败/], ['a', /不完整/], ['abc', /大小与归档声明不一致/]]) {
+    const stream = Readable.from([Buffer.from(data)]);
+    await assert.rejects(writeArchiveEntries(entries, stream, temporaryDirectory(t), () => {}), error);
+  }
+});
 
 test('Blockly ABI is bounded by the existing project file limit before JSON reading', t => {
   const root = temporaryDirectory(t);
