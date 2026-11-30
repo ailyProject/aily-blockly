@@ -18,6 +18,7 @@ export class AbsGenerationToolsService {
   constructor(private readonly sync: AbsWorkspaceSyncService) {}
 
   capabilities(input: Record<string, any>) { return this.sync.describeCapabilities(input); }
+  configuredCapabilities(input: Record<string, unknown>, signal?: AbortSignal) { return this.sync.describeConfiguredCapabilities(input, signal); }
   captureMediaImportTarget(target: MediaImportTarget) { return this.sync.captureMediaImportTarget(target); }
   observeApplication(requestId: string) { return this.sync.observeApplication(requestId); }
   async workspaceMigration(operation: 'prepare' | 'select', input: Record<string, any>) {

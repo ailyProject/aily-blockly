@@ -59,6 +59,7 @@ import { publishAbsSaveAs, type AbsSaveAsCapture } from './abs-save-as';
 import { planAbsVariableCreations } from './abs-variable-intents';
 import { captureAbsBundledProcedures } from './abs-bundled-procedures';
 import { captureAbsBlockCapabilities } from './abs-block-capabilities';
+import { describeFixedBlockConfiguration, readAbsBlockConfiguration, type AbsBlockConfiguration } from './abs-configured-block';
 import { captureAbsCustomFunctions } from './abs-custom-functions';
 import { captureAbsVariableDeclarations } from './abs-declaration-intents';
 import { prepareAbsNativeReconciliation, type AbsNativeExecutor } from './abs-native-reconciliation';
@@ -796,6 +797,37 @@ export class AbsWorkspaceSyncService {
     context.assertCurrent();
     return { version: 1, scope: context.scope, runtimeRevision, blocks, workingCandidateVersion: 1,
       ...(selected ? { instanceSyntax: instanceSyntax ?? { scope: 'unavailable', reason: 'no-current-committed-snapshot' } } : {}) };
+  }
+
+  /** Configuration discovery is read-only, including for opaque dynamic blocks. */
+  async describeConfiguredCapabilities(input: Record<string, unknown>, signal?: AbortSignal) {
+    const query = readAbsBlockConfiguration(input);
+    const context = this.context();
+    const report = this.describeCapabilities({ version: 1, type: query.type });
+    const [block] = report.blocks;
+    let configuration: AbsBlockConfiguration;
+    if (block.level === 'unavailable') {
+      configuration = { status: 'unsupported', type: query.type, reason: 'block-not-registered' };
+    } else if (block.level === 'create' && block.contract === 'declarative-v1') {
+      configuration = describeFixedBlockConfiguration(query, block.shape);
+    } else if (block.level === 'preserve-only') {
+      configuration = { status: 'unknown', type: query.type, reason: 'runtime-replay-unavailable' };
+    } else {
+      try {
+        const replay = this.editor.captureNativeReplay();
+        const { evaluateNativeCandidate } = await import('../../../editors/blockly-editor/services/blockly-native-candidate');
+        const result = await evaluateNativeCandidate({ steps: replay.steps, graphics: replay.graphics, blocks: [], inspect: query }, {
+          signal, assertCurrent: () => { context.assertCurrent(); replay.assertCurrent(); },
+        });
+        configuration = result.configuration ?? { status: 'unknown', type: query.type, reason: 'shape-unavailable' };
+      } catch {
+        signal?.throwIfAborted();
+        configuration = { status: 'unknown', type: query.type, reason: 'runtime-probe-failed' };
+      }
+    }
+    context.assertCurrent();
+    signal?.throwIfAborted();
+    return { ...report, configuration };
   }
 
   captureMediaImportTarget(target: MediaImportTarget) {

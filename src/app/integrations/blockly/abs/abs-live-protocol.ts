@@ -3,6 +3,7 @@ import { serializeAbsFailure } from './abs-diagnostics';
 import { AbsSyncError } from './abs-state';
 import { readAbsBlockStateRequest } from './abs-block-state';
 import { assertProgramDriftShape } from './abs-program-drift';
+import { readAbsBlockConfiguration } from './abs-configured-block';
 
 // Only obsolete remote writes are retired. Native UI editing is unrelated to this boundary.
 const retiredWrites = new Set(['abi_add', 'abi_delete', 'abi_connect', 'abi_set_field', 'abi_move']);
@@ -34,6 +35,10 @@ export function rejectAbsLiveRequest(operation: string, input: Record<string, an
       });
     }
     if (operation === 'blocks_set_state') { readAbsBlockStateRequest(input); return null; }
+    if (operation === 'abs_capabilities' && Object.hasOwn(input, 'fields')) {
+      readAbsBlockConfiguration(input);
+      return null;
+    }
     if (!generationOperations.has(operation)) return null;
     if (operation === 'abs_recovery' && ['recover_project', 'cancel_project'].includes(input['action'])) {
       assertGenerationProtocolVersion(input);

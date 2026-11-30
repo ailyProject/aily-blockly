@@ -1356,7 +1356,9 @@ export class BlocklyLiveOperationBridgeService {
         return this.absGenerationTools.authoring(payload.operation, payload.params || {});
       case 'abs_capabilities':
         return { ok: true, operation: 'abs_capabilities', project: this.projectService.currentProjectPath,
-          capabilities: this.absGenerationTools.capabilities(payload.params || {}) };
+          capabilities: payload.params && Object.hasOwn(payload.params, 'fields')
+            ? await this.absGenerationTools.configuredCapabilities(payload.params)
+            : this.absGenerationTools.capabilities(payload.params || {}) };
       case 'abs_check_documentation':
         return { ok: true, operation: 'abs_check_documentation', project: this.projectService.currentProjectPath,
           documentation: checkAbsDocumentation(payload.params) };

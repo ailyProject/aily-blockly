@@ -2522,6 +2522,36 @@ describe('v2 actual workspace generation coordinator', () => {
     expect(service.describeCapabilities({ version: 1, type: 'missing' }).blocks[0].level).toBe('unavailable');
   });
 
+  it('answers a fixed configured query without a native block, storage or code generation', async () => {
+    const before = absJson(nativeState()), probe = spyOn(Blockly.Workspace.prototype, 'newBlock').and.callThrough();
+    const report = await service.describeConfiguredCapabilities({ version: 1, type: 'abs_declared_text', fields: { TEXT: '汉字' } });
+    expect(report.scope).toEqual(scope);
+    expect(report.configuration).toEqual({ status: 'supported', type: 'abs_declared_text', shape: jasmine.objectContaining({
+      fields: jasmine.objectContaining({ TEXT: { type: 'field_input' } }),
+    }) });
+    expect(probe).not.toHaveBeenCalled(); expect(editor.prepareProjectCode).not.toHaveBeenCalled();
+    expect(absJson(nativeState())).toBe(before); expect(disk.size).toBe(0);
+  });
+
+  it('routes a configured dynamic query through isolation and verifies the active page on return', async () => {
+    enableNative();
+    const before = absJson(nativeState());
+    const probe = spyOn(Blockly.Workspace.prototype, 'newBlock').and.callThrough();
+    const tools = new AbsGenerationToolsService(service);
+    const input = { version: 1, type: 'native_commit_shape', fields: { DETAIL: 'configured', MODE: 'B' } };
+    const report = await tools.configuredCapabilities(input);
+    expect(report.configuration).toEqual({ status: 'supported', type: 'native_commit_shape', shape: jasmine.objectContaining({
+      fields: jasmine.objectContaining({ DETAIL: { type: 'field_input' } }),
+      argumentOrder: [{ name: 'MODE', kind: 'field' }, { name: 'VALUE', kind: 'valueInput' }, { name: 'DETAIL', kind: 'field' }],
+    }) });
+    expect(report.instanceSyntax).toEqual({ scope: 'unavailable', reason: 'no-current-committed-snapshot' });
+    expect(probe).not.toHaveBeenCalled(); expect(editor.prepareProjectCode).not.toHaveBeenCalled();
+    expect(absJson(nativeState())).toBe(before); expect(disk.size).toBe(0);
+    const pending = tools.configuredCapabilities(input);
+    editor.switchPage('other');
+    await expectAsync(pending).toBeRejectedWith(jasmine.objectContaining({ code: 'ABS_CONTEXT_STALE' }));
+  });
+
   it('batches current instance advice without constructing blocks or granting creation authority', async () => {
     enableNative();
     editor.workspace.newBlock('native_commit_shape').setFieldValue('A', 'MODE');
