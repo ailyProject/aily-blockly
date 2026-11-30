@@ -804,12 +804,12 @@ export class ProjectService {
     return this.coderWorkspaceSubject.value;
   }
 
-  private registerCoderProject(path: string): void {
+  private registerCoderProject(path: string, explicitlyAdded = false): void {
     if (!this.coderProjects.some(folder => this.isSameProjectPath(folder.path, path))) {
       this.coderProjectsSubject.next([...this.coderProjects, this.coderProjectTab(path)]);
       this.publishCoderProjects();
     }
-    if (!this.isCoderProjectContext) this.associateCoderProject(path);
+    if (!this.isCoderProjectContext) this.associateCoderProject(path, explicitlyAdded);
   }
 
   /** Open projects become host tabs. Each editor iframe receives only its own project root. */
@@ -818,13 +818,19 @@ export class ProjectService {
     const path = window['path'].resolve(candidate);
     if (!window['fs'].isDirectory(path)) throw new Error(`文件夹不存在: ${path}`);
     if (this.getProjectMode(path) !== 'coder') throw new Error('请选择 Coder 工程文件夹');
-    if (this.coderProjects.some(folder => this.isSameProjectPath(folder.path, path))) return;
+    if (this.coderProjects.some(folder => this.isSameProjectPath(folder.path, path))) {
+      if (!this.isSameProjectPath(this.currentProjectPath, path)
+        && !this.coderWorkspace?.projects.some(project => this.isSameProjectPath(project.path, path))) {
+        this.associateCoderProject(path, true);
+      }
+      return;
+    }
     if (window['projectLock']) {
       const result = await window['projectLock'].tryAcquire(path, { auxiliary: true });
       if (!result.ok) throw new Error(`工程已被其他窗口占用: ${path}`);
       if (result.attachment) this.backfillProjectCloudIgnore(path, result.attachment);
     }
-    this.registerCoderProject(path);
+    this.registerCoderProject(path, true);
     await this.restoreCoderWorkspaceTabs(path);
   }
 
@@ -863,10 +869,20 @@ export class ProjectService {
       group.projects.some(project => this.isSameProjectPath(project.path, path))) || null;
   }
 
-  private associateCoderProject(path: string): void {
+  private associateCoderProject(path: string, explicitlyAdded: boolean): void {
     const current = this.currentProjectPath;
-    const currentGroup = current ? this.storedCoderWorkspaceFor(current) : null;
-    const candidateGroup = this.storedCoderWorkspaceFor(path);
+    const workspaces = this.storedCoderWorkspaces();
+    const groupFor = (project: string) => workspaces.find(group =>
+      group.projects.some(member => this.isSameProjectPath(member.path, project)));
+    const currentGroup = groupFor(current);
+    const candidateGroup = groupFor(path);
+    const containsIndependentCopy = (project: string, group?: CoderWorkspaceContext) =>
+      this.isIndependentCoderCopy(project) || !!group?.projects.some(member => this.isIndependentCoderCopy(member.path));
+    const isolatedWorkspace = containsIndependentCopy(current, currentGroup) || containsIndependentCopy(path, candidateGroup);
+    if (isolatedWorkspace && !explicitlyAdded) {
+      this.publishCoderWorkspaceContext();
+      return;
+    }
     const currentStartsGroup = Boolean(
       current &&
       !currentGroup &&
@@ -887,12 +903,16 @@ export class ProjectService {
     }
 
     const root = currentGroup?.root || (currentStartsGroup ? current : candidateGroup?.root || current);
+    // A marked copy can join the selected workspace through Add Project.
+    // Retained tabs from other workspaces stay outside that explicit choice.
+    const retainedTabs = isolatedWorkspace ? [] : this.coderProjects.filter(project =>
+      !containsIndependentCopy(project.path, groupFor(project.path)));
     const candidates = [
       this.coderProjectTab(root),
       ...(currentGroup?.projects || []),
       ...(candidateGroup?.projects || []),
       ...(existing?.projects || []),
-      ...this.coderProjects,
+      ...retainedTabs,
       this.coderProjectTab(path),
     ];
     const projects: CoderProjectTab[] = [];
@@ -913,13 +933,24 @@ export class ProjectService {
       activeProject: this.currentProjectPath || path,
     };
     const mergedProjectPaths = new Set(projects.map(project => this.normalizeProjectPath(project.path)));
-    const groups = this.storedCoderWorkspaces().filter(candidate =>
+    const groups = workspaces.filter(candidate =>
       candidate.id !== group.id &&
       !candidate.projects.some(project => mergedProjectPaths.has(this.normalizeProjectPath(project.path))));
     this.configService.data.coderWorkspaceGroups = [...groups, group];
     this.configService.save();
     this.persistCoderWorkspaceRecent(group);
     this.publishCoderWorkspaceContext(group);
+  }
+
+  private isIndependentCoderCopy(path: string): boolean {
+    if (!path) return false;
+    try { return window['fs']?.isIndependentCoderCopy?.(path) === true; }
+    catch { return false; }
+  }
+
+  private clearPriorCoderWorkspaceMembership(path: string): void {
+    const group = this.storedCoderWorkspaceFor(path);
+    if (group) this.detachCoderProjectFromWorkspace(group, path);
   }
 
   private persistCoderWorkspaceRecent(group: CoderWorkspaceContext): void {
@@ -1943,11 +1974,14 @@ export class ProjectService {
     }
   }
 
-  importProjectDirectory(source: string, destination: string, unwrapArchive = false): string {
+  importProjectDirectory(source: string, destination: string, unwrapArchive = false, independentCoder = false): string {
     if (typeof window['fs']?.importProjectDirectory !== 'function') {
       throw new Error('项目导入需要更新后的 Electron 宿主，请完整重启应用');
     }
-    return window['fs'].importProjectDirectory(source, destination, unwrapArchive);
+    if (independentCoder && typeof window['fs'].isIndependentCoderCopy !== 'function') {
+      throw new Error('作为副本打开 Coder 工程需要更新后的 Electron 宿主，请完整重启应用');
+    }
+    return window['fs'].importProjectDirectory(source, destination, unwrapArchive, independentCoder);
   }
 
   /**
@@ -2124,8 +2158,10 @@ export class ProjectService {
       const name = path.basename(source)
         .replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').replace(/^[.\s]+|[.\s]+$/g, '').slice(0, 60) || 'project';
       const destination = path.join(parent, `${name}_${crypto.randomUUID().slice(0, 8)}`);
-      imported = this.importProjectDirectory(source, destination);
+      const independentCoder = this.getProjectMode(source) === 'coder';
+      imported = this.importProjectDirectory(source, destination, false, independentCoder);
       if (!imported) throw new Error('Project import did not produce a directory.');
+      if (independentCoder) this.clearPriorCoderWorkspaceMembership(imported);
       const opened = stillCurrent() && await this.projectOpen(imported);
       if (!opened) this.message.info(this.translate.instant('PROJECT.IMPORT_PROJECT_CREATED', { path: imported }));
       return opened;
@@ -2504,6 +2540,10 @@ export class ProjectService {
     onPreparation?: (session: ProjectDependencySession) => void, startupSignal?: AbortSignal, requestCopy?: () => void): Promise<boolean> {
     const previousProjectPath = this.currentProjectPath;
     const previousReservation = this.activeProjectViewReservation;
+    const intentRevision = this.projectNavigationIntentRevision;
+    const initialViewRevision = this.projectViewRevision;
+    const canRetryOriginal = () => this.projectNavigationIntentRevision === intentRevision
+      && this.projectViewRevision === initialViewRevision && this.currentProjectPath === previousProjectPath;
     const activationReason = options.reason || (this.isSameProjectPath(previousProjectPath, projectPath) ? 'reload' : 'open');
     const isSwitchingProject = !!previousProjectPath
       && !this.isSameProjectPath(previousProjectPath, projectPath);
@@ -2557,11 +2597,13 @@ export class ProjectService {
       }
       const view = window['projectLock'];
       const leavingBlockly = isSwitchingProject && this.getProjectMode(previousProjectPath) === 'blockly';
-      const pending = view ? await view.tryAcquire(projectPath, { provisional: true }) : undefined;
+      let pending = view ? await view.tryAcquire(projectPath, { provisional: true }) : undefined;
       if (pending && !pending.ok) {
         if (options.interactive === false) throw projectViewOpenError(projectPath, pending);
-        await this.resolveProjectLockConflict(projectPath, pending, requestCopy);
-        return false;
+        const recoveryToken = await this.resolveProjectLockConflict(projectPath, pending, requestCopy);
+        if (!recoveryToken || !canRetryOriginal()) return false;
+        pending = await view.tryAcquire(projectPath, { provisional: true, recoveryToken });
+        if (!this.confirmProjectLockRecovery(pending)) return false;
       }
       let selected = false;
       let attachment: ProjectStorageAttachment | undefined;
@@ -2669,20 +2711,24 @@ export class ProjectService {
     try {
       if (this.electronService.isElectron && window['projectLock']) {
         const provisional = prepareBeforeHandoff ? { provisional: true } : undefined;
-        const acquire = () => {
+        const acquire = (recoveryToken?: string) => {
           assertSourceView();
           const work = reservation
-            ? window['projectLock'].navigate('reserve', reservation)
-            : window['projectLock'].tryAcquire(projectPath, provisional);
+            ? recoveryToken
+              ? window['projectLock'].navigate('reserve', reservation, { recoveryToken })
+              : window['projectLock'].navigate('reserve', reservation)
+            : window['projectLock'].tryAcquire(projectPath, recoveryToken ? { ...provisional, recoveryToken } : provisional);
           return reservation ? navigation!.wait(work) : work;
         };
-        const r = await acquire();
+        let r = await acquire();
         if (!r.ok && startup) return false;
         if (!r.ok && recovery) throw new Error('Recovered project ownership changed; no project lock was forced.');
         if (!r.ok && options.interactive === false) throw projectViewOpenError(projectPath, r);
         if (!r.ok) {
-          await this.resolveProjectLockConflict(projectPath, r, requestCopy);
-          return false;
+          const recoveryToken = await this.resolveProjectLockConflict(projectPath, r, requestCopy);
+          if (!recoveryToken || !canRetryOriginal()) return false;
+          r = await acquire(recoveryToken);
+          if (!this.confirmProjectLockRecovery(r)) return false;
         }
         targetDirectory = r.attachment;
         if (creation || startup || prepareBeforeHandoff) {
@@ -3662,6 +3708,9 @@ export class ProjectService {
   /** Coder copies dirty buffers to the destination without first saving them
    * back into the source. Recovery copies keep their separate Blockly path. */
   private async saveCoderAs(source: string, target: string): Promise<void> {
+    if (typeof window['fs']?.isIndependentCoderCopy !== 'function') {
+      throw new Error('另存为需要更新后的 Electron 宿主，请完整重启应用');
+    }
     const unchanged = this.captureCurrentProjectGuard();
     const assertSource = () => {
       if (!unchanged()) throw new Error('当前项目会话已切换，请重新执行另存为');
@@ -3697,7 +3746,7 @@ export class ProjectService {
       let snapshotWriteStarted = false;
       try {
         await assertSnapshot();
-        window['fs'].copyProjectDirectory(source, target);
+        window['fs'].copyProjectDirectory(source, target, true);
         ensureCoderProjectFile(target);
         const packageJson = JSON.parse(manifest);
         const name = window['path'].basename(target);
@@ -3707,6 +3756,7 @@ export class ProjectService {
         if (Object.hasOwn(packageJson, 'path')) packageJson.path = target;
         window['fs'].writeFileSync(window['path'].join(target, 'package.json'), JSON.stringify(packageJson, null, 2));
         snapshotWriteStarted = true;
+        this.clearPriorCoderWorkspaceMembership(target);
         await snapshot.write(target);
         // The editor may include a dirty package buffer; preserve its content,
         // overlay pending managed dependencies, and always retain B's identity.
@@ -3974,7 +4024,12 @@ export class ProjectService {
     return this.finishProjectCreation(projectPath, options);
   }
 
-  private async resolveProjectLockConflict(projectPath: string, result: ProjectViewLockFailure, requestCopy?: () => void): Promise<void> {
+  private confirmProjectLockRecovery(result: { ok: boolean }): boolean {
+    if (!result.ok) this.message.warning(this.translate.instant('PROJECT.LOCK_RECOVERY_FAILED'));
+    return result.ok;
+  }
+
+  private async resolveProjectLockConflict(projectPath: string, result: ProjectViewLockFailure, requestCopy?: () => void): Promise<string | undefined> {
     if (!isProjectViewConflict(result)) {
       this.message.error(this.translate.instant('PROJECT.LOCK_ACQUIRE_FAILED'));
       return;
@@ -3982,7 +4037,9 @@ export class ProjectService {
     const unknown = result.ownership?.state !== 'active' && result.code !== 'PROJECT_VIEW_OCCUPIED';
     const canCopy = unknown && !!requestCopy;
     const focus = unknown ? undefined : result.focus?.viewToken;
-    const action = await this.promptProjectLockConflict(unknown, canCopy, !!focus);
+    const recoveryToken = canCopy ? result.recoveryToken : undefined;
+    const action = await this.promptProjectLockConflict(unknown, canCopy, !!focus, !!recoveryToken);
+    if (action === 'recover') return recoveryToken;
     if (action === 'copy' && canCopy) requestCopy();
     if (action === 'focus' && focus) {
       const focused = await window['projectLock'].focusProcess(projectPath, focus);
@@ -3990,11 +4047,12 @@ export class ProjectService {
     }
   }
 
-  private promptProjectLockConflict(unknown: boolean, canCopy: boolean, canFocus: boolean): Promise<'cancel' | 'focus' | 'copy'> {
+  private promptProjectLockConflict(unknown: boolean, canCopy: boolean, canFocus: boolean, canRecover = false):
+    Promise<'cancel' | 'focus' | 'copy' | 'recover'> {
     let modalRef: NzModalRef;
     modalRef = this.modal.create({
       nzTitle: this.translate.instant(unknown ? 'PROJECT.LOCK_UNKNOWN_TITLE' : 'PROJECT.LOCK_CONFLICT_TITLE'),
-      nzContent: this.translate.instant(unknown
+      nzContent: this.translate.instant(canRecover ? 'PROJECT.LOCK_RECOVERY_CONTENT' : unknown
         ? canCopy ? 'PROJECT.LOCK_UNKNOWN_COPY_CONTENT' : 'PROJECT.LOCK_UNKNOWN_CONTENT'
         : 'PROJECT.LOCK_CONFLICT_MESSAGE'),
       nzMaskClosable: false,
@@ -4014,6 +4072,10 @@ export class ProjectService {
           type: 'primary' as const,
           onClick: () => modalRef.close('focus'),
         }] : []),
+        ...(canRecover ? [{
+          label: this.translate.instant('PROJECT.LOCK_RECOVER_ORIGINAL'),
+          onClick: () => modalRef.close('recover'),
+        }] : []),
         ...(canCopy ? [{
           label: this.translate.instant('PROJECT.LOCK_OPEN_COPY'),
           type: 'primary' as const,
@@ -4023,7 +4085,7 @@ export class ProjectService {
     });
     return new Promise((resolve) => {
       modalRef.afterClose.subscribe((result) => {
-        resolve((result as 'cancel' | 'focus' | 'copy') || 'cancel');
+        resolve((result as 'cancel' | 'focus' | 'copy' | 'recover') || 'cancel');
       });
     });
   }
