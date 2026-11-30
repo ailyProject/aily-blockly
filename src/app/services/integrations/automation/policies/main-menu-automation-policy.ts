@@ -8,6 +8,12 @@ export function mainMenuAutomationRejection(
   action: string | undefined,
   itemId: string,
 ): UiAutomationCommandResult | null {
+  if (action === 'project-replace-abs') return {
+    ok: false, operation: 'main_menu_execute', itemId, action,
+    code: 'ABS_REPLACEMENT_UI_ONLY', reason: 'project_source_replacement_requires_explicit_intent',
+    requiresUserAction: true, retryable: false, commandDispatched: false,
+    message: '此菜单用于用户确认整份 ABS 替换。',
+  };
   if (action === 'project-save-as' || action === 'project-save') return {
     ok: false, operation: 'main_menu_execute', itemId, action,
     code: action === 'project-save-as' ? 'PROJECT_RECOVERY_IN_PLACE_REQUIRED' : 'PROJECT_SAVE_REQUIRES_TOOL',

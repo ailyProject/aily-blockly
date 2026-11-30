@@ -30,6 +30,15 @@
         "WORKSPACE_PROJECT_LOCAL_DEPENDENCY_PATH_INVALID": "مسارات التبعيات المحلية لا تستوفي متطلبات النشر",
         "WORKSPACE_PROJECT_BUILD_REQUIRED": "قم ببناء المشروع ومزامنته أولاً"
     },
+    "ABS_REPLACEMENT": {
+        "HINT": "سيتم استبدال مساحة العمل الحالية. ستُزال الكتل القابلة للحذف غير الواردة في المصدر الجديد.",
+        "LOADING": "جارٍ قراءة مساحة العمل الحالية…",
+        "SOURCE": "مصدر ABS الكامل",
+        "APPLY": "استبدال وحفظ",
+        "SAVED": "تم استبدال ABS وحفظ المشروع.",
+        "NOT_APPLIED": "لم يُطبّق الاستبدال. لا يزال المصدر في المحرر.",
+        "CHECK_RESULT": "نتيجة الاستبدال غير مؤكدة. تحقّق من المشروع قبل الإرسال مرة أخرى."
+    },
     "MENU": {
         "SHOW_CODER_SIDEBAR": "إظهار الشريط الجانبي للمحرر",
         "HIDE_CODER_SIDEBAR": "إخفاء الشريط الجانبي للمحرر",
@@ -40,6 +49,7 @@
         "RECENT_PROJECTS_EMPTY": "لا توجد مشاريع مفتوحة مؤخرًا",
         "PROJECT_SAVE": "حفظ المشروع",
         "PROJECT_SAVE_AS": "حفظ باسم",
+        "PROJECT_REPLACE_ABS": "استبدال ABS بالكامل",
         "PROJECT_CLOSE": "إغلاق المشروع",
         "OPEN_IN_EXPLORER": "فتح في المستكشف",
         "BUILD": "بناء",

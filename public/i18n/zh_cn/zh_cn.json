@@ -43,6 +43,15 @@
         "WORKSPACE_PROJECT_LOCAL_DEPENDENCY_PATH_INVALID": "本地依赖路径不符合公开要求",
         "WORKSPACE_PROJECT_BUILD_REQUIRED": "请先编译并同步项目"
     },
+    "ABS_REPLACEMENT": {
+        "HINT": "这将替换当前画布。新版源码中省略的可删除积木会从画布移除。",
+        "LOADING": "正在读取当前画布…",
+        "SOURCE": "完整 ABS 源码",
+        "APPLY": "替换并保存",
+        "SAVED": "已替换 ABS 并保存项目。",
+        "NOT_APPLIED": "替换未应用，你的源码仍在编辑框中。",
+        "CHECK_RESULT": "替换结果尚未确认，请先检查项目状态。"
+    },
     "MENU": {
         "SHOW_CODER_SIDEBAR": "展开编辑器左侧栏",
         "HIDE_CODER_SIDEBAR": "收起编辑器左侧栏",
@@ -55,6 +64,7 @@
         "RECENT_PROJECTS_EMPTY": "暂无最近打开的项目",
         "PROJECT_SAVE": "保存项目",
         "PROJECT_SAVE_AS": "另存为",
+        "PROJECT_REPLACE_ABS": "替换整份 ABS",
         "PROJECT_CLOSE": "关闭项目",
         "OPEN_IN_EXPLORER": "在资源管理器打开",
         "BUILD": "编译",

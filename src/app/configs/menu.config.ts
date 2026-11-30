@@ -118,6 +118,12 @@ export let HEADER_MENU: IMenuItem[] = [
     router: ['/main/blockly-editor', '/main/code-editor', '/main/code-editor-pro']
   },
   {
+    name: 'MENU.PROJECT_REPLACE_ABS',
+    action: 'project-replace-abs',
+    icon: 'fa-light fa-file-code',
+    router: ['/main/blockly-editor'],
+  },
+  {
     name: 'PROJECT_SETTING_DIALOG.TITLE',
     action: 'project-settings',
     icon: 'fa-light fa-folder-bookmark',

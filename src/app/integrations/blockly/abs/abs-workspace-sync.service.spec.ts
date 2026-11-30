@@ -271,6 +271,110 @@ describe('v2 actual workspace generation coordinator', () => {
     return { version: 1 as const, id, revisionHash: (await put(absJson(revision))).hash };
   };
 
+  describe('explicit full replacement', () => {
+    const omitRoot = (source: string) => splitAbsState(source).program.replace(/^math_number\((?:NUM=)?91\)[^\S\r\n]*$/m, '');
+    const addRoot = () => editor.workspace.newBlock('math_number', 'omitted-root').setFieldValue(91, 'NUM');
+    const retainFullReplacement = async () => {
+      const capture = await service.captureWorkingCandidate([], true, true);
+      const source = omitRoot(capture.abs);
+      expect(source).not.toContain('91');
+      const workingCandidate = await retainWorkingCandidate(capture, source, { source, edits: [] });
+      const request = { version: 2 as const, requestId: crypto.randomUUID(), workingCandidate, abs: source,
+        candidate: { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength },
+        replacement: { version: 1 as const, workingVersion: capture.working.replacementVersion! } };
+      return { capture, source, request };
+    };
+
+    it('binds the replacement receipt and deletes an omitted ordinary block without edit provenance', async () => {
+      addRoot(); await baseline();
+      const { source, request } = await retainFullReplacement(), tools = new AbsGenerationToolsService(service);
+      const { replacement, ...ordinary } = request;
+      const before = [...disk], original = editor.captureProjectSnapshot().document;
+      const refused = await tools.execute('abs_validate', ordinary, source);
+      expect(refused).toEqual(jasmine.objectContaining({ ok: false, code: 'ABS_DELETION_INTENT_REQUIRED' }));
+      const prepared: any = await tools.execute('abs_validate', request, source);
+      expect(prepared.ok).withContext(JSON.stringify(prepared)).toBeTrue();
+      expect(prepared.receipt.replacement).toEqual(replacement);
+      expect(editor.captureProjectSnapshot().document).toEqual(original);
+      expect([...disk]).toEqual(before);
+      const input = { version: 2, requestId: request.requestId, abs: source,
+        validation: { ...prepared.receipt, libraryRuntimeFingerprint: 'a'.repeat(64) } };
+      const downgrade = await tools.execute('abs_apply', input, source);
+      expect(downgrade).toEqual(jasmine.objectContaining({ ok: false, code: 'ABS_REQUEST_INVALID' }));
+      const changed = await tools.execute('abs_apply', { ...input, replacement: { ...replacement, workingVersion: `sha256:${'b'.repeat(64)}` } }, source);
+      expect(changed).toEqual(jasmine.objectContaining({ ok: false, code: 'ABS_REQUEST_INVALID' }));
+      expect([...disk]).toEqual(before);
+      const applied: any = await tools.execute('abs_apply', { ...input, replacement }, source);
+      expect(applied).withContext(JSON.stringify(applied)).toEqual(jasmine.objectContaining({ ok: true,
+        publication: jasmine.objectContaining({ status: 'COMMITTED' }), receipt: jasmine.objectContaining({ replacement }) }));
+      expect(editor.workspace.getBlockById('omitted-root')).toBeNull();
+      expect(roots().isDeletable()).toBeFalse();
+      expect(editor.captureProjectSnapshot().document.pages[1].custom).toEqual({ preserved: true });
+      expect(JSON.parse(disk.get('project.abi')!).pages[0].content.blocks.blocks.map(block => block.id)).toEqual(['protected']);
+      const originalReceipt: any = await service.observeApplication(request.requestId);
+      expect(originalReceipt.receipt.replacement).toEqual(replacement);
+    });
+
+    it('rejects a new canvas edit after validation before writing', async () => {
+      addRoot(); await baseline();
+      const { source, request } = await retainFullReplacement(), tools = new AbsGenerationToolsService(service);
+      const prepared: any = await tools.execute('abs_validate', request, source);
+      expect(prepared.ok).withContext(JSON.stringify(prepared)).toBeTrue();
+      editor.workspace.newBlock('math_number', 'new-user-root').setFieldValue(76, 'NUM');
+      const before = [...disk], original = editor.captureProjectSnapshot().document;
+      const refused = await tools.execute('abs_apply', { version: 2, requestId: request.requestId, abs: source,
+        replacement: request.replacement, validation: { ...prepared.receipt, libraryRuntimeFingerprint: 'a'.repeat(64) } }, source);
+      expect(refused).toEqual(jasmine.objectContaining({ ok: false, code: 'ABS_REPLACEMENT_STALE',
+        application: { status: 'NOT_STARTED' }, publication: { status: 'NOT_COMMITTED' } }));
+      expect(editor.captureProjectSnapshot().document).toEqual(original);
+      expect([...disk]).toEqual(before);
+    });
+
+    it('rejects a stale saved source and refuses to discard an independent draft', async () => {
+      addRoot(); await baseline();
+      const first = await service.captureFullReplacementFromUi();
+      disk.set('project.abs', `${disk.get('project.abs')}\n# independent author draft`);
+      const before = [...disk], original = editor.captureProjectSnapshot().document;
+      await expectAsync(service.replaceFromUi(omitRoot(first.source), first.workingVersion))
+        .toBeRejectedWith(jasmine.objectContaining({ code: 'ABS_REPLACEMENT_STALE' }));
+      const second = await service.captureFullReplacementFromUi();
+      await expectAsync(service.replaceFromUi(omitRoot(second.source), second.workingVersion))
+        .toBeRejectedWith(jasmine.objectContaining({ code: 'ABS_SOURCE_CONFLICT' }));
+      expect(editor.captureProjectSnapshot().document).toEqual(original);
+      expect([...disk]).toEqual(before);
+    });
+
+    it('requires a fresh replacement version after an observed edit is reverted', async () => {
+      addRoot(); await baseline();
+      const first = await service.captureFullReplacementFromUi();
+      expect((await service.captureFullReplacementFromUi()).workingVersion).toBe(first.workingVersion);
+      roots().setFieldValue('temporary edit', 'TEXT');
+      editor.captureProjectSnapshot();
+      roots().setFieldValue('before', 'TEXT');
+      const second = await service.captureFullReplacementFromUi();
+      expect(second.source).toBe(first.source);
+      expect(second.workingVersion).not.toBe(first.workingVersion);
+      const before = [...disk];
+      await expectAsync(service.replaceFromUi(omitRoot(first.source), first.workingVersion))
+        .toBeRejectedWith(jasmine.objectContaining({ code: 'ABS_REPLACEMENT_STALE' }));
+      expect([...disk]).toEqual(before);
+    });
+
+    it('preserves protected blocks and other pages in the native dialog path', async () => {
+      addRoot(); await baseline();
+      const preview = await service.captureFullReplacementFromUi(), before = [...disk];
+      expect(splitAbsState(preview.source).state).toBeNull();
+      await expectAsync(service.replaceFromUi('# ABS Schema: 2\nmath_number(NUM=91)\n', preview.workingVersion))
+        .toBeRejectedWith(jasmine.objectContaining({ code: 'ABS_PROTECTED_BLOCK_MISSING' }));
+      expect([...disk]).toEqual(before);
+      const result = await service.replaceFromUi(omitRoot(preview.source), preview.workingVersion);
+      expect(result.publication.status).toBe('COMMITTED');
+      expect(editor.workspace.getBlockById('omitted-root')).toBeNull();
+      expect(roots().isDeletable()).toBeFalse();
+      expect(editor.captureProjectSnapshot().document.pages[1].custom).toEqual({ preserved: true });
+    });
+  });
+
   it('R3 captures actual dirty Working without saving, publishing, or repairing a missing Published head', async () => {
     editor.workspace.getBlockById('child').setFieldValue('51', 'NUM');
     const before = [...disk];
