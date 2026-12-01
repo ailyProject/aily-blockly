@@ -40,7 +40,8 @@ function createProjectUploadReceipts(appDataPath) {
   const manual = new Map();
   const pendingManual = new Map();
   const projectKey = project => process.platform === 'win32' ? project.toLowerCase() : project;
-  const relevantOptions = params => Object.fromEntries(['port', 'preparedFirmware', 'reuseCloudFirmware', 'reuseExistingFirmware']
+
+  const relevantOptions = params => Object.fromEntries(['port', 'preparedFirmware', 'reuseCloudFirmware', 'reuseExistingFirmware', 'expected_artifact_id']
     .filter(name => Object.hasOwn(params, name)).map(name => [name, params[name]]));
   const attachment = project => {
     if (typeof project !== 'string' || !path.isAbsolute(project)) throw Error('找不到原烧录所属项目。');

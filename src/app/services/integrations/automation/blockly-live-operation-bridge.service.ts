@@ -438,7 +438,7 @@ export class BlocklyLiveOperationBridgeService {
         return await receipts.start(project, request, signature, control => {
           if (control.local) params[buildFallbackControl] = control;
 
-          else if (params['preprocess_only'] !== true) {
+          else if (params['preprocess_only'] !== true && params['simulation'] === undefined) {
             const capture = () => window['fs']?.captureProjectAttachment?.(project) as ProjectStorageAttachment | undefined;
             let attachment: ProjectStorageAttachment | undefined;
 
@@ -1913,7 +1913,7 @@ export class BlocklyLiveOperationBridgeService {
         ...(window['projectLock']?.recordCreatedActive && this.configService.getPreferredChatAgentRuntimeMode() === 'blockly'
           ? { projectCreateRecovery: 1 } : {}),
         projectPreparedFirmwareUpload: 1, projectCloudFirmwareReuse: 1, projectUploadReceipts: 1,
-        ...(blocklyFirmware ? { projectExistingFirmwareReuse: 1, projectCrossBackendFirmwareReuse: 1 } : {}) },
+        ...(blocklyFirmware ? { projectExistingFirmwareReuse: 1, projectCrossBackendFirmwareReuse: 1, projectVerifiedArtifactUpload: 1 } : {}) },
       lifecycle: { version: 1, sourceProject: project || null },
       projectViewRevision: this.projectService.projectViewRevision,
       app: {
