@@ -70,6 +70,13 @@ function removeAnsiColors(value: string): string {
   return value.replace(/\x1b\[[0-9;]*m/g, '');
 }
 
+export function parseProgramStorageError(line: string): string | undefined {
+  const text = removeAnsiColors(line).trim().replace(/^\[(?:ERROR|INFO)\]\s*/i, '');
+  if (/^(?:Sketch too big(?:[:,.]|$)|Sketch does not fit:|\?ASlink-Error-)/.test(text)) return text;
+  const size = /^Sketch uses (\d+) bytes(?: \(\d+%\))? of program storage space\. Maximum is (\d+) bytes\./.exec(text);
+  return size && Number(size[1]) > Number(size[2]) ? text : undefined;
+}
+
 export function isAilyBuilderProgressLine(line: string): boolean {
   return removeAnsiColors(line).includes(AILY_BUILDER_PROGRESS_PREFIX);
 }
