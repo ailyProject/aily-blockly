@@ -275,8 +275,17 @@ function createMainConnectivityProviderOwner({ MessageChannelMain, configured = 
                         local.producerStarted = true;
                     }
                     if (local.attachment?.retired || request.operation === 'release') await closeAttachment(true);
+                    const trackSelection = record.composition.retireTimedOutSelections && request.operation === 'select';
+                    if (trackSelection) local.latestSelection = request;
                     const result = await local.binding.request(request, signal);
                     guard(); signal.throwIfAborted();
+                    if (trackSelection && local.latestSelection === request && !local.attachment
+                        && !result.ok && result.errorCode === 'timeout') {
+                        // A timeout can precede native chooser settlement. Join the original
+                        // backend and publish a fresh producer only after retirement succeeds.
+                        await close();
+                        return result;
+                    }
                     if (result.ok && result.operation === 'select' && result.outcome === 'selected') {
                         const grant = result.grant, actual = local.binding.acquireGrantBackend(grant.grantId);
                         const attachment = { sessionId: grant.scope.sessionId, grantId: grant.grantId, retired: false, server: null, backend: null, ports: [], expectedDetaching: false,

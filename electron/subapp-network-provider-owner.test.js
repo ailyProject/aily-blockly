@@ -46,6 +46,10 @@ function fixture(options = {}) {
                         async request(value, signal) {
                             calls.push(['request', value.requestSequence, value.operation]);
                             await input.trustedCurrentContextAsync(signal);
+                            if (value.operation === 'select' && options.selectResult) {
+                                const result = await options.selectResult(value);
+                                if (result) return result;
+                            }
                             if (value.operation === 'select') return { ok: true, operation: 'select', outcome: 'selected',
                                 grant: { grantId: `grant-${value.requestSequence}`, scope: { sessionId: raw.sessionId }, resourceIds: ['peer'] } };
                             return { ok: true, operation: value.operation };
@@ -163,5 +167,49 @@ test('a renewed original port accepts sequence one while late old cleanup cannot
     assert.equal(f.calls.filter(value => Array.isArray(value) && value[0] === 'lifetime-ended').length, 1);
     await current.close(); assert.equal(f.ports.every(port => port.closed), true);
     assert.equal(f.calls.filter(value => Array.isArray(value) && value[0] === 'lifetime-ended').length, 2);
+    await f.manager.dispose();
+});
+
+test('a timed out chooser waits for the original binding to retire before announcing a new producer', async () => {
+    const closing = deferred();
+    const f = fixture({ selectResult: () => ({ ok: false, operation: 'select', errorCode: 'timeout' }),
+        providerDispose: () => closing.promise });
+    const p = await f.bind(), signal = new AbortController().signal;
+    const timeout = p.request(request(1, 'select'), signal);
+    while (!f.calls.includes('provider-dispose')) await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.calls.some(value => Array.isArray(value) && value[0] === 'lifetime-ended'), false);
+    await assert.rejects(p.request(request(2, 'select'), signal));
+    closing.resolve();
+    assert.equal((await timeout).errorCode, 'timeout');
+    assert.equal(f.calls.filter(value => Array.isArray(value) && value[0] === 'lifetime-ended').length, 1);
+    await p.close(); await f.manager.dispose();
+});
+
+test('a late timeout from an earlier chooser keeps the successor grant attached', async () => {
+    const held = deferred();
+    const entered = deferred();
+    const f = fixture({ selectResult: value => {
+        if (value.requestSequence === 1) { entered.resolve(); return held.promise; }
+    } });
+    const p = await f.bind(), signal = new AbortController().signal;
+    const old = p.request(request(1, 'select'), signal); await entered.promise;
+    const next = await p.request(request(2, 'select'), signal); assert.equal(next.outcome, 'selected');
+    held.resolve({ ok: false, operation: 'select', errorCode: 'timeout' });
+    assert.equal((await old).errorCode, 'timeout');
+    assert.equal(f.calls.includes('holder-release'), false);
+    await p.close(); await f.manager.dispose();
+});
+
+test('unconfirmed timeout cleanup does not publish a fresh network lifetime', async () => {
+    let fail = true;
+    const f = fixture({ selectResult: () => ({ ok: false, operation: 'select', errorCode: 'timeout' }),
+        providerDispose: async () => { if (fail) throw new Error('provider remains busy'); } });
+    const p = await f.bind(), signal = new AbortController().signal;
+    await assert.rejects(p.request(request(1, 'select'), signal));
+    assert.equal(f.calls.some(value => Array.isArray(value) && value[0] === 'lifetime-ended'), false);
+    await assert.rejects(p.request(request(2), signal));
+    fail = false;
+    await p.close();
+    assert.equal(f.calls.filter(value => Array.isArray(value) && value[0] === 'lifetime-ended').length, 1);
     await f.manager.dispose();
 });

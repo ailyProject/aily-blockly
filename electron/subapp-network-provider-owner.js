@@ -20,6 +20,7 @@ function createMainNetworkProviderOwner({ prepareLaunch, configuration, MessageC
     async function acquireComposition() {
         let installed, driver, provider;
         const composition = {
+            retireTimedOutSelections: true,
             context: raw => context(installed.module, raw),
             bind({ input, authority, requireCurrentAuthority, trustedContext, registerOwnerRelease }) {
                 return provider.bind({ authority, requireCurrentAuthority, trustedCurrentContextAsync: trustedContext,
