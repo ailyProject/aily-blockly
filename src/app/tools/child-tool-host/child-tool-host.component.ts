@@ -256,11 +256,14 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
     this.serialPortSubscription = this.serialService.selectedPort$.subscribe(() => {
       if (this.initialized && !this.isStandalone && this.resolvedToolId === 'serial-debugger') this.syncHostContext();
     });
-    this.projectPathSubscription = combineLatest([
-      this.projectService.currentProjectPath$,
-      this.projectService.coderWorkspace$,
-      this.workspaceHostProviders.readyWorkspaceChanges$,
-    ]).subscribe(() => {
+    this.projectPathSubscription = merge(
+      combineLatest([
+        this.projectService.currentProjectPath$,
+        this.projectService.coderWorkspace$,
+        this.workspaceHostProviders.readyWorkspaceChanges$,
+      ]),
+      this.projectService.projectOpeningChanged$,
+    ).subscribe(() => {
       if (this.projectService.currentProjectPath) this.closedNavigationSession = null;
       else if (this.projectService.closedRestartSessionHint) this.closedNavigationSession = this.projectService.closedRestartSessionHint;
       this.refreshAiOperationNotice();
@@ -1990,7 +1993,11 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
         : null,
       ...(isAilyChat ? { closedNavigationSession: !workspace && developmentModeContext.developmentMode === 'blockly'
         ? this.closedNavigationSession : null } : {}),
-      ...(isAilyChat ? { aiOperationStateScope: this.aiOperationStateScope } : {}),
+      ...(isAilyChat ? {
+        aiOperationStateScope: this.aiOperationStateScope,
+        workspacePending: !this.isStandalone && (this.projectService.isProjectOpening
+          || (!workspace && !!this.projectService.currentProjectPath)),
+      } : {}),
       blockResources: isAilyChat && this.active ? this.createSelectedBlockResources() : [],
       capabilities: {
         snapshotRefresh: true,
