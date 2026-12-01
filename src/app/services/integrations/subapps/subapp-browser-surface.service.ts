@@ -2,6 +2,7 @@ import { Inject, Injectable, Optional } from '@angular/core';
 import { getChildToolConfig } from '../../../configs/tool.config';
 import { ChildToolProcessService, type ChildToolHostInfo } from './child-tool-process.service';
 import { SubappOwnerGuard } from './models/subapp-owner-guard';
+import { SubappWorkspaceHostProviderService } from './host-provider/subapp-workspace-host-provider.service';
 import { SubappBrowserPresentationService, type SubappBrowserPresentationClaim } from './subapp-browser-presentation.service';
 
 export interface SubappBrowserSurfaceBounds { x: number; y: number; width: number; height: number; }
@@ -16,6 +17,7 @@ export interface SubappBrowserSurfaceHandle {
   close(): Promise<Record<string, unknown>>;
 }
 interface BrowserWindowPresentation {
+  readonly workspace: string | null;
   readonly ready: Promise<SubappBrowserSurfaceReady>;
   focus(): Promise<void>;
   close(): Promise<Record<string, unknown>>;
@@ -38,6 +40,7 @@ export class SubappBrowserSurfaceService {
   private readonly windows = new Map<string, BrowserWindowPresentation>();
 
   constructor(private readonly processService: ChildToolProcessService,
+    private readonly workspaceHostProviders: SubappWorkspaceHostProviderService,
     @Optional() @Inject(SubappBrowserPresentationService)
     private readonly presentations: SubappBrowserPresentationService | null = null) {}
 
@@ -45,12 +48,21 @@ export class SubappBrowserSurfaceService {
     return this.windows.get(toolId);
   }
 
-  openWindow(toolId: string, reveal: boolean): BrowserWindowPresentation {
+  async openWindow(toolId: string, reveal: boolean): Promise<BrowserWindowPresentation> {
+    const workspace = this.workspaceHostProviders.readBrowserSurfaceWorkspace(toolId);
     const existing = this.windows.get(toolId);
+
+    if (existing && existing.workspace !== workspace) {
+      await existing.close();
+      return this.openWindow(toolId, reveal);
+    }
+
     if (existing) return existing;
 
     const surface = this.start(toolId, null, '', reveal);
-    const window = {
+
+    const window: BrowserWindowPresentation = {
+      workspace,
       ready: surface.ready,
       focus: async () => {
         const { runtimeId, connectionId } = await surface.ready;
@@ -59,12 +71,22 @@ export class SubappBrowserSurfaceService {
       },
       close: async () => {
         const receipt = await surface.close();
+        workspaceChanges.unsubscribe();
         if (this.windows.get(toolId) === window) this.windows.delete(toolId);
         return receipt;
       },
     };
 
     this.windows.set(toolId, window);
+
+    const workspaceChanges = this.workspaceHostProviders.readyWorkspaceChanges$.subscribe(() => {
+      const next = this.workspaceHostProviders.readBrowserSurfaceWorkspace(toolId);
+
+      if (next && next !== workspace) {
+        void window.close().catch(error => console.warn('[Subapp Browser] Previous project window close:', error));
+      }
+    });
+
     void surface.ready.then(async ({ runtimeId, connectionId }) => {
       const requested = await this.guard.browserView('waitForWindowClose', toolId, surface.ownerSessionId, { runtimeId, connectionId });
       if (requested['requested'] === true) await window.close();

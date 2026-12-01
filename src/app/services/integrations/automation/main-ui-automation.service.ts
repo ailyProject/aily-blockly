@@ -291,9 +291,9 @@ export class MainUiAutomationService {
 
       const reveal = params['reveal'] !== false;
       const existing = this.browserSurfaces.getWindow(toolId);
-      const surface = existing ?? this.browserSurfaces.openWindow(toolId, reveal);
+      const surface = await this.browserSurfaces.openWindow(toolId, reveal);
       await surface.ready;
-      if (existing && reveal) await existing.focus();
+      if (existing === surface && reveal) await surface.focus();
       return { ok: true, toolId, requestedMode: mode, visible: reveal };
     }
 
