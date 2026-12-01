@@ -30,6 +30,15 @@
         "WORKSPACE_PROJECT_LOCAL_DEPENDENCY_PATH_INVALID": "Lokale Abhängigkeitspfade erfüllen die Veröffentlichungsanforderungen nicht",
         "WORKSPACE_PROJECT_BUILD_REQUIRED": "Erstellen und synchronisieren Sie zuerst das Projekt"
     },
+    "ABS_REPLACEMENT": {
+        "HINT": "Die aktuelle Zeichenfläche wird ersetzt. Löschbare Blöcke, die im neuen Quelltext fehlen, werden entfernt.",
+        "LOADING": "Aktuelle Zeichenfläche wird gelesen…",
+        "SOURCE": "Vollständiger ABS-Quelltext",
+        "APPLY": "Ersetzen und speichern",
+        "SAVED": "ABS ersetzt und Projekt gespeichert.",
+        "NOT_APPLIED": "Die Ersetzung wurde nicht angewendet. Der Quelltext bleibt im Editor.",
+        "CHECK_RESULT": "Das Ergebnis ist unklar. Prüfen Sie das Projekt vor einer erneuten Übermittlung."
+    },
     "MENU": {
         "SHOW_CODER_SIDEBAR": "Editor-Seitenleiste anzeigen",
         "HIDE_CODER_SIDEBAR": "Editor-Seitenleiste ausblenden",
@@ -40,6 +49,7 @@
         "RECENT_PROJECTS_EMPTY": "Keine zuletzt geöffneten Projekte",
         "PROJECT_SAVE": "Projekt speichern",
         "PROJECT_SAVE_AS": "Speichern unter",
+        "PROJECT_REPLACE_ABS": "Gesamtes ABS ersetzen",
         "PROJECT_CLOSE": "Projekt schließen",
         "OPEN_IN_EXPLORER": "Im Explorer öffnen",
         "BUILD": "Kompilieren",
@@ -1150,6 +1160,9 @@
         "LOCK_UNKNOWN_TITLE": "Projektinhaber konnte nicht bestätigt werden",
         "LOCK_UNKNOWN_CONTENT": "Der Inhaber der alten Projektsperre konnte nicht bestätigt werden.",
         "LOCK_UNKNOWN_COPY_CONTENT": "Der Inhaber der alten Projektsperre konnte nicht bestätigt werden. Sie können das gespeicherte Projekt in einen neuen Ordner importieren und die Kopie öffnen.",
+        "LOCK_RECOVERY_CONTENT": "Der Besitzer der alten Projektsperre konnte nicht ermittelt werden. Wenn keine andere Anwendung das Projekt verwendet, können Sie es entsperren und öffnen.",
+        "LOCK_RECOVER_ORIGINAL": "Original entsperren und öffnen",
+        "LOCK_RECOVERY_FAILED": "Das Originalprojekt konnte nicht entsperrt und geöffnet werden. Prüfen Sie, ob es verwendet wird, und versuchen Sie es erneut.",
         "LOCK_OPEN_COPY": "Als Kopie öffnen",
         "LOCK_FOCUS_UNAVAILABLE": "Das andere Fenster ist nicht mehr verfügbar.",
         "IMPORT_PROJECT_CREATED": "Projekt nach {{path}} importiert",

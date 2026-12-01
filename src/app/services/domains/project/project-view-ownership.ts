@@ -14,6 +14,7 @@ export interface ProjectViewLockFailure {
   ownership?: { state?: string; reason?: string };
   holder?: { pid?: number };
   focus?: { viewToken?: string };
+  recoveryToken?: string;
 }
 
 export function isProjectViewConflict(result: ProjectViewLockFailure): boolean {

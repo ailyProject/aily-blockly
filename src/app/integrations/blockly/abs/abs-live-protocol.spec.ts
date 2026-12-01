@@ -75,6 +75,19 @@ describe('ABS live protocol admission', () => {
     expect(rejectAbsLiveRequest('project_save', {})).toBeNull();
   });
 
+  it('admits only bounded scalar selections for one configured block', () => {
+    expect(rejectAbsLiveRequest('abs_capabilities', { version: 1, type: 'example', fields: {} })).toBeNull();
+    expect(rejectAbsLiveRequest('abs_capabilities', { version: 1, type: 'example', fields: { SIZE: '8', TEST: true } })).toBeNull();
+    for (const query of [
+      { types: ['example'], fields: {} }, { type: 'example', filter: '', fields: {} },
+      { type: 'example', fields: null }, { type: 'example', fields: ['8'] },
+      { type: 'example', fields: { TEST: {} } }, { type: 'example', fields: { TEST: NaN } },
+      { type: 'example', fields: { TEST: 'x'.repeat(257) } },
+      { type: 'example', fields: Object.fromEntries(Array.from({ length: 17 }, (_, index) => [`F${index}`, true])) },
+      { type: 'example', fields: JSON.parse('{"__proto__":true}') },
+    ]) expect(rejectAbsLiveRequest('abs_capabilities', { version: 1, ...query })?.code).toBe('ABS_REQUEST_INVALID');
+  });
+
   it('routes start, observation and explicit Stop with the same bound recovery request ID', () => {
     const requestId = 'call_af82707268bf40a6b25f9b45';
     for (const action of [

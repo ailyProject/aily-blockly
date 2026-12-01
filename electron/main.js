@@ -4397,8 +4397,7 @@ ipcMain.handle('project-manual-upload-receipt', (event, input) => {
 });
 
 ipcMain.handle("project-lock-try", (event, data) => {
-  const { projectPath, provisional, auxiliary } = data || {};
-
+  const { projectPath, provisional, auxiliary, recoveryToken } = data || {};
   if (!isCurrentMainRenderer(event.sender) || event.senderFrame !== mainWindow.webContents.mainFrame
     || typeof projectPath !== 'string' || !path.isAbsolute(projectPath))
     return { ok: false, code: 'PROJECT_VIEW_CHANGED', error: 'The current project view did not request this lock.' };
@@ -4413,9 +4412,7 @@ ipcMain.handle("project-lock-try", (event, data) => {
 
     if (rejection) return rejection;
   }
-
-  const r = projectLock.tryAcquireLock(projectPath, { strict: !!repairBootstrap });
-
+  const r = projectLock.tryAcquireLock(projectPath, { strict: !!repairBootstrap, recoveryToken, recoveryScope: rendererGeneration });
   if (r.ok && provisional === true && !r.alreadyHeld) {
     provisionalProjectViews.set(r.normalizedPath, { viewToken: r.viewToken, generation: rendererGeneration });
   } else if (r.ok && provisional !== true) {
@@ -4483,8 +4480,8 @@ ipcMain.handle('project-view-navigation', (event, request) => {
 
       if (projectViewNavigation.currentProject() !== heldProjectLockNormalized)
         projectViewNavigation.selectLegacy(heldProjectLockNormalized, rendererGeneration);
-
-      return projectViewNavigation.reserve(request, { strict: !!repairBootstrap });
+      return projectViewNavigation.reserve(request, { strict: !!repairBootstrap,
+        recoveryToken: request.recoveryToken, recoveryScope: rendererGeneration });
     }
 
     case 'promote': {

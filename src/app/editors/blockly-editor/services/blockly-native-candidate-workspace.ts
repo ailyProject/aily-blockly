@@ -19,6 +19,8 @@ import { captureCustomFunctionRegistration } from './blockly-custom-function-con
 const sameJsonValue = (actual: unknown, expected: unknown): boolean =>
   actual !== undefined && expected !== undefined && absJson(actual) === absJson(expected);
 
+export class NativeFieldValueRejected extends Error {}
+
 /** One strict native executor for explicit diagnostic fields and ABS-bound requests. */
 export class NativeCandidateWorkspace {
   private readonly requested = new Map<string, NativeCandidateBlock>();
@@ -139,7 +141,7 @@ export class NativeCandidateWorkspace {
       const mediaClass = mediaType && registry.hasItem(registry.Type.FIELD, mediaType)
         ? registry.getClass(registry.Type.FIELD, mediaType, false) : undefined;
       const target = mediaClass && field instanceof mediaClass ? JSON.stringify({ blockType: block.type, fieldName: name }) : undefined;
-      throw new Error(`Native field did not retain requested value: ${name}.` + (target
+      throw new NativeFieldValueRejected(`Native field did not retain requested value: ${name}.` + (target
         ? ` Use project_media_import with the original media as source and target ${target}, then use the returned absExpression or absArgument unchanged.`
         : ''));
     }

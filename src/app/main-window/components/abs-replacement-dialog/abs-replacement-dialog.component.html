@@ -1,0 +1,20 @@
+<app-base-dialog
+  customClass="dialog-scrollable"
+  [title]="'MENU.PROJECT_REPLACE_ABS' | translate"
+  [showCloseButton]="!submitting"
+  [buttons]="buttons"
+  (closeDialog)="close()"
+  (buttonClick)="onAction($event)">
+  <p class="replacement-hint" id="abs-replacement-hint">{{ 'ABS_REPLACEMENT.HINT' | translate }}</p>
+  @if (loading) {
+  <p class="replacement-status" role="status">{{ 'ABS_REPLACEMENT.LOADING' | translate }}</p>
+  } @else {
+  <label class="replacement-label" for="abs-replacement-source">{{ 'ABS_REPLACEMENT.SOURCE' | translate }}</label>
+  <textarea nz-input id="abs-replacement-source" class="replacement-source" [(ngModel)]="draft"
+    aria-describedby="abs-replacement-hint" [readOnly]="!canEdit"
+    spellcheck="false" autocapitalize="off" autocorrect="off" wrap="off"></textarea>
+  }
+  @if (error) {
+  <p class="replacement-error" role="alert">{{ error }}</p>
+  }
+</app-base-dialog>

@@ -113,6 +113,11 @@ export const BRAND_LIST = [
         imgLight: 'brands\\microbit-light.webp',
     },
     {
+        name: 'WCH 沁恒',
+        value: 'wch',
+        img: 'brands\\wch.webp',
+    },
+    {
         name: 'Other Brand',
         value: 'other',
         img: '',

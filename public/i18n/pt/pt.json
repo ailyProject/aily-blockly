@@ -30,6 +30,15 @@
         "WORKSPACE_PROJECT_LOCAL_DEPENDENCY_PATH_INVALID": "Os caminhos das dependências locais não atendem aos requisitos de publicação",
         "WORKSPACE_PROJECT_BUILD_REQUIRED": "Compile e sincronize o projeto primeiro"
     },
+    "ABS_REPLACEMENT": {
+        "HINT": "A área atual será substituída. Os blocos removíveis omitidos no novo código serão excluídos.",
+        "LOADING": "Lendo a área atual…",
+        "SOURCE": "Código-fonte ABS completo",
+        "APPLY": "Substituir e salvar",
+        "SAVED": "ABS substituído e projeto salvo.",
+        "NOT_APPLIED": "A substituição não foi aplicada. O código permanece no editor.",
+        "CHECK_RESULT": "O resultado é incerto. Verifique o projeto antes de enviar novamente."
+    },
     "MENU": {
         "SHOW_CODER_SIDEBAR": "Mostrar barra lateral do editor",
         "HIDE_CODER_SIDEBAR": "Ocultar barra lateral do editor",
@@ -40,6 +49,7 @@
         "RECENT_PROJECTS_EMPTY": "Nenhum projeto recente",
         "PROJECT_SAVE": "Salvar projeto",
         "PROJECT_SAVE_AS": "Salvar como",
+        "PROJECT_REPLACE_ABS": "Substituir todo o ABS",
         "PROJECT_CLOSE": "Fechar projeto",
         "OPEN_IN_EXPLORER": "Abrir no explorador",
         "BUILD": "Compilar",
@@ -1150,6 +1160,9 @@
         "LOCK_UNKNOWN_TITLE": "Não foi possível confirmar quem abriu o projeto",
         "LOCK_UNKNOWN_CONTENT": "Não foi possível confirmar o proprietário do bloqueio antigo.",
         "LOCK_UNKNOWN_COPY_CONTENT": "Não foi possível confirmar o proprietário do bloqueio antigo. Você pode importar o projeto salvo para uma nova pasta e abrir a cópia.",
+        "LOCK_RECOVERY_CONTENT": "Não foi possível confirmar quem detém o bloqueio antigo. Se tiver confirmado que nenhuma outra aplicação está a usar o projeto, pode desbloqueá-lo e abri-lo.",
+        "LOCK_RECOVER_ORIGINAL": "Desbloquear e abrir original",
+        "LOCK_RECOVERY_FAILED": "Não foi possível desbloquear e abrir o projeto original. Verifique se está a ser utilizado e tente novamente.",
         "LOCK_OPEN_COPY": "Abrir como cópia",
         "LOCK_FOCUS_UNAVAILABLE": "A outra janela não está mais disponível.",
         "IMPORT_PROJECT_CREATED": "Projeto importado para {{path}}",

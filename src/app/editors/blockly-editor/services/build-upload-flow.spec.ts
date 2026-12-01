@@ -720,6 +720,28 @@ describe('Blockly compile and upload handoff', () => {
     expect(reusable).toHaveBeenCalledOnceWith({ config: jasmine.objectContaining({ isolatedCloudBuild: true, generatedArtifacts: null }), forUpload: true });
   });
 
+  for (const [stream, summary, reason] of [
+    ['stdout', 'Sketch uses 63535 bytes (387%) of program storage space. Maximum is 16384 bytes.', 'Sketch too big: reduce program storage by at least 47151 bytes.'],
+    ['stderr', '?ASlink-Error-code window area exceeds complete Flash capacity: CSEG', 'Sketch too big: a code section exceeds the available program storage space. Maximum is 251904 bytes.'],
+    ['stdout', '?ASlink-Error-code window has no contiguous space for CSEG', 'Sketch does not fit: no contiguous program storage space is large enough for a code section. Maximum is 131072 bytes.'],
+  ] as const) it(`shows ${reason} as a local build error`, async () => {
+    const f = compileFixture();
+    const log = spyOn(f.service.logService, 'update');
+    f.service.handleCompileError = jasmine.createSpy('handleCompileError');
+    const { result } = await f.start();
+    f.command.next({ type: stream, data: summary + '\n' + reason.slice(0, 8) });
+    f.command.next({ type: stream, data: reason.slice(8) + '\n' });
+    f.command.next({ type: 'stderr', data: '[ERROR] Compilation failed: Linking failed\n' });
+    f.command.next({ type: 'close', code: 1 });
+    f.command.complete();
+    const settled = await result;
+    expect(settled.state).toBe('error');
+    expect(settled.text).toBe(reason);
+    expect(log).toHaveBeenCalledWith(jasmine.objectContaining({ state: 'error', detail: jasmine.stringContaining(summary + '\n' + reason) }));
+    expect(log).not.toHaveBeenCalledWith(jasmine.objectContaining({ state: 'done', detail: summary }));
+    expect(f.service.handleCompileError).toHaveBeenCalledWith(reason, false, jasmine.stringContaining(summary));
+  });
+
   for (const exitCode of [0, 1]) it(`uses a tool loading diagnostic only for a failed build (exit=${exitCode})`, async () => {
     const f = compileFixture();
     const requestId = 'tool-loading-original';

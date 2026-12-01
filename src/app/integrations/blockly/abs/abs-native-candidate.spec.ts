@@ -15,6 +15,35 @@ describe('independent native candidate Realm', () => {
   const run = (request: NativeCandidateRequest) => evaluateNativeCandidate(request, { assertCurrent: () => {} });
   afterEach(() => expect(document.querySelectorAll('[data-blockly-native-candidate]').length).toBe(0));
 
+  const inspectDht = (fields: Record<string, string>, core = 'chipintelli:ci13xx'): NativeCandidateRequest => {
+    const library = nativeHardwareFixtures.adafruit_DHT;
+    return { steps: [
+      { kind: 'context', mode: 'arduino', boardConfig: { core, i2c: [['Current I2C', `wire-${core}`]] } },
+      { kind: 'script', label: 'DHT', source: library.source + '\nArduino.forBlock.dht_init = () => { throw Error("unexpected code generation"); };' },
+      { kind: 'definitions', definitions: library.blocks },
+    ], blocks: [], inspect: { type: 'dht_init', fields } };
+  };
+
+  it('observes actual DHT dynamic options using native board context and registered field order', async () => {
+    for (const core of ['chipintelli:ci13xx', 'arduino:avr']) {
+      const { configuration } = await run(inspectDht({ WIRE: `wire-${core}`, TYPE: 'DHT20' }, core));
+      expect(configuration).toEqual({
+        status: 'supported', type: 'dht_init', shape: jasmine.objectContaining({
+          fields: jasmine.objectContaining({ WIRE: { type: 'field_dropdown', options: [['Current I2C', `wire-${core}`]] } }),
+          argumentOrder: ['VAR', 'TYPE', 'WIRE'].map(name => ({ kind: 'field', name })),
+        }),
+      });
+    }
+  });
+
+  it('differentiates a rejected dropdown option from an unavailable configuration', async () => {
+    const { configuration: invalid } = await run(inspectDht({ TYPE: 'DHT20', WIRE: 'guessed' }));
+    expect(invalid).toEqual({ status: 'unsupported', type: 'dht_init', reason: 'field-value-rejected',
+      field: 'WIRE', values: ['wire-chipintelli:ci13xx'] });
+    const { configuration: missing } = await run(inspectDht({ WIRE: 'wire-chipintelli:ci13xx' }));
+    expect(missing).toEqual({ status: 'unknown', type: 'dht_init', reason: 'field-unavailable', field: 'WIRE' });
+  });
+
   it('fails asset loading before constructing a candidate realm', async () => {
     spyOnProperty(document, 'baseURI', 'get').and.returnValue('http://cold-native-runtime.invalid/');
     spyOn(window, 'fetch').and.rejectWith(new TypeError('Failed to fetch'));

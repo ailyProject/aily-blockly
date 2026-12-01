@@ -4,6 +4,8 @@ import { projectDataRuntime } from './project-data/project-data-runtime';
 import { ProjectLifecycleGate } from './project-lifecycle-gate';
 import { sha256Hex } from '../../../utils/crypto.utils';
 
+const coderIsolationMarker = '.aily/coder-workspace-isolated';
+
 describe('ProjectService save as mode isolation', () => {
   const source = '/aily Projects/source';
   const target = '/aily Projects/My Copy';
@@ -44,6 +46,8 @@ describe('ProjectService save as mode isolation', () => {
           } }, result => result.ok ? resolve(result.value) : reject(new Error(result.error.message)))) };
       },
       existsSync: (path: string) => files.has(path) || directories.has(path),
+      isDirectory: (path: string) => directories.has(path),
+      isIndependentCoderCopy: (path: string) => files.has(`${path}/${coderIsolationMarker}`),
       lstatSync: (path: string) => ({ _isFile: files.has(path) }),
       realpathAsync: jasmine.createSpy('realpath').and.callFake(async (path: string) => path),
       readFileSync: jasmine.createSpy('read').and.callFake((path: string) => {
@@ -52,10 +56,11 @@ describe('ProjectService save as mode isolation', () => {
       }),
       writeFileSync: jasmine.createSpy('write').and.callFake((path: string, content: string) => files.set(path, content)),
       mkdirSync: jasmine.createSpy('mkdirSync').and.callFake((path: string) => directories.add(path)),
-      copyProjectDirectory: jasmine.createSpy('copy').and.callFake((from: string, to: string) => {
+      copyProjectDirectory: jasmine.createSpy('copy').and.callFake((from: string, to: string, independentCoder?: boolean) => {
         for (const [path, content] of [...files]) {
           if (path.startsWith(`${from}/`)) files.set(to + path.slice(from.length), content);
         }
+        if (independentCoder) files.set(`${to}/${coderIsolationMarker}`, '');
       }),
     };
     fsp = {
@@ -177,6 +182,8 @@ describe('ProjectService save as mode isolation', () => {
     expect(files.get(`${target}/sketch/libraries/Local/Local.h`)).toBe('local library');
     expect(files.get(`${target}/project.aci`)).toBe('');
     expect(files.has(`${source}/project.aci`)).toBeFalse();
+    expect(fs.isIndependentCoderCopy(target)).toBeTrue();
+    expect(fs.isIndependentCoderCopy(source)).toBeFalse();
     expect(JSON.parse(files.get(`${target}/package.json`)!)).toEqual({
       name: 'my_copy', nickname: 'My Copy', type: 'coder', path: target,
       dependencies: { '@aily-project/board-test': '1.0.0' },
@@ -187,6 +194,75 @@ describe('ProjectService save as mode isolation', () => {
     expect(flush).not.toHaveBeenCalled();
     expect(getStore).not.toHaveBeenCalled();
     expect(configure).not.toHaveBeenCalled();
+  });
+
+  it('keeps a Coder Save As target out of automatic groups on activation and later opens', async () => {
+    const peer = '/aily Projects/peer';
+    files.set(`${peer}/package.json`, '{"type":"coder"}');
+    directories.add(peer);
+    service.registerCoderProject(source);
+    await service.saveAs(target);
+
+    expect(service.coderProjects.map(project => project.path)).toEqual([source, target]);
+    expect(service.coderWorkspace).toBeNull();
+
+    service.currentProjectPath = source;
+    service.currentProjectPath = peer;
+    expect(service.coderWorkspace.projects.map(project => project.path)).toEqual([source, peer]);
+    service.coderProjectsSubject.next([]);
+    service.currentProjectPath = '';
+    service.currentProjectPath = source;
+    service.currentProjectPath = target;
+    expect(service.coderWorkspace).toBeNull();
+    expect(service.configService.data.coderWorkspaceGroups[0].projects.map(project => project.path)).toEqual([source, peer]);
+
+    service.currentProjectPath = source;
+    await service.addCoderProject(target);
+    expect(service.coderWorkspace.projects.map(project => project.path)).toEqual([source, peer, target]);
+  });
+
+  it('opens a folder as an independent Coder copy through the project import path', async () => {
+    service.getDefaultProjectParentPath = async () => '/aily Projects';
+    fs.importProjectDirectory = jasmine.createSpy('import').and.callFake((from, to, _unwrap, independentCoder) => {
+      directories.add(to);
+      fs.copyProjectDirectory(from, to, independentCoder);
+      return to;
+    });
+    expect(await service.openProjectCopy(source, () => true)).toBeTrue();
+
+    const copy = service.currentProjectPath;
+    expect(copy).not.toBe(source);
+    expect(fs.importProjectDirectory).toHaveBeenCalledOnceWith(source, copy, false, true);
+    expect(fs.isIndependentCoderCopy(copy)).toBeTrue();
+    expect(service.coderWorkspace).toBeNull();
+  });
+
+  it('removes an old workspace membership when Save As recreates a deleted directory', async () => {
+    const peer = '/aily Projects/peer';
+    const originalGroup = {
+      id: 'source-group', name: 'Source workspace', root: source, activeProject: source,
+      projects: [source, peer, target].map(path => ({ path, name: path })),
+    };
+    service.configService.data.coderWorkspaceGroups = [originalGroup];
+    expect(directories.has(target)).toBeFalse();
+
+    const writeFile = (path: string, content: string) => files.set(path, content);
+    fs.writeFileSync.and.callFake((path: string, content: string) => {
+      if (path === `${target}/package.json`) throw new Error('manifest write failed');
+      return writeFile(path, content);
+    });
+    await expectAsync(service.saveAs(target)).toBeRejectedWithError('manifest write failed');
+    expect(directories.has(target)).toBeFalse();
+    expect(service.configService.data.coderWorkspaceGroups).toEqual([originalGroup]);
+
+    fs.writeFileSync.and.callFake(writeFile);
+    await service.saveAs(target);
+
+    expect(service.coderWorkspace).toBeNull();
+    expect(service.configService.data.coderWorkspaceGroups).toEqual([jasmine.objectContaining({
+      id: 'source-group', root: source,
+      projects: [{ path: source, name: 'source' }, { path: peer, name: 'peer' }],
+    })]);
   });
 
   it('retains legacy project.aci while activating the copy as Coder', async () => {
@@ -1093,11 +1169,13 @@ describe('Coder Save As preserves the saved source', () => {
     directories = new Set([source, '/projects']);
     fs = {
       existsSync: path => files.has(path) || directories.has(path), realpathAsync: async path => path,
+      isIndependentCoderCopy: path => files.has(`${path}/${coderIsolationMarker}`),
       readDirSync: () => [],
       readFileSync: path => { if (!files.has(path)) throw new Error('ENOENT'); return files.get(path); },
       writeFileSync: jasmine.createSpy('write').and.callFake((path, text) => files.set(path, text)),
-      copyProjectDirectory: jasmine.createSpy('copy').and.callFake((from, to) => {
+      copyProjectDirectory: jasmine.createSpy('copy').and.callFake((from, to, independentCoder) => {
         for (const [path, text] of [...files]) if (path.startsWith(from + '/')) files.set(to + path.slice(from.length), text);
+        if (independentCoder) files.set(`${to}/${coderIsolationMarker}`, '');
       }),
     };
     fsp = {

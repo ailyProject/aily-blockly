@@ -30,6 +30,15 @@
         "WORKSPACE_PROJECT_LOCAL_DEPENDENCY_PATH_INVALID": "Las rutas de dependencias locales no cumplen los requisitos de publicación",
         "WORKSPACE_PROJECT_BUILD_REQUIRED": "Compila y sincroniza primero el proyecto"
     },
+    "ABS_REPLACEMENT": {
+        "HINT": "Se reemplazará el lienzo actual. Se eliminarán los bloques borrables que se omitan en el nuevo código.",
+        "LOADING": "Leyendo el lienzo actual…",
+        "SOURCE": "Código fuente ABS completo",
+        "APPLY": "Reemplazar y guardar",
+        "SAVED": "ABS reemplazado y proyecto guardado.",
+        "NOT_APPLIED": "No se aplicó el reemplazo. El código permanece en el editor.",
+        "CHECK_RESULT": "El resultado no está confirmado. Revisa el proyecto antes de volver a enviar."
+    },
     "MENU": {
         "SHOW_CODER_SIDEBAR": "Mostrar barra lateral del editor",
         "HIDE_CODER_SIDEBAR": "Ocultar barra lateral del editor",
@@ -40,6 +49,7 @@
         "RECENT_PROJECTS_EMPTY": "Sin proyectos recientes",
         "PROJECT_SAVE": "Guardar Proyecto",
         "PROJECT_SAVE_AS": "Guardar Como",
+        "PROJECT_REPLACE_ABS": "Reemplazar todo el ABS",
         "PROJECT_CLOSE": "Cerrar Proyecto",
         "OPEN_IN_EXPLORER": "Abrir en Explorador",
         "BUILD": "Compilar",
@@ -1150,6 +1160,9 @@
         "LOCK_UNKNOWN_TITLE": "No se pudo confirmar quién tiene abierto el proyecto",
         "LOCK_UNKNOWN_CONTENT": "No se pudo confirmar el propietario del bloqueo antiguo.",
         "LOCK_UNKNOWN_COPY_CONTENT": "No se pudo confirmar el propietario del bloqueo antiguo. Puedes importar el proyecto guardado a una carpeta nueva y abrir la copia.",
+        "LOCK_RECOVERY_CONTENT": "No se pudo confirmar quién aplicó el bloqueo anterior. Si has verificado que ninguna otra aplicación está usando el proyecto, puedes desbloquearlo y abrirlo.",
+        "LOCK_RECOVER_ORIGINAL": "Desbloquear y abrir original",
+        "LOCK_RECOVERY_FAILED": "No se pudo desbloquear y abrir el proyecto original. Comprueba si está en uso e inténtalo de nuevo.",
         "LOCK_OPEN_COPY": "Abrir como copia",
         "LOCK_FOCUS_UNAVAILABLE": "La otra ventana ya no está disponible.",
         "IMPORT_PROJECT_CREATED": "Proyecto importado a {{path}}",

@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { app } = require('electron');
-const { createHash, randomUUID } = require('node:crypto');
+const { createHash, createHmac, randomBytes, randomUUID } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 const { childScriptPath } = require('./child-script-path');
 const { rootAttachment } = require('./project-file-lock-owner');
@@ -18,6 +18,7 @@ const WINDOWS_VIEW_LOCK_OFFSET = 0x100000000;
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const supportsFocus = process.platform === 'darwin' || process.platform === 'win32';
 const heldViews = new Map();
+const recoveryKey = randomBytes(32);
 let processIdentity;
 
 function getLockPath(normalizedRoot) {
@@ -98,6 +99,18 @@ function legacyOwnership(owner) {
     ? 'legacy-owner-unverified' : 'invalid-owner-record' };
 }
 
+function legacyOwnerRunning(owner) {
+  return validPid(owner?.pid) && typeof owner.execPath === 'string' && path.isAbsolute(owner.execPath)
+    && getProcessState(owner.pid) === true;
+}
+
+function viewRecoveryToken(snapshot, attachment, scope) {
+  // The renderer can retry only the marker actually observed on this mount.
+  return createHmac('sha256', recoveryKey)
+    .update(JSON.stringify([scope, attachment, snapshot.project, snapshot.identity, snapshot.hash]))
+    .digest('hex');
+}
+
 function scopeHash(root) {
   try {
     const attachment = rootAttachment(root);
@@ -146,11 +159,11 @@ function sameSnapshot(a, b) {
 }
 
 function matchesSnapshot(root, expected) {
-  const current = readSnapshotAt(root);
+  const current = readSnapshotAt(root, true);
   return expected ? sameSnapshot(current, expected) : !current;
 }
 
-function publishOwner(root, guard, prior, owner) {
+function publishOwner(root, guard, prior, owner, canReplace) {
   const marker = getLockPath(root);
   const staging = path.join(path.dirname(marker), `.project-open.lock.${owner.viewToken}.tmp`);
   let staged = false;
@@ -160,6 +173,7 @@ function publishOwner(root, guard, prior, owner) {
     staged = true;
     try { fs.writeFileSync(descriptor, JSON.stringify(owner, null, 2)); }
     finally { fs.closeSync(descriptor); }
+    if (canReplace && !canReplace()) return false;
     guard.assertHeld();
     if (!matchesSnapshot(root, prior)) return false;
     fs.renameSync(staging, marker);
@@ -171,10 +185,13 @@ function publishOwner(root, guard, prior, owner) {
 function tryAcquireLock(projectPath, options = {}) {
   let guard;
   try {
+    const { recoveryToken, recoveryScope, strict } = options;
+    const recovering = recoveryToken !== undefined;
+    if (recovering && (strict || typeof recoveryToken !== 'string' || !/^[a-f0-9]{64}$/.test(recoveryToken))) return viewRecordChanged();
     const root = normalizeProjectPathStrict(projectPath);
     const existing = heldViews.get(root);
     if (existing) {
-      if (!isHeld(root, existing.viewToken) || !matchesSnapshot(root, existing.snapshot)) return viewRecordChanged();
+      if (recovering || !isHeld(root, existing.viewToken) || !matchesSnapshot(root, existing.snapshot)) return viewRecordChanged();
       return { ok: true, normalizedPath: root, lockPath: getLockPath(root), viewToken: existing.viewToken,
         attachment: existing.attachment, alreadyHeld: true };
     }
@@ -184,18 +201,30 @@ function tryAcquireLock(projectPath, options = {}) {
     if (!guard) return busyView(root);
     if (!isDeepStrictEqual(rootAttachment(root), attachment)) return viewRecordChanged();
     let snapshot;
-    try { snapshot = readSnapshotAt(root); }
-    catch { return describeConflict(root, undefined, { state: 'unknown', reason: 'invalid-owner-record' }); }
+    try { snapshot = readSnapshotAt(root, !strict); }
+    catch {
+      return recovering ? viewRecordChanged() : describeConflict(root, undefined, { state: 'unknown', reason: 'invalid-owner-record' });
+    }
 
-    if (snapshot && !isNativeViewOwner(snapshot.owner)) {
-      if (options.strict) return { ok: false, code: 'PROJECT_REPAIR_TARGET_BUSY', normalizedPath: root,
+    const unconfirmed = snapshot && !isNativeViewOwner(snapshot.owner);
+    if (recovering) {
+      if (!unconfirmed || viewRecoveryToken(snapshot, attachment, recoveryScope) !== recoveryToken) return viewRecordChanged();
+      if (legacyOwnerRunning(snapshot.owner)) {
+        return describeConflict(root, snapshot.owner, { state: 'active', reason: 'legacy-owner-process-running' });
+      }
+    } else if (unconfirmed) {
+      if (strict) return { ok: false, code: 'PROJECT_REPAIR_TARGET_BUSY', normalizedPath: root,
         error: 'A legacy project-view record remains; strict repair opening did not replace it.' };
-      return describeConflict(root, snapshot.owner, legacyOwnership(snapshot.owner));
+      const conflict = describeConflict(root, snapshot.owner, legacyOwnership(snapshot.owner));
+      return legacyOwnerRunning(snapshot.owner) ? conflict
+        : { ...conflict, recoveryToken: viewRecoveryToken(snapshot, attachment, recoveryScope) };
     }
 
     const viewToken = randomUUID();
     const owner = makeOwner(root, viewToken);
-    if (!publishOwner(root, guard, snapshot, owner)) return viewRecordChanged();
+    const originalStillUnconfirmed = recovering
+      ? () => isDeepStrictEqual(rootAttachment(root), attachment) && !legacyOwnerRunning(snapshot.owner) : undefined;
+    if (!publishOwner(root, guard, snapshot, owner, originalStillUnconfirmed)) return viewRecordChanged();
     const published = readSnapshotAt(root);
     if (published?.owner?.viewToken !== viewToken || !isDeepStrictEqual(rootAttachment(root), attachment)) return viewRecordChanged();
     heldViews.set(root, { guard, viewToken, snapshot: published, attachment });
@@ -269,7 +298,7 @@ function handoffViewLock(sourceProject, source, targetProject, target) {
   } catch (error) { return viewError(error); }
 }
 
-function readSnapshotAt(root) {
+function readSnapshotAt(root, allowMalformed = false) {
   let before;
   const filename = getLockPath(root);
   try {
@@ -293,7 +322,10 @@ function readSnapshotAt(root) {
   if (keys.some(key => before[key] !== after[key]) || after.nlink !== before.nlink)
     throw new Error('Project-view record changed while reading.');
   const contents = bytes.toString('utf8');
-  return { project: root, owner: JSON.parse(contents), contents,
+  let owner;
+  try { owner = JSON.parse(contents); }
+  catch (error) { if (!allowMalformed) throw error; }
+  return { project: root, owner, contents,
     hash: 'sha256:' + createHash('sha256').update(bytes).digest('hex'),
     identity: Object.fromEntries(keys.map(key => [key, String(before[key])])) };
 }

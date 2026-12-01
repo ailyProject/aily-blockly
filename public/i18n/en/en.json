@@ -43,6 +43,15 @@
         "WORKSPACE_PROJECT_LOCAL_DEPENDENCY_PATH_INVALID": "Local dependency paths do not meet publishing requirements",
         "WORKSPACE_PROJECT_BUILD_REQUIRED": "Build and sync the project first"
     },
+    "ABS_REPLACEMENT": {
+        "HINT": "This replaces the current canvas. Deletable blocks omitted from the new source will be removed.",
+        "LOADING": "Reading the current canvas…",
+        "SOURCE": "Complete ABS source",
+        "APPLY": "Replace and Save",
+        "SAVED": "ABS replaced and project saved.",
+        "NOT_APPLIED": "Replacement was not applied. Your source is still in the editor.",
+        "CHECK_RESULT": "The result is uncertain. Check the project before submitting again."
+    },
     "MENU": {
         "SHOW_CODER_SIDEBAR": "Show editor sidebar",
         "HIDE_CODER_SIDEBAR": "Hide editor sidebar",
@@ -55,6 +64,7 @@
         "RECENT_PROJECTS_EMPTY": "No recent projects",
         "PROJECT_SAVE": "Save Project",
         "PROJECT_SAVE_AS": "Save As",
+        "PROJECT_REPLACE_ABS": "Replace Entire ABS",
         "PROJECT_CLOSE": "Close Project",
         "OPEN_IN_EXPLORER": "Open in Explorer",
         "BUILD": "Build",
@@ -1319,6 +1329,9 @@
         "LOCK_UNKNOWN_TITLE": "Project ownership could not be confirmed",
         "LOCK_UNKNOWN_CONTENT": "The owner of the legacy project lock could not be confirmed.",
         "LOCK_UNKNOWN_COPY_CONTENT": "The owner of the legacy project lock could not be confirmed. You can import the saved project into a new folder and open that copy.",
+        "LOCK_RECOVERY_CONTENT": "The owner of the old project lock could not be confirmed. If you’ve verified that no other app is using the project, you can unlock and open it.",
+        "LOCK_RECOVER_ORIGINAL": "Unlock and Open Original",
+        "LOCK_RECOVERY_FAILED": "Could not unlock and open the original project. Check whether it is in use and try again.",
         "LOCK_OPEN_COPY": "Open as Copy",
         "LOCK_FOCUS_UNAVAILABLE": "The other window is no longer available.",
         "IMPORT_PROJECT_CREATED": "Project imported to {{path}}",

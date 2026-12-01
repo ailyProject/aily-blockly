@@ -66,6 +66,7 @@ import {
 } from '@integration/device/public-api';
 
 import { ConnectorSettingDialogComponent } from '../connector-setting-dialog/connector-setting-dialog.component';
+import { AbsReplacementDialogComponent } from '../abs-replacement-dialog/abs-replacement-dialog.component';
 import { ProjectAutoSave, type AutoSaveState } from './project-auto-save';
 
 interface BoardMenuChoice {
@@ -1554,6 +1555,7 @@ export class HeaderComponent implements OnInit, OnDestroy {
 
   updateSubscription: any = null;
   private workspaceImageExporting = false;
+  private absReplacementDialogOpen = false;
   private projectSavingAs = false;
   private projectSavingFromUi = false;
   private projectConflictResolving = false;
@@ -1719,6 +1721,19 @@ export class HeaderComponent implements OnInit, OnDestroy {
     }
   }
 
+  private openAbsReplacement(): void {
+    const project = this.projectService.currentProjectPath;
+    if (!project || !this.isLoaded() || this.projectService.getProjectMode(project) !== 'blockly' ||
+      this.absReplacementDialogOpen) return;
+    const dialog = this.modal.create({
+      nzTitle: null, nzFooter: null, nzClosable: false, nzMaskClosable: false, nzKeyboard: false,
+      nzBodyStyle: { padding: '0' }, nzWidth: 'min(860px, calc(100vw - 32px))',
+      nzContent: AbsReplacementDialogComponent,
+    });
+    this.absReplacementDialogOpen = true;
+    dialog.afterClose.subscribe(() => { this.absReplacementDialogOpen = false; });
+  }
+
   private async saveProjectAs(): Promise<void> {
     if (this.projectSavingAs) return;
 
@@ -1758,8 +1773,9 @@ export class HeaderComponent implements OnInit, OnDestroy {
 
     // A running program must remain stoppable while dependencies are repaired.
     if (['play', 'upload'].includes(item.action) && (this.connectorState.running || item.state === 'running')) return undefined;
-
-    return this.projectService.getProjectDependencyBlockMessage();
+    const dependencyBlock = this.projectService.getProjectDependencyBlockMessage();
+    if (dependencyBlock && item.action === 'compile' && this.coderRuntime.canJoinCloudDependencyPreparation()) return undefined;
+    return dependencyBlock;
   }
 
   async process(item: IMenuItem, event = null, source: 'manual' | 'ai' | 'system' = 'system') {
@@ -1807,6 +1823,9 @@ export class HeaderComponent implements OnInit, OnDestroy {
       case 'project-save-as':
         await this.saveProjectAs();
 
+        break;
+      case 'project-replace-abs':
+        if (source === 'manual') this.openAbsReplacement();
         break;
       case 'project-settings':
         if (this.projectService.currentProjectPath) this.uiService.openProjectSettings();
