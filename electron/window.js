@@ -71,6 +71,8 @@ const CHILD_TOOL_PENDING_TOTAL_BYTES = 1024 * 1024;
 /** @type {Map<string, { hostInfo: any, streamId: string, messagePort: any, owners: Map<string, any>, releaseTimer: NodeJS.Timeout | null }>} */
 const childToolSessions = new Map();
 let localSerialHost = null;
+const { NetworkPresentations } = require('./subapp-network-presentation');
+const networkPresentations = new NetworkPresentations();
 let localNetworkHost = null;
 let localGattHost = null;
 const { SubappBrowserOwnerBridge } = require('./subapp-browser-owner-bridge');
@@ -1919,6 +1921,8 @@ function registerWindowHandlers(mainWindow, options = {}) {
         placeSubWindowBeforeReveal(subWindow, mainWindow, data, width, height, minimumSize);
 
         openWindows.set(windowUrl, subWindow);
+        networkPresentations.register({ sender: event.sender, workspace: mainWindow.webContents,
+            window: subWindow, route: windowUrl, url: resolveSubWindowRouteUrl(data.path) });
         notifySubWindowState(windowUrl, true);
         attachSubWindowLifecycleListeners(subWindow, windowUrl);
 
@@ -2425,8 +2429,8 @@ module.exports = {
         installGattHost(host) { localGattHost = host; },
         resolveOriginalOwnerNetworkControl({ authority, requireCurrentController }) {
             requireCurrentController();
-            const original = browserProcessBroker.resolveNetworkOwner({ runtimeId: authority.streamId,
-                ownerId: authority.senderId, toolId: authority.toolId });
+            const original = networkPresentations.resolve({ authority, session: childToolSessions.get(authority.toolId),
+                hasOwner: childToolHasOwnerId, broker: browserProcessBroker, requireCurrentController });
             if (!original) return null;
             const control = browserExecutionHost.createNetworkOwnerControl(original);
             requireCurrentController(); control.requireCurrent();
