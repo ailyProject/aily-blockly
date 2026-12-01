@@ -98,7 +98,7 @@ async function fixture(t, options = {}) {
   } } };
   const processes = { async acquire() { calls.push({ kind: 'process', action: 'acquire' }); return { wsUrl: 'ws://fixture' }; },
     async release() { calls.push({ kind: 'process', action: 'release' }); } };
-  const surfaces = new SubappBrowserSurfaceService(processes, registry);
+  const surfaces = new SubappBrowserSurfaceService(processes, null, registry);
   let ui, mainAutomation;
   const mountErrors = [];
   if (options.mountLifecycle) {

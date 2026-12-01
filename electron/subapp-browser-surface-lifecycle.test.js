@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const path = require('node:path');
 const esbuild = require('esbuild');
+const { BehaviorSubject } = require('rxjs');
 
 // Unit ports only. Actual Angular DI, IPC, Worker and Node ACK acceptance is a
 // separate product run; these tests exercise the original controller source.
@@ -31,6 +32,7 @@ async function fixture(t, options = {}) {
   replaceChildToolConfigs([{ id: 'fixture', runtime: { browserExecution: { protocol: 'aily-browser-execution-v1' } },
     ui: { surfaces: { full: { entry: 'ui/full.html' } } } }]);
   const previous = global.window, calls = []; let processReleased = 0;
+  const workspace = new BehaviorSubject('/project-a');
   global.window = { electronAPI: { childToolSession: {
     async superviseOwner(input) { calls.push({ kind: 'supervisor', ...input });
       if (options.supervise) return options.supervise(input);
@@ -40,6 +42,7 @@ async function fixture(t, options = {}) {
       if (input.action === 'bindProcess') return { endpoint: { kind: 'browser-message-port', runtimeId }, connectionId: processConnection };
       if (input.action === 'openView') return { executionId: runtimeId, connectionId: viewConnection, presentation: 'embedded' };
       if (input.action === 'updateView') return { updated: true };
+      if (input.action === 'waitForWindowClose') return { requested: false };
       if (input.action === 'closeView') return { detached: true, physicalClosed: true };
       if (input.action === 'release') return { released: true, refCount: 1 };
       throw Error('Unexpected fixture action');
@@ -48,9 +51,10 @@ async function fixture(t, options = {}) {
   const service = new SubappBrowserSurfaceService({
     async acquire() { calls.push({ kind: 'process', action: 'acquire' }); await options.acquire?.promise; return { url: 'http://127.0.0.1/fixture' }; },
     async release() { calls.push({ kind: 'process', action: 'release' }); processReleased++; },
-  });
+  }, { readBrowserSurfaceWorkspace: () => workspace.value, readyWorkspaceChanges$: workspace.asObservable() });
   t.after(() => { global.window = previous; });
-  return { service, calls, open: () => service.open('fixture', geometry), get processReleased() { return processReleased; } };
+  return { service, calls, open: () => service.open('fixture', geometry),
+    setWorkspace: value => workspace.next(value), get processReleased() { return processReleased; } };
 }
 
 test('UI owns an independent binding; close joins View/owner ACK before its local process ref', async t => {
@@ -113,4 +117,31 @@ test('a late successful View open after close is detached and released using the
   assert.equal(h.calls.filter(call => call.action === 'closeView').length, 1);
   const owners = h.calls.filter(call => call.kind === 'browser').map(call => call.ownerSessionId);
   assert.ok(owners.every(owner => owner === handle.ownerSessionId));
+});
+
+test('a window opened for a new workspace waits for the previous owner to release', async t => {
+  const releaseStarted = deferred(), releaseAllowed = deferred();
+  const h = await fixture(t, { browser: async input => {
+    if (input.action === 'release' && h.processReleased === 0) {
+      releaseStarted.resolve();
+      await releaseAllowed.promise;
+    }
+  } });
+  const first = await h.service.openWindow('fixture', true);
+  const firstReady = await first.ready;
+  assert.equal(await h.service.openWindow('fixture', true), first);
+
+  h.setWorkspace('/project-b');
+  await releaseStarted.promise;
+  const opening = h.service.openWindow('fixture', true);
+  assert.equal(h.calls.filter(call => call.action === 'openView').length, 1);
+  releaseAllowed.resolve();
+
+  const second = await opening;
+  const secondReady = await second.ready;
+  assert.equal(second.workspace, '/project-b');
+  assert.notEqual(secondReady.ownerSessionId, firstReady.ownerSessionId);
+  assert.equal(h.processReleased, 1);
+  assert.equal(h.calls.filter(call => call.action === 'openView').length, 2);
+  await second.close();
 });
