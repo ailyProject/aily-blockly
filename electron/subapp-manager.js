@@ -4029,10 +4029,11 @@ function createSubappManager(options = {}) {
               throw fault('SUBAPP_UNINSTALLING', `Subapp uninstall is in progress: ${entry.id}`);
             }
 
-            const actual = readInstalledState(rootDir, entry, {
-              packagePath: config.packagePath,
-              development: config.env?.AILY_SUBAPP_SOURCE === 'development',
-            });
+            // A development selection can resolve to a nested portable runtime.
+            // Re-read its outer selection, where the installed version is recorded.
+            const actual = config.env?.AILY_SUBAPP_SOURCE === 'development'
+              ? readInstalledState(rootDir, entry)
+              : readInstalledState(rootDir, entry, { packagePath: config.packagePath });
 
             const entryFile = fs.statSync(entryPath, { throwIfNoEntry: false });
 
