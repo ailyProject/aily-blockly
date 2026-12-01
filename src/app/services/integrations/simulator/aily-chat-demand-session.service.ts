@@ -3,6 +3,8 @@
  * runtime. Blockly supplies project context only; it does not execute agents.
  */
 import { Injectable } from '@angular/core';
+import { ElectronService } from '@core/platform/public-api';
+import { ConnectionGraphService } from '@domain/schematic/public-api';
 import { UiService } from '@core/app-shell/public-api';
 import { ProjectService } from '@domain/project/public-api';
 import { BehaviorSubject } from 'rxjs';
@@ -14,14 +16,16 @@ import {
 
 export type AilyChatDemandSessionKind =
   | 'architecture'
+  | 'schematic'
   | 'project-scene'
+  | 'project-scene-code-sync'
   | 'block-explain'
   | 'code-sync'
   | 'lesson-code';
 
 export type DiagramGenerationKind = Extract<
   AilyChatDemandSessionKind,
-  'architecture' | 'project-scene'
+  'architecture' | 'schematic' | 'project-scene'
 >;
 
 export interface DiagramGenerationActivity {
@@ -35,6 +39,7 @@ export interface DiagramGenerationActivity {
 export interface DiagramGenerationState {
   architecture: DiagramGenerationActivity | null;
   projectScene: DiagramGenerationActivity | null;
+  schematic: DiagramGenerationActivity | null;
 }
 
 export interface AilyChatDemandResource {
@@ -60,10 +65,20 @@ export interface AilyChatDemandSessionRequest {
 
 export interface AilyChatDemandSessionResult {
   accepted: boolean;
-  reason?: 'project-scene-agent-running';
+  reason?: 'project-scene-agent-running' | 'schematic-agent-running';
   sessionId?: string;
   state?: 'accepted' | 'settled' | 'rejected' | 'failed';
   error?: string;
+}
+
+export type DemandSessionProgressType =
+  | 'thinking'
+  | 'complete'
+  | 'error';
+
+export interface SchematicGenerationOptions {
+  revealSession?: boolean;
+  title?: string;
 }
 
 export interface ProjectSceneGenerationOptions {
@@ -76,12 +91,15 @@ const AILY_CHAT_TOOL_ID = DEFAULT_AILY_CHAT_SUBAPP_TOOL_ID;
 const AILY_CHAT_DEMAND_SESSION_CHANNEL = 'aily-chat-demand-session-v1';
 const DEMAND_SESSION_TIMEOUT_MS = 30 * 60 * 1000;
 const ARCHITECTURE_AGENT_PREFIX = '[AGENT: ArchitectureAgent]';
+const SCHEMATIC_AGENT_PREFIX = '[AGENT: SchematicAgent]';
+const DEFAULT_SCHEMATIC_PROMPT = '生成项目连线图';
 const SIMULATOR_AGENT_PREFIX = '[AGENT: SimulatorAgent]';
 const DEFAULT_PROJECT_SCENE_PROMPT = '根据当前项目生成仿真连线场景';
 
 const EMPTY_DIAGRAM_GENERATION_STATE: DiagramGenerationState = {
   architecture: null,
   projectScene: null,
+  schematic: null,
 };
 
 interface DemandSessionResponse {
@@ -118,7 +136,10 @@ export class AilyChatDemandSessionService {
     private readonly projectService: ProjectService,
     private readonly childToolProcess: ChildToolProcessService,
     private readonly uiService: UiService,
+    private readonly electronService: ElectronService,
+    private readonly connectionGraphService: ConnectionGraphService,
   ) {
+    this.setupConnectionGraphIpc();
     this.projectService.currentProjectPath$.subscribe(projectPath => {
       this.clearDiagramGenerationOutsideProject(projectPath);
     });
@@ -152,6 +173,41 @@ export class AilyChatDemandSessionService {
     });
   }
 
+  async generateSchematic(
+    prompt = DEFAULT_SCHEMATIC_PROMPT,
+    options: SchematicGenerationOptions = {},
+  ): Promise<void> {
+    this.emitProgress('thinking', '正在分析项目...');
+    try {
+      const result = await this.runDemandSession({
+        kind: 'schematic',
+        title: options.title || prompt,
+        prompt: this.withAgentPrefix(prompt, SCHEMATIC_AGENT_PREFIX),
+        mode: 'agent',
+        revealSession: options.revealSession === true,
+      });
+      if (result.accepted === false && result.reason === 'schematic-agent-running') {
+        this.emitProgress('complete', '已有连线图 Agent 正在执行');
+        return;
+      }
+      this.emitProgress('complete', '连线图生成完成');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '连线图生成失败';
+      this.emitProgress('error', message);
+      console.error('[AilyChatDemandSession] 连线图生成失败:', error);
+    }
+  }
+
+  async syncSchematicToCode(prompt: string): Promise<AilyChatDemandSessionResult> {
+    return this.runDemandSession({
+      kind: 'code-sync',
+      title: '同步连线图到代码',
+      prompt,
+      mode: 'agent',
+      revealSession: true,
+    });
+  }
+
   generateProjectScene(
     prompt = DEFAULT_PROJECT_SCENE_PROMPT,
     options: ProjectSceneGenerationOptions = {},
@@ -174,7 +230,7 @@ export class AilyChatDemandSessionService {
     signal?: AbortSignal,
   ): Promise<AilyChatDemandSessionResult> {
     return this.runDemandSession({
-      kind: 'code-sync',
+      kind: 'project-scene-code-sync',
       title,
       prompt,
       mode: 'agent',
@@ -215,6 +271,7 @@ export class AilyChatDemandSessionService {
 
     if (diagramKind) {
       if (this.isDiagramGenerating(diagramKind)) {
+        if (diagramKind === 'schematic') return { accepted: false, reason: 'schematic-agent-running' };
         if (diagramKind === 'project-scene') {
           return { accepted: false, reason: 'project-scene-agent-running' };
         }
@@ -225,7 +282,7 @@ export class AilyChatDemandSessionService {
       this.beginDiagramGeneration(diagramKind, requestId, cwd);
     }
 
-    const ownsCodeSync = request.kind === 'code-sync';
+    const ownsCodeSync = request.kind === 'project-scene-code-sync';
 
     if (ownsCodeSync) {
       if (this.codeSyncOwned) throw new Error('Simulator code synchronization still owns its original work.');
@@ -256,7 +313,7 @@ export class AilyChatDemandSessionService {
 
       if (
         result.accepted === false
-        && result.reason === 'project-scene-agent-running'
+        && (result.reason === 'project-scene-agent-running' || result.reason === 'schematic-agent-running')
       ) {
         return result;
       }
@@ -292,6 +349,61 @@ export class AilyChatDemandSessionService {
     );
   }
 
+  private setupConnectionGraphIpc(): void {
+    if (!this.electronService.isElectron || !window['ipcRenderer']) return;
+
+    window['ipcRenderer'].on(
+      'iframe-message-connection-graph',
+      (_event: unknown, payload: { type?: string; data?: unknown }) => {
+        if (payload?.type === 'generate-graph-data') {
+          const request = (payload.data || {}) as {
+            prompt?: unknown;
+            revealSession?: unknown;
+            title?: unknown;
+          };
+          const prompt = typeof request.prompt === 'string'
+            ? request.prompt
+            : DEFAULT_SCHEMATIC_PROMPT;
+          void this.generateSchematic(prompt, {
+            revealSession: request.revealSession === true,
+            title: typeof request.title === 'string' ? request.title : undefined,
+          });
+          return;
+        }
+        if (payload?.type === 'generate-graph-code') {
+          void this.handleSyncToCodeRequest();
+        }
+      },
+    );
+  }
+
+  private async handleSyncToCodeRequest(): Promise<void> {
+    const connectionData = this.connectionGraphService.getConnectionGraph();
+    if (!connectionData) {
+      console.warn('[AilyChatDemandSession] 同步到代码: 无连线图数据');
+      return;
+    }
+
+    const componentSummary = (connectionData.components || [])
+      .map((component: any) => `- ${component.title || component.refId || component.id}`)
+      .join('\n');
+    const prompt = `请根据当前连线图方案，将硬件连线配置同步到项目代码中。
+
+## 当前连线组件
+${componentSummary}
+
+## 连线数量
+${(connectionData.connections || []).length} 条连线
+
+请分析连线图，在代码中添加或修改对应的传感器初始化和引脚配置代码。`;
+
+    try {
+      await this.syncSchematicToCode(prompt);
+    } catch (error) {
+      console.error('[AilyChatDemandSession] 同步到代码失败:', error);
+    }
+  }
+
   private requestDemandSession(
     cwd: string,
     request: AilyChatDemandSessionRequest,
@@ -303,7 +415,7 @@ export class AilyChatDemandSessionService {
 
     return new Promise((resolve, reject) => {
       let settled = false;
-      const retainOriginalCompletion = request.kind === 'code-sync';
+      const retainOriginalCompletion = request.kind === 'project-scene-code-sync';
       let dispatched = false;
       let cancellationError: Error | null = null;
       let announcedSession = false;
@@ -520,11 +632,13 @@ export class AilyChatDemandSessionService {
     const next: DiagramGenerationState = {
       architecture: keep(current.architecture),
       projectScene: keep(current.projectScene),
+      schematic: keep(current.schematic),
     };
 
     if (
       next.architecture !== current.architecture
       || next.projectScene !== current.projectScene
+      || next.schematic !== current.schematic
     ) {
       this.diagramGenerationStateSubject.next(next);
     }
@@ -542,15 +656,13 @@ export class AilyChatDemandSessionService {
   private toDiagramGenerationKind(
     kind: AilyChatDemandSessionKind,
   ): DiagramGenerationKind | null {
-    return kind === 'architecture' || kind === 'project-scene' ? kind : null;
+    return kind === 'architecture' || kind === 'project-scene' || kind === 'schematic' ? kind : null;
   }
 
   private readDiagramActivity(
     kind: DiagramGenerationKind,
   ): DiagramGenerationActivity | null {
-    return kind === 'architecture'
-      ? this.diagramGenerationStateSubject.value.architecture
-      : this.diagramGenerationStateSubject.value.projectScene;
+    return this.diagramGenerationStateSubject.value[kind === 'project-scene' ? 'projectScene' : kind];
   }
 
   private writeDiagramActivity(
@@ -559,9 +671,7 @@ export class AilyChatDemandSessionService {
   ): void {
     const current = this.diagramGenerationStateSubject.value;
 
-    this.diagramGenerationStateSubject.next(kind === 'architecture'
-      ? { ...current, architecture: activity }
-      : { ...current, projectScene: activity });
+    this.diagramGenerationStateSubject.next({ ...current, [kind === 'project-scene' ? 'projectScene' : kind]: activity });
   }
 
   private beginDiagramGeneration(
@@ -601,6 +711,17 @@ export class AilyChatDemandSessionService {
     const normalized = String(prompt || '').trim();
 
     return normalized.startsWith(prefix) ? normalized : `${prefix} ${normalized}`;
+  }
+
+  private emitProgress(type: DemandSessionProgressType, content: string): void {
+    this.connectionGraphService.emitNotice({
+      title: 'AI生成中',
+      text: content,
+      state: type === 'thinking' ? 'doing' : type === 'complete' ? 'done' : 'error',
+      ...(type === 'thinking'
+        ? { showProgress: false }
+        : { setTimeout: 3000 }),
+    });
   }
 }
 

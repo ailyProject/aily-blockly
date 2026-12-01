@@ -27,6 +27,9 @@ const simulatorRoot = path.resolve(
 );
 
 const stageRoot = path.join(blocklyRoot, 'node_modules', '@aily-project');
+// The renderer consumes the root copy. Main's dynamic imports resolve from
+// electron/node_modules, which is also included in the packaged ASAR.
+const electronStageRoot = path.join(blocklyRoot, 'electron', 'node_modules', '@aily-project');
 const angularCacheRoot = path.join(blocklyRoot, '.angular', 'cache');
 
 const reportPath = path.join(
@@ -64,6 +67,7 @@ try {
   await requireDirectory(simulatorRoot, 'Aily Simulator source root');
   await runNpm(['run', 'embed-host:build'], simulatorRoot);
   await mkdir(stageRoot, { recursive: true });
+  await mkdir(electronStageRoot, { recursive: true });
 
   const staged = [];
 
@@ -81,7 +85,8 @@ try {
     const sha256 = createHash('sha256').update(bytes).digest('hex');
     const target = packageTarget(descriptor.name);
 
-    await replacePackage(target, tarballPath);
+    await replacePackage(target, tarballPath, stageRoot);
+    await replacePackage(packageTarget(descriptor.name, electronStageRoot), tarballPath, electronStageRoot);
 
     const manifest = JSON.parse(
       await readFile(path.join(target, 'package.json'), 'utf8'),
@@ -136,10 +141,10 @@ try {
   await rm(temporaryRoot, { recursive: true, force: true });
 }
 
-function packageTarget(packageName) {
+function packageTarget(packageName, root = stageRoot) {
   const unscopedName = packageName.replace(/^@aily-project\//u, '');
-  const target = path.resolve(stageRoot, unscopedName);
-  const expectedPrefix = `${path.resolve(stageRoot)}${path.sep}`;
+  const target = path.resolve(root, unscopedName);
+  const expectedPrefix = `${path.resolve(root)}${path.sep}`;
 
   if (!target.startsWith(expectedPrefix)) {
     throw new Error(`Refusing to stage outside ${stageRoot}.`);
@@ -148,8 +153,8 @@ function packageTarget(packageName) {
   return target;
 }
 
-async function replacePackage(target, tarballPath) {
-  const expectedPrefix = `${path.resolve(stageRoot)}${path.sep}`;
+async function replacePackage(target, tarballPath, root) {
+  const expectedPrefix = `${path.resolve(root)}${path.sep}`;
   const resolvedTarget = path.resolve(target);
 
   if (!resolvedTarget.startsWith(expectedPrefix)) {

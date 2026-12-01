@@ -132,6 +132,14 @@ export const routes: Routes = [
         loadComponent: () => import('./editors/blockly-editor/tools/code-viewer/code-viewer.component').then(m => m.CodeViewerComponent)
     },
     {
+        path: "graph-editor",
+        loadComponent: () => import("./editors/graph-editor/graph-editor.component").then(m => m.GraphEditorComponent),
+    },
+    {
+        path: "connection-graph-window",
+        loadComponent: () => import("./windows/iframe/connection-graph-frame.component").then(m => m.ConnectionGraphFrameComponent),
+    },
+    {
         path: "iframe",
         loadComponent: () => import('./windows/iframe/iframe.component').then(m => m.IframeComponent)
     },

@@ -1,0 +1,34 @@
+<app-notification></app-notification>
+@if(embedded) {
+  <ng-container *ngTemplateOutlet="contentTpl"></ng-container>
+} @else {
+  <app-sub-window [title]="windowTitle" [winBtns]="['minimize', 'maximize', 'close']">
+    <ng-container *ngTemplateOutlet="contentTpl"></ng-container>
+  </app-sub-window>
+}
+
+<ng-template #contentTpl>
+  <div class="content-wrapper">
+    <div class="content-inner">
+      @if(isLoading) {
+      <div class="loading">
+        应用加载中...
+      </div>
+      }
+      @if(showEmptyState) {
+      <div class="loading">
+        @if(isConnectionGraphWindow) {
+        <span>连线图加载失败</span>
+        <button class="retry-button" type="button" (click)="retryConnectionGraphLoad()">重试</button>
+        } @else {
+        <span>加载失败</span>
+        }
+      </div>
+      }
+      @if(iframeSrc) {
+      <iframe [src]="iframeSrc" (load)="onIframeLoad($event)" (error)="handleLoadError()"
+        [style.display]="isLoading || showEmptyState ? 'none' : 'block'"></iframe>
+      }
+    </div>
+  </div>
+</ng-template>

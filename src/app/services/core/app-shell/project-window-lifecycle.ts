@@ -22,7 +22,7 @@ export function isConnectionGraphWindowPath(path: unknown): path is string {
   if (typeof path !== 'string') return false;
 
   const queryIndex = path.indexOf('?');
-  if (queryIndex < 0 || path.slice(0, queryIndex).replace(/^\/+/, '') !== 'iframe') {
+  if (queryIndex < 0 || !['iframe', 'connection-graph-window'].includes(path.slice(0, queryIndex).replace(/^\/+/, ''))) {
     return false;
   }
 

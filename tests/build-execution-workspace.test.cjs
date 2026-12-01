@@ -45,8 +45,18 @@ function complete(config) {
     fs.writeFileSync(path.join(build, 'firmware.bin'), 'trusted firmware');
     fs.writeFileSync(path.join(temp, 'preprocess.json'), JSON.stringify({ success: true, envVars: { BUILD_PATH: build }, upload: { command: `flash "${path.join(build, 'firmware.bin')}"` } }));
     upload.publishBlocklyUploadState(config, upload.captureBlocklyUploadInputs(config));
+    let proof;
+    if (lease && config.execution.simulation) {
+        const artifactId = 'a'.repeat(64);
+        const manifest = JSON.stringify({ schemaVersion: 1, kind: 'aily-build-artifact', artifactId,
+            ...(config.graphSemanticRevision ? { build: { graph: { graphSemanticRevision: config.graphSemanticRevision } } } : {}) });
+        fs.writeFileSync(path.join(build, 'aily-artifact-manifest.json'), manifest);
+        fs.writeFileSync(path.join(build, 'aily-build-delivery.json'), JSON.stringify({ schemaVersion: 1, kind: 'aily-build-delivery',
+            buildId: lease.buildId, artifactId, manifestSha256: createHash('sha256').update(manifest).digest('hex') }));
+        proof = api.captureSimulationBuildArtifact(config, lease);
+    }
     lease?.release();
-    api.finishBuildExecution(config, true);
+    api.finishBuildExecution(config, true, proof);
 }
 
 function sharedFixture(t, cache = true) {
@@ -60,6 +70,35 @@ function sharedFixture(t, cache = true) {
     return { ...f, prepare: (id, workspace, operation = 'compile', explicitPreprocess = operation === 'preprocess') => api.prepareBuildExecution(
         { ...f.config, buildRequestId: id, explicitPreprocess }, workspace, operation, { shared: true, cache }) };
 }
+
+for (const mode of ['headless', 'scene']) test(`reobserves the current ${mode} Artifact with exact bytes and retains the historical mode`, t => {
+    const f = sharedFixture(t);
+    const documentText = fs.readFileSync(path.join(f.root, 'project.abi'), 'utf8');
+    const workspace = mode === 'scene' ? { documentText, revision: 1, runtimeRevision: 1, pageId: 'main',
+        savedProjectFiles: [{ path: 'project.abi', sizeBytes: Buffer.byteLength(documentText),
+            sha256: createHash('sha256').update(documentText).digest('hex') }] } : undefined;
+    const config = api.prepareBuildExecution({ ...f.config, recordProjectDelivery: true, buildRequestId: mode,
+        ...(mode === 'scene' ? { graphSemanticRevision: 'b'.repeat(64) } : { simulationDebug: true }) },
+    workspace, 'compile', { shared: true });
+    complete(config);
+    const current = () => api.inspectBuildExecution(f.root, mode);
+    const manifest = path.join(f.root, '.build', 'aily-artifact-manifest.json');
+    const original = fs.readFileSync(manifest);
+    assert.deepEqual(current().simulationArtifact, { path: manifest, exists: true, readOnly: true, artifactId: 'a'.repeat(64),
+        sha256: createHash('sha256').update(original).digest('hex') });
+    assert.equal(current().simulation, mode);
+    fs.appendFileSync(manifest, ' ');
+    assert.equal(current().status, 'completed');
+    assert.equal(current().simulationArtifact, undefined);
+    fs.writeFileSync(manifest, original);
+    assert.equal(current().simulationArtifact.path, manifest);
+    complete(f.prepare('ordinary-newer'));
+    assert.equal(current().current, false);
+    assert.equal(current().simulationArtifact, undefined);
+    api.clearSharedBuildCache(f.root);
+    assert.equal(current().simulation, mode);
+    assert.equal(current().simulationArtifact, undefined);
+});
 
 for (const legacy of ['.aily/build-executions', '.aily/build-executions/requests'])
 test(`a regular file at ${legacy} cannot block a new shared build`, t => {

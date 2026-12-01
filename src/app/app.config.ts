@@ -16,10 +16,13 @@ import {
   BLOCKLY_LIVE_EDITOR_PORT,
   AUTOMATION_UI_PORT,
   BlocklyLiveOperationBridgeService,
+  McpBridgeService,
+  SCHEMATIC_PRESENTATION_PORT,
 } from '@integration/automation/public-api';
 
 import { BlocklyEditorAutomationAdapter } from './integrations/blockly/blockly-editor-automation.adapter';
 import { AbsWorkspaceSyncService } from './integrations/blockly/abs/abs-workspace-sync.service';
+import { SchematicPresentationAdapter } from './integrations/schematic/schematic-presentation.adapter';
 import { AutomationUiAdapter } from './integrations/automation/automation-ui.adapter';
 import { ActionService } from '@core/app-shell/public-api';
 import { BUILD_ACTION_PORT, BUILD_APPLICATION_PORT, BLOCKLY_BUILD_PORT } from '@domain/build/public-api';
@@ -75,6 +78,7 @@ export const appConfig: ApplicationConfig = {
     ),
     provideAnimations(),
     importProvidersFrom(NzModalModule),
+    { provide: SCHEMATIC_PRESENTATION_PORT, useExisting: SchematicPresentationAdapter },
     {
       provide: BLOCKLY_GENERATED_CODE_PORT,
       useExisting: BlocklyEditorAutomationAdapter,
@@ -121,6 +125,7 @@ export const appConfig: ApplicationConfig = {
       return inject(ElectronService).init().then(() => {
         injector.get(AbsWorkspaceSyncService);
         injector.get(BlocklyLiveOperationBridgeService).ensureInitialized();
+        injector.get(McpBridgeService).ensureInitialized();
         injector.get(SimulatorHostProviderProductService).ensureRegistered();
         injector.get(BLOCKLY_SIMULATOR_WEB_PREWARM);
       });

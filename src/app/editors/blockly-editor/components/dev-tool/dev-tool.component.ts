@@ -7,6 +7,7 @@ import { TranslateModule, TranslateService } from '@ngx-translate/core';
 import { ActionService, UiService, WorkflowService, ProcessState } from '@core/app-shell/public-api';
 import { AuthService } from '@core/auth/public-api';
 import { BuilderService } from '@domain/build/public-api';
+import { ConnectionGraphService } from '@domain/schematic/public-api';
 import { ConfigService, ThemeService } from '@core/preferences/public-api';
 import { ElectronService } from '@core/platform/public-api';
 import { ProjectService } from '@domain/project/public-api';
@@ -86,6 +87,7 @@ export class DevToolComponent implements OnInit, AfterViewInit, OnDestroy {
     private themeService: ThemeService,
     private ngZone: NgZone,
     private installedChildTools: InstalledChildToolLauncherService,
+    private connectionGraphService: ConnectionGraphService,
     private ailyChatDemandSession: AilyChatDemandSessionService,
   ) { }
 
@@ -469,7 +471,7 @@ export class DevToolComponent implements OnInit, AfterViewInit, OnDestroy {
     if (this.electronService.exists(pinmapJsonPath)) {
       this.uiService.openWindow({
         title: this.translate.instant('FLOAT_SIDER.PINMAP'),
-        path: `iframe?url=${encodeURIComponent('https://tool.aily.pro/component-viewer?type=json&theme=dark&lang=' + this.translate.currentLang)}`,
+        path: `connection-graph-window?url=${encodeURIComponent('https://tool.aily.pro/component-viewer?type=json&theme=dark&lang=' + this.translate.currentLang)}`,
         data: this.electronService.readFile(pinmapJsonPath),
         width: 800,
         height: 600
@@ -617,7 +619,28 @@ export class DevToolComponent implements OnInit, AfterViewInit, OnDestroy {
 
   circuitOpening = false;
 
-  async showCircuit(): Promise<void> {
+  async showCircuit() {
+    if (this.ailyChatDemandSession.isDiagramGenerating('schematic')) return;
+    if (!this.requireLogin()) return;
+
+    const boardPackagePath = await this.resolveBoardPackagePath();
+    if (!this.electronService.isElectron || !boardPackagePath) {
+      this.messageService.warning(this.translate.instant('FLOAT_SIDER.NO_PINMAP'));
+      return;
+    }
+
+    const windowUrl = `${getToolWebUrl()}/connection-graph?type=json&theme=${this.themeService.theme()}&lang=${this.translate.currentLang}`;
+
+    this.uiService.openWindow({
+      title: this.translate.instant('FLOAT_SIDER.CIRCUIT'),
+      path: `connection-graph-window?url=${encodeURIComponent(windowUrl)}`,
+      data: this.connectionGraphService.buildPayload(boardPackagePath),
+      width: 900,
+      height: 700,
+    });
+  }
+
+  async openSimulator(): Promise<void> {
     if (this.circuitOpening) return;
 
     if (!this.projectService.currentProjectPath) {
@@ -657,7 +680,7 @@ export class DevToolComponent implements OnInit, AfterViewInit, OnDestroy {
     }
 
     try {
-      void this.showCircuit();
+      void this.openSimulator();
       await this.ailyChatDemandSession.generateProjectScene(undefined, { projectPath });
     } catch (error) {
       this.messageService.error(error instanceof Error ? error.message : String(error));

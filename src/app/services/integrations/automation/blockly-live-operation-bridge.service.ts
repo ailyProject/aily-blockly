@@ -40,7 +40,8 @@ import { absWorkspaceProtocol } from '../../../integrations/blockly/abs/abs-work
 import { searchBoardsLibrariesTool } from '../../../integrations/blockly/board-library-search';
 import { runProjectBuild } from '../../../integrations/blockly/project-build-operation';
 import { SimulatorHostProviderProductService } from '../../../integrations/simulator/simulator-host-provider-product.service';
-import { ProjectBuildReceipts, readNativeBuildReceipt, readProjectBuildRequest } from './project-build-receipts';
+import { isProjectSimulationMode, ProjectBuildReceipts, readNativeBuildReceipt, readProjectBuildRequest,
+  unavailableSimulationArtifact } from './project-build-receipts';
 import { createProjectLifecycleAssertion, type ProjectLifecycleSnapshot } from './project-lifecycle-admission';
 import { ProjectCreateReceipts, readProjectCreateRequest, type ProjectCreateGuard } from './project-create-receipts';
 import { ProjectNavigationReceipts, readProjectNavigationRequest } from './project-navigation-receipts';
@@ -2726,8 +2727,9 @@ export class BlocklyLiveOperationBridgeService {
   private async executeProjectBuild(params: ProjectBuildParameters, projectPath = this.projectService.currentProjectPath): Promise<Record<string, any>> {
     const simulation = params['simulation'];
 
-    if (simulation !== undefined && (!['headless', 'scene'].includes(simulation) || params['preprocess_only'] === true)) {
+    if (simulation !== undefined && (!isProjectSimulationMode(simulation) || params['preprocess_only'] === true)) {
       return { ok: false, operation: 'project_build', project: projectPath, buildOutcome: 'not-started',
+        ...(isProjectSimulationMode(simulation) ? { simulation } : {}),
         message: 'Simulation requires a full build with mode headless or scene.' };
     }
 
@@ -2746,43 +2748,49 @@ export class BlocklyLiveOperationBridgeService {
     } catch (error) {
       return { ok: false, operation: 'project_build', project: projectPath,
         buildOutcome: 'not-started', code: (error as any)?.code,
+        ...(simulation ? { simulation } : {}),
         message: error instanceof Error ? error.message : String(error) };
     }
 
+    const requestId = params['buildLogRequestId'] ?? (simulation ? crypto.randomUUID() : undefined);
     const toolResult = await runProjectBuild(
       this.builderService,
       {
         preprocessOnly: params['preprocess_only'] === true,
         clearCache: params['clear_cache'] === true,
-        requestId: params['buildLogRequestId'],
+        requestId,
         simulationDebug: simulation === 'headless',
         localFallback: params[buildFallbackControl],
       },
       projectPath,
       simulation === 'scene' ? () => this.simulatorHost.prepareCurrentProjectForSimulation(undefined, {
-        requestId: params['buildLogRequestId'], clearCache: params['clear_cache'] === true,
+        requestId, clearCache: params['clear_cache'] === true,
       }) : undefined,
     );
 
-    const manifestPath = simulation && toolResult.is_error !== true
-      ? window['path'].join(await this.projectService.getBuildPath(), 'aily-artifact-manifest.json')
-      : undefined;
-
     assertCurrent();
+    const persisted = simulation && requestId && toolResult.is_error !== true
+      ? readNativeBuildReceipt(projectPath, requestId)?.result : undefined;
+    const artifactManifest = persisted?.['ok'] === true && persisted['simulation'] === simulation
+      ? persisted['artifacts']?.artifactManifest : undefined;
+    if (isProjectSimulationMode(simulation) && toolResult.is_error !== true && !artifactManifest) {
+      return { operation: 'project_build', project: projectPath, ...unavailableSimulationArtifact(simulation),
+        ...(persisted?.['buildHistory'] ? { buildHistory: persisted['buildHistory'] } : {}),
+        ...(persisted?.['buildLog'] ? { buildLog: persisted['buildLog'] } : {}) };
+    }
 
     return {
       ok: toolResult.is_error !== true,
       operation: 'project_build',
       project: projectPath,
+      ...(simulation ? { simulation } : {}),
       message: this.extractToolContent(toolResult),
       metadata: toolResult.metadata,
       buildOutcome: toolResult.metadata?.['buildOutcome'],
       code: toolResult.metadata?.['code'],
       ...(toolResult.metadata?.['sourceReason'] ? { sourceReason: toolResult.metadata['sourceReason'] } : {}),
       result: toolResult.metadata?.['buildResult'],
-      ...(manifestPath && window['fs'].existsSync(manifestPath)
-        ? { artifacts: { artifactManifest: { path: manifestPath, exists: true, readOnly: true } } }
-        : {}),
+      ...(artifactManifest ? { artifacts: { artifactManifest } } : {}),
       ...(toolResult.metadata?.['buildResult']?.['buildInput'] ? { buildInput: toolResult.metadata['buildResult']['buildInput'] } : {}),
       ...(toolResult.metadata?.['buildResult']?.['buildSource'] ? { buildSource: toolResult.metadata['buildResult']['buildSource'] } : {}),
       ...(toolResult.metadata?.['buildResult']?.['buildSnapshot'] ? { buildSnapshot: toolResult.metadata['buildResult']['buildSnapshot'] } : {}),

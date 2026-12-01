@@ -24,6 +24,21 @@ interface BuildEntry {
 }
 
 type PersistedBuild = { state: ProjectBuildReceiptResponse['buildReceipt']['state']; result?: Record<string, any> };
+export type ProjectSimulationMode = 'headless' | 'scene';
+
+export function isProjectSimulationMode(value: unknown): value is ProjectSimulationMode {
+  return value === 'headless' || value === 'scene';
+}
+
+export function unavailableSimulationArtifact(simulation: ProjectSimulationMode) {
+  return { ok: false, simulation, buildOutcome: 'unknown', code: 'SIMULATION_ARTIFACT_UNVERIFIED',
+    message: '原仿真产物已无法核对，请重新构建。' } as const;
+}
+
+function verifiedArtifact(value: any) {
+  return value?.exists === true && value.readOnly === true && typeof value.path === 'string' && value.path
+    && /^[a-f0-9]{64}$/.test(value.sha256) && /^[a-f0-9]{64}$/.test(value.artifactId) ? value : undefined;
+}
 
 function fault(message: string): Error & { code: string } {
   return Object.assign(new Error(message), { code: 'BUILD_RECEIPT_CONFLICT' });
@@ -129,6 +144,18 @@ export class ProjectBuildReceipts {
         entry.waiters.add(finish);
       });
     }
+    const retained = entry?.completedAt !== undefined ? entry.result : undefined;
+    const mode = retained?.['simulation'];
+    if (retained?.['ok'] === true && isProjectSimulationMode(mode) && this.readPersisted) {
+      const observed = this.readPersisted(project, request.requestId);
+      const current = observed?.result;
+      const artifactManifest = current?.['simulation'] === mode && current['ok'] === true
+        ? verifiedArtifact(current['artifacts']?.artifactManifest) : undefined;
+      return this.response(operation, entry!.project, request, { state: observed?.state ?? 'completed',
+        result: artifactManifest ? { ...retained, artifacts: { artifactManifest } }
+          : current?.['simulation'] === mode && current['ok'] === false ? current
+            : { project, operation: 'project_build', ...unavailableSimulationArtifact(mode) } });
+    }
     const recovered = !entry || entry.result?.['buildOutcome'] === 'unknown'
       ? this.readPersisted?.(project, request.requestId) : undefined;
     const observed = recovered ?? (entry
@@ -159,12 +186,22 @@ export function readNativeBuildReceipt(project: string, requestId: string): Pers
   const value = window['builder']?.inspectBuildExecution?.(project, requestId);
   if (value?.version !== 1 || value.buildRequestId !== requestId) return undefined;
   if (value.status === 'running' && value.ownerState === 'live') return { state: 'running' };
-  if (!['completed', 'failed', 'cancelled', 'not-started'].includes(value.status)) return { state: 'unknown' };
+  const simulation = isProjectSimulationMode(value.simulation) ? value.simulation : undefined;
+  if (!['completed', 'failed', 'cancelled', 'not-started'].includes(value.status)) {
+    return { state: 'unknown', ...(simulation ? { result: { project, operation: 'project_build',
+      ...unavailableSimulationArtifact(simulation) } } : {}) };
+  }
   const isPreprocess = value.operation === 'preprocess';
-  const operationName = isPreprocess ? '预处理' : '编译';
+  const operationName = isPreprocess ? '预处理' : simulation ? '仿真构建' : '编译';
+  const artifactManifest = simulation && value.status === 'completed' && value.current === true && value.result
+    ? verifiedArtifact(value.simulationArtifact) : undefined;
+  const simulationUnavailable = simulation && value.status === 'completed' && !artifactManifest;
   return { state: 'completed', result: { project, operation: 'project_build', ok: value.status === 'completed',
     ...(isPreprocess ? { buildExecutionKind: 'preprocessing' } : {}),
-    ...(value.status === 'completed' && value.result && value.buildInput ? { buildInput: value.buildInput } : {}),
+    ...(simulation ? { simulation } : {}),
+    ...(simulationUnavailable ? unavailableSimulationArtifact(simulation) : {}),
+    ...(artifactManifest ? { artifacts: { artifactManifest } } : {}),
+    ...(value.status === 'completed' && !simulationUnavailable && value.result && value.buildInput ? { buildInput: value.buildInput } : {}),
     ...(value.buildSnapshot ? { buildSnapshot: value.buildSnapshot } : {}),
     ...(value.buildHistory ? { buildHistory: value.buildHistory } : {}),
     ...(value.buildLog ? { buildLog: value.buildLog } : {}),

@@ -10,3 +10,6 @@ export * from './ports/blockly-generated-code.port';
 export * from './ports/blockly-live-editor.port';
 export * from './ports/automation-ui.port';
 export * from './ui-automation-registry.service';
+export * from './mcp-bridge.service';
+export * from './ports/schematic-presentation.port';
+export * from './schematic-mcp-runtime.service';

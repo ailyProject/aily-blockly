@@ -105,6 +105,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           npm ci --prefix electron --include=dev --force
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: ./.github/actions/prepare-simulator-sdk
       - name: Build Coder installer
         run: npm run build:coder -- --flavor ${{ matrix.flavor }}
         env:
@@ -212,6 +213,7 @@ jobs:
           p12-password: ${{ secrets.APPLE_SIGNING_PASSWORD }}
       - name: Verify codesign certificate
         run: security find-identity -v -p codesigning | grep 'Developer ID Application'
+      - uses: ./.github/actions/prepare-simulator-sdk
       - name: Build signed Coder DMG and ZIP
         run: npm run build:coder -- --flavor ${{ matrix.flavor }}
         # Reuse the imported keychain; do not re-import it through CSC_LINK.

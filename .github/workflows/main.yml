@@ -62,6 +62,8 @@ jobs:
           npm ci --include=dev
           cd electron && npm ci --include=dev --force
 
+      - uses: ./.github/actions/prepare-simulator-sdk
+
       - name: Build Windows Package (Global)
         run: |
           npm run build:global
@@ -204,6 +206,8 @@ jobs:
           npm install -g @angular/cli
           npm ci --include=dev
           cd electron && npm ci --include=dev --force
+
+      - uses: ./.github/actions/prepare-simulator-sdk
 
       - name: Build Windows Package (CN)
         run: |
@@ -354,6 +358,8 @@ jobs:
           fi
 
       # --- 构建 + 签名 + 公证（仅构建 arm64）---
+      - uses: ./.github/actions/prepare-simulator-sdk
+
       - name: Build, Sign & Notarize
         run: |
           npm run build:global
@@ -465,6 +471,8 @@ jobs:
           else
             echo "✅ Found: $IDENTITY"
           fi
+
+      - uses: ./.github/actions/prepare-simulator-sdk
 
       - name: Build, Sign & Notarize (CN)
         run: |

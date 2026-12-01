@@ -30,6 +30,15 @@ const activeOwners = new Map();
 const SHARED = 'shared';
 const configurationLimit = 160 * 1024 * 1024;
 const supervisorEnvironment = 'AILY_BUILD_WORKSPACE_SUPERVISOR';
+const artifactManifestName = 'aily-artifact-manifest.json';
+const artifactManifestLimit = 2 * 1024 * 1024;
+const isSimulationMode = value => value === 'headless' || value === 'scene';
+
+function simulationBuildMode(config, operation) {
+    if (operation !== 'compile') return;
+    if (config.graphSemanticRevision !== undefined) return 'scene';
+    if (config.simulationDebug === true) return 'headless';
+}
 
 function executionTransition(value, action) {
     // Only requests/current publication shares the project admission guard.
@@ -434,8 +443,10 @@ function prepareBuildExecution(config, workspace, operation = 'compile', { share
     if (snapshot(config, root, false, { generator, savedWorkspace: workspace }) !== inputDigest) fail('Project inputs changed during execution capture.');
     if (!shared) applyGeneratorInputs(root, config);
 
+    const simulation = simulationBuildMode(config, operation);
     const execution = { version: 1, id, logicalProjectPath: store.root, inputDigest,
         buildRequestId, operation, ...(explicitPreprocess ? { explicitPreprocess } : {}),
+        ...(simulation ? { simulation } : {}),
         ...(shared ? { layout: SHARED } : {}), ...(cache ? { storage: 'cache' } : {}),
         ...(isolatedRecovery ? { isolatedRecovery: true } : {}),
         ...(savedAbi ? { abiHash: `sha256:${hash(savedAbi)}` } : {}),
@@ -556,6 +567,8 @@ function recordFor(config) {
     if (record.version !== 1 || record.layout !== execution.layout || record.storage !== execution.storage
         || record.id !== execution.id || record.inputDigest !== execution.inputDigest || record.buildRequestId !== execution.buildRequestId
         || record.operation !== execution.operation || record.explicitPreprocess !== execution.explicitPreprocess
+        || record.simulation !== execution.simulation
+        || (record.simulation !== undefined && record.simulation !== simulationBuildMode(config, record.operation))
         || record.abiHash !== execution.abiHash
         || JSON.stringify(record.buildSnapshot) !== JSON.stringify(execution.buildSnapshot)
         || !samePath(record.logicalProjectPath, store.root) || JSON.stringify(record.sourceCapture) !== JSON.stringify(config.sourceCapture)) fail('Execution binding changed.');
@@ -795,17 +808,25 @@ function readOutcome({ folder, record }, archived) {
     if (outcome.status === 'not-started' && (typeof outcome.code !== 'string' || !REFUSAL_CODE.test(outcome.code) || typeof outcome.message !== 'string'
         || !outcome.message || outcome.message.length > REFUSAL_MESSAGE_LIMIT)) fail('Invalid build refusal receipt.');
 
+    if ((record.simulation !== undefined && outcome.simulation !== record.simulation)
+        || (outcome.simulation !== undefined && (record.operation !== 'compile' || !isSimulationMode(outcome.simulation)))
+        || (outcome.simulationArtifact !== undefined
+            && (outcome.status !== 'completed' || !outcome.simulation || !isArtifactIdentity(outcome.simulationArtifact)))) {
+        fail('Invalid simulation build receipt.');
+    }
+
     return outcome;
 }
 
-function claimOutcome(value, status, refusal) {
+function claimOutcome(value, status, refusal, simulationArtifact) {
     // Cancellation and completion use one immutable first-writer receipt. A
     // late Stop cannot rewrite a completed build, and a late compiler cannot
     // undo cancellation. This guard is separate from the mutable status guard.
     const filename = path.join(value.folder, 'outcome.json');
 
-    const receipt = { version: 1, id: value.record.id, buildRequestId: value.record.buildRequestId,
-        inputDigest: value.record.inputDigest, status, ...(refusal ?? {}) };
+    const { id, buildRequestId, inputDigest, simulation } = value.record;
+    const receipt = { version: 1, id, buildRequestId, inputDigest, status, ...(refusal ?? {}),
+        ...(simulation ? { simulation } : {}), ...(simulationArtifact ? { simulationArtifact } : {}) };
 
     const persist = result => {
         try { retainOutcome(value.record, result); }
@@ -892,7 +913,61 @@ function startBuildExecution(config, lease) {
     });
 }
 
-function finishBuildExecution(config, success) {
+function isArtifactIdentity(value) {
+    return typeof value?.artifactId === 'string' && SHA256.test(value.artifactId)
+        && typeof value.sha256 === 'string' && SHA256.test(value.sha256);
+}
+
+function readSimulationArtifact(root) {
+    const build = directory(root, '.build', false);
+    const filename = path.join(build, artifactManifestName);
+    const before = fs.lstatSync(filename), identity = fs.lstatSync(build);
+    const invalid = () => fail('Simulation Artifact is not a single unchanged file.');
+    if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || before.size > artifactManifestLimit) invalid();
+
+    const fd = fs.openSync(filename, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+    let bytes;
+    try {
+        const opened = fs.fstatSync(fd);
+        if (!opened.isFile() || opened.nlink !== 1 || opened.ino !== before.ino || (before.dev !== 0 && opened.dev !== before.dev)
+            || opened.size !== before.size || opened.mtimeMs !== before.mtimeMs || opened.ctimeMs !== before.ctimeMs) invalid();
+        bytes = Buffer.alloc(opened.size + 1);
+        let length = 0, count;
+        while (length < bytes.length && (count = fs.readSync(fd, bytes, length, bytes.length - length, null))) length += count;
+        if (length !== opened.size || state(opened) !== state(fs.fstatSync(fd))) invalid();
+        bytes = bytes.subarray(0, length);
+    } finally { fs.closeSync(fd); }
+
+    const named = fs.lstatSync(filename), after = fs.lstatSync(build);
+    if (state(before) !== state(named) || named.nlink !== 1 || !after.isDirectory() || after.isSymbolicLink()
+        || identity.dev !== after.dev || identity.ino !== after.ino || !samePath(fs.realpathSync(build), build)) invalid();
+
+    const manifest = JSON.parse(bytes);
+    if (manifest?.schemaVersion !== 1 || manifest.kind !== 'aily-build-artifact'
+        || typeof manifest.artifactId !== 'string' || !SHA256.test(manifest.artifactId)) fail('Invalid simulation Artifact manifest.');
+    return { path: filename, artifactId: manifest.artifactId, sha256: hash(bytes), graph: manifest.build?.graph?.graphSemanticRevision };
+}
+
+/** Capture exact Artifact bytes while this execution still owns the build directory. */
+function captureSimulationBuildArtifact(config, lease) {
+    if (!config.execution?.simulation) return;
+    const { root, record } = recordFor(config);
+    if (record.status !== 'running' || record.owner?.pid !== process.pid || record.owner.token !== lease.buildId
+        || activeOwners.get(record.id) !== lease.buildId || !samePath(lease.projectRoot, root)) {
+        fail('Simulation Artifact does not belong to the build owner.');
+    }
+    lease.assertBuilderIdle();
+    const { artifactId, sha256, graph } = readSimulationArtifact(root);
+    const delivery = json(path.join(root, '.build', 'aily-build-delivery.json'), artifactManifestLimit);
+    if (delivery?.schemaVersion !== 1 || delivery.kind !== 'aily-build-delivery' || delivery.buildId !== lease.buildId
+        || delivery.artifactId !== artifactId || delivery.manifestSha256 !== sha256
+        || (record.simulation === 'scene' && graph !== config.graphSemanticRevision)
+        || (record.simulation === 'headless' && graph !== undefined)) fail('Simulation Artifact is not bound to this exact build delivery.');
+    lease.assertBuilderIdle();
+    return { artifactId, sha256 };
+}
+
+function finishBuildExecution(config, success, simulationArtifact) {
     if (!config.execution) return;
 
     const value = recordFor(config);
@@ -909,7 +984,9 @@ function finishBuildExecution(config, success) {
             && (current.status !== 'running' || current.owner?.pid !== process.pid
                 || activeOwners.get(current.id) !== current.owner?.token)) fail('Completion does not belong to the observed execution owner.');
 
-        const outcome = claimOutcome(value, success ? 'completed' : 'failed');
+        const finished = success && (!current.simulation || isArtifactIdentity(simulationArtifact));
+        const outcome = claimOutcome(value, finished ? 'completed' : 'failed', undefined,
+            finished && current.simulation ? simulationArtifact : undefined);
 
         write(path.join(value.folder, 'execution.json'), { ...current, status: outcome.status });
         activeOwners.delete(current.id);
@@ -1235,6 +1312,19 @@ function inspectBuildExecution(projectPath, buildRequestId) {
 
         const selected = resolved?.buildRequestId === buildRequestId
             && samePath(resolved.currentProjectPath, root) ? resolved : null;
+        const simulation = outcome?.simulation ?? record.simulation;
+        let simulationArtifact;
+        if (selected && simulation && outcome?.simulationArtifact) {
+            try {
+                const artifact = readSimulationArtifact(root);
+                if (artifact.sha256 === outcome.simulationArtifact.sha256 && artifact.artifactId === outcome.simulationArtifact.artifactId
+                    && samePath(currentExecutionStore(rootPath).pointer, store.pointer)
+                    && JSON.stringify(json(store.pointer)) === JSON.stringify(current)) {
+                    simulationArtifact = { path: artifact.path, exists: true, readOnly: true,
+                        artifactId: artifact.artifactId, sha256: artifact.sha256 };
+                }
+            } catch { /* The historical outcome remains observable without a current Artifact. */ }
+        }
 
         if (status === 'prepared') ownerState = 'start-unobserved';
 
@@ -1264,6 +1354,8 @@ function inspectBuildExecution(projectPath, buildRequestId) {
         if (JSON.stringify(json(indexPath)) !== JSON.stringify(index)) return null;
 
         return { version: 1, operation, executionId: record.id, buildRequestId, status, inputDigest: record.inputDigest,
+            ...(isSimulationMode(simulation) ? { simulation } : {}),
+            ...(simulationArtifact ? { simulationArtifact } : {}),
             ...(record.buildSnapshot ? { buildSnapshot: record.buildSnapshot } : {}),
             ...(operation === 'compile' && record.abiHash ? { buildInput: { version: 1, executionId: record.id, buildRequestId,
                 inputDigest: record.inputDigest, abiHash: record.abiHash } } : {}),
@@ -1448,4 +1540,4 @@ module.exports = { prepareBuildExecution, startBuildExecution, finishBuildExecut
     resolveBuildProjectPath, canReuseBuildExecution, inspectBuildExecution, recordFor, retireStandalonePreprocessInputs,
     pruneTerminalPreprocessInputs, abandonPreparedPreprocess, inspectBlocklyCompileProof, validateSharedBuildLaunch,
     confirmSharedBuildInputs, settleStoppedSharedBuild, settleUnstartedSharedBuild, mergeGeneratorInputs, clearSharedBuildCache,
-    assertSharedBuildSupervisor, retainSharedBuildSource };
+    assertSharedBuildSupervisor, retainSharedBuildSource, captureSimulationBuildArtifact };

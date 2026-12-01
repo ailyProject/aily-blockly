@@ -61,6 +61,8 @@ describe('AilyChatDemandSessionService', () => {
           return true;
         },
       } as never,
+      { isElectron: false } as never,
+      {} as never,
     );
     return {
       service,
@@ -135,7 +137,7 @@ describe('AilyChatDemandSessionService', () => {
 
     expect(harness.sentMessages[0]).toEqual(jasmine.objectContaining({
       action: 'demand-session.run',
-      kind: 'code-sync',
+      kind: 'project-scene-code-sync',
       mode: 'agent',
       prompt: '同步当前 Simulator 连线场景',
       resources,

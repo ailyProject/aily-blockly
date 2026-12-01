@@ -128,7 +128,7 @@ for (const variant of ['authorized', 'old-package', 'old-builder', 'BLE', 'hardw
                 authorizeSimulationTransportProfile(config, file, fqbn, ipc) },
             './builder-capabilities': { readBuilderCapabilities: () => ({ artifact: true, debug: true, inputs: true, workspace: true,
                 ...(variant === 'old-builder' ? {} : { simulationTransportProfile: PROFILE }) }) },
-            './builder-archive-recovery': { async compileWithArchiveRecovery(_command, actualArgs) { args = actualArgs;
+            './builder-archive-recovery': { builderArchiveOptions: () => ({ args: [] }), async compileWithArchiveRecovery(_command, actualArgs) { args = actualArgs;
                 throw new Error('test stops before native compiler launch'); } },
         };
         const filename = path.join(__dirname, 'compile.js'), localRequire = createRequire(filename), module = { exports: {} };

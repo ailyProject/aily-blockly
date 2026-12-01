@@ -46,7 +46,7 @@ function captureSketchInputs(root, entry = 'sketch.ino', options = {}) {
             const extension = path.extname(name);
             const selected = child !== entry && (HEADERS.has(extension)
                 || ((options.recursiveSources === true || !relative || relative === 'src' || relative.startsWith('src/')) && SOURCES.has(extension))
-                || (options.recursiveSources === true && extension === '.ino'));
+                || ((!relative || options.recursiveSources === true) && /\.(ino|pde)$/i.test(name)));
             const stat = fs.lstatSync(filename);
             if (stat.isSymbolicLink()) fail('Sketch inputs cannot traverse implicit links.');
             if (stat.isDirectory()) {

@@ -2934,6 +2934,30 @@ function registerWindowHandlers(mainWindow, options = {}) {
         mainWindow.webContents.send('state-update', data);
     });
 
+
+    const connectionGraphChannel = 'iframe-message-connection-graph';
+    const isConnectionGraphPath = windowPath => {
+        const [route, query] = windowPath.split('?', 2);
+        if (!['iframe', 'connection-graph-window'].includes(route.replace(/^\/+/, '')) || !query) return false;
+        const frameUrl = new URLSearchParams(query).get('url');
+        try { return new URL(frameUrl).pathname.replace(/\/+$/, '') === '/connection-graph'; }
+        catch { return false; }
+    };
+
+    ipcMain.on(connectionGraphChannel, (event, payload) => {
+        const mainContents = mainWindow.webContents;
+        if (mainContents.isDestroyed() || event.senderFrame !== event.sender.mainFrame
+            || !payload || typeof payload.type !== 'string') return;
+        const fromMain = event.sender === mainContents;
+        const graphWindows = [...openWindows.entries()].filter(([windowPath, win]) =>
+            isConnectionGraphPath(windowPath) && !win.isDestroyed() && !win.webContents.isDestroyed());
+        if (!fromMain && !graphWindows.some(([, win]) => event.sender === win.webContents)) return;
+        if (fromMain) {
+            for (const [, win] of graphWindows) win.webContents.send(connectionGraphChannel, payload);
+        }
+        mainContents.send(connectionGraphChannel, payload);
+    });
+
     scheduleReplenishSubWindowPool(loadSubWindowBasePage);
 
     return {

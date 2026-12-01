@@ -1,0 +1,17 @@
+name: Prepare Simulator SDK sources
+description: Check out the published Simulator revision used by the host SDK and install its locked workspace
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v4
+      with:
+        repository: ailyProject/aily-simulator
+        ref: e89a28fd47e34bdd6601c0a0472d6cff8a0b7b23
+        path: .aily-ci/aily-simulator
+        persist-credentials: false
+    - shell: bash
+      working-directory: .aily-ci/aily-simulator
+      run: npx --yes pnpm@12.4.2 install --frozen-lockfile
+    - shell: bash
+      working-directory: .aily-ci/aily-simulator
+      run: node -e 'require("node:fs").appendFileSync(process.env.GITHUB_ENV, "AILY_SIMULATOR_SOURCE_ROOT=" + process.cwd() + "\n")'

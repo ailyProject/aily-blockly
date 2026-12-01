@@ -143,6 +143,7 @@ test('window initialization admits exact loopback releases only in unpackaged --
         process: { argv },
         require(name) {
             if (name === 'electron') return { app: { isPackaged } };
+            if (name === './window-state') return require(name);
             assert.equal(name, './subapp-browser-resource-config');
             return { createConfiguredBrowserExecutionHost: options => createConfiguredBrowserExecutionHost({
                 ...options, configurationFilePath: f.filePath,

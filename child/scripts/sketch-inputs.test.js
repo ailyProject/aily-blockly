@@ -234,7 +234,8 @@ test('a build-input record changed during publication cannot retain a delivery t
     const record = { exports: {} };
     vm.runInNewContext(fs.readFileSync(filename, 'utf8'), { module: record, Buffer, process,
         require: name => name === 'node:fs' ? mockedFs : localRequire(name) }, { filename });
-    assert.throws(() => record.exports.publishBuildDelivery(f.config, snapshot, entry, 'test:core:board'), /Build-graph record changed before delivery/);
+    assert.throws(() => record.exports.publishBuildDelivery(f.config, snapshot, entry, 'test:core:board'),
+        /PROJECT_INPUTS_CHANGED: Build input evidence changed before delivery/);
     assert.equal(modified, true);
     assert.equal(fs.existsSync(path.join(f.root, '.build/aily-build-delivery.json')), false);
     assert.equal(fs.readdirSync(path.join(f.root, '.build')).some(name => name.endsWith('.tmp')), false);

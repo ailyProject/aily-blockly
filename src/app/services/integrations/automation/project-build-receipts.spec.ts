@@ -73,6 +73,34 @@ describe('project build receipt store', () => {
     expect((await new ProjectBuildReceipts().status('/isolated', request('with-log'))).result).toBeUndefined();
   });
 
+  it('returns simulation mode with the durable manifest and withholds it when the execution is superseded', async () => {
+    const original = window['builder'];
+    const artifactManifest = { path: '/isolated/.build/aily-artifact-manifest.json', exists: true, readOnly: true,
+      sha256: '1'.repeat(64), artifactId: '2'.repeat(64) };
+    let current = true;
+    window['builder'] = { inspectBuildExecution: () => ({ version: 1, buildRequestId: 'sim', status: 'completed',
+      simulation: 'scene', current, ...(current ? { result: {}, simulationArtifact: artifactManifest } : {}) }) };
+    try {
+      const store = new ProjectBuildReceipts(undefined, undefined, readNativeBuildReceipt);
+      // There is no prior native receipt until the simulated live request starts.
+      const recovery = window['builder'].inspectBuildExecution;
+      window['builder'].inspectBuildExecution = () => undefined;
+      const first = await store.start('/isolated', request('sim', 10_000), 'scene', async () => {
+        window['builder'].inspectBuildExecution = recovery;
+        return { ok: true, simulation: 'scene', toolResult: { detail: 'live' }, artifacts: { artifactManifest } };
+      });
+      expect(first.result).toEqual(jasmine.objectContaining({ ok: true, simulation: 'scene', artifacts: { artifactManifest },
+        toolResult: { detail: 'live' } }));
+      expect((await new ProjectBuildReceipts(0, 0, readNativeBuildReceipt).status('/isolated', request('sim'))).result)
+        .toEqual(jasmine.objectContaining({ ok: true, simulation: 'scene', artifacts: { artifactManifest } }));
+      current = false;
+      const lost = await store.status('/isolated', request('sim'));
+      expect(lost.result).toEqual(jasmine.objectContaining({ ok: false, simulation: 'scene', buildOutcome: 'unknown',
+        code: 'SIMULATION_ARTIFACT_UNVERIFIED' }));
+      expect(lost.result?.['artifacts']).toBeUndefined();
+    } finally { window['builder'] = original; }
+  });
+
   it('observes a durable admission refusal and keeps the same request from replaying', async () => {
     const original = window['builder'];
     const refused = { version: 1, buildRequestId: 'refused', status: 'not-started',

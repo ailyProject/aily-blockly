@@ -15,7 +15,8 @@ const { captureBlocklyUploadInputs, publishBlocklyUploadState, invalidateBlockly
 const { captureCoderUploadInputs, publishCoderUploadState, invalidateCoderUploadState } = require('./coder-upload-state');
 
 const { recordFor, startBuildExecution, finishBuildExecution, validateSharedBuildLaunch,
-    confirmSharedBuildInputs, assertSharedBuildSupervisor, settleUnstartedSharedBuild, retainSharedBuildSource } = require('./build-execution-workspace');
+    confirmSharedBuildInputs, assertSharedBuildSupervisor, settleUnstartedSharedBuild, retainSharedBuildSource,
+    captureSimulationBuildArtifact } = require('./build-execution-workspace');
 
 const { captureBlocklyCompileSource } = require('./compile-source');
 
@@ -329,7 +330,7 @@ async function main() {
             throw new Error('Current Builder does not support headless simulation debug artifacts; upgrade it before simulating.');
         }
 
-        if (capabilities.artifact) {
+        if (capabilities.artifact && (simulatorDebugRequested || recordBuildInputs)) {
             args.push(
                 '--emit-artifact-manifest',
                 `"${path.join(buildPath, 'aily-artifact-manifest.json')}"`
@@ -521,6 +522,16 @@ async function main() {
     } finally {
         // Only the acquiring host releases, after preprocess/compiler close and
         // delivery/report completion. A rejected contender never owns cleanup.
+        let simulationArtifact, artifactError;
+        try {
+            if (config.execution?.simulation && workspace && process.exitCode !== 1) {
+                simulationArtifact = captureSimulationBuildArtifact(config, workspace);
+            }
+        } catch (error) {
+            artifactError = error;
+            process.exitCode = 1;
+        }
+
         try {
             if (workspace) workspace.release();
         } catch (error) {
@@ -529,7 +540,10 @@ async function main() {
             throw error;
         }
 
-        if (workspace || config.execution?.layout !== 'shared') finishBuildExecution(config, !!workspace && process.exitCode !== 1);
+        if (workspace || config.execution?.layout !== 'shared') {
+            finishBuildExecution(config, !!workspace && process.exitCode !== 1, simulationArtifact);
+        }
+        if (artifactError) throw artifactError;
     }
 }
 

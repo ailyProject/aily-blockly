@@ -48,7 +48,7 @@ describe('DevToolComponent position persistence', () => {
 
     const component = new DevToolComponent(
       project as any, null!, null!, config as any, null!, null!, null!, null!,
-      null!, null!, null!, null!, zone as any, installedChildTools as any,
+      null!, null!, null!, null!, zone as any, installedChildTools as any, null!,
       demandSession as any,
     );
 
