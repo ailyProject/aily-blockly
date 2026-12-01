@@ -7,7 +7,6 @@ import { TranslateModule, TranslateService } from '@ngx-translate/core';
 import { ActionService, UiService, WorkflowService, ProcessState } from '@core/app-shell/public-api';
 import { AuthService } from '@core/auth/public-api';
 import { BuilderService } from '@domain/build/public-api';
-import { ConnectionGraphService } from '@domain/schematic/public-api';
 import { ConfigService, ThemeService } from '@core/preferences/public-api';
 import { ElectronService } from '@core/platform/public-api';
 import { ProjectService } from '@domain/project/public-api';
@@ -15,7 +14,6 @@ import { ImageViewerComponent } from '../../../../components/image-viewer/image-
 import { AilyChatDemandSessionService } from '@integration/simulator/public-api';
 import { InstalledChildToolLauncherService } from '../../services/installed-child-tool-launcher.service';
 import { Subscription } from 'rxjs';
-import { getToolWebUrl } from '../../../../configs/api.config';
 import { DevToolDragController, DragBounds, DragPoint } from './dev-tool-drag-controller';
 
 @Component({
@@ -87,7 +85,6 @@ export class DevToolComponent implements OnInit, AfterViewInit, OnDestroy {
     private themeService: ThemeService,
     private ngZone: NgZone,
     private installedChildTools: InstalledChildToolLauncherService,
-    private connectionGraphService: ConnectionGraphService,
     private ailyChatDemandSession: AilyChatDemandSessionService,
   ) { }
 
@@ -618,27 +615,6 @@ export class DevToolComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   circuitOpening = false;
-
-  async showCircuit() {
-    if (this.ailyChatDemandSession.isDiagramGenerating('schematic')) return;
-    if (!this.requireLogin()) return;
-
-    const boardPackagePath = await this.resolveBoardPackagePath();
-    if (!this.electronService.isElectron || !boardPackagePath) {
-      this.messageService.warning(this.translate.instant('FLOAT_SIDER.NO_PINMAP'));
-      return;
-    }
-
-    const windowUrl = `${getToolWebUrl()}/connection-graph?type=json&theme=${this.themeService.theme()}&lang=${this.translate.currentLang}`;
-
-    this.uiService.openWindow({
-      title: this.translate.instant('FLOAT_SIDER.CIRCUIT'),
-      path: `connection-graph-window?url=${encodeURIComponent(windowUrl)}`,
-      data: this.connectionGraphService.buildPayload(boardPackagePath),
-      width: 900,
-      height: 700,
-    });
-  }
 
   async openSimulator(): Promise<void> {
     if (this.circuitOpening) return;

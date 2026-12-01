@@ -11,6 +11,9 @@ describe('DevToolComponent position persistence', () => {
     handle: HTMLDivElement;
 
     config: { data: { devToolPosition: unknown }; save: jasmine.Spy };
+    project: { currentProjectPath: string };
+    installedChildTools: { launch: jasmine.Spy };
+    demandSession: { generateProjectScene: jasmine.Spy };
 
     diagramGenerationState: BehaviorSubject<{ architecture: object | null; projectScene: object | null }>;
   }
@@ -44,11 +47,14 @@ describe('DevToolComponent position persistence', () => {
 
     const installedChildTools = { launch: jasmine.createSpy('launch').and.resolveTo({ status: 'opened' }) };
     const diagramGenerationState = new BehaviorSubject<{ architecture: object | null; projectScene: object | null }>({ architecture: null, projectScene: null });
-    const demandSession = { diagramGenerationState$: diagramGenerationState.asObservable() };
+    const demandSession = {
+      diagramGenerationState$: diagramGenerationState.asObservable(),
+      generateProjectScene: jasmine.createSpy('generateProjectScene').and.resolveTo({ accepted: true, state: 'settled' }),
+    };
 
     const component = new DevToolComponent(
       project as any, null!, null!, config as any, null!, null!, null!, null!,
-      null!, null!, null!, null!, zone as any, installedChildTools as any, null!,
+      null!, null!, { isLoggedIn: true } as any, null!, zone as any, installedChildTools as any,
       demandSession as any,
     );
 
@@ -56,7 +62,7 @@ describe('DevToolComponent position persistence', () => {
     // Exercise the native listeners even when synthetic events cannot capture a pointer.
     spyOn(handle, 'setPointerCapture').and.throwError('Synthetic pointer');
 
-    const harness = { component, container, box, handle, config, diagramGenerationState };
+    const harness = { component, container, box, handle, config, project, installedChildTools, demandSession, diagramGenerationState };
 
     harnesses.push(harness);
     component.ngOnInit();
@@ -101,6 +107,28 @@ describe('DevToolComponent position persistence', () => {
     expect(harness.component.isArchitectureGenerating).toBeTrue();
     expect(harness.component.isProjectSceneGenerating).toBeTrue();
     expect(harness.config.save).not.toHaveBeenCalled();
+  }));
+
+  it('opens the installed Simulator window from the circuit entry', fakeAsync(() => {
+    const { component, project, installedChildTools, demandSession } = createHarness();
+
+    project.currentProjectPath = '/project';
+    void component.openSimulator();
+    tick();
+
+    expect(installedChildTools.launch).toHaveBeenCalledOnceWith('simulator', { mode: 'window' });
+    expect(demandSession.generateProjectScene).not.toHaveBeenCalled();
+  }));
+
+  it('opens the Simulator and requests AI scene generation for the current project', fakeAsync(() => {
+    const { component, project, installedChildTools, demandSession } = createHarness();
+
+    project.currentProjectPath = '/project';
+    void component.generateCircuit();
+    tick();
+
+    expect(installedChildTools.launch).toHaveBeenCalledOnceWith('simulator', { mode: 'window' });
+    expect(demandSession.generateProjectScene).toHaveBeenCalledOnceWith(undefined, { projectPath: '/project' });
   }));
 
   it('centers without a valid preference and does not write during initialization', fakeAsync(() => {

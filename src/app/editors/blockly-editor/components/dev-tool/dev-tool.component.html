@@ -29,12 +29,8 @@
     </div>
     <div class="btn ccenter" [class.disabled]="circuitOpening"
         [attr.aria-disabled]="circuitOpening" nz-tooltip
-        nzTooltipTitle="仿真器" (click)="openSimulator()">
+        [nzTooltipTitle]="'FLOAT_SIDER.CIRCUIT' | translate" (click)="openSimulator()">
         <i class="fa-light fa-wave-pulse"></i>
-    </div>
-    <div class="btn ccenter" nz-tooltip
-        [nzTooltipTitle]="'FLOAT_SIDER.CIRCUIT' | translate" (click)="showCircuit()">
-        <i class="fa-light fa-code-branch"></i>
     </div>
     <div class="btn ccenter" [class.disabled]="isProjectSceneGenerating || circuitOpening"
         [attr.aria-disabled]="isProjectSceneGenerating || circuitOpening" nz-tooltip
