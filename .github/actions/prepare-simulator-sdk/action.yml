@@ -6,7 +6,7 @@ runs:
     - uses: actions/checkout@v4
       with:
         repository: ailyProject/aily-simulator
-        ref: f8704a2879f4893a704a6dfeddd36a36caad2c04
+        ref: 8b9d0eada984c072e5a88ea62633d53b68af290b
         path: .aily-ci/aily-simulator
         persist-credentials: false
     - shell: bash
