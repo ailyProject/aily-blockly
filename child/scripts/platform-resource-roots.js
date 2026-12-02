@@ -3,7 +3,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
 const { createHash } = require('node:crypto');
-const { platformResourcePaths } = require('./platform-resource-layout.cjs');
+const { platformResourceRoots, selectBoardResourceDirectory } = require('./platform-resource-layout.cjs');
 
 const LEGACY_ARM_GCC = 'arm-none-eabi-gcc@7.2.1';
 const LEGACY_WINDOWS_PATH_LIMIT = 260;
@@ -16,27 +16,14 @@ const LEGACY_GCC_HEADER = '/bin/../lib/gcc/arm-none-eabi/7.2.1/../../../../'
  * Respect the same explicit resource roots as Host readiness checks; legacy
  * script callers without these variables retain their original directory layout. */
 function resolvePlatformResourceRoots(appDataPath, environment = process.env) {
-    const root = (name, fallback) => {
-        const configured = environment[name];
-        if (configured === undefined || configured === '') return path.join(appDataPath, fallback);
-        if (typeof configured !== 'string' || !path.isAbsolute(configured)) throw new Error(`${name} must be an absolute platform resource root.`);
-        return path.resolve(configured);
-    };
     return {
-        compilerPath: root('AILY_COMPILERS_PATH', 'compiler'),
-        sdkPath: root('AILY_SDK_PATH', 'sdk'),
-        toolsPath: root('AILY_TOOLS_PATH', 'tools'),
+        ...platformResourceRoots(appDataPath, environment, path),
         readOnly: !!environment.AILY_REPAIR_READONLY_NPM_PREFIX,
     };
 }
 
 function resolveBoardResourceDirectory(base, kind, name, version) {
-    const paths = platformResourcePaths(kind, name, String(version))
-        .map(relative => path.join(base, relative));
-    const ready = kind === 'sdk'
-        ? directory => ['boards.txt', 'platform.txt'].every(file => fs.existsSync(path.join(directory, file)))
-        : directory => fs.existsSync(path.join(directory, 'bin'));
-    return paths.find(ready) || paths[0];
+    return selectBoardResourceDirectory(base, kind, name, version, { join: path.join, exists: fs.existsSync }).root;
 }
 
 /** Builder accepts one tools root. A legacy split compiler directory is
