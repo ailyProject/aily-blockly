@@ -41,6 +41,11 @@ export class InstalledChildToolLauncherService {
     private readonly ui: UiService,
   ) {}
 
+  hasAgentTools(toolId: string, names: readonly string[]): boolean {
+    const tools = getChildToolConfig(toolId)?.agent?.tools;
+    return !!tools && names.every(name => tools.some(tool => tool.name === name));
+  }
+
   async launch(
     toolId: string,
     options: InstalledChildToolLaunchOptions = {},

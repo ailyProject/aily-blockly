@@ -1,4 +1,4 @@
-import { AfterViewInit, Component, ElementRef, NgZone, OnDestroy, OnInit, ViewChild } from '@angular/core';
+import { AfterViewInit, Component, ElementRef, NgZone, OnDestroy, OnInit, signal, ViewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { NzMessageService } from 'ng-zorro-antd/message';
 import { NzModalService } from 'ng-zorro-antd/modal';
@@ -12,6 +12,7 @@ import { ElectronService } from '@core/platform/public-api';
 import { ProjectService } from '@domain/project/public-api';
 import { ImageViewerComponent } from '../../../../components/image-viewer/image-viewer.component';
 import { AilyChatDemandSessionService } from '@integration/simulator/public-api';
+import { SimulatorHostProviderProductService } from '../../../../integrations/simulator/simulator-host-provider-product.service';
 import { InstalledChildToolLauncherService } from '../../services/installed-child-tool-launcher.service';
 import { Subscription } from 'rxjs';
 import { DevToolDragController, DragBounds, DragPoint } from './dev-tool-drag-controller';
@@ -38,7 +39,6 @@ export class DevToolComponent implements OnInit, AfterViewInit, OnDestroy {
   private currentProjectMode: 'blockly' | 'coder' | null = null;
   isReloading = false;
   isArchitectureGenerating = false;
-  isProjectSceneGenerating = false;
   dragTooltipVisible?: boolean;
   private _autoSave = true;
   private loadBoardInfoTimer: ReturnType<typeof setTimeout> | null = null;
@@ -86,6 +86,7 @@ export class DevToolComponent implements OnInit, AfterViewInit, OnDestroy {
     private ngZone: NgZone,
     private installedChildTools: InstalledChildToolLauncherService,
     private ailyChatDemandSession: AilyChatDemandSessionService,
+    private simulatorProjects: SimulatorHostProviderProductService,
   ) { }
 
   ngOnInit() {
@@ -93,7 +94,6 @@ export class DevToolComponent implements OnInit, AfterViewInit, OnDestroy {
       state => {
         this.ngZone.run(() => {
           this.isArchitectureGenerating = state.architecture !== null;
-          this.isProjectSceneGenerating = state.projectScene !== null;
         });
       },
     );
@@ -614,21 +614,47 @@ export class DevToolComponent implements OnInit, AfterViewInit, OnDestroy {
     this.uiService.openFeedback();
   }
 
-  circuitOpening = false;
+  readonly circuitOpening = signal(false);
 
   async openSimulator(): Promise<void> {
-    if (this.circuitOpening) return;
+    if (this.circuitOpening()) return;
 
-    if (!this.projectService.currentProjectPath) {
+    const projectPath = this.projectService.currentProjectPath;
+    if (!projectPath) {
       this.messageService.warning(this.translate.instant('FLOAT_SIDER.NO_PROJECT'));
-
       return;
     }
 
-    this.circuitOpening = true;
+    this.circuitOpening.set(true);
+    let activation: ReturnType<ProjectService['captureCurrentProjectActivation']> = null;
 
     try {
+      let sceneEmpty = false;
+
+      if (!this.projectService.isAilyCodeProject(projectPath)) {
+        activation = this.projectService.captureCurrentProjectActivation();
+        if (!activation) throw new Error('当前项目尚未就绪，请稍后再试。');
+
+        const scope = await this.simulatorProjects.openCurrentProjectScope(activation.signal);
+        if (!scope) throw new Error('当前项目尚未就绪，请稍后再试。');
+
+        try {
+          const scene = await scope.callbacks.readScene({
+            projectIdentity: scope.projectIdentity,
+            sceneId: scope.sceneId,
+          }, activation.signal);
+          sceneEmpty = scene.kind === 'aily-simulator-host-project-scene-missing'
+            || (!scene.document.components.length && !scene.document.wireSegments.length
+              && !scene.document.junctions.length && !scene.document.danglingTerminals.length);
+        } finally {
+          await scope.close();
+        }
+
+        activation.requireCurrent();
+      }
+
       const result = await this.installedChildTools.launch('simulator', { mode: 'window' });
+      activation?.requireCurrent();
 
       if (result.status === 'not-installed') {
         this.messageService.warning('Simulator 子应用尚未安装，已打开应用商店。');
@@ -636,30 +662,17 @@ export class DevToolComponent implements OnInit, AfterViewInit, OnDestroy {
         this.messageService.warning('Simulator 子应用当前不可用，已打开应用商店，请检查安装状态。');
       } else if (result.status === 'failed') {
         this.messageService.error(result.message || '无法打开 Simulator 子应用。');
+      } else if (sceneEmpty && activation
+        && this.installedChildTools.hasAgentTools('simulator', ['simulator_open', 'simulator_submit'])
+        && !this.ailyChatDemandSession.isDiagramGenerating('project-scene') && this.requireLogin()) {
+        await this.ailyChatDemandSession.generateProjectScene(undefined, { projectPath: activation.path }, activation.signal);
       }
     } catch (error) {
-      this.messageService.error(error instanceof Error ? error.message : '无法打开 Simulator 子应用。');
+      if (!activation?.signal.aborted && this.projectService.currentProjectPath === projectPath) {
+        this.messageService.error(error instanceof Error ? error.message : '无法打开 Simulator 子应用。');
+      }
     } finally {
-      this.circuitOpening = false;
-    }
-  }
-
-  async generateCircuit(): Promise<void> {
-    if (this.isProjectSceneGenerating || this.circuitOpening || !this.requireLogin()) return;
-
-    const projectPath = this.projectService.currentProjectPath;
-
-    if (!projectPath) {
-      this.messageService.warning(this.translate.instant('FLOAT_SIDER.NO_PROJECT'));
-
-      return;
-    }
-
-    try {
-      void this.openSimulator();
-      await this.ailyChatDemandSession.generateProjectScene(undefined, { projectPath });
-    } catch (error) {
-      this.messageService.error(error instanceof Error ? error.message : String(error));
+      this.circuitOpening.set(false);
     }
   }
 
