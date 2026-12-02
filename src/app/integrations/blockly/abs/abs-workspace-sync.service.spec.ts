@@ -4990,6 +4990,46 @@ describe('v2 actual workspace generation coordinator', () => {
       expect(roots()).toBe(root); expect(root.isDeletable()).toBeFalse(); expect(root.data).toBe('opaque');
       expect(gate.busy).toBeFalse();
     });
+    it('refreshes only clean companions when the saved canvas advances before overlay migration', async () => {
+      savedCanvas();
+      const first: any = await service.prepareWorkspaceModeMigration();
+      const oldMap = disk.get('project.abs.map.json');
+      roots().setFieldValue('new saved text', 'TEXT');
+      savedCanvas();
+      const saved = disk.get('project.abi');
+      roots().setFieldValue('unsaved edit', 'TEXT');
+      const deferred: any = await service.prepareWorkspaceModeMigration();
+      expect(deferred.migrationDeferred.reason).toBe('saved-working-differs');
+      expect(disk.get('project.abs.map.json')).toBe(oldMap);
+      roots().setFieldValue('new saved text', 'TEXT');
+      const refreshed: any = await service.prepareWorkspaceModeMigration();
+      expect(refreshed.migration.accepted.accepted.generation).not.toBe(first.migration.accepted.accepted.generation);
+      expect(disk.get('project.abi')).toBe(saved);
+      expect(disk.get('project.abs')).toContain('new saved text');
+    });
+    it('edits and saves from the live canvas while overlay migration is deferred', async () => {
+      roots().setFieldValue('old baseline', 'TEXT');
+      savedCanvas(); await service.prepareWorkspaceModeMigration();
+      roots().setFieldValue('disk version', 'TEXT');
+      savedCanvas(); rememberSavedCanvas();
+      roots().setFieldValue('before', 'TEXT');
+      const prepared: any = await service.prepareWorkspaceModeMigration();
+      expect(prepared.migrationDeferred.reason).toBe('saved-working-differs');
+      const capture = await service.captureWorkingCandidate([], true);
+      expect(capture.abs).toContain('TEXT="before"');
+      expect(disk.get('project.abi')).toContain('disk version');
+      const source = capture.abs.replace('TEXT="before"', 'TEXT="candidate A"');
+      const workingCandidate = await retainWorkingCandidate(capture, source);
+      disk.set('project.abs', source);
+      const request = await service.bindWorkingCandidate(source, { version: 2, requestId: crypto.randomUUID(),
+        workingCandidate, candidate: { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength } } as any);
+      const validation = await service.validateGeneration(source, request);
+      const result = await service.applyGeneration(source, validation.base.generation, {}, validation);
+      expect(result.publication.status).toBe('COMMITTED');
+      expect(roots().getFieldValue('TEXT')).toBe('candidate A');
+      expect(disk.get('project.abi')).toContain('candidate A');
+    });
+
     it('regenerates a stale public map before the first verified workspace migration', async () => {
       savedCanvas();
       const original: any = await service.prepareWorkspaceModeMigration();

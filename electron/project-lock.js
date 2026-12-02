@@ -99,9 +99,38 @@ function legacyOwnership(owner) {
     ? 'legacy-owner-unverified' : 'invalid-owner-record' };
 }
 
+function isLocalExecutable(filename) {
+  return typeof filename === 'string' && (process.platform === 'win32' ? /^(?:[A-Za-z]:[\\/]|\\\\)/.test(filename) : path.isAbsolute(filename));
+}
+
 function legacyOwnerRunning(owner) {
-  return validPid(owner?.pid) && typeof owner.execPath === 'string' && path.isAbsolute(owner.execPath)
+  return validPid(owner?.pid) && isLocalExecutable(owner.execPath)
     && getProcessState(owner.pid) === true;
+}
+
+// Old versions published a PID and executable but did not take the native guard.
+// A PID lookup on this machine says nothing about a network-mounted project.
+function canRetireLocalLegacyView(root, owner) {
+  if (process.platform !== 'win32' || !validRecord(owner) || owner.viewLeaseVersion !== undefined) return false;
+  const drive = /^[A-Za-z]:\\/.exec(root)?.[0];
+  if (!drive || !process.env.SystemRoot || !isLocalExecutable(owner.execPath)) return false;
+  const state = getProcessState(owner.pid);
+  if (state !== false && state !== true) return false;
+  const imageQuery = state ? `[System.Diagnostics.Process]::GetProcessById(${owner.pid}).MainModule.FileName` : '$null';
+  try {
+    const { execFileSync } = require('node:child_process');
+    const script = `$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); ` +
+      `if ([IO.DriveInfo]::new('${drive}').DriveType -eq 'Fixed') { ` +
+      `@{local=$true;image=${imageQuery}} | ConvertTo-Json -Compress }`;
+    const info = JSON.parse(execFileSync(path.join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe'),
+      ['-NoProfile', '-NonInteractive', '-Command', script],
+      { encoding: 'utf8', windowsHide: true, timeout: 3000, maxBuffer: 8192, stdio: ['ignore', 'pipe', 'ignore'] }));
+    if (info.local !== true) return false;
+    if (state === false) return true;
+    if (typeof info.image !== 'string' || !path.win32.isAbsolute(info.image)) return false;
+    const expected = fs.statSync(owner.execPath, { bigint: true }), actual = fs.statSync(info.image, { bigint: true });
+    return expected.ino !== 0n && actual.ino !== 0n && (expected.dev !== actual.dev || expected.ino !== actual.ino);
+  } catch { return false; }
 }
 
 function viewRecoveryToken(snapshot, attachment, scope) {
@@ -215,16 +244,20 @@ function tryAcquireLock(projectPath, options = {}) {
     } else if (unconfirmed) {
       if (strict) return { ok: false, code: 'PROJECT_REPAIR_TARGET_BUSY', normalizedPath: root,
         error: 'A legacy project-view record remains; strict repair opening did not replace it.' };
-      const conflict = describeConflict(root, snapshot.owner, legacyOwnership(snapshot.owner));
-      return legacyOwnerRunning(snapshot.owner) ? conflict
-        : { ...conflict, recoveryToken: viewRecoveryToken(snapshot, attachment, recoveryScope) };
+      if (!canRetireLocalLegacyView(root, snapshot.owner)) {
+        const conflict = describeConflict(root, snapshot.owner, legacyOwnership(snapshot.owner));
+        return legacyOwnerRunning(snapshot.owner) ? conflict
+          : { ...conflict, recoveryToken: viewRecoveryToken(snapshot, attachment, recoveryScope) };
+      }
     }
 
     const viewToken = randomUUID();
     const owner = makeOwner(root, viewToken);
-    const originalStillUnconfirmed = recovering
-      ? () => isDeepStrictEqual(rootAttachment(root), attachment) && !legacyOwnerRunning(snapshot.owner) : undefined;
-    if (!publishOwner(root, guard, snapshot, owner, originalStillUnconfirmed)) return viewRecordChanged();
+    // The guard spans inspection and installation. A new legacy claim changes
+    // the marker, which publishOwner checks again before the rename.
+    const canReplace = unconfirmed ? () => isDeepStrictEqual(rootAttachment(root), attachment)
+      && (!recovering || !legacyOwnerRunning(snapshot.owner)) : undefined;
+    if (!publishOwner(root, guard, snapshot, owner, canReplace)) return viewRecordChanged();
     const published = readSnapshotAt(root);
     if (published?.owner?.viewToken !== viewToken || !isDeepStrictEqual(rootAttachment(root), attachment)) return viewRecordChanged();
     heldViews.set(root, { guard, viewToken, snapshot: published, attachment });
@@ -346,7 +379,8 @@ function inspectViewLock(projectPath) {
     if (local) return { ok: true, state: isHeld(root) ? 'held' : 'unknown', snapshot };
     if (!guard) return { ok: true, state: 'busy', snapshot };
     guard.assertHeld();
-    return { ok: true, state: !snapshot || isNativeViewOwner(snapshot.owner) ? 'available' : 'unknown', snapshot };
+    return { ok: true, state: !snapshot || isNativeViewOwner(snapshot.owner) ||
+      canRetireLocalLegacyView(root, snapshot.owner) ? 'available' : 'unknown', snapshot };
   } catch (error) { return { ...viewError(error), state: 'unknown' }; }
   finally { guard?.close(); }
 }

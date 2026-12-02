@@ -386,6 +386,25 @@ export class AbsWorkspaceSyncService {
       const disk = await this.captureRepairableDisk(context, store, port, working.document, guard);
       const legacy = await inspectLegacyAbsMirrors(disk, accepted?.projection); guard();
       if (accepted?.abi === null && !legacy) return deferred('saved-program-unavailable');
+      if (accepted && !legacy && disk.abi !== null && accepted.abi !== disk.abi
+        && disk.abs === accepted.projection.abs && disk.map === absMapJson(accepted.projection.map)) {
+        const matchesCanvas = await sameAbsSavedProgram(JSON.parse(disk.abi), working.document, {
+          normalize: value => this.editor.normalizeProjectAbi(value), resolve: ref => projectDataRuntime.resolve(ref), assertCurrent: guard,
+        });
+        guard();
+        // The exact ABI acknowledged on load remains the saved base of a dirty canvas.
+        // Refresh only its clean disk companions. The live edit is captured independently.
+        if (!matchesCanvas && this.project.readSavedAbiRecipe(context.path) !== disk.abi) return deferred('saved-working-differs');
+        const projection = await this.projectSavedAbi(context, disk.abi, guard);
+        guard();
+        const generation = await store.stage({ projection, mode: 'import', abi: disk.abi, inputAbs: disk.abs,
+          expected: disk }, accepted.pointerHash);
+        // The exact ABI is already on disk. Only publish its derived ABS and map under the original CAS.
+        const refreshed = await store.commit(generation, guard, async () => guard());
+        if (refreshed.status !== 'COMMITTED') throw new AbsSyncError('ABS_WORKSPACE_MIGRATION_CONFLICT',
+          'The saved project changed during workspace projection refresh.');
+        if (!matchesCanvas) return deferred('saved-working-differs');
+      }
       let draftArchive: AbsWorkspaceSyncOutcome['draftArchive'];
       if (!accepted || legacy) {
         const reason = disk.abi === null ? 'saved-program-unavailable'
@@ -1428,15 +1447,17 @@ export class AbsWorkspaceSyncService {
     return this.applyPreparedGeneration(source, '', {}, undefined, undefined, replacement);
   }
 
+  private projectSavedAbi(context: ReturnType<AbsWorkspaceSyncService['context']>, abi: string, guard: () => void) {
+    const runtime = captureAbsWorkspaceState(context.workspace, guard, context.definitions, guard);
+    const parsed = JSON.parse(abi);
+    const { $ailyProjectData, ...saved } = parsed;
+    const document = saved.schemaVersion === 3 && Array.isArray(saved.pages) ? saved : this.editor.normalizeProjectAbi(parsed);
+    return this.projection(document, runtime.contracts, abi, context.scope, guard);
+  }
+
   private ensureSavedProjection(context: ReturnType<AbsWorkspaceSyncService['context']>, store: AbsBaselineStore, guard: () => void,
     { retireCleanRuntimeRebuild = false } = {}) {
-    return store.ensureSavedProjection(async abi => {
-      const runtime = captureAbsWorkspaceState(context.workspace, guard, context.definitions, guard);
-      const parsed = JSON.parse(abi);
-      const { $ailyProjectData, ...saved } = parsed;
-      const document = saved.schemaVersion === 3 && Array.isArray(saved.pages) ? saved : this.editor.normalizeProjectAbi(parsed);
-      return this.projection(document, runtime.contracts, abi, context.scope, guard);
-    }, async port => {
+    return store.ensureSavedProjection(abi => this.projectSavedAbi(context, abi, guard), async port => {
       const journal = new AbsOperationJournal(port, context.path);
       return retireCleanRuntimeRebuild ? journal.retireCleanRuntimeRebuild(guard) : !await journal.inspect();
     }, guard);
