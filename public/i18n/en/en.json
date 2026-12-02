@@ -43,15 +43,6 @@
         "WORKSPACE_PROJECT_LOCAL_DEPENDENCY_PATH_INVALID": "Local dependency paths do not meet publishing requirements",
         "WORKSPACE_PROJECT_BUILD_REQUIRED": "Build and sync the project first"
     },
-    "ABS_REPLACEMENT": {
-        "HINT": "This replaces the current canvas. Deletable blocks omitted from the new source will be removed.",
-        "LOADING": "Reading the current canvas…",
-        "SOURCE": "Complete ABS source",
-        "APPLY": "Replace and Save",
-        "SAVED": "ABS replaced and project saved.",
-        "NOT_APPLIED": "Replacement was not applied. Your source is still in the editor.",
-        "CHECK_RESULT": "The result is uncertain. Check the project before submitting again."
-    },
     "MENU": {
         "SHOW_CODER_SIDEBAR": "Show editor sidebar",
         "HIDE_CODER_SIDEBAR": "Hide editor sidebar",
@@ -64,7 +55,6 @@
         "RECENT_PROJECTS_EMPTY": "No recent projects",
         "PROJECT_SAVE": "Save Project",
         "PROJECT_SAVE_AS": "Save As",
-        "PROJECT_REPLACE_ABS": "Replace Entire ABS",
         "PROJECT_CLOSE": "Close Project",
         "OPEN_IN_EXPLORER": "Open in Explorer",
         "BUILD": "Build",

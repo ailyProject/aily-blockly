@@ -30,15 +30,6 @@
         "WORKSPACE_PROJECT_LOCAL_DEPENDENCY_PATH_INVALID": "ローカル依存関係のパスは公開要件を満たしていません",
         "WORKSPACE_PROJECT_BUILD_REQUIRED": "先にプロジェクトをビルドして同期してください"
     },
-    "ABS_REPLACEMENT": {
-        "HINT": "現在のキャンバスを置き換えます。新しいソースに含まれない削除可能なブロックは削除されます。",
-        "LOADING": "現在のキャンバスを読み込み中…",
-        "SOURCE": "完全な ABS ソース",
-        "APPLY": "置換して保存",
-        "SAVED": "ABS を置き換え、プロジェクトを保存しました。",
-        "NOT_APPLIED": "置換は適用されませんでした。ソースは編集欄に残っています。",
-        "CHECK_RESULT": "置換の結果を確認できませんでした。再送信する前にプロジェクトを確認してください。"
-    },
     "MENU": {
         "SHOW_CODER_SIDEBAR": "エディターのサイドバーを表示",
         "HIDE_CODER_SIDEBAR": "エディターのサイドバーを非表示",
@@ -49,7 +40,6 @@
         "RECENT_PROJECTS_EMPTY": "最近開いたプロジェクトはありません",
         "PROJECT_SAVE": "プロジェクトを保存",
         "PROJECT_SAVE_AS": "名前を付けて保存",
-        "PROJECT_REPLACE_ABS": "ABS 全体を置換",
         "PROJECT_CLOSE": "プロジェクトを閉じる",
         "OPEN_IN_EXPLORER": "エクスプローラーで開く",
         "BUILD": "コンパイル",
