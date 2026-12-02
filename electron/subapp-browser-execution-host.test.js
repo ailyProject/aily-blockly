@@ -794,6 +794,53 @@ test('late View receives its direct peer port; destroying View detaches only tha
     const receipt = await h.host.closeView({ ...a, ...reattached }); assert.equal(receipt.physicalClosed, true);
 });
 
+test('a destroyed managed window stays available to its original owner for close acknowledgement', async t => {
+    const h = harness(t), owner = h.owner(), other = h.owner(2);
+    const acquired = await h.host.acquire(owner); await h.host.acquire(other);
+    const view = await h.host.openView({ ...owner, ...acquired, surface: 'full' }, { managedClose: true });
+    const original = { ...owner, ...view };
+
+    h.windows[1].destroy();
+    await tick();
+
+    assert.equal(h.activePorts.has(view.connectionId), false);
+    assert.throws(() => h.host.managedWindow({ ...other, ...view }, 'waitForWindowClose'), /managed window/);
+    assert.throws(() => h.host.managedWindow(original, 'focusWindow'), /no longer current/);
+    assert.equal(await h.host.managedWindow(original, 'waitForWindowClose'), false);
+    assert.deepEqual(await h.host.closeView(original), { detached: true, physicalClosed: true });
+    assert.equal(h.activePorts.has(view.connectionId), false);
+    assert.equal(h.lifecycle.filter(frame => frame.type === 'detach' && frame.connectionId === view.connectionId).length, 1);
+    assert.equal(h.windows[0].isDestroyed(), false);
+});
+
+test('a managed window renderer failure ends the View while another owner keeps the runtime', async t => {
+    const h = harness(t), owner = h.owner(), other = h.owner(2);
+    const acquired = await h.host.acquire(owner); await h.host.acquire(other);
+    const view = await h.host.openView({ ...owner, ...acquired, surface: 'full' }, { managedClose: true });
+    const original = { ...owner, ...view }, closing = h.host.managedWindow(original, 'waitForWindowClose');
+
+    h.windows[1].webContents.emit('render-process-gone');
+    assert.equal(await closing, false);
+    assert.throws(() => h.host.viewConnection(original), /no longer current/);
+    assert.deepEqual(await h.host.closeView(original), { detached: true, physicalClosed: true });
+    assert.equal((await h.host.release(owner)).refCount, 1);
+    assert.equal(h.windows[0].isDestroyed(), false);
+});
+
+test('a managed window close button waits for its renderer to acknowledge the request', async t => {
+    const h = harness(t), owner = h.owner(), acquired = await h.host.acquire(owner);
+    const view = await h.host.openView({ ...owner, ...acquired, surface: 'full' }, { managedClose: true });
+    const original = { ...owner, ...view }, closing = h.host.managedWindow(original, 'waitForWindowClose');
+    const window = h.windows[1];
+    let prevented = false;
+
+    window.emit('close', { preventDefault() { prevented = true; } });
+    assert.equal(await closing, true);
+    assert.equal(prevented, true);
+    assert.equal(window.isDestroyed(), false);
+    assert.deepEqual(await h.host.closeView(original), { detached: true, physicalClosed: true });
+});
+
 test('owner A release closes only A ports/Views and leaves B execution usable', async t => {
     const h = harness(t), a = h.owner(), b = h.owner(2);
     const acquired = await h.host.acquire(a); await h.host.acquire(b);

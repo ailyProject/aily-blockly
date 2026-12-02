@@ -19,6 +19,7 @@ export interface SubappBrowserSurfaceHandle {
 interface BrowserWindowPresentation {
   readonly workspace: string | null;
   readonly ready: Promise<SubappBrowserSurfaceReady>;
+  readonly closing: boolean;
   focus(): Promise<void>;
   close(): Promise<Record<string, unknown>>;
 }
@@ -52,7 +53,7 @@ export class SubappBrowserSurfaceService {
     const workspace = this.workspaceHostProviders.readBrowserSurfaceWorkspace(toolId);
     const existing = this.windows.get(toolId);
 
-    if (existing && existing.workspace !== workspace) {
+    if (existing && (existing.closing || existing.workspace !== workspace)) {
       await existing.close();
       return this.openWindow(toolId, reveal);
     }
@@ -60,16 +61,19 @@ export class SubappBrowserSurfaceService {
     if (existing) return existing;
 
     const surface = this.start(toolId, null, '', reveal);
+    let closing = false;
 
     const window: BrowserWindowPresentation = {
       workspace,
       ready: surface.ready,
+      get closing() { return closing; },
       focus: async () => {
         const { runtimeId, connectionId } = await surface.ready;
         const result = await this.guard.browserView('focusWindow', toolId, surface.ownerSessionId, { runtimeId, connectionId });
         if (result['focused'] !== true) throw new Error('Simulator window could not be focused');
       },
       close: async () => {
+        closing = true;
         const receipt = await surface.close();
         workspaceChanges.unsubscribe();
         if (this.windows.get(toolId) === window) this.windows.delete(toolId);
@@ -89,7 +93,7 @@ export class SubappBrowserSurfaceService {
 
     void surface.ready.then(async ({ runtimeId, connectionId }) => {
       const requested = await this.guard.browserView('waitForWindowClose', toolId, surface.ownerSessionId, { runtimeId, connectionId });
-      if (requested['requested'] === true) await window.close();
+      if (typeof requested['requested'] === 'boolean') await window.close();
     }, () => window.close()).catch(error => {
       if (this.windows.get(toolId) === window) console.warn('[Subapp Browser] Window lifecycle:', error);
     });

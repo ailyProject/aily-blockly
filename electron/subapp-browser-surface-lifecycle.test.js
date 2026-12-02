@@ -32,7 +32,7 @@ async function fixture(t, options = {}) {
   replaceChildToolConfigs([{ id: 'fixture', runtime: { browserExecution: { protocol: 'aily-browser-execution-v1' } },
     ui: { surfaces: { full: { entry: 'ui/full.html' } } } }]);
   const previous = global.window, calls = []; let processReleased = 0;
-  const workspace = new BehaviorSubject('/project-a');
+  const workspace = new BehaviorSubject('/project-a'), waitForClose = deferred();
   global.window = { electronAPI: { childToolSession: {
     async superviseOwner(input) { calls.push({ kind: 'supervisor', ...input });
       if (options.supervise) return options.supervise(input);
@@ -42,7 +42,7 @@ async function fixture(t, options = {}) {
       if (input.action === 'bindProcess') return { endpoint: { kind: 'browser-message-port', runtimeId }, connectionId: processConnection };
       if (input.action === 'openView') return { executionId: runtimeId, connectionId: viewConnection, presentation: 'embedded' };
       if (input.action === 'updateView') return { updated: true };
-      if (input.action === 'waitForWindowClose') return { requested: false };
+      if (input.action === 'waitForWindowClose') return waitForClose.promise;
       if (input.action === 'closeView') return { detached: true, physicalClosed: true };
       if (input.action === 'release') return { released: true, refCount: 1 };
       throw Error('Unexpected fixture action');
@@ -141,6 +141,35 @@ test('a window opened for a new workspace waits for the previous owner to releas
   const secondReady = await second.ready;
   assert.equal(second.workspace, '/project-b');
   assert.notEqual(secondReady.ownerSessionId, firstReady.ownerSessionId);
+  assert.equal(h.processReleased, 1);
+  assert.equal(h.calls.filter(call => call.action === 'openView').length, 2);
+  await second.close();
+});
+
+test('reopening the same project waits for an unexpectedly closed window to release before creating a new owner', async t => {
+  const windowClosed = deferred(), releaseStarted = deferred(), releaseAllowed = deferred();
+  let waits = 0;
+  const h = await fixture(t, { browser: async input => {
+    if (input.action === 'waitForWindowClose' && ++waits === 1) return windowClosed.promise;
+    if (input.action === 'release' && h.processReleased === 0) {
+      releaseStarted.resolve();
+      await releaseAllowed.promise;
+    }
+  } });
+  const first = await h.service.openWindow('fixture', true);
+  const firstReady = await first.ready;
+
+  windowClosed.resolve({ requested: false });
+  await releaseStarted.promise;
+
+  const reopening = h.service.openWindow('fixture', true);
+  assert.equal(h.calls.filter(call => call.action === 'openView').length, 1);
+  releaseAllowed.resolve();
+
+  const second = await reopening;
+  const secondReady = await second.ready;
+  assert.notEqual(secondReady.ownerSessionId, firstReady.ownerSessionId);
+  assert.equal(second.workspace, first.workspace);
   assert.equal(h.processReleased, 1);
   assert.equal(h.calls.filter(call => call.action === 'openView').length, 2);
   await second.close();

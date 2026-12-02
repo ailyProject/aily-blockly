@@ -459,7 +459,10 @@ class SubappBrowserExecutionHost {
 
         const { port1, port2 } = new this.MessageChannelMain(), connectionId = randomUUID();
         const binding = { key, connectionId, target };
-        const ended = () => { void this.disconnect(state, connectionId).catch(() => {}); };
+        const ended = () => {
+            binding.requestWindowClose?.(false);
+            void this.disconnect(state, connectionId).catch(() => {});
+        };
         const navigate = (_event, _url, inPlace, mainFrame) => { if (mainFrame && !inPlace) ended(); };
 
         binding.remove = internal ? () => { port2.close(); onClosed?.(); } : () => {
@@ -522,8 +525,12 @@ class SubappBrowserExecutionHost {
             if (presentation === 'window' && managedClose) {
                 // The owning renderer joins View cleanup before releasing its presentation grant.
                 binding.closeRequested = new Promise(resolve => {
-                    win.on('close', event => { event.preventDefault(); resolve(true); });
-                    win.once('closed', () => resolve(false));
+                    binding.requestWindowClose = requested => {
+                        binding.windowClosing = true;
+                        resolve(requested);
+                    };
+                    win.on('close', event => { event.preventDefault(); binding.requestWindowClose(true); });
+                    win.once('closed', () => binding.requestWindowClose(false));
                 });
             } else {
                 win.on('close', event => {
@@ -569,12 +576,17 @@ class SubappBrowserExecutionHost {
     }
 
     managedWindow(input, action) {
+        input.guard();
+
+        const state = this.runtimes.get(input.runtimeId), binding = state?.connections.get(input.connectionId);
+
+        if (!state || state.executionId !== input.executionId || binding?.key !== ownerKey(input.ownerId, input.leaseId)
+            || !binding.closeRequested) throw fault('View is not a managed window');
+        // The owner must still receive the close signal after the target is gone.
+        if (action === 'waitForWindowClose') return binding.closeRequested;
+
         this.viewConnection(input);
 
-        const binding = this.runtimes.get(input.runtimeId).connections.get(input.connectionId);
-
-        if (!binding.closeRequested) throw fault('View is not a managed window');
-        if (action === 'waitForWindowClose') return binding.closeRequested;
         if (binding.window.isMinimized()) binding.window.restore();
 
         binding.window.show();
@@ -605,6 +617,8 @@ class SubappBrowserExecutionHost {
 
         await this.disconnect(state, connectionId);
 
+        if (binding.detached && state.connections.get(connectionId) === binding) state.connections.delete(connectionId);
+
         return { detached: true, physicalClosed: binding.window.isDestroyed() };
     }
 
@@ -618,7 +632,7 @@ class SubappBrowserExecutionHost {
 
             if (!this.isCurrent({ runtimeId, executionId, ownerId, leaseId }) || !binding?.window
                 || binding.key !== ownerKey(ownerId, leaseId) || state.connections.get(connectionId) !== binding
-                || binding.disconnecting || binding.target.isDestroyed()
+                || binding.disconnecting || binding.windowClosing || binding.target.isDestroyed()
                 || !Object.values(state.source.surfaces).some(entry => binding.target.getURL() === new URL(entry, state.resourceBaseUrl).href)) {
                 throw fault('Installed View connection is no longer current');
             }
@@ -639,7 +653,7 @@ class SubappBrowserExecutionHost {
     async disconnect(state, connectionId) {
         const binding = state.connections.get(connectionId);
 
-        if (!binding) return;
+        if (!binding || binding.detached) return;
         if (binding.disconnecting) return binding.disconnecting;
 
         binding.disconnecting = (async () => {
@@ -669,7 +683,11 @@ class SubappBrowserExecutionHost {
                 if (failures.length) throw new AggregateError(failures.map(result => result.reason), 'View connection cleanup was not acknowledged');
                 if (binding.window && !binding.window.isDestroyed()) await this.bounded(Promise.resolve(binding.window.destroy()), 'Browser View close');
 
-                binding.remove(); state.connections.delete(connectionId);
+                binding.remove();
+                // Managed windows may disappear before their original renderer can
+                // acknowledge the close. Preserve that exact completed detach.
+                if (binding.closeRequested) binding.detached = true;
+                else state.connections.delete(connectionId);
             } finally { binding.disconnecting = null; }
         })();
 
@@ -707,11 +725,12 @@ class SubappBrowserExecutionHost {
             // may replace a connection while this owner keeps its MCU running.
             await this.confirmOwnerRelease(state, key, state.bindings.get(key));
 
-            const detached = await Promise.allSettled([...state.connections.values()].filter(binding => binding.key === key)
-                .map(binding => this.disconnect(state, binding.connectionId)));
+            const connections = [...state.connections.values()].filter(binding => binding.key === key);
+            const detached = await Promise.allSettled(connections.map(binding => this.disconnect(state, binding.connectionId)));
 
             if (detached.some(result => result.status === 'rejected')) throw fault('Connection detach was not acknowledged');
 
+            for (const binding of connections) state.connections.delete(binding.connectionId);
             releaseOwner(state, ownerId, leaseId); state.ownerHandles.delete(key);
 
             if (!ownerCount(state)) return this.close(state);
