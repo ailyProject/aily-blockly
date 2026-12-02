@@ -192,7 +192,7 @@ describe('Blockly dependency discard belongs to editor disposal', () => {
     });
     try {
       expect(await service.projectOpen('/target')).toBeTrue();
-      expect(service.promptProjectLockConflict).toHaveBeenCalledOnceWith(true, true, false);
+      expect(service.promptProjectLockConflict).toHaveBeenCalledOnceWith(true, true, false, false);
       expect(service.openProjectCopy).toHaveBeenCalledTimes(1);
       expect(focusProcess).not.toHaveBeenCalled();
     } finally { window['projectLock'] = previous; }
@@ -278,10 +278,72 @@ describe('Blockly dependency discard belongs to editor disposal', () => {
     service.application.settleEnvironmentBeforeOpen = jasmine.createSpy('preflight').and.resolveTo();
     return {
       navigate, transition, expected,
-      open: () => service.projectOpen('/target', { interactive: false, navigation: { requestId, transition } }),
+      open: (interactive = false) => service.projectOpen('/target', { interactive, navigation: { requestId, transition } }),
       restore: () => { window['projectLock'] = previous; },
     };
   }
+
+  it('puts unlocking the original before opening a copy in the conflict dialog', async () => {
+    const { service } = fixture();
+    const afterClose = new Subject<string>();
+    const create = jasmine.createSpy('create conflict dialog').and.returnValue({
+      afterClose, close: (action: string) => afterClose.next(action),
+    });
+    service.modalService = { create };
+    service.translate = { instant: (key: string) => key };
+    const action = service.promptProjectLockConflict(true, true, false, true);
+    const config = create.calls.mostRecent().args[0];
+    expect(config.nzContent).toBe('PROJECT.LOCK_RECOVERY_CONTENT');
+    expect(config.nzFooter.map(({ label }: { label: string }) => label)).toEqual([
+      'PROJECT.LOCK_CANCEL', 'PROJECT.LOCK_RECOVER_ORIGINAL', 'PROJECT.LOCK_OPEN_COPY',
+    ]);
+    config.nzFooter[1].onClick();
+    expect(await action).toBe('recover');
+  });
+
+  it('retries the same original-project reservation when the user unlocks it', async () => {
+    const { service, graph, mounted } = fixture();
+    const f = scopedOpen(service);
+    f.navigate.and.returnValues(
+      Promise.resolve({ ok: false, code: 'PROJECT_VIEW_OWNER_UNKNOWN', recoveryToken: 'observed-lock' }),
+      Promise.resolve({ ok: true, viewToken: 'target-view' }),
+      Promise.resolve({ ok: true }),
+    );
+    service.promptProjectLockConflict = jasmine.createSpy('conflict').and.resolveTo('recover');
+    service.openProjectCopy = jasmine.createSpy('copy');
+    graph.and.resolveTo(false);
+    try {
+      expect(await f.open(true)).toBeFalse();
+      expect(service.promptProjectLockConflict).toHaveBeenCalledOnceWith(true, true, false, true);
+      expect(f.navigate.calls.allArgs()).toEqual([
+        ['reserve', f.expected],
+        ['reserve', f.expected, { recoveryToken: 'observed-lock' }],
+        ['release', f.expected, { pendingOnly: true }],
+      ]);
+      expect(service.openProjectCopy).not.toHaveBeenCalled();
+      expect(service.currentProjectPath).toBe('/source');
+      expect(mounted()).toBeTrue();
+    } finally { f.restore(); }
+  });
+
+  it('does not replace a changed lock or disturb the source after a failed unlock', async () => {
+    const { service, mounted } = fixture();
+    const f = scopedOpen(service);
+    f.navigate.and.returnValues(
+      Promise.resolve({ ok: false, code: 'PROJECT_VIEW_OWNER_UNKNOWN', recoveryToken: 'observed-lock' }),
+      Promise.resolve({ ok: false, code: 'PROJECT_VIEW_CHANGED' }),
+      Promise.resolve({ ok: true }),
+    );
+    service.translate = { instant: (key: string) => key };
+    service.promptProjectLockConflict = jasmine.createSpy('conflict').and.resolveTo('recover');
+    try {
+      expect(await f.open(true)).toBeFalse();
+      expect(service.messageService.warning).toHaveBeenCalledOnceWith('PROJECT.LOCK_RECOVERY_FAILED');
+      expect(service.application.settleEnvironmentBeforeOpen).not.toHaveBeenCalled();
+      expect(service.router.navigate).not.toHaveBeenCalled();
+      expect(mounted()).toBeTrue();
+    } finally { f.restore(); }
+  });
 
   it('cancels a Blockly target without taking the retained Coder tab out of the host', async () => {
     const { service, graph, mounted } = fixture();

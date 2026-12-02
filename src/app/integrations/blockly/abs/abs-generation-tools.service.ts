@@ -18,6 +18,7 @@ export class AbsGenerationToolsService {
   constructor(private readonly sync: AbsWorkspaceSyncService) {}
 
   capabilities(input: Record<string, any>) { return this.sync.describeCapabilities(input); }
+  configuredCapabilities(input: Record<string, unknown>, signal?: AbortSignal) { return this.sync.describeConfiguredCapabilities(input, signal); }
   captureMediaImportTarget(target: MediaImportTarget) { return this.sync.captureMediaImportTarget(target); }
   observeApplication(requestId: string) { return this.sync.observeApplication(requestId); }
   async workspaceMigration(operation: 'prepare' | 'select', input: Record<string, any>) {
@@ -102,7 +103,8 @@ export class AbsGenerationToolsService {
         const reply = { operation, receipt: { version: 2, requestId: params.requestId, action: params['action'] } };
         const historySourceEncoding = 'abs-tail-v1';
         if (params['action'] === 'candidate_capture') return { ...reply, ok: true, candidateApplied: false, historySourceEncoding,
-          capture: await this.sync.captureWorkingCandidate(readMergedAuthorSources(params['mergedAuthorSources']), params['view'] === 'canvas') };
+          capture: await this.sync.captureWorkingCandidate(readMergedAuthorSources(params['mergedAuthorSources']), params['view'] === 'canvas',
+            params['replacementVersion'] === true) };
         if (params['action'] === 'candidate_legacy_capture') return { ...reply, ok: true, candidateApplied: false, historySourceEncoding,
           capture: await this.sync.captureLegacyCandidate(params['legacy']) };
         if (params['originalTargetPid'] !== undefined

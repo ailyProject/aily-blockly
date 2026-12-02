@@ -4,9 +4,27 @@ const path = require('node:path');
 const os = require('node:os');
 const { spawnSync } = require('node:child_process');
 const { test, after } = require('node:test');
-const { copyProjectDirectory, copyCoderTemplateDirectory, copyRecoveryProjectDirectory, importProjectDirectory } = require('../../electron/project-file-copy');
+const { copyProjectDirectory, copyCoderTemplateDirectory, copyRecoveryProjectDirectory,
+  importProjectDirectory, isIndependentCoderCopy } = require('../../electron/project-file-copy');
 const roots = [];
 const directory = () => { const root = fs.mkdtempSync(path.join(os.tmpdir(), 'aily-project-copy-')); roots.push(root); return root; };
+
+test('explicit Coder copies carry their workspace isolation through a directory move', () => {
+  const source = directory(), saveAs = directory(), parent = directory();
+  fs.writeFileSync(path.join(source, 'package.json'), '{"type":"coder"}');
+  copyProjectDirectory(source, saveAs, true, false, true);
+  const openAsCopy = path.join(parent, 'open as copy');
+  importProjectDirectory(saveAs, openAsCopy, false, true);
+  const regularImport = path.join(parent, 'regular import');
+  importProjectDirectory(source, regularImport);
+
+  const relocated = path.join(parent, 'relocated copy');
+  fs.renameSync(openAsCopy, relocated);
+  assert.equal(isIndependentCoderCopy(saveAs), true);
+  assert.equal(isIndependentCoderCopy(relocated), true);
+  assert.equal(isIndependentCoderCopy(source), false);
+  assert.equal(isIndependentCoderCopy(regularImport), false);
+});
 
 test('recovery copies retain resources and source bytes but never inherit public ABS or its private authority', () => {
   const source = directory(), target = directory();

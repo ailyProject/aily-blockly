@@ -3,6 +3,7 @@ import type { NativeCandidateRequest } from './blockly-native-candidate-protocol
 import { hasUniqueAbsArguments } from '../../../integrations/blockly/abs/abs-argument-identity';
 import { assertNativeBudget } from './blockly-native-budget';
 import { assertNativeRequestCapacity } from './blockly-native-request-capacity';
+import { readAbsBlockConfiguration } from '../../../integrations/blockly/abs/abs-configured-block';
 
 /** Validate the synchronous replay subset without rewriting library source. */
 export function assertSynchronousNativeCandidate(request: NativeCandidateRequest): void {
@@ -22,6 +23,13 @@ export function assertSynchronousNativeCandidate(request: NativeCandidateRequest
     assertNativeBudget('variables', request.retainedModelIds.length, 'request');
   }
   if (!Array.isArray(request.steps) || !Array.isArray(request.blocks)) throw new Error('Native candidate requires steps and blocks arrays.');
+  if (request.inspect !== undefined) {
+    readAbsBlockConfiguration({ version: 1, ...request.inspect });
+    if (request.blocks.length || request.abs !== undefined || request.verify !== undefined
+      || request.variables !== undefined || request.values !== undefined) {
+      throw new Error('Native block inspection cannot be mixed with candidate program data.');
+    }
+  }
   assertNativeRequestCapacity(request);
   for (const [key, resource] of [['blocks', 'blocks'], ['identities', 'identities'], ['variables', 'variables'],
     ['creations', 'defaultCreations'], ['hostCalls', 'hostCalls'], ['values', 'resources']] as const) {

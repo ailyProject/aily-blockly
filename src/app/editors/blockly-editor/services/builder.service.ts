@@ -29,6 +29,7 @@ import {
   AilyBuilderProgressEvent,
   isAilyBuilderProgressLine,
   parseAilyBuilderProgressLine,
+  parseProgramStorageError,
   parseLegacyAilyBuilderProgressLine
 } from '../../../utils/aily-builder-progress.utils';
 import { parseToolLoadFailure } from '../../../utils/aily-builder-tool-load';
@@ -1824,6 +1825,7 @@ export class _BuilderService {
             let lastBuildText = '';
             const outputLineBuffer = new AilyBuilderOutputLineBuffer();
             let lastStdErr = '';
+            let storageError: string | undefined;
             let toolLoadFailure: ReturnType<typeof parseToolLoadFailure>;
             let fullStdErr = '';
             let fullOutput = '';
@@ -1964,7 +1966,11 @@ export class _BuilderService {
                             this.buildCompleted = true;
                           }
 
-                          if (trimmedLine.includes('Global variables use')) {
+                          const storageDiagnostic = parseProgramStorageError(trimmedLine);
+                          if (storageDiagnostic) {
+                            storageError = storageDiagnostic;
+                            fullStdErr += storageDiagnostic + '\n';
+                          } else if (trimmedLine.includes('Global variables use')) {
                             outputComplete = true;
                             this.buildCompleted = true;
                             this.logService.update({ "detail": trimmedLine, "state": "done" });
@@ -2080,7 +2086,7 @@ export class _BuilderService {
                       this.logService.update({ detail: fullStdErr.trim(), state: 'error' });
                       this.appendCompileLog(fullStdErr.trim(), 'ERROR');
                     }
-                    const failureText = toolLoadFailure ? this.t(toolLoadFailure) : error.message || String(error);
+                    const failureText = toolLoadFailure ? this.t(toolLoadFailure) : storageError || error.message || String(error);
                     this.handleCompileError(failureText, true, detail, undefined, true);
                     this.workflowService.finishBuild(false, failureText);
                     reject({ state: 'error', text: failureText, fullStdErr: detail,
@@ -2174,7 +2180,7 @@ export class _BuilderService {
                       lastStdErr = lastStdErr.replace(/\[\d+(;\d+)*m/g, '');
                       const diagnosticDetail = fullOutput.trim() || fullStdErr || lastStdErr || this.t('INCOMPLETE');
                       const loadingError = toolLoadFailure && this.t(toolLoadFailure);
-                      this.handleCompileError(loadingError || lastStdErr || this.t('INCOMPLETE'), false, diagnosticDetail);
+                      this.handleCompileError(loadingError || storageError || lastStdErr || this.t('INCOMPLETE'), false, diagnosticDetail);
                       this.logService.update({ detail: fullStdErr, state: 'error' });
                       this.appendCompileLog(fullStdErr || lastStdErr || this.t('INCOMPLETE'), 'ERROR');
                       this.passed = false;
@@ -2185,7 +2191,7 @@ export class _BuilderService {
                       });
 
                       this.workflowService.finishBuild(false, 'Compilation failed');
-                      reject({ state: 'error', text: loadingError || this.t('FAILED_WITH_TIME', { seconds: buildDuration }), fullStdErr: diagnosticDetail });
+                      reject({ state: 'error', text: loadingError || storageError || this.t('FAILED_WITH_TIME', { seconds: buildDuration }), fullStdErr: diagnosticDetail });
                     } else if (this.cancelled) {
                       console.warn("编译中断")
                       console.log(`编译已取消，耗时: ${buildDuration} 秒`);

@@ -30,6 +30,15 @@
         "WORKSPACE_PROJECT_LOCAL_DEPENDENCY_PATH_INVALID": "Les chemins des dépendances locales ne respectent pas les exigences de publication",
         "WORKSPACE_PROJECT_BUILD_REQUIRED": "Compilez et synchronisez d'abord le projet"
     },
+    "ABS_REPLACEMENT": {
+        "HINT": "Le canevas actuel sera remplacé. Les blocs supprimables absents du nouveau code seront retirés.",
+        "LOADING": "Lecture du canevas actuel…",
+        "SOURCE": "Code source ABS complet",
+        "APPLY": "Remplacer et enregistrer",
+        "SAVED": "Code ABS remplacé et projet enregistré.",
+        "NOT_APPLIED": "Le remplacement a échoué. Le code source reste dans l’éditeur.",
+        "CHECK_RESULT": "Le résultat est incertain. Vérifiez le projet avant de renvoyer la demande."
+    },
     "MENU": {
         "SHOW_CODER_SIDEBAR": "Afficher la barre latérale de l’éditeur",
         "HIDE_CODER_SIDEBAR": "Masquer la barre latérale de l’éditeur",
@@ -40,6 +49,7 @@
         "RECENT_PROJECTS_EMPTY": "Aucun projet récent",
         "PROJECT_SAVE": "Sauvegarder Projet",
         "PROJECT_SAVE_AS": "Enregistrer Sous",
+        "PROJECT_REPLACE_ABS": "Remplacer tout le code ABS",
         "PROJECT_CLOSE": "Fermer Projet",
         "OPEN_IN_EXPLORER": "Ouvrir dans l'Explorateur",
         "BUILD": "Compiler",
@@ -1147,6 +1157,9 @@
         "LOCK_UNKNOWN_TITLE": "Impossible de confirmer qui a ouvert le projet",
         "LOCK_UNKNOWN_CONTENT": "Impossible de confirmer le propriétaire de l’ancien verrou.",
         "LOCK_UNKNOWN_COPY_CONTENT": "Impossible de confirmer le propriétaire de l’ancien verrou. Vous pouvez importer le projet enregistré dans un nouveau dossier et ouvrir la copie.",
+        "LOCK_RECOVERY_CONTENT": "Impossible de confirmer le propriétaire de l’ancien verrou. Si vous avez vérifié qu’aucune autre application n’utilise le projet, vous pouvez le déverrouiller et l’ouvrir.",
+        "LOCK_RECOVER_ORIGINAL": "Déverrouiller et ouvrir l’original",
+        "LOCK_RECOVERY_FAILED": "Impossible de déverrouiller et d’ouvrir le projet d’origine. Vérifiez s’il est utilisé et réessayez.",
         "LOCK_OPEN_COPY": "Ouvrir une copie",
         "LOCK_FOCUS_UNAVAILABLE": "L’autre fenêtre n’est plus disponible.",
         "IMPORT_PROJECT_CREATED": "Projet importé dans {{path}}",

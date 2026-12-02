@@ -5,6 +5,7 @@ import type { AilyDataRef } from '@domain/project/project-data/public-api';
 import type { AbsNativeModelDeclaration } from '../../../integrations/blockly/abs/abs-native-model-declarations';
 import type { NativeGenerationEvidence } from './blockly-native-generation-evidence';
 import type { NativeGraphicsContext } from './blockly-native-graphics-context';
+import type { AbsBlockConfiguration, AbsBlockConfigurationRequest } from '../../../integrations/blockly/abs/abs-configured-block';
 
 /** Data-only boundary. No host objects, functions, paths-to-load or filesystem APIs. */
 export type NativeReplayStep =
@@ -33,6 +34,8 @@ export interface NativeCandidateRequest {
   retainedModelIds?: string[];
   steps: NativeReplayStep[];
   blocks: NativeCandidateBlock[];
+  /** Read the shape of one isolated configuration. No ABS or code generation. */
+  inspect?: AbsBlockConfigurationRequest;
   /** Internal binding. Mutually exclusive with explicit blocks; no new public Agent contract. */
   abs?: string;
   /** Assigned by the existing identity reconciler; source offsets are not persisted IDs. */
@@ -66,6 +69,7 @@ export interface NativeCandidateResult {
     fields: Array<{ name: string; SERIALIZABLE: boolean }>;
   }> }>;
   binding?: AbsNativeBinding;
+  configuration?: AbsBlockConfiguration;
 }
 
 export interface NativeCandidateOptions {

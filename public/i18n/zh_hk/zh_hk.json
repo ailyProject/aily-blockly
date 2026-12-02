@@ -43,6 +43,15 @@
         "WORKSPACE_PROJECT_LOCAL_DEPENDENCY_PATH_INVALID": "本機依賴路徑不符合公開要求",
         "WORKSPACE_PROJECT_BUILD_REQUIRED": "請先編譯並同步專案"
     },
+    "ABS_REPLACEMENT": {
+        "HINT": "這將替換目前畫布。新版原始碼中省略的可刪除積木會從畫布移除。",
+        "LOADING": "正在讀取目前畫布…",
+        "SOURCE": "完整 ABS 原始碼",
+        "APPLY": "替換並儲存",
+        "SAVED": "已替換 ABS 並儲存專案。",
+        "NOT_APPLIED": "替換未套用，你的原始碼仍在編輯框中。",
+        "CHECK_RESULT": "替換結果尚未確認，請先檢查專案狀態。"
+    },
     "MENU": {
         "SHOW_CODER_SIDEBAR": "展開編輯器左側欄",
         "HIDE_CODER_SIDEBAR": "收起編輯器左側欄",
@@ -54,6 +63,7 @@
         "RECENT_PROJECTS_EMPTY": "暫無最近開啟的專案",
         "PROJECT_SAVE": "儲存專案",
         "PROJECT_SAVE_AS": "另存為",
+        "PROJECT_REPLACE_ABS": "替換整份 ABS",
         "PROJECT_CLOSE": "關閉專案",
         "OPEN_IN_EXPLORER": "在資源管理器開啟",
         "BUILD": "編譯",
@@ -1236,6 +1246,9 @@
         "LOCK_UNKNOWN_TITLE": "無法確認專案占用",
         "LOCK_UNKNOWN_CONTENT": "無法確認舊專案鎖的擁有者。",
         "LOCK_UNKNOWN_COPY_CONTENT": "無法確認舊專案鎖的擁有者。可以將磁碟上的專案匯入到新目錄後開啟。",
+        "LOCK_RECOVERY_CONTENT": "無法確認舊專案鎖的擁有者。確認沒有其他程式正在使用原專案後，可以解除鎖定並開啟原專案。",
+        "LOCK_RECOVER_ORIGINAL": "解除鎖定並開啟原專案",
+        "LOCK_RECOVERY_FAILED": "無法解除鎖定並開啟原專案。請確認專案未被佔用後再試。",
         "LOCK_OPEN_COPY": "以副本開啟",
         "LOCK_FOCUS_UNAVAILABLE": "已開啟的視窗已無法使用。",
         "IMPORT_PROJECT_CREATED": "專案已匯入到 {{path}}",
