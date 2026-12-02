@@ -185,6 +185,25 @@ test('interactive recovery during a navigation keeps the current view until the 
   } finally { locks.releaseAll(); }
 });
 
+test('a dead or reused local Windows PID allows opening the original project with a legacy marker', { skip: process.platform !== 'win32' }, t => {
+  for (const running of [false, true]) {
+    const f = fixture(t); f.write(f.owner);
+    const locks = load({ processState: () => running, legacyVolume: { local: true, image: __filename } });
+    try {
+      assert.equal(locks.inspectViewLock(f.project).state, 'available');
+      assert.equal(locks.tryAcquireLock(f.project).recoveredStale, true);
+      assert.equal(locks.captureHeldView(f.project).viewToken, JSON.parse(fs.readFileSync(f.lock)).viewToken);
+    } finally { locks.releaseAll(); }
+  }
+});
+
+test('a local legacy process still using the recorded executable retains its marker', { skip: process.platform !== 'win32' }, t => {
+  const f = fixture(t); f.write(f.owner);
+  const locks = load({ processState: () => true, legacyVolume: { local: true, image: f.owner.execPath } });
+  assert.equal(locks.tryAcquireLock(f.project).ok, false);
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.lock)), f.owner);
+});
+
 test('a missing local PID cannot settle a hostname-free legacy record on shared storage', t => {
   const f = fixture(t); f.write(f.owner);
   const locks = load({ pid: 101, processState: () => false });

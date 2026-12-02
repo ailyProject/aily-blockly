@@ -845,6 +845,9 @@ export class ProjectService {
   }
 
   private async discardDepartingBlocklyProject(projectPath: string, reconcile = false, recovery?: 'discard' | 'reload'): Promise<boolean> {
+    // Startup can remember a project path on the guide before any editor is mounted.
+    // It has no departing canvas or session changes to discard.
+    if (this.router.url.startsWith('/main/guide') && !this.loadedBlocklyProjectPath && !this.loadingBlocklyProjectPath) return true;
     if (projectPath === this.currentProjectPath && !this.projectDirectoryMatches(projectPath, this.activeProjectDirectory))
       return this.retireBlocklyEditor(projectPath);
 
@@ -2772,7 +2775,7 @@ export class ProjectService {
     const requestCopy = options.interactive === false || startupRestore || options.createActivation || options.recoveryReopen
       ? undefined : () => { duplicateRequested = true; };
 
-    const promise = this.projectOpenInternal(projectPath, options, current => { session = current; }, startupPreparation?.signal, requestCopy).catch(error => {
+    const promise = this.projectOpenInternal(projectPath, options, current => { session = current; }, startupPreparation?.signal).catch(error => {
       if (startupRestore && (error as { code?: string })?.code === 'PROJECT_STARTUP_OPEN_SUPERSEDED') return false;
       if (startupPreparation?.signal.aborted && error === startupPreparation.signal.reason) return false;
 
@@ -3159,13 +3162,9 @@ export class ProjectService {
     });
   }
   private async projectOpenInternal(projectPath = this.currentProjectPath, options: ProjectOpenOptions = {},
-    onPreparation?: (session: ProjectDependencySession) => void, startupSignal?: AbortSignal, requestCopy?: () => void): Promise<boolean> {
+    onPreparation?: (session: ProjectDependencySession) => void, startupSignal?: AbortSignal): Promise<boolean> {
     const previousProjectPath = this.currentProjectPath;
     const previousReservation = this.activeProjectViewReservation;
-    const intentRevision = this.projectNavigationIntentRevision;
-    const initialViewRevision = this.projectViewRevision;
-    const canRetryOriginal = () => this.projectNavigationIntentRevision === intentRevision
-      && this.projectViewRevision === initialViewRevision && this.currentProjectPath === previousProjectPath;
     const activationReason = options.reason || (this.isSameProjectPath(previousProjectPath, projectPath) ? 'reload' : 'open');
 
     const isSwitchingProject = !!previousProjectPath
@@ -3236,13 +3235,11 @@ export class ProjectService {
 
       const view = window['projectLock'];
       const leavingBlockly = isSwitchingProject && this.getProjectMode(previousProjectPath) === 'blockly';
-      let pending = view ? await view.tryAcquire(projectPath, { provisional: true }) : undefined;
+      const pending = view ? await view.tryAcquire(projectPath, { provisional: true }) : undefined;
       if (pending && !pending.ok) {
         if (options.interactive === false) throw projectViewOpenError(projectPath, pending);
-        const recoveryToken = await this.resolveProjectLockConflict(projectPath, pending, requestCopy);
-        if (!recoveryToken || !canRetryOriginal()) return false;
-        pending = await view.tryAcquire(projectPath, { provisional: true, recoveryToken });
-        if (!this.confirmProjectLockRecovery(pending)) return false;
+        await this.reportProjectLockConflict(projectPath, pending);
+        return false;
       }
 
       let selected = false;
@@ -3390,26 +3387,19 @@ export class ProjectService {
     try {
       if (this.electronService.isElectron && window['projectLock']) {
         const provisional = prepareBeforeHandoff ? { provisional: true } : undefined;
-        const acquire = (recoveryToken?: string) => {
-          assertSourceView();
+        assertSourceView();
 
-          const work = reservation
-            ? recoveryToken
-              ? window['projectLock'].navigate('reserve', reservation, { recoveryToken })
-              : window['projectLock'].navigate('reserve', reservation)
-            : window['projectLock'].tryAcquire(projectPath, recoveryToken ? { ...provisional, recoveryToken } : provisional);
-          return reservation ? navigation!.wait(work) : work;
-        };
-        let r = await acquire();
+        const work = reservation
+          ? window['projectLock'].navigate('reserve', reservation)
+          : window['projectLock'].tryAcquire(projectPath, provisional);
+        const r = await (reservation ? navigation!.wait(work) : work);
         if (!r.ok && startup) return false;
         if (!r.ok && recovery) throw new Error('Recovered project ownership changed; no project lock was forced.');
         if (!r.ok && options.interactive === false) throw projectViewOpenError(projectPath, r);
 
         if (!r.ok) {
-          const recoveryToken = await this.resolveProjectLockConflict(projectPath, r, requestCopy);
-          if (!recoveryToken || !canRetryOriginal()) return false;
-          r = await acquire(recoveryToken);
-          if (!this.confirmProjectLockRecovery(r)) return false;
+          await this.reportProjectLockConflict(projectPath, r);
+          return false;
         }
 
         targetDirectory = r.attachment;
@@ -5135,26 +5125,20 @@ export class ProjectService {
     return this.finishProjectCreation(projectPath, options);
   }
 
-  private confirmProjectLockRecovery(result: { ok: boolean }): boolean {
-    if (!result.ok) this.message.warning(this.translate.instant('PROJECT.LOCK_RECOVERY_FAILED'));
-    return result.ok;
-  }
-
-  private async resolveProjectLockConflict(projectPath: string, result: ProjectViewLockFailure, requestCopy?: () => void): Promise<string | undefined> {
+  private async reportProjectLockConflict(projectPath: string, result: ProjectViewLockFailure) {
     if (!isProjectViewConflict(result)) {
       this.message.error(this.translate.instant('PROJECT.LOCK_ACQUIRE_FAILED'));
 
       return;
     }
 
-    const unknown = result.ownership?.state !== 'active' && result.code !== 'PROJECT_VIEW_OCCUPIED';
-    const canCopy = unknown && !!requestCopy;
-    const focus = unknown ? undefined : result.focus?.viewToken;
-    const recoveryToken = canCopy ? result.recoveryToken : undefined;
-    const action = await this.promptProjectLockConflict(unknown, canCopy, !!focus, !!recoveryToken);
-    if (action === 'recover') return recoveryToken;
-    if (action === 'copy' && canCopy) requestCopy();
+    if (result.ownership?.state !== 'active' && result.code !== 'PROJECT_VIEW_OCCUPIED') {
+      this.message.warning(this.translate.instant('PROJECT.LOCK_UNKNOWN_CONTENT'));
+      return;
+    }
 
+    const focus = result.focus?.viewToken;
+    const action = await this.promptProjectLockConflict(false, false, !!focus);
     if (action === 'focus' && focus) {
       const focused = await window['projectLock'].focusProcess(projectPath, focus);
 
@@ -5162,13 +5146,13 @@ export class ProjectService {
     }
   }
 
-  private promptProjectLockConflict(unknown: boolean, canCopy: boolean, canFocus: boolean, canRecover = false):
-    Promise<'cancel' | 'focus' | 'copy' | 'recover'> {
+  private promptProjectLockConflict(unknown: boolean, canCopy: boolean, canFocus: boolean):
+    Promise<'cancel' | 'focus' | 'copy'> {
     let modalRef: NzModalRef;
 
     modalRef = this.modal.create({
       nzTitle: this.translate.instant(unknown ? 'PROJECT.LOCK_UNKNOWN_TITLE' : 'PROJECT.LOCK_CONFLICT_TITLE'),
-      nzContent: this.translate.instant(canRecover ? 'PROJECT.LOCK_RECOVERY_CONTENT' : unknown
+      nzContent: this.translate.instant(unknown
         ? canCopy ? 'PROJECT.LOCK_UNKNOWN_COPY_CONTENT' : 'PROJECT.LOCK_UNKNOWN_CONTENT'
         : 'PROJECT.LOCK_CONFLICT_MESSAGE'),
       nzMaskClosable: false,
@@ -5188,10 +5172,6 @@ export class ProjectService {
           type: 'primary' as const,
           onClick: () => modalRef.close('focus'),
         }] : []),
-        ...(canRecover ? [{
-          label: this.translate.instant('PROJECT.LOCK_RECOVER_ORIGINAL'),
-          onClick: () => modalRef.close('recover'),
-        }] : []),
         ...(canCopy ? [{
           label: this.translate.instant('PROJECT.LOCK_OPEN_COPY'),
           type: 'primary' as const,
@@ -5202,7 +5182,7 @@ export class ProjectService {
 
     return new Promise((resolve) => {
       modalRef.afterClose.subscribe((result) => {
-        resolve((result as 'cancel' | 'focus' | 'copy' | 'recover') || 'cancel');
+        resolve((result as 'cancel' | 'focus' | 'copy') || 'cancel');
       });
     });
   }

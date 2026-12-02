@@ -28,6 +28,31 @@ function platformResourcePaths(kind, name, version, entries = []) {
     return paths;
 }
 
+function platformResourceRoots(appDataPath, environment, paths) {
+    const root = (name, fallback) => {
+        const configured = environment[name];
+        if (configured === undefined || configured === '') return paths.join(appDataPath, fallback);
+        if (typeof configured !== 'string' || !paths.isAbsolute(configured)) throw new Error(`${name} must be an absolute platform resource root.`);
+        return paths.resolve(configured);
+    };
+    return {
+        compilerPath: root('AILY_COMPILERS_PATH', 'compiler'),
+        sdkPath: root('AILY_SDK_PATH', 'sdk'),
+        toolsPath: root('AILY_TOOLS_PATH', 'tools'),
+    };
+}
+
+/** Keep the candidate directory order and readiness in sync with Builder. */
+function selectBoardResourceDirectory(base, kind, name, version, paths) {
+    const candidates = platformResourcePaths(kind, name, String(version))
+        .map(relative => paths.join(base, relative));
+    const ready = kind === 'sdk'
+        ? directory => ['boards.txt', 'platform.txt'].every(file => paths.exists(paths.join(directory, file)))
+        : directory => paths.exists(paths.join(directory, 'bin'));
+    const installed = candidates.find(ready);
+    return { root: installed || candidates[0], installed: !!installed };
+}
+
 function requiredToolFiles(name, windows) {
     if (name === 'esptool_py') {
         const file = 'esptool' + (windows ? '.exe' : '');
@@ -53,4 +78,4 @@ function findToolPayload(name, windows, isFile, list) {
     return list('').filter(file => !/^(?:\.|readme|licen[cs]e|package\.json)/i.test(file) && isFile(file)).slice(0, 1);
 }
 
-module.exports = { platformResourcePaths, findToolPayload };
+module.exports = { platformResourcePaths, platformResourceRoots, selectBoardResourceDirectory, findToolPayload };
