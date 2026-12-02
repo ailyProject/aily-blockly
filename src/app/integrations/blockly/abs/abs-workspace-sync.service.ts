@@ -386,7 +386,9 @@ export class AbsWorkspaceSyncService {
       const disk = await this.captureRepairableDisk(context, store, port, working.document, guard);
       const legacy = await inspectLegacyAbsMirrors(disk, accepted?.projection); guard();
       if (accepted?.abi === null && !legacy) return deferred('saved-program-unavailable');
-      if (accepted && !legacy && disk.abi !== null && accepted.abi !== disk.abi
+      // Relocated projects still require the existing rebind proof.
+      if (accepted && accepted.projection.map.scope.projectKey === context.scope.projectKey
+        && !legacy && disk.abi !== null && accepted.abi !== disk.abi
         && disk.abs === accepted.projection.abs && disk.map === absMapJson(accepted.projection.map)) {
         const matchesCanvas = await sameAbsSavedProgram(JSON.parse(disk.abi), working.document, {
           normalize: value => this.editor.normalizeProjectAbi(value), resolve: ref => projectDataRuntime.resolve(ref), assertCurrent: guard,
