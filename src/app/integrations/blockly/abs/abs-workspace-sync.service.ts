@@ -392,18 +392,25 @@ export class AbsWorkspaceSyncService {
           normalize: value => this.editor.normalizeProjectAbi(value), resolve: ref => projectDataRuntime.resolve(ref), assertCurrent: guard,
         });
         guard();
-        // The exact ABI acknowledged on load remains the saved base of a dirty canvas.
-        // Refresh only its clean disk companions. The live edit is captured independently.
-        if (!matchesCanvas && this.project.readSavedAbiRecipe(context.path) !== disk.abi) return deferred('saved-working-differs');
+        if (!matchesCanvas) return deferred('saved-working-differs');
         const projection = await this.projectSavedAbi(context, disk.abi, guard);
         guard();
-        const generation = await store.stage({ projection, mode: 'import', abi: disk.abi, inputAbs: disk.abs,
-          expected: disk }, accepted.pointerHash);
+        let generation: string;
+        try {
+          generation = await store.stage({ projection, mode: 'import', abi: disk.abi, inputAbs: disk.abs,
+            expected: disk }, accepted.pointerHash);
+        } catch (error) {
+          // An older writer may use JSON formatting the compact ABI recipe cannot reproduce.
+          // Keep the original bytes and use the live overlay until an actual save.
+          if ((error as { code?: string })?.code === 'ABS_ABI_DERIVATION_INVALID') {
+            guard(); return deferred('source-projection-present');
+          }
+          throw error;
+        }
         // The exact ABI is already on disk. Only publish its derived ABS and map under the original CAS.
         const refreshed = await store.commit(generation, guard, async () => guard());
         if (refreshed.status !== 'COMMITTED') throw new AbsSyncError('ABS_WORKSPACE_MIGRATION_CONFLICT',
           'The saved project changed during workspace projection refresh.');
-        if (!matchesCanvas) return deferred('saved-working-differs');
       }
       let draftArchive: AbsWorkspaceSyncOutcome['draftArchive'];
       if (!accepted || legacy) {
@@ -1017,7 +1024,7 @@ export class AbsWorkspaceSyncService {
           // A layout-only D drift is not a competing edit. Recipe verification
           // and the unchanged raw three-file CAS retain publication authority.
           prepared = await this.project.prepareSave(snapshot.document, assertCurrent);
-          const savedAbi = await store.readDerivedAbi(committed.map.generation);
+          const savedAbi = this.acknowledgedDiskAbi(context.path, expected.abi) ?? await store.readDerivedAbi(committed.map.generation);
           if (!await canSaveAbsWorkspace(savedAbi, expected.abi, prepared.abiText, {
             normalize: value => this.editor.normalizeProjectAbi(value),
             resolve: ref => projectDataRuntime.resolve(ref), assertCurrent,
@@ -1447,6 +1454,10 @@ export class AbsWorkspaceSyncService {
     return this.applyPreparedGeneration(source, '', {}, undefined, undefined, replacement);
   }
 
+  private acknowledgedDiskAbi(project: string, abi: string | null): string | undefined {
+    return abi !== null && this.project.readSavedAbiRecipe(project) === abi ? abi : undefined;
+  }
+
   private projectSavedAbi(context: ReturnType<AbsWorkspaceSyncService['context']>, abi: string, guard: () => void) {
     const runtime = captureAbsWorkspaceState(context.workspace, guard, context.definitions, guard);
     const parsed = JSON.parse(abi);
@@ -1600,9 +1611,9 @@ export class AbsWorkspaceSyncService {
       context.assertCurrent();
       const before = this.editor.captureProjectSnapshot(lease);
       const candidatePageId = fixed?.baseline.map.scope.pageId ?? context.scope.pageId;
-        // Before the first publication, only the original verified load/save
-        // recipe can explain dirty Working. A fresh disk observation grants nothing.
-      const savedRecipe = published?.abi ?? (fixed || nativeReplacement ? this.project.readSavedAbiRecipe(context.path) : undefined) ?? null;
+      // An acknowledged native load can be newer than the last ABS publication.
+      const loadedRecipe = fixed || nativeReplacement ? this.project.readSavedAbiRecipe(context.path) : undefined;
+      const savedRecipe = loadedRecipe === expected.abi ? loadedRecipe : published?.abi ?? loadedRecipe ?? null;
       if ((fixed || nativeReplacement) && (savedRecipe !== null || expected.abi !== null) && !await canSaveAbsWorkspace(savedRecipe, expected.abi,
         absJson(this.editor.getProjectAbiForSave(before.document)), {
           normalize: value => this.editor.normalizeProjectAbi(value),

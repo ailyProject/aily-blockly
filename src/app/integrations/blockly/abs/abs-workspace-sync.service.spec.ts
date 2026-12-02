@@ -5011,7 +5011,12 @@ describe('v2 actual workspace generation coordinator', () => {
       roots().setFieldValue('old baseline', 'TEXT');
       savedCanvas(); await service.prepareWorkspaceModeMigration();
       roots().setFieldValue('disk version', 'TEXT');
-      savedCanvas(); rememberSavedCanvas();
+      savedCanvas();
+      disk.set('project.abi', disk.get('project.abi')! + '  \n');
+      rememberSavedCanvas();
+      const clean: any = await service.prepareWorkspaceModeMigration();
+      expect(clean.migrationDeferred.reason).toBe('source-projection-present');
+      expect(disk.get('project.abi')!.endsWith('  \n')).toBeTrue();
       roots().setFieldValue('before', 'TEXT');
       const prepared: any = await service.prepareWorkspaceModeMigration();
       expect(prepared.migrationDeferred.reason).toBe('saved-working-differs');
