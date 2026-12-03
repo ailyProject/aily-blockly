@@ -6,6 +6,7 @@ export interface LogOptions {
   title?: string;
   detail?: string;
   state?: string;
+  streamId?: string;
   timestamp?: number;
   mergeKey?: string;
   seq?: number;
@@ -52,6 +53,14 @@ export class LogService {
     return this.displaySource?.recent || this.recent;
   }
 
+  get ownStreamId(): string {
+    return this.streamId;
+  }
+
+  get displayStreamId(): string {
+    return this.displaySource?.streamId ?? this.streamId;
+  }
+
   setStreamId(streamId: string): void {
     if (this.recent.length) throw new Error('Cannot change a log stream after writing');
     this.streamId = streamId;
@@ -68,6 +77,7 @@ export class LogService {
       ...opts,
       title: opts.title === 'undefined' ? '' : opts.title,
       detail: opts.detail === 'undefined' ? '' : opts.detail,
+      streamId: this.streamId,
       timestamp: Date.now(),
     };
     const ipc = this.ipc();
@@ -100,31 +110,32 @@ export class LogService {
     return cachedEntry;
   }
 
-  async readPage(options: LogReadOptions = {}): Promise<LogPage> {
-    const source = this.displaySource || this;
+  async readPage(options: LogReadOptions = {}, streamId?: string): Promise<LogPage> {
+    const source = this.sourceFor(streamId);
     const ipc = this.ipc();
     if (ipc) {
       await source.flushQueued();
-      return await ipc.invoke('bottom-log:read', { streamId: source.streamId, options });
+      const page: LogPage = await ipc.invoke('bottom-log:read', { streamId: source.streamId, options });
+      return { ...page, entries: page.entries.map(entry => ({ ...entry, streamId: source.streamId })) };
     }
     return this.readMemoryPage(source.recent, options);
   }
 
-  async clear(): Promise<void> {
-    const source = this.displaySource || this;
+  async clear(streamId?: string): Promise<void> {
+    const source = this.sourceFor(streamId);
     const ipc = this.ipc();
     if (ipc) {
       await source.flushQueued();
       await ipc.invoke('bottom-log:clear', { streamId: source.streamId });
     }
     source.recent.length = 0;
-    this.stateSubject.next({});
+    this.stateSubject.next({ streamId: source.streamId });
   }
 
-  async exportText(targetPath: string): Promise<number> {
+  async exportText(targetPath: string, streamId?: string): Promise<number> {
     const ipc = this.ipc();
     if (!ipc) throw new Error('Log export requires the desktop runtime');
-    const source = this.displaySource || this;
+    const source = this.sourceFor(streamId);
     await source.flushQueued();
     const result = await ipc.invoke('bottom-log:export', { streamId: source.streamId, targetPath });
     return Number(result?.count || 0);
@@ -134,11 +145,19 @@ export class LogService {
     if (!item.previewTruncated || item.offset === undefined) return item;
     const ipc = this.ipc();
     if (!ipc) return item;
-    const source = this.displaySource || this;
-    return await ipc.invoke('bottom-log:entry', {
+    const source = this.sourceFor(item.streamId);
+    const entry: LogOptions = await ipc.invoke('bottom-log:entry', {
       streamId: source.streamId,
       options: { generation, offset: item.offset },
     });
+    return { ...entry, streamId: source.streamId };
+  }
+
+  private sourceFor(streamId?: string): LogService {
+    if (streamId === undefined) return this.displaySource ?? this;
+    if (this.streamId === streamId) return this;
+    if (this.displaySource?.streamId === streamId) return this.displaySource;
+    throw new Error('The log stream is no longer displayed');
   }
 
   private ipc(): any {

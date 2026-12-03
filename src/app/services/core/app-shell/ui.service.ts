@@ -1,7 +1,7 @@
 /* 这个服务用来控制窗口、工具的显示和隐藏，通过 Subject 来实现组件之间的通信。
  */
 import { Injectable, Injector } from '@angular/core';
-import { filter, Observable, Subject } from 'rxjs';
+import { BehaviorSubject, filter, Observable, Subject } from 'rxjs';
 import { ElectronService, LogService } from '@core/platform/public-api';
 import { Router } from '@angular/router';
 import { FeedbackDialogComponent } from '../../../components/feedback-dialog/feedback-dialog.component';
@@ -40,6 +40,9 @@ export class UiService {
 
   // 用来更新footer右下角的状态
   stateSubject = new Subject<ActionState>();
+
+  private readonly projectSettingsOpenSubject = new BehaviorSubject(false);
+  readonly projectSettingsOpen$ = this.projectSettingsOpenSubject.asObservable();
 
   // 用来记录当前已打开的工具
   openToolList: string[] = [];
@@ -933,7 +936,7 @@ export class UiService {
   }
 
   openProjectSettings() {
-    // 这里参考 USAGE_EXAMPLE.ts 中的代码实现
+    if (this.projectSettingsOpenSubject.value) return;
     const modalRef = this.modal.create({
       nzTitle: null,
       nzFooter: null,
@@ -944,13 +947,9 @@ export class UiService {
       nzContent: ProjectSettingDialogComponent,
       nzWidth: '520px',
     });
+    this.projectSettingsOpenSubject.next(true);
 
-    // 处理反馈结果
-    modalRef.afterClose.subscribe(result => {
-      if (result?.result === 'success') {
-        console.log('反馈已提交:', result.data);
-      }
-    });
+    modalRef.afterClose.subscribe(() => this.projectSettingsOpenSubject.next(false));
   }
 
   /** 打开切换开发板弹窗（Header 菜单与 Aily View MCU 节点共用） */

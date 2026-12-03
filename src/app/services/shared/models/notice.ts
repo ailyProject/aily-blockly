@@ -5,6 +5,7 @@
  * core/app-shell 的 NoticeService 负责。
  */
 export interface NoticeLogTarget {
+  streamId?: string;
   timestamp?: number;
   title?: string;
   detail?: string;

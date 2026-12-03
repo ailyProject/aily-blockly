@@ -1,5 +1,7 @@
 {
     "LOG": {
+        "HOST_LOG": "호스트 로그",
+        "RETURN_TO_PROJECT_LOG": "프로젝트 로그로 돌아가기",
         "TOOLTIP": "클릭하여 클립보드에 복사, 더블클릭하여 AI 어시스턴트로 전송",
         "COPIED_TO_CLIPBOARD": "로그 내용이 클립보드에 복사되었습니다",
         "SENT_TO_AI": "로그 내용이 AI 어시스턴트로 전송되었습니다",

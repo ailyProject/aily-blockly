@@ -123,7 +123,7 @@ export class OperationFailureNoticeService {
       }).finally(() => { active = false; });
     };
 
-    const logTarget = sendToMain ? log : this.log.update(log);
+    const logTarget = sendToMain ? { ...log, streamId: this.log.ownStreamId } : this.log.update(log);
     this.notice.updateOwned(owner, {
       title: evidence.title, text: evidence.message, detail: evidence.detail, state: 'error',
       logTarget, sendToLog: false, onAiProcess: handle,

@@ -1,5 +1,11 @@
+@if (!workspaceOverlay) {
+<ng-container [ngTemplateOutlet]="card"></ng-container>
+}
+
+<ng-template #card let-onWorkspaceOverlay="onWorkspaceOverlay">
 @if(data){
 <div class="notification-box animate__animated animate__faster"
+    [class.workspace-overlay-notice]="onWorkspaceOverlay"
     [ngClass]="{'animate__fadeInRight': animateEntrance && !willClose, 'animate__fadeOutRight': willClose}">
     @switch (data.state) {
     @case ("doing") {
@@ -74,3 +80,4 @@
     }
 </div>
 }
+</ng-template>
