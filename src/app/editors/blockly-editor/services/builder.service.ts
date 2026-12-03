@@ -44,6 +44,7 @@ import { runCloudBuildWithProgress, cloudBuildProgressPresentation, CLOUD_BUILD_
 import { withLocalBuildSwitch, CLOUD_BUILD_CLOUD_REQUESTED } from '../../../utils/local-build-switch.utils';
 import type { CloudBoardProfile } from '../../../utils/cloud-build-settings.utils';
 import { createCloudBuildLocalRetry } from '../../../utils/cloud-build-local-retry.utils';
+import { BlocklyProjectFailureNoticeService } from '../../../integrations/blockly/blockly-project-failure-notice.service';
 import {
   PYTHON_PROJECT_ENTRY,
   normalizeProjectMode,
@@ -59,7 +60,7 @@ const PREPROCESS_PENDING_CHAT_MAX_WAIT_MS = 10_000;
 const PREPROCESS_POST_CHAT_QUIET_MS = 1500;
 const PREPROCESS_SLOW_PHASE_MS = 32;
 const PREPROCESS_ERROR_OUTPUT_LIMIT = 64 * 1024;
-type BuildPreparation = Partial<Pick<BlocklyBuildInput, 'projectPath' | 'clearCache' | 'localFallback'>>;
+type BuildPreparation = Partial<Pick<BlocklyBuildInput, 'projectPath' | 'source' | 'clearCache' | 'localFallback'>>;
 type BuildActionState = ActionState & { buildInput?: BuildInput };
 
 @Injectable({ providedIn: 'root' })
@@ -109,6 +110,7 @@ export class _BuilderService {
     private metrics: MetricsService,
     private builderService: BuilderService,
     @Optional() private blocklyProjectService?: BlocklyProjectService,
+    @Optional() private projectFailureNotice?: BlocklyProjectFailureNoticeService,
   ) { }
 
   // buildInProgress = false;
@@ -586,7 +588,7 @@ export class _BuilderService {
           action.payload?.graphSemanticRevision as string | undefined;
         const requestId = action.payload?.requestId as string | undefined;
         const preparation = { projectPath: action.payload?.projectPath, clearCache: action.payload?.clearCache === true,
-          localFallback: action.payload?.localFallback };
+          localFallback: action.payload?.localFallback, source: action.payload?.source };
         const result = action.payload?.preprocessOnly === true
           ? await this.preprocessProject(requestId ?? crypto.randomUUID(), checkpoint, preparation)
           : await this.build(graphSemanticRevision, requestId, checkpoint, preparation);
@@ -1355,7 +1357,8 @@ export class _BuilderService {
     return message === `BLOCKLY_EDITOR.BUILD.${key}` ? detail : message;
   }
 
-  private handleCompileError(errorMessage: string, sendToLog: boolean = true, details?: string, onRetryLocally?: () => void, logSummaryOnly = false): void {
+  private handleCompileError(errorMessage: string, sendToLog: boolean = true, details?: string,
+    onRetryLocally?: () => void, logSummaryOnly = false, onAiProcess?: () => void): void {
     // 计算编译耗时
     const buildEndTime = Date.now();
     const buildDuration = this.buildStartTime > 0 ? ((buildEndTime - this.buildStartTime) / 1000).toFixed(2) : '0.00';
@@ -1371,6 +1374,7 @@ export class _BuilderService {
       state: 'error',
       detail: cleanDetailMessage,
       onRetryLocally,
+      ...(onAiProcess ? { onAiProcess } : {}),
       setTimeout: 600000,
       sendToLog: sendToLog && !logSummaryOnly
     });
@@ -1457,6 +1461,10 @@ export class _BuilderService {
         return result;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error || 'Python build failed');
+        const repair = preparation.source === 'manual' && projectCurrent()
+          ? this.projectFailureNotice?.compileFailure(project, error) : undefined;
+        if (repair) this.handleCompileError(repair.summary, true, error instanceof Error ? error.stack : message,
+          undefined, false, repair.onAiProcess);
         this.workflowService.finishBuild(false, message);
         throw error;
       }
@@ -1490,7 +1498,7 @@ export class _BuilderService {
       retry: async () => {
         const checkpoint: BuildCheckpoint = {};
         try {
-          const result = await this.buildAttemptWithBackend(graphSemanticRevision, undefined, checkpoint, true);
+          const result = await this.buildAttemptWithBackend(graphSemanticRevision, undefined, checkpoint, true, { source: preparation.source });
           persistBuildResult(requestedProjectPath, true, result, undefined, checkpoint, 'manual');
           return result;
         } catch (error) {
@@ -2278,7 +2286,10 @@ export class _BuilderService {
         if (cloudBuild && assertCloudFailureSource) preparation.localFallback?.recordCloudFailure?.(error, assertCloudFailureSource);
         const detail = (error?.fullStdErr || error?.error || error?.stack || error?.message || String(error)).toString();
         const fullErrorMessage = message === error?.message || detail.includes(message) ? detail : `${message}\n${detail}`;
-        this.handleCompileError(message, true, fullErrorMessage, cloudBuild ? retry : undefined, cloudBuild);
+        const repair = preparation.source === 'manual' && projectCurrent()
+          ? this.projectFailureNotice?.compileFailure(requestedProjectPath, error) : undefined;
+        if (repair) this.handleCompileError(repair.summary, true, fullErrorMessage, cloudBuild ? retry : undefined, false, repair.onAiProcess);
+        else this.handleCompileError(message, true, fullErrorMessage, cloudBuild ? retry : undefined, cloudBuild);
         this.workflowService.finishBuild(false, message);
         reject({ state: 'error', text: message, fullStdErr: fullErrorMessage,
           ...(typeof error?.code === 'string' ? { code: error.code } : {}),

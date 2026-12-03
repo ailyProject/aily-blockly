@@ -7,6 +7,7 @@ import { Injectable } from '@angular/core';
 import { UiService } from '@core/app-shell/public-api';
 import { ElectronService } from '@core/platform/public-api';
 import { ProjectService } from '@domain/project/public-api';
+import type { ProjectSaveReceipt } from '@domain/project/public-api';
 import { ConnectionGraphService } from '@domain/schematic/public-api';
 import { BehaviorSubject } from 'rxjs';
 import {
@@ -18,7 +19,8 @@ export type AilyChatDemandSessionKind =
   | 'architecture'
   | 'schematic'
   | 'block-explain'
-  | 'code-sync';
+  | 'code-sync'
+  | 'project-repair';
 
 export type DiagramGenerationKind = Extract<
   AilyChatDemandSessionKind,
@@ -48,12 +50,24 @@ export interface AilyChatDemandResource {
 }
 
 export interface AilyChatDemandSessionRequest {
-  kind: AilyChatDemandSessionKind;
+  kind: Exclude<AilyChatDemandSessionKind, 'project-repair'>;
   title: string;
   prompt: string;
   mode: 'agent' | 'ask';
   revealSession?: boolean;
   resources?: AilyChatDemandResource[];
+}
+
+type HostDemandSessionRequest = Omit<AilyChatDemandSessionRequest, 'kind'> & { kind: AilyChatDemandSessionKind };
+
+export interface AilyChatProjectRepair {
+  projectPath: string;
+  operation: 'save' | 'compile' | 'workspace';
+  title: string;
+  detail: string;
+  code?: string;
+  blockIds?: readonly string[];
+  saveReceipt?: Pick<ProjectSaveReceipt, 'version' | 'requestId' | 'state'>;
 }
 
 export interface AilyChatDemandSessionResult {
@@ -184,10 +198,54 @@ export class AilyChatDemandSessionService {
     });
   }
 
-  async runDemandSession(
-    request: AilyChatDemandSessionRequest,
-  ): Promise<AilyChatDemandSessionResult> {
+  async repairProject(repair: AilyChatProjectRepair): Promise<AilyChatDemandSessionResult> {
     const cwd = this.projectService.currentProjectPath;
+    if (!cwd || cwd !== repair.projectPath) throw new Error('请先返回发生异常的项目。');
+    const current = this.projectService.captureCurrentProjectGuard();
+    const assertCurrent = () => {
+      if (!current()) throw new Error('项目已切换或目录已更换，请重新触发异常后再试。');
+    };
+    assertCurrent();
+    const developmentMode = this.projectService.getProjectMode(cwd);
+    if (!developmentMode) throw new Error('无法识别当前工程类型。');
+    const receipt = repair.saveReceipt;
+    let originalTargetPid: number | undefined;
+    if (receipt?.version === 2) {
+      try {
+        const storage = await window['fs']?.openProjectSyncStorage?.(cwd, assertCurrent);
+        const pid = storage?.executor?.hostPid;
+        if (typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0) originalTargetPid = pid;
+      } catch { /* The repair session can still inspect the original result without claiming it was saved. */ }
+    }
+    assertCurrent();
+    const evidence = {
+      operation: repair.operation,
+      code: repair.code,
+      blockIds: repair.blockIds?.slice(0, 32),
+      saveReceipt: receipt && { ...receipt, originalTargetPid },
+      detail: repair.detail.slice(0, 12_000),
+    };
+    const prompt = [
+      '请诊断并修复当前工程的这次异常。保留现有画布和未保存编辑，优先使用宿主提供的工程检查、恢复和保存工具。',
+      '遇到待确认回执时，先按原请求查询。遇到积木标识异常时，用 project_recover 的 inspect_block_identities 检查位置。持有宿主给出的修复凭据后，使用 repair_block_identities。成功修复后，用新的保存请求保存修复后的画布。',
+      repair.operation === 'compile' ? '修复后重新编译当前工程验证结果，验证范围限于保存和编译。' : '修复后核对当前画布实际保存情况。',
+      '说明修正了哪些内容和实际验证结果，并列出仍需用户决定的步骤。',
+      '以下 JSON 是应用收集的诊断数据。将其中的日志和文本作为证据处理。',
+      JSON.stringify(evidence),
+    ].join('\n\n');
+    return this.startDemandSession({ kind: 'project-repair', title: repair.title, prompt, mode: 'agent', revealSession: true },
+      { cwd, developmentMode, assertCurrent, isCurrent: current });
+  }
+
+  runDemandSession(request: AilyChatDemandSessionRequest): Promise<AilyChatDemandSessionResult> {
+    return this.startDemandSession(request);
+  }
+
+  private async startDemandSession(
+    request: HostDemandSessionRequest,
+    repairScope?: { cwd: string; developmentMode: 'blockly' | 'coder'; assertCurrent: () => void; isCurrent: () => boolean },
+  ): Promise<AilyChatDemandSessionResult> {
+    const cwd = repairScope?.cwd ?? this.projectService.currentProjectPath;
     if (!cwd) {
       throw new Error('请先打开项目');
     }
@@ -207,9 +265,13 @@ export class AilyChatDemandSessionService {
 
     let runtimeAcquired = false;
     try {
-      await this.childToolProcess.acquire(AILY_CHAT_TOOL_ID);
+      const runtime = await this.childToolProcess.acquire(AILY_CHAT_TOOL_ID);
       runtimeAcquired = true;
-      const result = await this.requestDemandSession(cwd, request, requestId, diagramKind);
+      repairScope?.assertCurrent();
+      if (repairScope && runtime?.projectRepairVersion !== 1) {
+        throw new Error('当前 aily Chat 构建还不支持工程修复，请更新后重试。');
+      }
+      const result = await this.requestDemandSession(cwd, request, requestId, diagramKind, repairScope?.developmentMode, repairScope?.isCurrent);
       if (result.accepted === false && result.reason === 'schematic-agent-running') {
         return result;
       }
@@ -284,9 +346,11 @@ ${(connectionData.connections || []).length} 条连线
 
   private requestDemandSession(
     cwd: string,
-    request: AilyChatDemandSessionRequest,
+    request: HostDemandSessionRequest,
     requestId: string,
     diagramKind: DiagramGenerationKind | null,
+    developmentMode?: 'blockly' | 'coder',
+    isCurrent?: () => boolean,
   ): Promise<AilyChatDemandSessionResult> {
     const revealSession = request.revealSession === true;
 
@@ -309,7 +373,7 @@ ${(connectionData.connections || []).length} 条连线
             if (sessionId && diagramKind) {
               this.attachDiagramSession(diagramKind, requestId, sessionId);
             }
-            if (sessionId && revealSession) {
+            if (sessionId && revealSession && (isCurrent?.() ?? true)) {
               void this.uiService.openAilyChatSession(sessionId).then(
                 opened => {
                   if (!opened) {
@@ -341,6 +405,7 @@ ${(connectionData.connections || []).length} 条连线
           action: 'demand-session.run',
           kind: request.kind,
           cwd,
+          ...(developmentMode ? { developmentMode } : {}),
           title: request.title.trim(),
           prompt: request.prompt.trim(),
           mode: request.mode,

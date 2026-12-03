@@ -11,6 +11,7 @@ export interface ChildToolHostInfo {
   origin?: string;
   wsUrl?: string;
   persistent?: boolean;
+  projectRepairVersion?: number;
   shutdownUrl?: string;
   port?: number;
   pid?: number;

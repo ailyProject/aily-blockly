@@ -1,5 +1,5 @@
 import { ChangeDetectorRef } from '@angular/core';
-import { TestBed } from '@angular/core/testing';
+import { fakeAsync, TestBed, tick } from '@angular/core/testing';
 import { TranslateModule } from '@ngx-translate/core';
 import { BehaviorSubject } from 'rxjs';
 import { NoticeService, UiService } from '@core/app-shell/public-api';
@@ -164,6 +164,28 @@ describe('NotificationComponent progress animation', () => {
     fixture.destroy();
   });
 
+  it('invokes a scoped AI action on click without using the generic log handoff', async () => {
+    const stateSubject = new BehaviorSubject<any>(null), onAiProcess = jasmine.createSpy('AI action');
+    const openAndSendToChat = jasmine.createSpy('generic log handoff');
+    await TestBed.configureTestingModule({
+      imports: [NotificationComponent, TranslateModule.forRoot()],
+      providers: [{ provide: NoticeService, useValue: { stateSubject, restoreOwnedPresentation() {} } },
+        { provide: UiService, useValue: { openAndSendToChat } }],
+    }).compileComponents();
+    const fixture = TestBed.createComponent(NotificationComponent);
+    fixture.detectChanges();
+    stateSubject.next({ state: 'error', title: 'Save failed', detail: 'original diagnostic', onAiProcess });
+    expect(onAiProcess).not.toHaveBeenCalled();
+    fixture.nativeElement.querySelector('button.ai-process').click();
+    expect(onAiProcess).toHaveBeenCalledTimes(1);
+    expect(openAndSendToChat).not.toHaveBeenCalled();
+    stateSubject.next({ state: 'error', title: 'Directory replaced', detail: 'original diagnostic', allowAiProcess: false });
+    expect(fixture.nativeElement.querySelector('button.ai-process')).toBeNull();
+    fixture.componentInstance.sendAI();
+    expect(openAndSendToChat).not.toHaveBeenCalled();
+    fixture.destroy();
+  });
+
 });
 
 describe('NotificationComponent owned notice lifecycle', () => {
@@ -238,6 +260,36 @@ describe('NotificationComponent owned notice lifecycle', () => {
     next.detectChanges();
     expect(next.nativeElement.querySelector('.notification-box')).toBeNull();
     next.destroy();
+  });
+
+  it('reveals a queued error after the foreground compile result closes', fakeAsync(() => {
+    const fixture = TestBed.createComponent(NotificationComponent);
+    fixture.detectChanges();
+    notices.update({ title: 'Compiling', state: 'doing', stop() {}, showProgress: false });
+    expect(notices.updateOwned('auto-save', { title: 'Auto save failed', state: 'error' })).toBeFalse();
+    expect(fixture.nativeElement.querySelector('.notification-box .title').textContent).toBe('Compiling');
+    notices.update({ title: 'Compile completed', state: 'done' });
+    fixture.nativeElement.querySelector('.close').click();
+    tick(500);
+    expect(fixture.nativeElement.querySelector('.notification-box .title').textContent).toBe('Auto save failed');
+    fixture.destroy();
+  }));
+
+  it('keeps details and local retry visible when AI repair cannot start', () => {
+    const fixture = TestBed.createComponent(NotificationComponent);
+    fixture.detectChanges();
+    const onAiProcess = jasmine.createSpy('AI repair'), onRetryLocally = jasmine.createSpy('local retry');
+    const logTarget = { mergeKey: 'original-compile-diagnosis' };
+    notices.update({ title: 'Compile failed', text: 'Workspace unavailable', detail: 'original compiler error',
+      state: 'error', onAiProcess, onRetryLocally, logTarget, sendToLog: false });
+    notices.updateAiProcessError(onAiProcess, 'Update aily Chat to open project repair');
+    expect(fixture.nativeElement.querySelector('.text').textContent).toContain('Update aily Chat');
+    expect(fixture.nativeElement.querySelector('button.ai-process')).not.toBeNull();
+    fixture.nativeElement.querySelector('button.retry-locally').click();
+    expect(onRetryLocally).toHaveBeenCalledTimes(1);
+    expect(notices.data.detail).toBe('original compiler error');
+    expect(notices.data.logTarget).toBe(logTarget);
+    fixture.destroy();
   });
 
   it('restores the live owner covered by a load error and clears that presentation when the owner settles', () => {

@@ -3106,6 +3106,7 @@ export class ProjectService {
     const result = response.result;
     if (!result) return { success: false, path, saveReceipt: response.saveReceipt,
       code: response.code ?? 'PROJECT_SAVE_PUBLICATION_PENDING',
+      ...(response.diagnostic ? { diagnostic: response.diagnostic } : {}),
       error: 'The original save has not produced a durable terminal result. It was not started again.' };
     const success = result['success'] === true || request.version === 2 && result['ok'] === true
       && result['projectSaved'] === true && result['partial'] !== true;

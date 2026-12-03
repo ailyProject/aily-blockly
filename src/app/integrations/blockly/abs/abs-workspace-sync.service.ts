@@ -137,6 +137,9 @@ export class AbsWorkspaceSyncService {
     document: string; disk: AbsDiskSnapshot;
   };
   private nativeRecoveryCompletion?: { token: string; requestId: string; assertCurrent: () => void };
+  private blockIdentityOffer?: {
+    token: string; context: ReturnType<AbsWorkspaceSyncService['context']>; snapshotHash: string;
+  };
   private completedJournalReopen?: {
     generation: string; token: string; context: ReturnType<AbsWorkspaceSyncService['context']>;
     documentText: string; pointerHash: string; hashes: { abi: string | null; abs: string | null; map: string | null };
@@ -180,6 +183,50 @@ export class AbsWorkspaceSyncService {
     const project = port.attachment?.root ?? path;
     const identity = await nativeSaveIdentity(project, request);
     return observeNativePublication(port, project, identity, { originalTargetPid, viewRevision, input: request.input });
+  }
+
+  /** Edit the exact live canvas, without opening a document publication or
+   * relying on an invalid snapshot as rollback authority. */
+  recoverBlockIdentities(path: string, action: 'inspect' | 'repair', token?: string) {
+    return this.run(async (context, lease) => {
+      const scope = { operation: 'block_identity_recovery', project: context.path };
+      if (context.path !== path) return { ...scope, ok: false, code: 'ABS_CONTEXT_STALE' };
+      const guard = () => { context.assertCurrent(); lease.assertCurrent(); };
+      const port = await openAbsHostStorage(path, guard);
+      return port.withLock(async storage => {
+        const lockedPort = { ...port, read: (key: string) => storage.read(key) };
+        const pending = await storage.read('prepared.json') !== null
+          || !!await new AbsOperationJournal(lockedPort, port.attachment?.root ?? path).inspect();
+        guard();
+        const plan = this.editor.inspectBlockIdentityRecovery(lease);
+        if (action === 'repair') {
+          const offer = this.blockIdentityOffer;
+          const snapshotHash = await hashAbsText(plan.snapshot);
+          guard();
+          if (offer?.token === token) this.blockIdentityOffer = undefined;
+          if (!offer || offer.token !== token || offer.context.path !== path || !offer.context.isCurrent()
+            || offer.snapshotHash !== snapshotHash || !plan.apply || pending) {
+            return { ...scope, ok: false, code: 'BLOCKLY_IDENTITY_REPAIR_STALE',
+              message: '画布或待处理操作已变化，请重新检查积木 ID。' };
+          }
+          return { ...scope, ok: true, status: 'repaired', changed: plan.apply(),
+            message: '已修复隐藏默认积木的 ID。当前画布待保存。' };
+        }
+        this.blockIdentityOffer = undefined;
+        if (!plan.issues.length) return { ...scope, ok: true, status: 'clean', issues: plan.issues };
+        if (!plan.apply || pending) {
+          return { ...scope, ok: true, status: 'ambiguous', issues: plan.issues,
+            code: pending ? 'ABS_TRANSACTION_PENDING' : plan.reason,
+            message: pending ? '工程有待核对的操作，请先确认原操作结果。'
+              : '当前身份冲突无法安全自动修复。请保留画布，根据位置核查对应积木及其引用。' };
+        }
+        const [tokenHash, snapshotHash] = await Promise.all([hashAbsText(crypto.randomUUID()), hashAbsText(plan.snapshot)]);
+        guard();
+        const repairToken = tokenHash.slice('sha256:'.length);
+        this.blockIdentityOffer = { token: repairToken, context, snapshotHash };
+        return { ...scope, ok: true, status: 'repairable', token: repairToken, issues: plan.issues };
+      });
+    }, false, false, false);
   }
 
   /** One native writer for the original request, including tidy's transform.

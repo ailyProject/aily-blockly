@@ -59,6 +59,7 @@ import {
 } from '@integration/device/public-api';
 import { ConnectorSettingDialogComponent } from '../connector-setting-dialog/connector-setting-dialog.component';
 import { ProjectAutoSave, type AutoSaveState } from './project-auto-save';
+import { BlocklyProjectFailureNoticeService } from '../../../integrations/blockly/blockly-project-failure-notice.service';
 
 interface BoardMenuChoice {
   item: IMenuItem;
@@ -214,6 +215,7 @@ export class HeaderComponent implements OnInit, OnDestroy {
         && ['loaded', 'saved'].includes(this.projectService.stateSubject.value),
       dirty: () => this.projectService.hasUnsavedChanges(),
       save: path => this.projectService.saveInBackground(path),
+      failed: (path, failure) => this.ngZone.run(() => this.projectFailureNotice.showSaveFailure(path, failure, { background: true })),
       busy: busy => this.ngZone.run(() => {
         if (busy) this.uiService.updateFooterState({ owner: 'project-auto-save', state: 'doing',
           text: this.translate.instant('PROJECT.AUTO_SAVE_SAVING') });
@@ -222,6 +224,7 @@ export class HeaderComponent implements OnInit, OnDestroy {
       }),
       state: (state, error) => this.ngZone.run(() => {
         this.autoSaveState = state; this.autoSaveError = error || ''; this.cd.markForCheck();
+        if (state === 'saved') this.projectFailureNotice.clearSaveFailure();
         if (!state) this.uiService.updateFooterState({ owner: 'project-auto-save', state: '', text: '' });
         if (state === 'saved' || state === 'error') {
           this.uiService.updateFooterState({ owner: 'project-auto-save', state: state === 'saved' ? 'done' : 'error',
@@ -247,6 +250,8 @@ export class HeaderComponent implements OnInit, OnDestroy {
       }
     }));
     this.unsavedSubscriptions.add(this.projectService.currentProjectPath$.subscribe(() => {
+      this.projectFailureNotice.clearSaveFailure();
+      this.projectFailureNotice.clearWorkspaceFailure();
       this.clearBoardSettingsMessage();
       if (this.showPortList) this.closePortList();
       this.autoSave?.cancel();
@@ -256,6 +261,7 @@ export class HeaderComponent implements OnInit, OnDestroy {
     }));
     this.unsavedSubscriptions.add(this.projectService.stateSubject.subscribe(state => {
       if (state === 'default' || state === 'loading' || state === 'closing') this.setProjectUnsaved(false);
+      if (state === 'saved') this.projectFailureNotice.clearSaveFailure();
       this.scheduleUnsavedCheck();
     }));
     this.unsavedSubscriptions.add(merge(
@@ -504,6 +510,7 @@ export class HeaderComponent implements OnInit, OnDestroy {
     private blocklyService: BlocklyService,
     private uiAutomationRegistry: UiAutomationRegistryService,
     private linuxBoardConnector: LinuxBoardConnectorService,
+    private projectFailureNotice: BlocklyProjectFailureNoticeService,
   ) {
     this.connectorState = this.linuxBoardConnector.snapshot;
   }
@@ -1332,13 +1339,14 @@ export class HeaderComponent implements OnInit, OnDestroy {
       // cannot prove that persistence failed or release this UI submission.
       const saved = await this.projectService.save(path);
       if (saved?.code === 'PROJECT_VIEW_ATTACHMENT_CHANGED' && this.projectService.currentProjectPath === path) {
-        this.message.error(saved.error);
+        if (!this.projectFailureNotice?.showSaveFailure(path, saved, { allowRepair: false })) this.message.error(saved.error);
         return false;
       }
       if (!unchanged()) return false;
       // The editable document is committed. Its derived outputs are queued
       // until the active build releases ownership; this is not a failed save.
       if (saved?.success === true || (saved?.projectSaved === true && saved?.code === 'BUILD_WORKSPACE_BUSY')) {
+        this.projectFailureNotice?.clearSaveFailure();
         if (this.autoSaveState === 'error') {
           this.autoSaveState = 'saved'; this.autoSaveError = ''; this.cd.markForCheck();
         }
@@ -1349,7 +1357,7 @@ export class HeaderComponent implements OnInit, OnDestroy {
       if (this.projectService.hasBlocklyRuntimeRecovery?.(path)) {
         return await this.saveRestoredBlocklyProjectFromUi(path, unchanged);
       }
-      this.message.error(saved?.error || '编辑器未确认保存成功');
+      if (!this.projectFailureNotice?.showSaveFailure(path, saved)) this.message.error(saved?.error || '编辑器未确认保存成功');
       return false;
     } catch (error) {
       if (!unchanged()) return false;
@@ -1358,7 +1366,7 @@ export class HeaderComponent implements OnInit, OnDestroy {
       if (this.projectService.hasBlocklyRuntimeRecovery?.(path)) {
         return await this.saveRestoredBlocklyProjectFromUi(path, unchanged);
       }
-      this.message.error(error instanceof Error ? error.message : String(error));
+      if (!this.projectFailureNotice?.showSaveFailure(path, error)) this.message.error(error instanceof Error ? error.message : String(error));
       return false;
     } finally { this.projectSavingFromUi = false; }
   }
@@ -1369,12 +1377,14 @@ export class HeaderComponent implements OnInit, OnDestroy {
     let restored;
     try { restored = await this.projectService.recoverBlocklyRuntimeInPlace(path); }
     catch (error) {
-      if (unchanged()) this.message.error(error instanceof Error ? error.message : String(error));
+      if (unchanged() && !this.projectFailureNotice?.showSaveFailure(path, error))
+        this.message.error(error instanceof Error ? error.message : String(error));
       return false;
     }
     if (!unchanged()) return false;
     if (restored.ready) return true;
-    if (!restored.cancelled) this.message.error(restored.message || '工程尚未恢复，完整内容已保留。');
+    if (!restored.cancelled && !this.projectFailureNotice?.showSaveFailure(path, restored))
+      this.message.error(restored.message || '工程尚未恢复，完整内容已保留。');
     return false;
   }
 
@@ -1384,8 +1394,11 @@ export class HeaderComponent implements OnInit, OnDestroy {
     if (!await this.restoreBlocklyRuntimeFromUi(path, unchanged)) return false;
     const saved = await this.projectService.save(path);
     if (!unchanged()) return false;
-    if (saved?.success || saved?.projectSaved) return true;
-    this.message.error(saved?.error || '工程已恢复，但保存尚未完成。');
+    if (saved?.success || saved?.projectSaved) {
+      this.projectFailureNotice?.clearSaveFailure();
+      return true;
+    }
+    if (!this.projectFailureNotice?.showSaveFailure(path, saved)) this.message.error(saved?.error || '工程已恢复，但保存尚未完成。');
     return false;
   }
 
@@ -1426,6 +1439,7 @@ export class HeaderComponent implements OnInit, OnDestroy {
       if (!choice || !unchanged()) return false;
       const resolved = await this.projectService.resolveSaveConflict(path, choice, offer.token);
       if (!unchanged() || resolved.projectSaved !== true || resolved.partial) return false;
+      this.projectFailureNotice?.clearSaveFailure();
       this.message.success?.(choice === 'keep_view' ? '已保留当前视图并保存。' : '已使用最新版本刷新并保存。');
       return true;
     } catch (error) {

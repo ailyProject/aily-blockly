@@ -30,6 +30,7 @@ export class NotificationComponent {
   // 通知重建或更新时释放旧订阅、关闭定时器，避免旧任务把新进度弹窗关闭。
   private noticeSubscription?: Subscription;
   private closeTimer?: ReturnType<typeof setTimeout>;
+  private presentation?: NoticeOptions;
 
   constructor(
     private noticeService: NoticeService,
@@ -55,6 +56,7 @@ export class NotificationComponent {
 
     const closable = data ? (data.closable ?? data.state !== 'doing') : true;
     this.isClosable = closable;
+    this.presentation = data;
     this.data = data ? { ...data, closable, showProgress: data.showProgress !== false,
       text: data.text ? this.cleanAnsi(data.text) : data.text } : data;
 
@@ -90,6 +92,7 @@ export class NotificationComponent {
   close() {
     if (this.closeTimer) return;
     const closing = this.data;
+    const presentation = this.presentation;
     closing?.onClose?.();
     if (this.data !== closing) return; // Owner dismissal may reveal another current notice.
     if (this.timer) clearTimeout(this.timer);
@@ -99,6 +102,7 @@ export class NotificationComponent {
       this.data = null;
       this.willClose = false;
       this.cd.detectChanges();
+      if (presentation) this.noticeService.revealOwnedAfterClose(presentation);
     }, 500);
   }
 
@@ -182,6 +186,11 @@ export class NotificationComponent {
   }
 
   sendAI() {
+    if (this.data?.allowAiProcess === false) return;
+    if (this.data?.onAiProcess) {
+      this.data.onAiProcess();
+      return;
+    }
     const detail = this.cleanLogContent(this.data?.detail || '');
     this.uiService.openAndSendToChat(`log:\n${detail}`, {
       sender: 'NotificationComponent',
