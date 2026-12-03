@@ -19,7 +19,11 @@ describe('cloud example import coordination', () => {
     component.platformService = { getPlatformSeparator: () => '/' };
     component.electronService = { readFile: () => '{}', writeFile: jasmine.createSpy('metadata') };
     component.projectService = { projectRootPath: '/projects', importProjectDirectory: jasmine.createSpy('copy').and.callFake((_source, target) => target),
-      initializeProjectDataSchema: jasmine.createSpy('initialize').and.resolveTo(), projectOpen: jasmine.createSpy('open').and.resolveTo(true) };
+      initializeProjectDataSchema: jasmine.createSpy('initialize').and.resolveTo(), projectOpen: jasmine.createSpy('open').and.resolveTo(true),
+      openImportedDirectory: async (path: string, assertCurrent: () => void) => {
+        assertCurrent();
+        if (!await component.projectService.projectOpen(path)) throw new Error('open failed');
+      } };
     component.messageService = { error: jasmine.createSpy('error') };
     spyOn(console, 'error'); spyOn(console, 'log');
   });

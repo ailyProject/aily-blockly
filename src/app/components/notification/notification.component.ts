@@ -44,7 +44,9 @@ export class NotificationComponent {
     this.noticeSubscription = this.noticeService.stateSubject.subscribe(data => this.showNotice(data));
     // Editor reload replaces this view without changing its operation owner.
     // Restore only its live presentation, without repeating work or logs.
-    this.noticeService.restoreOwnedPresentation();
+    if (!this.noticeService.restoreOwnedPresentation() && this.noticeService.data?.state === 'error') {
+      this.showNotice(this.noticeService.data);
+    }
   }
 
   private showNotice(data: NoticeOptions): void {
@@ -185,8 +187,10 @@ export class NotificationComponent {
     return cleaned;
   }
 
-  sendAI() {
+  async sendAI() {
     if (this.data?.allowAiProcess === false) return;
+    const presentation = this.presentation;
+    if (!await this.uiService.ensureNotificationAiLogin() || presentation !== this.presentation) return;
     if (this.data?.onAiProcess) {
       this.data.onAiProcess();
       return;

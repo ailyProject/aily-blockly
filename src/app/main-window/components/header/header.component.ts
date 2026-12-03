@@ -9,7 +9,7 @@ import { NzToolTipModule } from 'ng-zorro-antd/tooltip';
 import { FormsModule } from '@angular/forms';
 import { ProjectService, RECENT_PROJECTS_STORAGE_LIMIT, isProjectSaveConflict,
   type ProjectConflictChoice } from '@domain/project/public-api';
-import { UiService, UpdateService } from '@core/app-shell/public-api';
+import { OperationFailureNoticeService, UiService, UpdateService } from '@core/app-shell/public-api';
 import { BuilderService, ProbeRsService } from '@domain/build/public-api';
 import {
   UploaderService,
@@ -124,6 +124,7 @@ export class HeaderComponent implements OnInit, OnDestroy {
 
   private readonly coderRuntime = inject(CoderProjectRuntimeService);
   private readonly coderBoardConfig = inject(CoderBoardConfigService);
+  private readonly operationFailures = inject(OperationFailureNoticeService);
   private readonly coderPersistence = inject(CodeEditorProProjectService);
   private readonly requiredSubapps = inject(RequiredSubappService);
   private readonly mainUiAutomation = inject(MainUiAutomationService);
@@ -2362,17 +2363,27 @@ export class HeaderComponent implements OnInit, OnDestroy {
     choice.timer = setTimeout(() => {
       const queue = this.boardChoiceQueue ??= new SerialOperationQueue();
       void queue.run(async () => {
+        let stage = 'selection-validation';
+        let selected: IMenuItem;
         try {
           if (choices.get(key) !== choice) return;
-          const selected = await this.resolvePortBoardChoice(content, parent, subItem);
+          selected = await this.resolvePortBoardChoice(content, parent, subItem);
           if (!selected || choices.get(key) !== choice || !this.boardChoiceIsCurrent(content)) return;
 
           this.applyingBoardChoice = content;
-          await this.applyPortBoardChoice(content, selected);
+          stage = 'configuration-publication';
+          await this.applyPortBoardChoice(content, selected, effect => { stage = effect; });
         } catch (error) {
           if (this.boardChoiceIsCurrent(content)) {
             this.clearBoardSettingsResult();
-            this.message.error(error instanceof Error ? error.message : String(error));
+            const value = (selected ?? subItem).data;
+            const target: Record<string, string | number | boolean> = { configKey: key };
+            if (content.boardModule) target['boardName'] = content.boardModule;
+            if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') target['configValue'] = value;
+            this.operationFailures?.report({
+              operation: 'board-config', title: this.translate.instant('PROJECT.BOARD_SETTINGS_APPLY_FAILED'),
+              error, projectPath: content.project, target, stage,
+            });
           }
         } finally {
           if (choices.get(key) === choice) choices.delete(key);
@@ -2427,7 +2438,7 @@ export class HeaderComponent implements OnInit, OnDestroy {
     this.boardSettingsProgressId = undefined;
   }
 
-  private async applyPortBoardChoice(content: PortMenuContent, selected: IMenuItem): Promise<void> {
+  private async applyPortBoardChoice(content: PortMenuContent, selected: IMenuItem, setStage: (stage: string) => void): Promise<void> {
     const projectPath = content.project;
     const coder = this.projectService.isAilyCodeProject(projectPath);
     this.clearBoardSettingsResult();
@@ -2456,10 +2467,13 @@ export class HeaderComponent implements OnInit, OnDestroy {
         this.message.warning(messageKey ? this.translate.instant(messageKey) : 'Please select a port first');
         return;
       }
+      setStage('flash-softdevice');
       await this.uploaderService.flashSoftdevice(selected.data, this.serialService.currentPort);
       if (!this.boardChoiceIsCurrent(content)) return;
+      setStage('preprocess');
       if (coder && changed) await this.coderRuntime.build(projectPath, { preprocessOnly: true });
     }
+    setStage('preprocess');
     if (changed && !coder) this.builderService.triggerPreprocess('config-changed');
   }
 

@@ -30,9 +30,16 @@ describe('board switch project persistence', () => {
       configService: { boardDict: { [target]: { name: target, mode: ['arduino'] } }, recordBoardUsage: () => {}, getNpmRegistryForBoard: () => 'registry' },
       save: jasmine.createSpy('save').and.resolveTo({ success: true }),
       saveInBackground: jasmine.createSpy('saveInBackground').and.resolveTo({ success: true }),
+      boardChangeSubject: { next: jasmine.createSpy('changed') },
+      publishManifestEnvironment: jasmine.createSpy('publish environment').and.callFake(async (prepare: () => Promise<unknown>) => {
+        const manifest = await prepare();
+        window['fs'].writeFileSync('/project/package.json', JSON.stringify(manifest));
+        return { projectSaved: true };
+      }),
       clearBoardSwitchMessage: (ProjectService.prototype as any).clearBoardSwitchMessage,
       message: { loading: jasmine.createSpy('loading').and.callFake(message), success: jasmine.createSpy('success').and.callFake(message),
         error: jasmine.createSpy('error').and.callFake(message), remove: jasmine.createSpy('remove') },
+      operationFailures: { report: jasmine.createSpy('operation failure notice') },
       translate: { instant: (key: string) => key },
       getBoardModule: async () => '@aily-project/board-old',
       buildNpmPackageSpec: (name: string) => name,
@@ -50,6 +57,7 @@ describe('board switch project persistence', () => {
     const service = Object.assign(fixture(), {
       getProjectMode: () => 'blockly', isCoderProjectContext: true,
       currentProjectPathSubject: new BehaviorSubject('/project'),
+      setActiveProjectPath: (ProjectService.prototype as any).setActiveProjectPath,
       boardChangeSubject: { next() {} },
       publishManifestEnvironment: () => { entered(); return publication; },
     });
@@ -74,15 +82,20 @@ describe('board switch project persistence', () => {
     service.currentProjectPath = '/project'; // A later user reload starts a new view.
     expect(service.message.remove.calls.mostRecent().args).toEqual(['4']);
   });
-  it('removes board-switch progress before reporting an installation failure', async () => {
+  it('removes board-switch progress before reporting a publication failure', async () => {
     const { service, change, preparing, fail } = noticeFixture();
     const pending = change();
     await preparing;
-    fail(new Error('install failed'));
-    await expectAsync(pending).toBeRejectedWithError('install failed');
+    const error = Object.assign(new Error('publication failed'), { code: 'BOARD_PUBLICATION_FAILED' });
+    fail(error);
+    await expectAsync(pending).toBeRejectedWithError('publication failed');
     expect(service.message.remove).toHaveBeenCalledOnceWith('1');
-    expect(service.message.remove).toHaveBeenCalledBefore(service.message.error);
-    expect(service.message.error).toHaveBeenCalledOnceWith('PROJECT.BOARD_SWITCH_FAILEDinstall failed');
+    expect(service.message.remove).toHaveBeenCalledBefore(service.operationFailures.report);
+    expect(service.operationFailures.report).toHaveBeenCalledOnceWith({
+      operation: 'board-switch', title: 'PROJECT.BOARD_SWITCH_FAILED', error, projectPath: '/project',
+      stage: 'environment-publication', target: { boardName: target, boardVersion: '1' },
+    });
+    expect(service.message.error).not.toHaveBeenCalled();
     expect(service.message.success).not.toHaveBeenCalled();
   });
   it('clears the board-switch notice on departure and ignores its late result after returning to that path', async () => {
@@ -102,6 +115,7 @@ describe('board switch project persistence', () => {
       }
       expect(service.message.success).not.toHaveBeenCalled();
       expect(service.message.error).not.toHaveBeenCalled();
+      expect(service.operationFailures.report).not.toHaveBeenCalled();
       expect(service.message.remove).toHaveBeenCalledTimes(1);
     }
   });
@@ -116,7 +130,8 @@ describe('board switch project persistence', () => {
     const manifest = JSON.parse(content);
     expect(manifest.name).toBe('user-project'); expect(manifest.board).toBe('New Board');
     expect(manifest.dependencies).toEqual({ [target]: '1', '@aily-project/lib-core': '1', '@aily-project/lib-user': '2' });
-    expect(service.finishBoardSwitchWithoutPackageWatcher).toHaveBeenCalledOnceWith('@aily-project/board-old', target, '/project');
+    expect(service.boardChangeSubject.next).toHaveBeenCalledTimes(1);
+    expect(service.finishBoardSwitchWithoutPackageWatcher).not.toHaveBeenCalled();
   });
   it('aborts before installing into another project when selection changes during app-data install', async () => {
     const service = fixture();
@@ -148,6 +163,76 @@ describe('board switch project persistence', () => {
     expect(manifest.dependencies['@aily-project/lib-user']).toBe('2');
     expect(manifest.dependencies['@aily-project/board-old']).toBeUndefined();
     expect(service.finishBoardSwitchWithoutPackageWatcher).toHaveBeenCalledTimes(1);
+  });
+
+  function coderReloadFixture() {
+    const service: any = fixture();
+    const originalRaw = window['fs'].readFileSync;
+    const project = '/project';
+    let manifest = '';
+    const attachment = { version: 1, root: project, identity: { dev: '1', ino: '2', birthtimeNs: '3' } };
+    window['fs'].captureProjectAttachment = () => attachment;
+    window['fs'].writeFileSync.and.callFake((_file: string, raw: string) => { manifest = raw; });
+    window['fs'].readFileSync = (file: string) => file === '/project/package.json' ? manifest : originalRaw();
+    window['path'].isExists = () => true;
+    service.isAilyCodeProject = () => true;
+    service.coderProjects = [{ path: project }];
+    service.isSameProjectPath = (a: string, b: string) => a === b;
+    service.getProjectMode = () => 'coder';
+    service.captureCurrentProjectGuard = () => () => true;
+    service.isProjectTransitionInProgress = () => false;
+    service.isLibraryMutationInProgress = () => false;
+    service.getCoderOperation = () => undefined;
+    service.application.reinstallAilyCodeDependencies = jasmine.createSpy('reinstall').and.resolveTo(true);
+    service.projectOpen = jasmine.createSpy('open retained editor').and.resolveTo(true);
+    for (const name of ['applyAilyCodeBoardToPackageManifest', 'filterAilyCodeUserPreservedDeps', 'normalizeAilyCodeBoardDepRange',
+      'captureCoderBoardReloadRetry', 'assertProjectDirectory', 'projectDirectoryMatches', 'finishBoardSwitchWithoutPackageWatcher',
+      'reinstallAilyCodeDepsAfterBoardSwitch']) {
+      service[name] = (ProjectService.prototype as any)[name];
+    }
+    const error = Object.assign(new Error('runtime reload failed'), { code: 'PROJECT_RELOAD_REJECTED' });
+    service.reloadAfterBoardSwitch = jasmine.createSpy('initial reload').and.rejectWith(error);
+    const change = () => ProjectService.prototype.changeBoard.call(service, { name: target, version: '1' });
+    return { service, change, error, attachment, changeManifest: () => { manifest += ' '; } };
+  }
+
+  it('continues only the retained Coder reload once the original target and dependencies finished', async () => {
+    const { service, change, error, changeManifest } = coderReloadFixture();
+    service.application.reinstallAilyCodeDependencies.and.callFake(async () => {
+      changeManifest(); // npm may normalize the already-written JSON's formatting.
+      return true;
+    });
+    await expectAsync(change()).toBeRejectedWith(error);
+    const failure = service.operationFailures.report.calls.mostRecent().args[0];
+    expect(failure.stage).toBe('runtime-reload');
+    const npmCalls = service.cmdService.runAsyncChecked.calls.count();
+    await failure.retry();
+    expect(service.projectOpen).toHaveBeenCalledOnceWith('/project', jasmine.objectContaining({ reason: 'reload', interactive: false }));
+    expect(service.cmdService.runAsyncChecked).toHaveBeenCalledTimes(npmCalls);
+    expect(service.application.reinstallAilyCodeDependencies).toHaveBeenCalledOnceWith('/project');
+    expect(window['fs'].writeFileSync).toHaveBeenCalledTimes(1);
+  });
+
+  it('withholds reload before a failed reinstall and rejects a changed manifest, directory or view', async () => {
+    const failed = coderReloadFixture();
+    failed.service.application.reinstallAilyCodeDependencies.and.resolveTo(false);
+    await expectAsync(failed.change()).toBeRejected();
+    expect(failed.service.operationFailures.report.calls.mostRecent().args[0]).toEqual(jasmine.objectContaining({ stage: 'dependency-reinstall' }));
+    expect(failed.service.operationFailures.report.calls.mostRecent().args[0].retry).toBeUndefined();
+    expect(failed.service.reloadAfterBoardSwitch).not.toHaveBeenCalled();
+
+    const original = coderReloadFixture();
+    await expectAsync(original.change()).toBeRejected();
+    const retry = original.service.operationFailures.report.calls.mostRecent().args[0].retry;
+    original.service.projectViewRevision = 1;
+    await expectAsync(retry()).toBeRejectedWith(jasmine.objectContaining({ code: 'BOARD_RELOAD_TARGET_STALE' }));
+    original.service.projectViewRevision = undefined;
+    window['fs'].captureProjectAttachment = () => ({ ...original.attachment, identity: { ...original.attachment.identity, ino: 'other' } });
+    await expectAsync(retry()).toBeRejectedWith(jasmine.objectContaining({ code: 'BOARD_RELOAD_TARGET_STALE' }));
+    window['fs'].captureProjectAttachment = () => original.attachment;
+    original.changeManifest();
+    await expectAsync(retry()).toBeRejectedWith(jasmine.objectContaining({ code: 'BOARD_RELOAD_TARGET_STALE' }));
+    expect(original.service.projectOpen).not.toHaveBeenCalled();
   });
   it('uses the shared manifest when the dedicated Coder template only provides project files', async () => {
     const service: any = fixture();
@@ -279,17 +364,20 @@ describe('board switch project persistence', () => {
 
   it('aborts manifest writes if the project changes during local install', async () => {
     const service = fixture(); let count = 0;
+    window['path'].isExists = () => true;
+    service.isAilyCodeProject = () => true;
     service.cmdService.runAsyncChecked.and.callFake(async () => { if (++count === 2) service.currentProjectPath = '/other'; });
     await expectAsync(ProjectService.prototype.changeBoard.call(service, { name: target, version: '1' })).toBeRejected();
     expect(window['fs'].writeFileSync).not.toHaveBeenCalled();
     expect(service.finishBoardSwitchWithoutPackageWatcher).not.toHaveBeenCalled();
   });
-  it('same-board repair does not wait for an added-board watcher event that can never arrive', async () => {
+  it('same-board repair uses native publication without waiting for an added-board watcher event', async () => {
     const service = fixture(); service.getBoardModule = async () => target;
     service.isPackageJsonBoardWatcherActive = true;
     await ProjectService.prototype.changeBoard.call(service, { name: target, version: '1' });
     expect(service.waitForBoardSwitchReload).not.toHaveBeenCalled();
-    expect(service.finishBoardSwitchWithoutPackageWatcher).toHaveBeenCalled();
+    expect(service.publishManifestEnvironment).toHaveBeenCalledTimes(1);
+    expect(service.finishBoardSwitchWithoutPackageWatcher).not.toHaveBeenCalled();
   });
   it('rejects concurrent board lifecycle work before saving or installing', async () => {
     const service = fixture(); service.isBoardSwitchInProgress = true;
@@ -311,8 +399,7 @@ describe('board switch project persistence', () => {
     expect(service.message.success).not.toHaveBeenCalled();
   });
 
-  // Keep actual admission, nested ownership and reload implementation in this
-  // regression. Mocking finishBoardSwitch previously hid the self-deadlock.
+  // Retain actual admission and lifecycle ownership across native publication.
   function lifecycleFixture() {
     const service: any = fixture();
     service.dependencyLifecycle = new ProjectDependencyLifecycle(path => path);
@@ -324,31 +411,30 @@ describe('board switch project persistence', () => {
     service.getProjectMode = () => 'blockly';
     service.boardChangeSubject = { next: jasmine.createSpy('changed') };
     service.message.warning = jasmine.createSpy('warning');
-    for (const name of ['acquireProjectLifecycle', 'projectOpen', 'normalizeProjectPath', 'isSameProjectPath', 'reloadAfterBoardSwitch', 'finishBoardSwitchWithoutPackageWatcher']) {
-      service[name] = (ProjectService.prototype as any)[name];
-    }
-    service.projectOpenInternal = jasmine.createSpy('load').and.callFake(async () => {
+    service.acquireProjectLifecycle = (ProjectService.prototype as any).acquireProjectLifecycle;
+    service.publishManifestEnvironment.and.callFake(async (prepare: () => Promise<unknown>) => {
       expect(registry.hasActive('/project')).toBeTrue();
       expect(service.projectLifecycle.hasActive('/project')).toBeTrue();
       expect(() => service.projectLifecycle.acquire(['/project'])).toThrow();
-      return true;
+      await prepare();
+      return { projectSaved: true };
     });
     return { service, registry };
   }
 
-  it('switches and reloads through the real lifecycle guard while Chat remains active', async () => {
+  it('publishes the switch through the real lifecycle guard while Chat remains active', async () => {
     const { service, registry } = lifecycleFixture();
     await ProjectService.prototype.changeBoard.call(service, { name: target, version: '1' });
-    expect(service.projectOpenInternal).toHaveBeenCalledTimes(1);
+    expect(service.publishManifestEnvironment).toHaveBeenCalledTimes(1);
     expect(service.boardChangeSubject.next).toHaveBeenCalledTimes(1);
     expect(service.message.success).toHaveBeenCalledTimes(1);
     expect(registry.hasActive('/project')).toBeTrue();
     expect(service.projectLifecycle.hasActive('/project')).toBeFalse();
   });
 
-  it('does not publish board completion when the actual reload returns false', async () => {
+  it('does not publish board completion when native publication fails', async () => {
     const { service } = lifecycleFixture();
-    service.projectOpenInternal.and.resolveTo(false);
+    service.publishManifestEnvironment.and.rejectWith(Object.assign(new Error('runtime reload rejected'), { code: 'PROJECT_RELOAD_REJECTED' }));
     await expectAsync(ProjectService.prototype.changeBoard.call(service, { name: target, version: '1' }))
       .toBeRejectedWith(jasmine.objectContaining({ code: 'PROJECT_RELOAD_REJECTED' }));
     expect(service.boardChangeSubject.next).not.toHaveBeenCalled();

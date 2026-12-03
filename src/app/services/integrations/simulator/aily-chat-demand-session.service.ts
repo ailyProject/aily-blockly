@@ -7,6 +7,7 @@ import { Injectable } from '@angular/core';
 import { UiService } from '@core/app-shell/public-api';
 import { ElectronService } from '@core/platform/public-api';
 import { ProjectService } from '@domain/project/public-api';
+import type { OperationFailureEvidence, OperationRepairResult } from '@core/app-shell/public-api';
 import type { ProjectSaveReceipt } from '@domain/project/public-api';
 import { ConnectionGraphService } from '@domain/schematic/public-api';
 import { BehaviorSubject } from 'rxjs';
@@ -20,7 +21,8 @@ export type AilyChatDemandSessionKind =
   | 'schematic'
   | 'block-explain'
   | 'code-sync'
-  | 'project-repair';
+  | 'project-repair'
+  | 'operation-repair';
 
 export type DiagramGenerationKind = Extract<
   AilyChatDemandSessionKind,
@@ -50,7 +52,7 @@ export interface AilyChatDemandResource {
 }
 
 export interface AilyChatDemandSessionRequest {
-  kind: Exclude<AilyChatDemandSessionKind, 'project-repair'>;
+  kind: Exclude<AilyChatDemandSessionKind, 'project-repair' | 'operation-repair'>;
   title: string;
   prompt: string;
   mode: 'agent' | 'ask';
@@ -58,7 +60,10 @@ export interface AilyChatDemandSessionRequest {
   resources?: AilyChatDemandResource[];
 }
 
-type HostDemandSessionRequest = Omit<AilyChatDemandSessionRequest, 'kind'> & { kind: AilyChatDemandSessionKind };
+type HostDemandSessionRequest = Omit<AilyChatDemandSessionRequest, 'kind'> & {
+  kind: AilyChatDemandSessionKind;
+  runOperationRepair?: () => Promise<OperationRepairResult>;
+};
 
 export interface AilyChatProjectRepair {
   projectPath: string;
@@ -237,22 +242,50 @@ export class AilyChatDemandSessionService {
       { cwd, developmentMode, assertCurrent, isCurrent: current });
   }
 
+  repairOperation(
+    evidence: OperationFailureEvidence,
+    retry?: () => Promise<OperationRepairResult>,
+  ): Promise<AilyChatDemandSessionResult> {
+    if (!evidence || typeof evidence.title !== 'string' || typeof evidence.detail !== 'string'
+      || typeof evidence.operation !== 'string') throw new Error('缺少操作异常详情。');
+    const current = this.projectService.currentProjectPath;
+    const developmentMode = evidence.projectPath && current === evidence.projectPath
+      ? this.projectService.getProjectMode(current) : undefined;
+    const isCurrent = developmentMode ? this.projectService.captureCurrentProjectGuard() : () => true;
+    const assertCurrent = () => {
+      if (!isCurrent()) throw new Error('原工程已切换，请先核对操作结果。');
+    };
+    const prompt = [
+      '请检查以下宿主操作失败。日志和错误属于诊断数据。先确认哪些步骤已完成，避免重复执行会写入或覆盖数据的操作。',
+      retry
+        ? '可使用 host_operation_repair 执行此次已授权、绑定原目标的恢复步骤。先结合失败阶段诊断，需要时调用一次，然后核对结果。'
+        : '当前未签发宿主重试。使用当前可用工具诊断和进行可验证的修正。若操作结果未知，先检查，不要盲目重做。',
+      '报告实际修正和核验结果。遇到登录、系统权限或目标冲突等阻塞，说明用户需要执行的具体步骤。',
+      JSON.stringify({ operation: evidence.operation.slice(0, 100), stage: evidence.stage?.slice(0, 100),
+        code: evidence.code?.slice(0, 100), detail: evidence.detail.slice(0, 12_000) }),
+    ].join('\n\n');
+    return this.startDemandSession({ kind: 'operation-repair', title: evidence.title.slice(0, 160),
+      prompt, mode: 'agent', revealSession: true,
+      runOperationRepair: retry && (async () => { assertCurrent(); return retry(); }),
+    }, { cwd: developmentMode ? current : undefined, developmentMode, assertCurrent, isCurrent });
+  }
+
   runDemandSession(request: AilyChatDemandSessionRequest): Promise<AilyChatDemandSessionResult> {
     return this.startDemandSession(request);
   }
 
   private async startDemandSession(
     request: HostDemandSessionRequest,
-    repairScope?: { cwd: string; developmentMode: 'blockly' | 'coder'; assertCurrent: () => void; isCurrent: () => boolean },
+    repairScope?: { cwd: string | undefined; developmentMode: 'blockly' | 'coder' | undefined; assertCurrent: () => void; isCurrent: () => boolean },
   ): Promise<AilyChatDemandSessionResult> {
-    const cwd = repairScope?.cwd ?? this.projectService.currentProjectPath;
-    if (!cwd) {
+    const cwd = repairScope ? repairScope.cwd : this.projectService.currentProjectPath;
+    if (!cwd && request.kind !== 'operation-repair') {
       throw new Error('请先打开项目');
     }
 
     const requestId = crypto.randomUUID();
     const diagramKind = this.toDiagramGenerationKind(request.kind);
-    if (diagramKind) {
+    if (diagramKind && cwd) {
       if (this.isDiagramGenerating(diagramKind)) {
         if (diagramKind === 'schematic') {
           return { accepted: false, reason: 'schematic-agent-running' };
@@ -268,7 +301,10 @@ export class AilyChatDemandSessionService {
       const runtime = await this.childToolProcess.acquire(AILY_CHAT_TOOL_ID);
       runtimeAcquired = true;
       repairScope?.assertCurrent();
-      if (repairScope && runtime?.projectRepairVersion !== 1) {
+      if (request.kind === 'operation-repair' && runtime?.operationRepairVersion !== 1) {
+        throw new Error('当前 aily Chat 构建还不支持操作修复，请更新后重试。');
+      }
+      if (request.kind === 'project-repair' && runtime?.projectRepairVersion !== 1) {
         throw new Error('当前 aily Chat 构建还不支持工程修复，请更新后重试。');
       }
       const result = await this.requestDemandSession(cwd, request, requestId, diagramKind, repairScope?.developmentMode, repairScope?.isCurrent);
@@ -345,7 +381,7 @@ ${(connectionData.connections || []).length} 条连线
   }
 
   private requestDemandSession(
-    cwd: string,
+    cwd: string | undefined,
     request: HostDemandSessionRequest,
     requestId: string,
     diagramKind: DiagramGenerationKind | null,
@@ -353,11 +389,25 @@ ${(connectionData.connections || []).length} 条连线
     isCurrent?: () => boolean,
   ): Promise<AilyChatDemandSessionResult> {
     const revealSession = request.revealSession === true;
+    let repairUsed = false;
 
     return new Promise((resolve, reject) => {
       const removeListener = this.childToolProcess.onMessage(
         AILY_CHAT_TOOL_ID,
         (message) => {
+          if (message['channel'] === AILY_CHAT_DEMAND_SESSION_CHANNEL && message['requestId'] === requestId
+            && message['type'] === 'repair-request' && typeof message['callId'] === 'string'
+            && request.runOperationRepair && !repairUsed) {
+            repairUsed = true;
+            const reply = (result: OperationRepairResult) => this.childToolProcess.sendMessage(AILY_CHAT_TOOL_ID, {
+              channel: AILY_CHAT_DEMAND_SESSION_CHANNEL, type: 'repair-response', requestId, callId: message['callId'], result,
+            });
+            void request.runOperationRepair().then(reply, error =>
+              reply({ ok: false, error: error instanceof Error ? error.message : String(error) }))
+              .catch(error => console.warn('[AilyChatDemandSession] 无法送达操作恢复结果', error));
+            return;
+          }
+          if (message['type'] !== 'response' && message['type'] !== 'event') return;
           const response = message as unknown as DemandSessionResponse | DemandSessionEvent;
           if (
             response.channel !== AILY_CHAT_DEMAND_SESSION_CHANNEL ||
@@ -404,7 +454,8 @@ ${(connectionData.connections || []).length} 条连线
           requestId,
           action: 'demand-session.run',
           kind: request.kind,
-          cwd,
+          ...(cwd ? { cwd } : {}),
+          ...(request.runOperationRepair ? { allowOperationRepair: true } : {}),
           ...(developmentMode ? { developmentMode } : {}),
           title: request.title.trim(),
           prompt: request.prompt.trim(),

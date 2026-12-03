@@ -262,6 +262,21 @@ export class UiService {
           // 处理子窗口发来的日志
           this.logService.update(message.data.log);
           data = { success: true };
+        } else if (message.data?.action === 'open-notice-log') {
+          this.openLog(message.data.target);
+          data = { success: true };
+        } else if (message.data?.action === 'repair-operation-failure') {
+          try {
+            const { OperationFailureNoticeService } = await import('./operation-failure-notice.service');
+            const failure = message.data;
+            const retry = typeof failure.retryId === 'string' && /^[0-9a-f-]{36}$/i.test(failure.retryId)
+              ? () => window['ipcRenderer'].invoke('operation-failure:retry-origin', {
+                id: failure.retryId, origin: message.form,
+              }) : undefined;
+            data = await this.injector.get(OperationFailureNoticeService).startRepair(failure.evidence, retry);
+          } catch (error) {
+            data = { ok: false, error: error instanceof Error ? error.message : String(error) };
+          }
         } else if (message.data?.action === 'get-build-path') {
           // 返回当前项目的构建缓存路径
           try {
@@ -396,6 +411,20 @@ export class UiService {
     this.openToolList = this.openToolList.filter((e) => e !== name);
     this.openToolList.push(name);
     this.actionSubject.next({ action: 'open', type: 'tool', data: name });
+  }
+
+  async ensureNotificationAiLogin(): Promise<boolean> {
+    if (!this.isMainWindow && window['iWindow']?.send) {
+      const state = await window['iWindow'].send({ to: 'main', data: { action: 'get-auth-state' } });
+      if (state?.authenticated) return true;
+      await window['iWindow'].send({ to: 'main', data: { action: 'request-login', reason: 'notification-ai-process' } });
+      return false;
+    }
+    const state = this.authService.getAuthInitializationState();
+    if (state === 'idle' || state === 'checking') await this.authService.initializeAuth();
+    if (this.authService.isLoggedIn && !this.authService.isSessionInvalidating) return true;
+    this.authService.requestLogin('notification-ai-process');
+    return false;
   }
 
   private requestLoginForProtectedTool(name: string | null | undefined): boolean {
@@ -786,6 +815,10 @@ export class UiService {
   }
 
   openLog(target?: NoticeLogTarget): void {
+    if (!this.isMainWindow && window['iWindow']?.send) {
+      void window['iWindow'].send({ to: 'main', data: { action: 'open-notice-log', target } });
+      return;
+    }
     void this.openBottomSider('log');
     this.actionSubject.next({ action: 'reveal', type: 'log', data: target });
   }

@@ -167,21 +167,29 @@ describe('NotificationComponent progress animation', () => {
   it('invokes a scoped AI action on click without using the generic log handoff', async () => {
     const stateSubject = new BehaviorSubject<any>(null), onAiProcess = jasmine.createSpy('AI action');
     const openAndSendToChat = jasmine.createSpy('generic log handoff');
+    const ensureNotificationAiLogin = jasmine.createSpy('login gate').and.resolveTo(false);
     await TestBed.configureTestingModule({
       imports: [NotificationComponent, TranslateModule.forRoot()],
       providers: [{ provide: NoticeService, useValue: { stateSubject, restoreOwnedPresentation() {} } },
-        { provide: UiService, useValue: { openAndSendToChat } }],
+        { provide: UiService, useValue: { openAndSendToChat, ensureNotificationAiLogin } }],
     }).compileComponents();
     const fixture = TestBed.createComponent(NotificationComponent);
     fixture.detectChanges();
     stateSubject.next({ state: 'error', title: 'Save failed', detail: 'original diagnostic', onAiProcess });
     expect(onAiProcess).not.toHaveBeenCalled();
     fixture.nativeElement.querySelector('button.ai-process').click();
+    await fixture.whenStable();
+    expect(ensureNotificationAiLogin).toHaveBeenCalledTimes(1);
+    expect(onAiProcess).not.toHaveBeenCalled();
+    expect(fixture.nativeElement.querySelector('button.ai-process')).not.toBeNull();
+    ensureNotificationAiLogin.and.resolveTo(true);
+    fixture.nativeElement.querySelector('button.ai-process').click();
+    await fixture.whenStable();
     expect(onAiProcess).toHaveBeenCalledTimes(1);
     expect(openAndSendToChat).not.toHaveBeenCalled();
     stateSubject.next({ state: 'error', title: 'Directory replaced', detail: 'original diagnostic', allowAiProcess: false });
     expect(fixture.nativeElement.querySelector('button.ai-process')).toBeNull();
-    fixture.componentInstance.sendAI();
+    await fixture.componentInstance.sendAI();
     expect(openAndSendToChat).not.toHaveBeenCalled();
     fixture.destroy();
   });

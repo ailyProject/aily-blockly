@@ -24,7 +24,7 @@ describe('AilyChatDemandSessionService', () => {
     };
     projectPath.subscribe(path => projectService.currentProjectPath = path);
     const childToolProcess = {
-      acquire: async () => options.repairSupported === false ? {} : { projectRepairVersion: 1 },
+      acquire: async () => options.repairSupported === false ? {} : { projectRepairVersion: 1, operationRepairVersion: 1 },
       release: async () => undefined,
       onMessage: (
         _toolId: string,
@@ -148,6 +148,35 @@ describe('AilyChatDemandSessionService', () => {
     await expectAsync(harness.service.repairProject({ projectPath: '/tmp/project', operation: 'save',
       title: '工程保存异常', detail: 'Original failure' })).toBeRejectedWithError(/请更新/);
     expect(harness.sentMessages).toEqual([]);
+  });
+
+  it('passes a project-free failure and invokes only the exact attached repair once', async () => {
+    const harness = createHarness({ autoRespond: false });
+    const retry = jasmine.createSpy('resume only original operation').and.resolveTo({ ok: true });
+    const repaired = harness.service.repairOperation({
+      operation: 'builder_update', stage: 'download', title: 'Builder update failed', message: 'download failed',
+      code: 'ETIMEDOUT', detail: '[ETIMEDOUT] Download the originally selected Builder version.',
+    }, retry);
+    await Promise.resolve();
+    const request = harness.sentMessages[0];
+    expect(request['kind']).toBe('operation-repair');
+    expect(request['cwd']).toBeUndefined();
+    expect(request['allowOperationRepair']).toBeTrue();
+    expect(request['prompt']).toContain('ETIMEDOUT');
+
+    const message = { channel, type: 'repair-request', requestId: request['requestId'], callId: 'exact-host-repair' };
+    harness.emitProcessMessage({ ...message, requestId: 'another-repair' });
+    expect(retry).not.toHaveBeenCalled();
+    harness.emitProcessMessage(message);
+    harness.emitProcessMessage(message);
+    await Promise.resolve();
+    expect(retry).toHaveBeenCalledOnceWith();
+    expect(harness.sentMessages[1]).toEqual(jasmine.objectContaining({
+      type: 'repair-response', callId: 'exact-host-repair', result: { ok: true },
+    }));
+    harness.emitProcessMessage({ channel, type: 'response', requestId: request['requestId'],
+      result: { accepted: true, state: 'settled' } });
+    await repaired;
   });
 
   it('uses only the canonical SchematicAgent marker', async () => {

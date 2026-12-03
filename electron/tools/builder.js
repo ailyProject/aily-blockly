@@ -102,7 +102,8 @@ function registerHandlers(mainWindowProvider) {
   handlersRegistered = true;
 
   ipcMain.handle('aily-builder-status', async () => lifecycle.getStatus());
-  ipcMain.handle('aily-builder-check-update', async () => lifecycle.checkForUpdate());
+  ipcMain.handle('aily-builder-check-update', event => lifecycle.checkForUpdateForRenderer(event.sender.id));
+  ipcMain.handle('aily-builder-retry-failed-update', (event, token) => lifecycle.retryFailedUpdate(token, event.sender.id));
   ipcMain.handle('aily-builder-wait-ready', async () => {
     const result = await ensureReady();
     if (!result.ok) {

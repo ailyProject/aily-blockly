@@ -1,4 +1,5 @@
 @if (isStandalone) {
+<app-notification></app-notification>
 <app-sub-window [title]="titleKey | translate" [winBtns]="standaloneWinBtns" (closeEvent)="close()">
   <ng-container header-title-prefix>
     <ng-container *ngTemplateOutlet="hostStatusTpl"></ng-container>
@@ -75,7 +76,7 @@
   <div class="child-host-header-actions">
     @if (!isNativeObserver) {
     <button class="child-host-header-btn ccenter" type="button" [disabled]="hostStatus === 'starting'"
-      (click)="restart()" nz-tooltip nzTooltipPlacement="bottom" nzTooltipTitle="Restart" aria-label="Restart">
+      (click)="restartFromSurface()" nz-tooltip nzTooltipPlacement="bottom" nzTooltipTitle="Restart" aria-label="Restart">
       <i class="fa-light fa-rotate-right"></i>
     </button>
     }

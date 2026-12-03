@@ -159,4 +159,19 @@ describe('ProjectSettingDialogComponent package names', () => {
     expect(window['fs'].replaceProjectText).not.toHaveBeenCalled();
     expect(component.projectService.setPackageJson).not.toHaveBeenCalled();
   });
+
+  it('reports the underlying manifest failure after the rule file commits and does not replay it', async () => {
+    const component = createComponent({ name: 'demo', version: '1.0.0' });
+    component.operationFailures = { report: jasmine.createSpy('report') };
+    await component.loadProjectSettings();
+    component.syncRules = '*.tmp\n';
+    const error = Object.assign(new Error('original environment is not confirmed'), { code: 'LIBRARY_ENVIRONMENT_UNCERTAIN' });
+    component.projectService.setPackageJson.and.rejectWith(error);
+    await component.saveSettings();
+    const failure = component.operationFailures.report.calls.mostRecent().args[0];
+    expect(failure).toEqual(jasmine.objectContaining({ error, stage: 'project-config', target: { rulesSaved: true } }));
+    expect(failure.retry).toBeUndefined();
+    expect(rules).toBe('*.tmp\n');
+    expect(component.modal.close).not.toHaveBeenCalled();
+  });
 });

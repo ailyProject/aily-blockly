@@ -243,7 +243,14 @@ describe('toolbox library removal persistence', () => {
       currentProjectPath: '/project',
       changeLibraries: jasmine.createSpy('changeLibraries').and.resolveTo(),
       rebuildBlocklyRuntimeAfterLibraryChange: jasmine.createSpy('rebuild').and.resolveTo(),
+      captureCurrentProjectGuard: () => {
+        const path = component.projectService.currentProjectPath;
+        return () => component.projectService.currentProjectPath === path;
+      },
+      captureBlocklyLibraryRuntimeRetry: jasmine.createSpy('runtime repair'),
+      hasBlocklyRuntimeRecovery: () => false,
     };
+    component.operationFailures = { report: jasmine.createSpy('operation failure notice') };
     component.workflowService = { startInstall: () => true, finishInstall: jasmine.createSpy('finish') };
     component.message = { loading: () => {}, warning: jasmine.createSpy('warning'), success: jasmine.createSpy('success'), error: jasmine.createSpy('error') };
     component.translate = { instant: (key: string) => key };
@@ -266,12 +273,32 @@ describe('toolbox library removal persistence', () => {
 
   it('reports a failed removal and permits retry without rebuilding', async () => {
     const component = fixture();
-    component.projectService.changeLibraries.and.rejectWith(new Error('remove failed'));
+    const error = Object.assign(new Error('remove failed'), { code: 'LIBRARY_REMOVE_FAILED' });
+    component.projectService.changeLibraries.and.rejectWith(error);
     await component.removeLibrary(item);
     expect(component.projectService.rebuildBlocklyRuntimeAfterLibraryChange).not.toHaveBeenCalled();
     expect(component.workflowService.finishInstall).toHaveBeenCalledOnceWith(false, 'remove failed');
+    expect(component.operationFailures.report).toHaveBeenCalledOnceWith(jasmine.objectContaining({
+      operation: 'blockly-library-uninstall', stage: 'dependency-change', error, projectPath: '/project',
+      target: { packageSpec: item.libraryName }, retry: undefined,
+    }));
+    expect(component.message.error).not.toHaveBeenCalled();
     expect(component.message.success).not.toHaveBeenCalled();
     expect(component.removingLibraryNames.size).toBe(0);
+  });
+
+  it('offers only the runtime continuation after a successful dependency removal', async () => {
+    const component = fixture();
+    const retry = jasmine.createSpy('resume runtime').and.resolveTo();
+    component.projectService.captureBlocklyLibraryRuntimeRetry.and.returnValue(retry);
+    component.projectService.rebuildBlocklyRuntimeAfterLibraryChange.and.rejectWith(new Error('rebuild failed'));
+    await component.removeLibrary(item);
+    expect(component.operationFailures.report).toHaveBeenCalledOnceWith(jasmine.objectContaining({
+      operation: 'blockly-library-uninstall', stage: 'runtime-rebuild', retry,
+    }));
+    await component.operationFailures.report.calls.mostRecent().args[0].retry();
+    expect(retry).toHaveBeenCalledTimes(1);
+    expect(component.projectService.changeLibraries).toHaveBeenCalledTimes(1);
   });
 
   it('does not rebuild a replacement project or remove a used library', async () => {
