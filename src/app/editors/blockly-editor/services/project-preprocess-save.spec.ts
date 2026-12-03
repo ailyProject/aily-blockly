@@ -1,10 +1,12 @@
 import { fakeAsync, tick } from '@angular/core/testing';
 import { _BuilderService } from './builder.service';
 import { _ProjectService } from './project.service';
-import { ProcessState } from '@core/app-shell/public-api';
+import { NoticeService, ProcessState } from '@core/app-shell/public-api';
 import { Subject, BehaviorSubject } from 'rxjs';
 import { BlocklyComponent } from '../components/blockly/blockly.component';
 import { ProjectApplicationAdapter } from '../../../integrations/project/project-application.adapter';
+import { BlocklyProjectFailureNoticeService } from '../../../integrations/blockly/blockly-project-failure-notice.service';
+import { BlocklyProjectModelError } from './blockly-project-model';
 
 describe('complete save and background preprocess handoff', () => {
   let previousFs: any;
@@ -230,6 +232,32 @@ describe('background artifact publication during save and library undo', () => {
     tick(3000);
     expect(publish).toHaveBeenCalledTimes(1);
     expect(report).toHaveBeenCalledWith('Code generation error:', error);
+  }));
+
+  it('uses the actionable workspace notice when background generation finds duplicate block IDs', fakeAsync(() => {
+    const error = new BlocklyProjectModelError('BLOCKLY_DUPLICATE_ID', 'Duplicate block identity', ['id-one']);
+    const notices = new NoticeService({ update() {} } as any), repairProject = jasmine.createSpy('repairProject').and.resolveTo(undefined);
+    component.workspace = { isDragging: () => false, getInjectionDiv: () => null };
+    component.generatorRuntime = { getActiveGenerator: () => null };
+    component.codeGenerationSubject = new Subject();
+    component.projectService.getBlocklyProjectLoadStatus = () => ({ ready: true });
+    component.projectService.captureCurrentProjectGuard = () => () => true;
+    component.projectFailureNotice = new BlocklyProjectFailureNoticeService(notices, component.projectService, { repairProject } as any,
+      { instant: (key: string) => key } as any);
+    component.blocklyService.workspace = component.workspace;
+    component.blocklyService.runWithBackgroundProjectCode = jasmine.createSpy('generate').and.rejectWith(error);
+    const genericNotice = spyOn(console, 'error'), report = spyOn(console, 'warn');
+    component.initCodeGenerationDebounce();
+    component.codeGenerationSubject.next(); tick(500);
+    expect(notices.data.title).toBe('PROJECT.WORKSPACE_PREPARATION_ERROR');
+    expect(notices.data.text).toBe('PROJECT.BLOCK_IDENTITY_ERROR');
+    expect(genericNotice).not.toHaveBeenCalled();
+    expect(report).toHaveBeenCalledOnceWith('Code generation error:', error);
+    expect(repairProject).not.toHaveBeenCalled();
+    notices.data.onAiProcess!();
+    expect(repairProject).toHaveBeenCalledOnceWith(jasmine.objectContaining({ projectPath: '/project', operation: 'workspace',
+      code: 'BLOCKLY_DUPLICATE_ID', blockIds: ['id-one'] }));
+    component.destroy$.next();
   }));
 
   it('keeps the preview and dependency update when startup disk publication needs isolated recovery', fakeAsync(() => {

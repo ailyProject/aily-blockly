@@ -11,6 +11,8 @@ const scriptTypes = Object.keys(kinds).filter(type => kinds[type] !== 'definitio
 const legacySourceHashes = new Set([
   '4d3a8f44d8fbeffc76bdfe6648fa076e2474505ab359a81cd64bfa98aaef592b',
   'f19d9900bbaf14bcb159bc8e4f62bb5cce82af27e7265b90af5369ae2caaa10d',
+  // Parameter-binding revision of core-functions 1.0.1, with host-provided local symbols.
+  '12ba49cb7d7aa3f9ef094e7359134d1ad38be547410df09a351293a037301143',
 ]);
 const sourceHashes = new Set([
   ...legacySourceHashes,

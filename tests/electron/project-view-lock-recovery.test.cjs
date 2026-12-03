@@ -3,10 +3,12 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { fork } = require('node:child_process');
+const { randomUUID } = require('node:crypto');
 const { once } = require('node:events');
 const { buffer } = require('node:stream/consumers');
 const load = require('./fixtures/project-view-locks.cjs');
 const { tryAcquireFileLock } = require('../../child/scripts/native-file-lock');
+const { createProjectViewNavigation } = require('../../electron/project-view-navigation');
 const output = path.resolve(__dirname, '../test-results/abs-recovery-restart-20261026/view-locks'); fs.mkdirSync(output, { recursive: true });
 function fixture(t) {
   const project = fs.mkdtempSync(path.join(output, 'case-')); fs.mkdirSync(path.join(project, '.aily'));
@@ -79,6 +81,129 @@ test('an invalid existing owner record is retained and diagnosed, not replaced',
   const result = load({ pid: 101 }).tryAcquireLock(f.project);
   assert.equal(result.code, 'PROJECT_VIEW_OWNER_UNKNOWN'); assert.deepEqual(fs.readFileSync(f.lock), before);
 });
+
+for (const malformed of [false, true]) test(`interactive recovery atomically acquires the exact ${malformed ? 'malformed' : 'unconfirmed'} view`, t => {
+  const f = fixture(t), locks = load({ pid: 101, processState: () => undefined });
+  if (malformed) fs.writeFileSync(f.lock, '{incomplete');
+  else f.write(f.owner);
+  const abi = path.join(f.project, 'project.abi');
+  const writer = path.join(path.dirname(f.lock), 'project-files.write.lock');
+  fs.writeFileSync(abi, 'existing project');
+  fs.writeFileSync(writer, 'independent writer evidence');
+  const original = fs.readFileSync(f.lock);
+  try {
+    const blocked = locks.tryAcquireLock(f.project, { recoveryScope: 1 });
+    assert.equal(blocked.code, 'PROJECT_VIEW_OWNER_UNKNOWN');
+    assert.match(blocked.recoveryToken, /^[a-f0-9]{64}$/);
+    assert.deepEqual(fs.readFileSync(f.lock), original);
+    assert.equal(locks.tryAcquireLock(f.project, { recoveryToken: blocked.recoveryToken, recoveryScope: 2 }).code, 'PROJECT_VIEW_CHANGED');
+    assert.equal(locks.tryAcquireLock(f.project, { recoveryToken: blocked.recoveryToken, recoveryScope: 1, strict: true }).code, 'PROJECT_VIEW_CHANGED');
+    assert.deepEqual(fs.readFileSync(f.lock), original);
+
+    const result = locks.tryAcquireLock(f.project, { recoveryToken: blocked.recoveryToken, recoveryScope: 1 });
+    assert.equal(result.ok, true);
+    assert.equal(result.recoveredStale, true);
+    assert.equal(locks.isHeld(f.project, result.viewToken), true);
+    assert.equal(JSON.parse(fs.readFileSync(f.lock)).viewToken, result.viewToken);
+    assert.equal(fs.readFileSync(abi, 'utf8'), 'existing project');
+    assert.equal(fs.readFileSync(writer, 'utf8'), 'independent writer evidence');
+    assert.equal(locks.tryAcquireLock(f.project, { recoveryToken: blocked.recoveryToken, recoveryScope: 1 }).code, 'PROJECT_VIEW_CHANGED');
+  } finally { locks.releaseAll(); }
+});
+
+test('interactive recovery refuses a changed marker even when its bytes still match', t => {
+  const f = fixture(t), locks = load({ pid: 101, processState: () => false });
+  f.write(f.owner);
+  const { recoveryToken } = locks.tryAcquireLock(f.project);
+  assert.ok(recoveryToken);
+  fs.renameSync(f.lock, f.lock + '.previous');
+  f.write(f.owner);
+  const replacement = fs.lstatSync(f.lock).ino;
+  assert.equal(locks.tryAcquireLock(f.project, { recoveryToken }).code, 'PROJECT_VIEW_CHANGED');
+  assert.equal(fs.lstatSync(f.lock).ino, replacement);
+  assert.equal(locks.isHeld(f.project), false);
+});
+
+test('interactive recovery does not offer to replace a hard-linked marker', t => {
+  const f = fixture(t), locks = load({ pid: 101, processState: () => false });
+  f.write(f.owner);
+  const { recoveryToken } = locks.tryAcquireLock(f.project);
+  assert.ok(recoveryToken);
+  const alias = f.lock + '.alias';
+  fs.linkSync(f.lock, alias);
+  assert.equal(locks.tryAcquireLock(f.project).recoveryToken, undefined);
+  assert.equal(locks.tryAcquireLock(f.project, { recoveryToken }).code, 'PROJECT_VIEW_CHANGED');
+  assert.equal(fs.readFileSync(alias, 'utf8'), JSON.stringify(f.owner));
+});
+
+test('interactive recovery rechecks for a live legacy owner after the user confirmation', t => {
+  let running = false;
+  const f = fixture(t), locks = load({ pid: 101, processState: () => running });
+  f.write(f.owner);
+  const { recoveryToken } = locks.tryAcquireLock(f.project);
+  assert.ok(recoveryToken);
+  running = true;
+  const original = fs.readFileSync(f.lock);
+  assert.equal(locks.tryAcquireLock(f.project).recoveryToken, undefined);
+  const result = locks.tryAcquireLock(f.project, { recoveryToken });
+  assert.equal(result.code, 'PROJECT_VIEW_OCCUPIED');
+  assert.equal(result.recoveryToken, undefined);
+  assert.deepEqual(fs.readFileSync(f.lock), original);
+});
+
+test('the interactive recovery token never bypasses a held native guard', t => {
+  const f = fixture(t), locks = load({ pid: 101, processState: () => false });
+  f.write(f.owner);
+  const { recoveryToken } = locks.tryAcquireLock(f.project);
+  assert.ok(recoveryToken);
+  const guard = tryAcquireFileLock(path.join(f.project, '.aily', 'project-view.guard'));
+  assert.ok(guard);
+  try { assert.equal(locks.tryAcquireLock(f.project, { recoveryToken }).code, 'PROJECT_VIEW_BUSY'); }
+  finally { guard.close(); }
+  assert.equal(JSON.parse(fs.readFileSync(f.lock)).pid, f.owner.pid);
+});
+
+test('interactive recovery during a navigation keeps the current view until the original project is promoted', t => {
+  const source = fixture(t), target = fixture(t), locks = load({ pid: 101, processState: () => false });
+  target.write(target.owner);
+  const navigation = createProjectViewNavigation(locks), rendererGeneration = 1;
+  const request = { requestId: randomUUID(), rendererGeneration, sourceProject: source.project, projectPath: target.project };
+  try {
+    const original = locks.tryAcquireLock(source.project);
+    assert.equal(original.ok, true);
+    navigation.selectLegacy(source.project, rendererGeneration);
+    const { recoveryToken } = navigation.reserve(request, { recoveryScope: rendererGeneration });
+    assert.ok(recoveryToken);
+    const reserved = navigation.reserve(request, { recoveryToken, recoveryScope: rendererGeneration });
+    assert.equal(reserved.reserved, true);
+    assert.equal(navigation.currentProject(), original.normalizedPath);
+    assert.equal(locks.isHeld(source.project, original.viewToken), true);
+    assert.equal(navigation.promote(request).ok, true);
+    assert.equal(navigation.currentProject(), reserved.normalizedPath);
+    assert.equal(locks.isHeld(source.project), false);
+    assert.equal(locks.isHeld(target.project, reserved.viewToken), true);
+  } finally { locks.releaseAll(); }
+});
+
+test('a dead or reused local Windows PID allows opening the original project with a legacy marker', { skip: process.platform !== 'win32' }, t => {
+  for (const running of [false, true]) {
+    const f = fixture(t); f.write(f.owner);
+    const locks = load({ processState: () => running, legacyVolume: { local: true, image: __filename } });
+    try {
+      assert.equal(locks.inspectViewLock(f.project).state, 'available');
+      assert.equal(locks.tryAcquireLock(f.project).recoveredStale, true);
+      assert.equal(locks.captureHeldView(f.project).viewToken, JSON.parse(fs.readFileSync(f.lock)).viewToken);
+    } finally { locks.releaseAll(); }
+  }
+});
+
+test('a local legacy process still using the recorded executable retains its marker', { skip: process.platform !== 'win32' }, t => {
+  const f = fixture(t); f.write(f.owner);
+  const locks = load({ processState: () => true, legacyVolume: { local: true, image: f.owner.execPath } });
+  assert.equal(locks.tryAcquireLock(f.project).ok, false);
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.lock)), f.owner);
+});
+
 test('a missing local PID cannot settle a hostname-free legacy record on shared storage', t => {
   const f = fixture(t); f.write(f.owner);
   const locks = load({ pid: 101, processState: () => false });

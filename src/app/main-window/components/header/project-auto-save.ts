@@ -13,6 +13,7 @@ export class ProjectAutoSave {
     dirty: () => Promise<boolean>;
     save: (path: string) => Promise<{ success: boolean; projectSaved?: boolean; code?: string; error?: string }>;
     busy?: (busy: boolean) => void;
+    failed?: (path: string, failure: unknown) => void;
     state: (state: AutoSaveState, error?: string) => void;
   }) {}
 
@@ -47,9 +48,14 @@ export class ProjectAutoSave {
       this.hooks.state('saving');
       const result = await this.hooks.save(path);
       const saved = result.success || (result.projectSaved === true && result.code === 'BUILD_WORKSPACE_BUSY');
-      if (this.current(path, revision)) this.hooks.state(saved ? 'saved' : 'error', saved ? undefined : result.error);
+      if (!this.current(path, revision)) return;
+      this.hooks.state(saved ? 'saved' : 'error', saved ? undefined : result.error);
+      if (!saved) this.hooks.failed?.(path, result);
     } catch (error) {
-      if (this.current(path, revision)) this.hooks.state('error', error instanceof Error ? error.message : String(error));
+      if (this.current(path, revision)) {
+        this.hooks.state('error', error instanceof Error ? error.message : String(error));
+        this.hooks.failed?.(path, error);
+      }
     } finally { this.running = false; this.hooks.busy?.(false); }
   }
 }

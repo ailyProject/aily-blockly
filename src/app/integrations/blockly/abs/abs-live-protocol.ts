@@ -1,14 +1,16 @@
-import { assertGenerationCandidate, assertGenerationProjectionRequest, assertGenerationProtocolVersion, assertGenerationRequest, readGenerationApplyValidation, readMergedAuthorSources } from './abs-generation-protocol';
+import { ABS_FULL_REPLACEMENT_VERSION, assertGenerationCandidate, assertGenerationProjectionRequest, assertGenerationProtocolVersion, assertGenerationRequest, readGenerationApplyValidation, readMergedAuthorSources } from './abs-generation-protocol';
 import { serializeAbsFailure } from './abs-diagnostics';
 import { AbsSyncError } from './abs-state';
 import { readAbsBlockStateRequest } from './abs-block-state';
 import { assertProgramDriftShape } from './abs-program-drift';
+import { readAbsBlockConfiguration } from './abs-configured-block';
 
 // Only obsolete remote writes are retired. Native UI editing is unrelated to this boundary.
 const retiredWrites = new Set(['abi_add', 'abi_delete', 'abi_connect', 'abi_set_field', 'abi_move']);
 const generationOperations = new Set(['abs_projection', 'abs_validate', 'abs_apply', 'abs_recovery']);
 
-export const ABS_LIVE_PROTOCOL = Object.freeze({ generation: 2, absSchema: 2, legacyAbiWrites: false, workingCandidateVersion: 1 });
+export const ABS_LIVE_PROTOCOL = Object.freeze({ generation: 2, absSchema: 2, legacyAbiWrites: false, workingCandidateVersion: 1,
+  fullReplacementVersion: ABS_FULL_REPLACEMENT_VERSION });
 
 /** Protocol support is static; it grants no workspace, candidate or write authority. */
 export function absProtocolReply(project: string, input: Record<string, unknown>) {
@@ -33,6 +35,10 @@ export function rejectAbsLiveRequest(operation: string, input: Record<string, an
       });
     }
     if (operation === 'blocks_set_state') { readAbsBlockStateRequest(input); return null; }
+    if (operation === 'abs_capabilities' && Object.hasOwn(input, 'fields')) {
+      readAbsBlockConfiguration(input);
+      return null;
+    }
     if (!generationOperations.has(operation)) return null;
     if (operation === 'abs_recovery' && ['recover_project', 'cancel_project'].includes(input['action'])) {
       assertGenerationProtocolVersion(input);
@@ -43,7 +49,11 @@ export function rejectAbsLiveRequest(operation: string, input: Record<string, an
       return null;
     }
     assertGenerationRequest(input);
-    if (operation === 'abs_recovery' && input['action'] === 'candidate_capture') readMergedAuthorSources(input['mergedAuthorSources']);
+    if (operation === 'abs_recovery' && input['action'] === 'candidate_capture') {
+      readMergedAuthorSources(input['mergedAuthorSources']);
+      if (input['replacementVersion'] !== undefined && typeof input['replacementVersion'] !== 'boolean')
+        throw new AbsSyncError('ABS_REQUEST_INVALID', 'Invalid full replacement version option.');
+    }
     if (operation === 'abs_recovery' && input['action'] === 'reconcile_program') {
       if (Object.keys(input).some(key => !['version', 'requestId', 'action', 'observation'].includes(key)))
         throw new AbsSyncError('ABS_REQUEST_INVALID', 'Program reconciliation accepts only its exact observation.');

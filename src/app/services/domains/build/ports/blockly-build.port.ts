@@ -1,11 +1,12 @@
 import { InjectionToken } from '@angular/core';
-import type { BuildCheckpoint } from '../build-result-snapshot';
+import type { BuildCheckpoint, BuildResultSnapshot } from '../build-result-snapshot';
 import type { ProjectBuildLogReference } from '../project-build-log';
 import type { BuildSnapshot } from '../build-snapshot';
 import type { BuildLocalFallbackControl } from '../../../../utils/cloud-build-progress.utils';
 
 export interface BlocklyBuildInput {
   projectPath: string;
+  source?: BuildResultSnapshot['source'];
   graphSemanticRevision?: string;
   requestId?: string;
   preprocessOnly?: boolean;

@@ -23,6 +23,7 @@ import { beginNativeFieldDependencies } from './blockly-native-field-dependencie
 import { registerCustomFunctionContract } from './blockly-custom-function-contract';
 import { isAilyDataRef, projectDataFieldReference, registerProjectDataBlockDefinition, wrapProjectDataGeneratorFunctions, installProjectDataImageCache } from '@domain/project/project-data/public-api';
 import { decodeNativeCandidateRequest, encodeNativeCandidateResult, type NativeCandidateWireRequest } from './blockly-native-transfer';
+import { prepareNativeBlockInspection } from './blockly-native-block-inspection';
 
 /** Bundled with the actual host implementations into an independent JavaScript realm. */
 export function installNativeCandidateRealm(): void {
@@ -192,7 +193,8 @@ export function installNativeCandidateRealm(): void {
           }
         };
       }
-      phase = request.verify ? 'final ABI verification' : request.abs !== undefined ? 'ABS binding' : 'explicit block configuration';
+      phase = request.verify ? 'final ABI verification' : request.abs !== undefined ? 'ABS binding'
+        : request.inspect ? 'block configuration inspection' : 'explicit block configuration';
       const models = new NativeCandidateModels(workspace, request.variables);
       if (!request.verify) models.load();
       const execution = new NativeCandidateWorkspace(native, workspace, observer, assertClean, models, request.creations, declarations);
@@ -207,6 +209,7 @@ export function installNativeCandidateRealm(): void {
       const binding = request.abs !== undefined ? bindNativeAbs(request.abs!, execution, declarations, request.identities, values.materialize, request.hostCalls,
         request.modelRequestId && generator
           ? { generator, requestId: request.modelRequestId, retainedCalls: request.retainedModelCalls, retainedIds: request.retainedModelIds } : undefined) : undefined;
+      const inspect = request.inspect && prepareNativeBlockInspection(execution, declarations, request.inspect);
       if (!request.verify && !binding) for (const operation of request.blocks) execution.create(operation);
       if (!request.verify) {
         construction!.prepare();
@@ -220,7 +223,10 @@ export function installNativeCandidateRealm(): void {
       }
       progress('readback');
       const result = request.verify ? await verifyNativeAbi(native, workspace, request.verify, generator, assertClean, readPrepared, uiTasks, progress, () => comments.drain(), yieldUi)
-        : uiTasks.withoutScheduling(() => binding ? binding() : execution.result());
+        : uiTasks.withoutScheduling(() => {
+          const observed = binding ? binding() : execution.result();
+          return inspect ? { ...observed, configuration: inspect(observed.state) } : observed;
+        });
       assertClean();
       values.assertReferences(result.state);
       phase = 'candidate cleanup';

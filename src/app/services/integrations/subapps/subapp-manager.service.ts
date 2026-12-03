@@ -147,8 +147,8 @@ export class SubappManagerService implements OnDestroy {
     return this.initializePromise;
   }
 
-  async refresh(force = true): Promise<void> {
-    await this.load(force ? 'network-first' : 'cache-first');
+  async refresh(force = true, throwOnError = false): Promise<void> {
+    await this.load(force ? 'network-first' : 'cache-first', this.currentLocale(), true, throwOnError);
   }
 
   /** Share startup's existing refresh so defaults see remote entries even when
@@ -167,10 +167,14 @@ export class SubappManagerService implements OnDestroy {
     return this.mutate('reinstall', id, options);
   }
 
-  async repair(id: string): Promise<Record<string, unknown>> {
+  async repair(id: string, expectedVersion?: string, expectedPackageName?: string): Promise<Record<string, unknown>> {
     const api = (window as any).electronAPI?.subapps;
     if (!api?.repair) throw new Error('The host does not support same-version subapp repair.');
-    const result = await api.repair({ id });
+    const result = await api.repair({
+      id,
+      ...(expectedVersion === undefined ? {} : { expectedVersion }),
+      ...(expectedPackageName === undefined ? {} : { expectedPackageName }),
+    });
     await this.refresh(false);
     return result;
   }
@@ -179,8 +183,26 @@ export class SubappManagerService implements OnDestroy {
     return this.mutate('update', id, options);
   }
 
-  downloadUpdate(id: string): Promise<void> {
-    return this.mutate('downloadUpdate', id);
+  downloadUpdate(id: string, expectedVersion?: string): Promise<void> {
+    return this.mutate('downloadUpdate', id, { expectedVersion });
+  }
+
+  async resumeFailedUpdateDownload(target: {
+    id: string; toolId: string; packageName: string; installedVersion?: string | null; version: string;
+  }): Promise<void> {
+    await this.refresh(false);
+    const current = this.state.apps.find(item => item.id === target.id && item.toolId === target.toolId);
+    if (!current || current.packageName !== target.packageName || current.installedVersion !== target.installedVersion ||
+      (current.updateStatus.targetVersion || current.availableVersion) !== target.version) {
+      throw new Error('原下载的子应用或版本已变更。');
+    }
+    if (current.updateStatus.ready === true || current.updateStatus.state === 'ready') return;
+    if (current.updateStatus.state !== 'failed') throw new Error('原更新下载已进入其他阶段。');
+    await this.mutate('downloadUpdate', target.id, {
+      expectedVersion: target.version,
+      expectedPackageName: target.packageName,
+      expectedInstalledVersion: target.installedVersion,
+    });
   }
 
   installUpdate(id: string, options: { forceClose?: boolean } = {}): Promise<void> {
@@ -235,6 +257,7 @@ export class SubappManagerService implements OnDestroy {
     strategy: CatalogLoadStrategy,
     locale = this.currentLocale(),
     showLoading = true,
+    throwOnError = false,
   ): Promise<void> {
     const api = (window as any).electronAPI?.subapps;
     if (!api?.list) {
@@ -263,6 +286,7 @@ export class SubappManagerService implements OnDestroy {
           warning: this.errorMessage(error),
         });
       }
+      if (throwOnError) throw this.presentableError(error);
     }
   }
 
@@ -273,7 +297,7 @@ export class SubappManagerService implements OnDestroy {
   private async mutate(
     action: 'install' | 'reinstall' | 'update' | 'downloadUpdate' | 'installUpdate' | 'uninstall',
     id: string,
-    options: { forceClose?: boolean } = {},
+    options: { forceClose?: boolean; expectedVersion?: string; expectedPackageName?: string; expectedInstalledVersion?: string | null } = {},
   ): Promise<void> {
     const api = (window as any).electronAPI?.subapps;
     const operation = api?.[action];
@@ -296,7 +320,16 @@ export class SubappManagerService implements OnDestroy {
         id,
         locale: this.currentLocale(),
         forceClose: options.forceClose === true,
+        ...(options.expectedVersion === undefined ? {} : { expectedVersion: options.expectedVersion }),
+        ...(options.expectedPackageName === undefined ? {} : { expectedPackageName: options.expectedPackageName }),
+        ...(options.expectedInstalledVersion === undefined ? {} : { expectedInstalledVersion: options.expectedInstalledVersion }),
       });
+      if (result?.ok === false) {
+        throw Object.assign(new Error(result.error || 'Subapp operation failed'), {
+          code: result.code, detail: result.detail, requiresForceClose: result.requiresForceClose,
+          keepsPreviousVersion: result.keepsPreviousVersion,
+        });
+      }
       this.applyResult(result);
       const completedProgress: SubappInstallProgress = {
         id,
@@ -449,7 +482,7 @@ export class SubappManagerService implements OnDestroy {
     const message = source.message.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, '');
     const extra = source as Error & { code?: string; requiresForceClose?: boolean; keepsPreviousVersion?: boolean };
     if (message === source.message) return source as Error & { code?: string; requiresForceClose?: boolean };
-    const wrapped = new Error(message) as Error & {
+    const wrapped = new Error(message, { cause: source }) as Error & {
       code?: string;
       requiresForceClose?: boolean;
       keepsPreviousVersion?: boolean;

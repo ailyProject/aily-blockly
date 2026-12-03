@@ -18,7 +18,7 @@ import { NzModalService } from 'ng-zorro-antd/modal';
 import Sortable from 'sortablejs';
 import { ToolContainerComponent } from '../../components/tool-container/tool-container.component';
 import { SubWindowComponent } from '../../components/sub-window/sub-window.component';
-import { UiService } from '@core/app-shell/public-api';
+import { OperationFailureNoticeService, UiService } from '@core/app-shell/public-api';
 import { ProjectService } from '@domain/project/public-api';
 import {
   APP_STORE_ZONES,
@@ -98,6 +98,7 @@ export class AppStoreComponent implements OnInit, AfterViewInit, OnDestroy {
     private modal: NzModalService,
     private translate: TranslateService,
     private configService: ConfigService,
+    private operationFailures: OperationFailureNoticeService,
   ) { }
 
   ngOnInit(): void {
@@ -495,20 +496,23 @@ export class AppStoreComponent implements OnInit, AfterViewInit, OnDestroy {
     this.pendingCatalogId = subapp.catalogId;
     this.pendingProgress = 1;
     this.cdr.markForCheck();
+    let stage: string = action;
     try {
       if (action !== 'install') {
+        stage = 'stop-runtime';
         await this.childToolProcess.stop(app.id);
       }
       if (action === 'uninstall') {
+        stage = 'close-surface';
         this.uiService.closeTool(app.id);
       }
+      stage = action;
       await this.runSubappMutationWithBusyRetry(action, app);
       this.pendingProgress = 100;
       this.message.success(this.translate.instant(`APP_STORE.${action.toUpperCase()}_SUCCESS`, { name: app.name }));
     } catch (error) {
       if (!this.isBusyCancelledError(error)) {
-        const message = this.readableActionError(error);
-        this.message.error(this.translate.instant('APP_STORE.ACTION_FAILED', { message }));
+        this.reportSubappFailure(`subapp.${action}`, stage, error, app);
       }
     } finally {
       this.pendingCatalogId = '';
@@ -528,13 +532,16 @@ export class AppStoreComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   private async retrySubappUpdateDownload(app: AppItem): Promise<void> {
-    const catalogId = app.subapp?.catalogId;
-    if (!catalogId) return;
+    const subapp = app.subapp;
+    if (!subapp) return;
+    const { catalogId, installedVersion, packageName } = subapp;
+    const version = subapp.updateStatus.targetVersion || subapp.availableVersion;
     try {
-      await this.subappManager.downloadUpdate(catalogId);
+      await this.subappManager.downloadUpdate(catalogId, version || undefined);
     } catch (error) {
-      const message = this.readableActionError(error);
-      this.message.error(this.translate.instant('APP_STORE.ACTION_FAILED', { message }));
+      this.reportSubappFailure('subapp.download-update', 'download', error, app, version
+        ? () => this.subappManager.resumeFailedUpdateDownload({ id: catalogId, toolId: app.id, packageName, installedVersion, version })
+        : undefined);
     }
   }
 
@@ -604,6 +611,7 @@ export class AppStoreComponent implements OnInit, AfterViewInit, OnDestroy {
     this.pendingCatalogId = subapp.catalogId;
     this.pendingProgress = 1;
     this.cdr.markForCheck();
+    let stage = 'prepare';
     try {
       if (wasActive && !app.extension) {
         const preparation = await this.mainUiAutomation.controlChildApp({
@@ -612,20 +620,23 @@ export class AppStoreComponent implements OnInit, AfterViewInit, OnDestroy {
           strictLifecycle: true,
         });
         if (preparation['ok'] !== true) {
-          throw new Error(String(preparation['message'] || '子应用尚未准备好更新'));
+          throw Object.assign(new Error(String(preparation['message'] || '子应用尚未准备好更新')), { code: preparation['code'] });
         }
       }
+      stage = 'stop-runtime';
       await this.childToolProcess.forceStop(app.id);
       processStopped = true;
       if (!wasActive && !app.extension) {
         this.uiService.closeTool(app.id);
       }
+      stage = subapp.updatePolicy ? 'install-staged-update' : 'update-package';
       await this.runSubappMutationWithBusyRetry(
         subapp.updatePolicy ? 'installUpdate' : 'update',
         app,
         { forceClose },
       );
       updateInstalled = true;
+      stage = 'verify-version';
       this.pendingProgress = 100;
       const updatedApp = this.subappManager.getCatalogApps()
         .find((item) => item.subapp?.catalogId === subapp.catalogId);
@@ -646,8 +657,7 @@ export class AppStoreComponent implements OnInit, AfterViewInit, OnDestroy {
       this.message.success(this.translate.instant('APP_STORE.UPDATE_SUCCESS', { name: app.name }));
     } catch (error) {
       if (!this.isBusyCancelledError(error)) {
-        const message = this.readableActionError(error);
-        this.message.error(this.translate.instant('APP_STORE.ACTION_FAILED', { message }));
+        this.reportSubappFailure('subapp.update', stage, error, app);
       }
       if (wasActive && processStopped && !updateInstalled) {
         restartPreviousVersion = true;
@@ -708,8 +718,7 @@ export class AppStoreComponent implements OnInit, AfterViewInit, OnDestroy {
         { name: app.name },
       ));
     } catch (error) {
-      const message = this.readableActionError(error);
-      this.message.error(this.translate.instant('APP_STORE.ACTION_FAILED', { message }));
+      this.reportSubappFailure('subapp.coder-editor-update', restartOnly ? 'restart' : 'update-and-restart', error, app);
     } finally {
       this.pendingCatalogId = '';
       this.pendingProgress = 0;
@@ -786,9 +795,23 @@ export class AppStoreComponent implements OnInit, AfterViewInit, OnDestroy {
     return /EBUSY|resource busy|被占用/i.test(String(err.message || ''));
   }
 
-  private readableActionError(error: unknown): string {
-    const message = error instanceof Error ? error.message : String(error || 'Unknown error');
-    return message.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, '');
+  private reportSubappFailure(operation: string, stage: string, error: unknown, app?: AppItem,
+    retry?: () => Promise<unknown>, catalogId = app?.subapp?.catalogId): void {
+    const subapp = app?.subapp;
+    this.operationFailures.report({
+      operation, stage, error, retry,
+      title: this.translate.instant('APP_STORE.ACTION_FAILED', { message: app?.name || catalogId || '' }),
+      target: {
+        ...(catalogId ? { catalogId } : {}),
+        ...(app ? { toolId: app.id } : {}),
+        ...(subapp ? {
+          packageName: subapp.packageName,
+          installedVersion: subapp.installedVersion || '',
+          targetVersion: subapp.updateStatus.targetVersion || subapp.availableVersion,
+          updateStage: subapp.updateStatus.state,
+        } : {}),
+      },
+    });
   }
 
   private isBusyCancelledError(error: unknown): boolean {
@@ -812,14 +835,18 @@ export class AppStoreComponent implements OnInit, AfterViewInit, OnDestroy {
 
     this.pendingCatalogId = catalogId;
     this.cdr.markForCheck();
+    let stage = 'restart-runtime';
     try {
       const result = await this.mainUiAutomation.controlChildApp({
         toolId: app.id,
         action: 'restart',
       });
       if (result['ok'] !== true) {
-        throw new Error(String(result['message'] || this.translate.instant('APP_STORE.RESTART_FAILED')));
+        throw Object.assign(new Error(String(result['message'] || this.translate.instant('APP_STORE.RESTART_FAILED'))), {
+          code: result['code'], detail: result['detail'],
+        });
       }
+      stage = 'verify-running-version';
       const expectedVersion = app.subapp?.updateStatus.ready === true
         || app.subapp?.updateStatus.state === 'ready'
         ? String(app.subapp?.availableVersion || '').trim()
@@ -827,14 +854,15 @@ export class AppStoreComponent implements OnInit, AfterViewInit, OnDestroy {
       const restartedHost = result['host'] as Record<string, unknown> | undefined;
       const runningVersion = String(restartedHost?.['version'] || '').trim();
       if (expectedVersion && runningVersion !== expectedVersion) {
-        throw new Error(`子应用运行版本校验失败：应为 ${expectedVersion}，实际为 ${runningVersion || '未知'}`);
+        throw Object.assign(new Error(`子应用运行版本校验失败：应为 ${expectedVersion}，实际为 ${runningVersion || '未知'}`), {
+          code: 'SUBAPP_RUNTIME_VERSION_MISMATCH',
+        });
       }
       await this.subappManager.refresh(false);
       await this.refreshSubappActiveVersion(app);
       this.message.success(this.translate.instant('APP_STORE.RESTART_SUCCESS', { name: app.name }));
     } catch (error) {
-      const message = this.readableActionError(error);
-      this.message.error(this.translate.instant('APP_STORE.ACTION_FAILED', { message }));
+      this.reportSubappFailure('subapp.restart', stage, error, app);
       throw error;
     } finally {
       this.pendingCatalogId = '';
@@ -843,12 +871,13 @@ export class AppStoreComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   private async checkSubappUpdateFromCatalog(catalogId: string): Promise<void> {
+    const original = this.subappManager.getCatalogApps().find(item => item.subapp?.catalogId === catalogId);
     this.clearUninstallConfirmation();
     this.checkingCatalogId = catalogId;
     this.cdr.markForCheck();
 
     try {
-      await this.subappManager.refresh(true);
+      await this.subappManager.refresh(true, true);
       if (this.subappManager.state.error) {
         throw new Error(this.subappManager.state.error);
       }
@@ -856,7 +885,9 @@ export class AppStoreComponent implements OnInit, AfterViewInit, OnDestroy {
       const refreshedApp = this.subappManager.getCatalogApps()
         .find((item) => item.subapp?.catalogId === catalogId);
       if (!refreshedApp?.subapp?.installed) {
-        throw new Error(`Installed subapp was not found after refreshing the catalog: ${catalogId}`);
+        throw Object.assign(new Error(`Installed subapp was not found after refreshing the catalog: ${catalogId}`), {
+          code: 'SUBAPP_CATALOG_TARGET_UNAVAILABLE',
+        });
       }
 
       const updateStatus = refreshedApp.subapp.updateStatus;
@@ -884,8 +915,14 @@ export class AppStoreComponent implements OnInit, AfterViewInit, OnDestroy {
         name: refreshedApp.name,
       }));
     } catch (error) {
-      const message = this.readableActionError(error);
-      this.message.error(this.translate.instant('APP_STORE.CHECK_UPDATE_FAILED', { message }));
+      this.reportSubappFailure('subapp.check-update', 'catalog-refresh', error, original, async () => {
+        await this.subappManager.refresh(true, true);
+        if (this.subappManager.state.error) throw new Error(this.subappManager.state.error);
+        const current = this.subappManager.state.apps.find(item => item.id === catalogId && item.installed);
+        if (!current || (original?.subapp && current.packageName !== original.subapp.packageName)) {
+          throw new Error('原子应用已卸载或已从目录移除。');
+        }
+      }, catalogId);
     } finally {
       this.checkingCatalogId = '';
       this.cdr.markForCheck();

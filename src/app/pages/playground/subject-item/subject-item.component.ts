@@ -12,7 +12,7 @@ import {
   PlatformService,
 } from '@core/platform/public-api';
 import { PlaygroundService } from '../playground.service';
-import { UiService } from '@core/app-shell/public-api';
+import { OperationFailureNoticeService, UiService } from '@core/app-shell/public-api';
 
 @Component({
   selector: 'app-subject-item',
@@ -49,6 +49,7 @@ export class SubjectItemComponent {
     private uiService: UiService,
     private platformService: PlatformService,
     private translate: TranslateService,
+    private operationFailures?: OperationFailureNoticeService,
   ) { }
 
   ngOnInit() {
@@ -87,7 +88,10 @@ export class SubjectItemComponent {
 
     this.message.loading(this.translate.instant('PLAYGROUND.LOADING_EXAMPLE'));
     currentItem.loading = true;
-    
+    const currentView = this.projectService.captureProjectNavigationGuard?.();
+    let stage = 'prepare-example-package';
+    let imported: string | undefined;
+    let retry: (() => Promise<void>) | undefined;
     try {
       const appDataPath = this.configService.data.appdata_path[this.configService.data.platform].replace('%HOMEPATH%', window['path'].getUserHome());
       const examplePath = `${appDataPath}/node_modules/${this.exampleItem.name}/${path}`;
@@ -97,6 +101,7 @@ export class SubjectItemComponent {
       if (!this.electronService.exists(examplePath) || !this.electronService.exists(abiFilePath)) {
         await this.cmdService.runAsyncChecked(`npm install ${this.exampleItem.name} --prefix "${appDataPath}"`, undefined, true, false);
       }
+      if (currentView && !currentView()) return;
 
       // 将path路径中的最后文件夹名添加"_`generateDateString()`"后缀
       const lastFolderName = path.split('/').pop();
@@ -104,12 +109,35 @@ export class SubjectItemComponent {
       const separator = this.platformService.getPlatformSeparator();
       const targetPath = `${this.projectService.projectRootPath}${separator}${targetPathName}`;
       console.log('目标路径: ', targetPath);
-      this.projectService.importProjectDirectory(examplePath, targetPath);
-      await this.projectService.initializeProjectDataSchema(targetPath, undefined, undefined, { deferToLoad: true });
+      stage = 'copy-directory';
+      const copy = imported = this.projectService.importProjectDirectory(examplePath, targetPath);
+      const attachment = () => JSON.stringify(window['fs']?.captureProjectAttachment?.(copy));
+      const original = attachment();
+      const assertCopy = () => {
+        if (original && attachment() !== original) throw new Error('原例程目录已被替换。');
+      };
+      stage = 'prepare-copied-directory';
+      await this.projectService.initializeProjectDataSchema(copy, assertCopy, undefined, { deferToLoad: true });
+      if (currentView && !currentView()) return;
+      stage = 'open-copied-directory';
+      const originalAfterOpen = this.projectService.captureProjectNavigationGuard?.(true);
+      try { await this.projectService.openImportedDirectory(copy, assertCopy); }
+      catch (error) {
+        const current = this.projectService.captureProjectNavigationGuard?.();
+        if (original && current && (originalAfterOpen?.() || this.projectService.currentProjectPath === copy)) {
+          retry = async () => {
+            if (!current() || this.projectService.isProjectOpening) throw new Error('原例程操作的工程视图已切换。');
+            return this.projectService.openImportedDirectory(copy, assertCopy);
+          };
+        }
+        throw error;
+      }
       this.uiService.updateFooterState({ state: 'done', text: this.translate.instant('PLAYGROUND.EXAMPLE_LOAD_SUCCESS') });
-      await this.projectService.projectOpen(targetPath);
     } catch (error) {
-      this.message.error(this.translate.instant('PLAYGROUND.EXAMPLE_LOAD_FAILED'));
+      const title = imported ? '例程已导入，打开未完成' : this.translate.instant('PLAYGROUND.EXAMPLE_LOAD_FAILED');
+      if (this.operationFailures) this.operationFailures.report({ operation: 'project_example_import', title, error,
+        projectPath: imported, stage, target: { example: String(path) }, retry });
+      else this.message.error(title);
     } finally {
       currentItem.loading = false;
     }

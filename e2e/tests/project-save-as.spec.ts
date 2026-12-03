@@ -105,9 +105,24 @@ for (const mode of ['blockly', 'coder'] as const) {
     });
 
     test('真实 Chat 生成中、工具运行中、停止及目录选择竞态', async ({}, info) => {
+      test.setTimeout(420_000);
       const app = new SaveAsApp(mode, info);
       try {
         await app.start(true); const baseline = app.snapshot(); const chat = await app.chat();
+        const marker = 'HOLD_GENERATION_2 请保持生成以验证选择目录期间启动 AI';
+        const target = info.outputPath('workspace', 'AI 完成后副本');
+        const assertSourceChat = async () => {
+          const frame = await app.chatFrame();
+          await expect(frame.locator('.chat-pane-header')).toHaveAttribute('data-session-id', chat.sessionId);
+          await expect(frame.locator('[data-ui-message-id]').getByText(marker, { exact: true })).toBeVisible();
+        };
+        const assertEmptyCopyChat = async () => {
+          const frame = await app.chatFrame();
+          await expect(frame.locator('.chat-pane-header')).not.toHaveAttribute('data-session-id', /.+/);
+          await expect(frame.locator('.session-list-empty:visible').first()).toBeVisible();
+          await expect(frame.locator('.session-list-item:visible')).toHaveCount(0);
+          await expect(frame.getByText(marker, { exact: true })).toHaveCount(0);
+        };
         const busy = async () => {
           const calls = await app.dialogCount(); await app.menu('fa-copy'); await app.warning(/AI 任务正在运行/);
           expect(await app.dialogCount()).toBe(calls); expect(app.active()).toBe(app.source); app.assertSnapshot(baseline);
@@ -136,13 +151,67 @@ for (const mode of ['blockly', 'coder'] as const) {
           const target = info.outputPath('workspace', '竞态副本'); await app.choose(undefined, true);
           await until(() => app.app.evaluate(() => Boolean((globalThis as any).__saveAsDialog.pending)), '原生目录框等待');
           const count = await app.dialogCount(); await app.menu('fa-copy'); expect(await app.dialogCount()).toBe(count);
-          await chat.send('HOLD_GENERATION_2 请保持生成以验证选择目录期间启动 AI'); await until(() => Boolean(app.model.held), '第二轮流开始');
+          await chat.send(marker); await until(() => Boolean(app.model.held), '第二轮流开始');
           await expect.poll(async () => (await chat.snapshot()).isStreaming).toBe(true);
           await app.resolveDialog(target); await app.warning(/AI 任务正在运行/); expect(fs.existsSync(target)).toBe(false); app.assertSnapshot(baseline);
           app.model.release(); await until(async () => { const state = await chat.snapshot(); return state.isIdle && !state.isStreaming; }, '模型自然完成');
         });
         await test.step('AI 自然完成后另存为成功', async () => {
-          const target = info.outputPath('workspace', 'AI 完成后副本'); await app.choose(target); await app.copied(target); app.assertSnapshot(baseline);
+          await assertSourceChat();
+          await app.choose(target); await app.copied(target); app.assertSnapshot(baseline);
+          await assertEmptyCopyChat();
+        });
+        await test.step('重开原项目保留会话，切回副本会话列表仍为空', async () => {
+          await app.open(app.source); await assertSourceChat();
+          await app.open(target); await assertEmptyCopyChat();
+        });
+        await test.step('重启后副本会话列表为空，原项目读回原会话', async () => {
+          const lock = path.join(app.source, '.aily', 'project-open.lock');
+          const staleOwner = '{incomplete';
+          await app.restart(mode === 'coder' ? () => {
+            expect(fs.existsSync(lock)).toBe(false);
+            fs.mkdirSync(path.dirname(lock), { recursive: true });
+            fs.writeFileSync(lock, staleOwner);
+          } : undefined);
+          if (app.active() !== target) await app.open(target);
+          await assertEmptyCopyChat();
+          if (mode === 'coder') {
+            await test.step('旧锁提示可复制或解锁，解锁后打开原路径及原会话', async () => {
+              const modal = app.page.locator('.project-lock-conflict-modal');
+              const recover = modal.getByRole('button', { name: '解锁并打开原项目', exact: true });
+              const copy = modal.getByRole('button', { name: '作为副本打开', exact: true });
+              await app.chooseOpen(app.source);
+              await expect(modal).toBeVisible();
+              await expect(recover).toBeVisible();
+              const [recoverBox, copyBox] = await Promise.all([recover.boundingBox(), copy.boundingBox()]);
+              expect(recoverBox!.x + recoverBox!.width).toBeLessThan(copyBox!.x);
+              await app.page.screenshot({ path: info.outputPath('project-lock-choice.png') });
+              await modal.getByRole('button', { name: '取消', exact: true }).click();
+              await expect(modal).toBeHidden();
+              expect(app.active()).toBe(target);
+              expect(fs.readFileSync(lock, 'utf8')).toBe(staleOwner);
+
+              await app.chooseOpen(app.source);
+              await copy.click();
+              const imported = await until(() => {
+                const active = app.active();
+                return active && path.basename(active).startsWith(`${path.basename(app.source)}_`) && active;
+              }, '打开旧锁项目副本', 120_000);
+              await app.coder();
+              expect(fs.readFileSync(lock, 'utf8')).toBe(staleOwner);
+              await assertEmptyCopyChat();
+
+              await app.chooseOpen(app.source);
+              await recover.click();
+              await expect.poll(() => app.active(), { timeout: 120_000 }).toBe(app.source);
+              await app.coder();
+              expect(JSON.parse(fs.readFileSync(lock, 'utf8'))).toMatchObject({ pid: app.app.process().pid });
+              app.assertSnapshot(baseline);
+              app.evidence['lockRecovery'] = { imported, original: app.source, originalOwnerReopened: true };
+            });
+          } else await app.open(app.source);
+          await assertSourceChat();
+          app.evidence['sessionIsolation'] = { originalSessionId: chat.sessionId, copyHasNoSessions: true, coldReopen: true };
         });
       } finally { await app.close(); }
     });

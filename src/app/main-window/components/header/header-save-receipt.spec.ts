@@ -1,5 +1,7 @@
 import { fakeAsync, flushMicrotasks, tick } from '@angular/core/testing';
 import { HeaderComponent } from './header.component';
+import { BlocklyProjectFailureNoticeService } from '../../../integrations/blockly/blockly-project-failure-notice.service';
+import { NoticeService, type NoticeOptions } from '@core/app-shell/public-api';
 
 describe('Header original save completion', () => {
   let header: any;
@@ -51,6 +53,90 @@ describe('Header original save completion', () => {
     expect(header.projectService.save).toHaveBeenCalledTimes(1);
     expect(header.projectSavingFromUi).toBeFalse();
   });
+
+  it('shows the original save diagnostic and opens a single project-bound repair only after a click', fakeAsync(() => {
+    let finish!: () => void;
+    const repairProject = jasmine.createSpy('repairProject').and.returnValue(new Promise<void>(resolve => { finish = resolve; }));
+    const notices = new NoticeService({ update() {} } as any);
+    header.projectFailureNotice = new BlocklyProjectFailureNoticeService(notices, header.projectService, { repairProject } as any,
+      { instant: (key: string) => key } as any);
+    const failure = { success: false, error: 'save result unknown', code: 'PROJECT_SAVE_PUBLICATION_UNKNOWN',
+      diagnostic: { code: 'BLOCKLY_DUPLICATE_ID', message: 'duplicate block identity', blockIds: ['id-one'] },
+      saveReceipt: { version: 2, requestId: 'pub2-original-save', state: 'unknown', project: '/isolated/project', operation: 'project_save' } };
+    header.projectFailureNotice.showWorkspaceFailure('/isolated/project', failure.diagnostic, 'generation');
+    header.projectService.save.and.resolveTo(failure);
+    void header.saveProjectFromUi(); flushMicrotasks();
+    const first = notices.data as NoticeOptions;
+    expect(first.title).toBe('PROJECT.SAVE_RESULT_UNCONFIRMED');
+    expect(first.text).toBe('PROJECT.BLOCK_IDENTITY_ERROR');
+    expect(first.detail).toContain('PROJECT_SAVE_PUBLICATION_UNKNOWN');
+    expect(first.detail).toContain('pub2-original-save');
+    header.projectFailureNotice.showWorkspaceFailure('/isolated/project', { code: 'BLOCKLY_DUPLICATE_ID', message: 'new diagnostic' }, 'generation');
+    expect(notices.data).toBe(first);
+    expect(header.message.error).not.toHaveBeenCalled();
+    expect(repairProject).not.toHaveBeenCalled();
+    first.onAiProcess!(); first.onAiProcess!();
+    expect(repairProject).toHaveBeenCalledOnceWith({ projectPath: '/isolated/project', operation: 'save',
+      title: 'PROJECT.SAVE_RESULT_UNCONFIRMED', detail: 'duplicate block identity', code: 'BLOCKLY_DUPLICATE_ID',
+      blockIds: ['id-one'], saveReceipt: { version: 2, requestId: 'pub2-original-save', state: 'unknown' } });
+    finish(); flushMicrotasks();
+    header.projectService.currentProjectPath = '/isolated/replacement';
+    first.onAiProcess!();
+    expect(repairProject).toHaveBeenCalledTimes(1);
+    expect(header.projectService.save).toHaveBeenCalledTimes(1);
+    first.onClose!();
+    expect(notices.data).toBeNull();
+  }));
+
+  it('shows a same-path directory replacement without granting the AI action access to the replacement', async () => {
+    const repairProject = jasmine.createSpy('repairProject');
+    const notices = new NoticeService({ update() {} } as any);
+    header.projectFailureNotice = new BlocklyProjectFailureNoticeService(notices, header.projectService, { repairProject } as any,
+      { instant: (key: string) => key } as any);
+    header.projectService.captureCurrentProjectGuard = () => () => false;
+    header.projectService.save.and.resolveTo({ success: false, code: 'PROJECT_VIEW_ATTACHMENT_CHANGED', error: 'directory replaced' });
+    expect(await header.saveProjectFromUi()).toBeFalse();
+    expect(notices.data.allowAiProcess).toBeFalse();
+    expect(notices.data.onAiProcess).toBeUndefined();
+    expect(notices.data.detail).toContain('directory replaced');
+    expect(header.message.error).not.toHaveBeenCalled();
+    expect(repairProject).not.toHaveBeenCalled();
+  });
+
+  it('deduplicates an automatic save error while preserving the active compile notice', () => {
+    const notices = new NoticeService({ update() {} } as any), running = { state: 'doing', title: 'Compile', stop() {} };
+    notices.updateOwned('active-build', running);
+    const repairProject = jasmine.createSpy('repairProject').and.resolveTo(undefined);
+    const failureNotice = new BlocklyProjectFailureNoticeService(notices, header.projectService, { repairProject } as any,
+      { instant: (key: string) => key } as any);
+    const update = spyOn(notices, 'updateOwned').and.callThrough();
+    const failure = { code: 'BLOCKLY_DUPLICATE_ID', error: 'duplicate block identity' };
+    failureNotice.showSaveFailure('/isolated/project', failure, { background: true });
+    failureNotice.showSaveFailure('/isolated/project', failure, { background: true });
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(notices.data).toBe(running);
+    expect(repairProject).not.toHaveBeenCalled();
+    notices.clearOwned('active-build');
+    expect(notices.data.title).toBe('PROJECT.AUTO_SAVE_ERROR');
+    failureNotice.clearSaveFailure();
+    expect(notices.data).toBeNull();
+  });
+
+  it('shows a repair session refusal on the original save card', fakeAsync(() => {
+    const repairProject = jasmine.createSpy('repairProject').and.rejectWith(new Error('Update aily Chat to start project repair'));
+    const notices = new NoticeService({ update() {} } as any);
+    header.projectFailureNotice = new BlocklyProjectFailureNoticeService(notices, header.projectService, { repairProject } as any,
+      { instant: (key: string) => key } as any);
+    header.projectService.save.and.resolveTo({ success: false, code: 'BLOCKLY_DUPLICATE_ID', error: 'Original block identity error' });
+    void header.saveProjectFromUi(); flushMicrotasks();
+    const original = notices.data;
+    original.onAiProcess!(); flushMicrotasks();
+    expect(notices.data).toBe(original);
+    expect(notices.data.aiProcessError).toBe('Update aily Chat to start project repair');
+    expect(notices.data.detail).toContain('Original block identity error');
+    expect(notices.data.onAiProcess).toBeDefined();
+    expect(header.message.error).not.toHaveBeenCalled();
+  }));
 
   it('automatically restores the same runtime before saving without a picker or dialog', async () => {
     let blocked = true;

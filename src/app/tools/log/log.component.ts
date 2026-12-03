@@ -42,6 +42,15 @@ export class LogComponent implements OnInit, AfterViewInit, OnDestroy {
   private revealVersion = 0;
   private revealing = false;
   private focusedLog?: NoticeLogTarget;
+  private hostLogStreamId?: string;
+
+  get inspectingHostLog(): boolean {
+    return this.hostLogStreamId !== undefined;
+  }
+
+  private get visibleStreamId(): string {
+    return this.hostLogStreamId ?? this.logService.displayStreamId;
+  }
 
   // 滚动容器引用
   scrollElement = viewChild<ElementRef<HTMLDivElement>>('scrollElement');
@@ -65,7 +74,10 @@ export class LogComponent implements OnInit, AfterViewInit, OnDestroy {
   virtualizer = injectVirtualizer(() => ({
     scrollElement: this.scrollElement(),
     count: this.logCount(),
-    getItemKey: index => this.logList[index]?.seq ?? this.logList[index]?.mergeKey ?? this.logList[index]?.offset ?? index,
+    getItemKey: index => {
+      const row = this.logList[index];
+      return `${row?.streamId ?? ''}:${row?.seq ?? row?.mergeKey ?? row?.offset ?? index}`;
+    },
     estimateSize: () => 30,
     overscan: 5,
   }));
@@ -104,7 +116,13 @@ export class LogComponent implements OnInit, AfterViewInit, OnDestroy {
     // 监听日志更新
     this.subscription.add(
       this.logService.stateSubject.subscribe(item => {
+        if (item.streamId !== undefined && item.streamId !== this.visibleStreamId) return;
         if (!item.title && !item.detail) {
+          if (item.streamId === undefined) {
+            this.revealVersion++;
+            this.hostLogStreamId = undefined;
+            this.focusedLog = undefined;
+          }
           void this.reloadTail();
         } else {
           this.scheduleReadNew();
@@ -137,11 +155,15 @@ export class LogComponent implements OnInit, AfterViewInit, OnDestroy {
     if (this.scrollTimeoutId) clearTimeout(this.scrollTimeoutId);
     this.logSearchKeyword = '';
     this.showOnlyErrors = false;
+    const targetStreamId = target?.streamId;
+    this.hostLogStreamId = targetStreamId === this.logService.ownStreamId
+      && targetStreamId !== this.logService.displayStreamId ? targetStreamId : undefined;
     this.focusedLog = target;
     const version = ++this.readVersion;
+    const streamId = this.visibleStreamId;
     this.revealing = true;
     try {
-      let page = await this.logService.readPage({ mode: 'tail', limit: 500 });
+      let page = await this.logService.readPage({ mode: 'tail', limit: 500 }, streamId);
       if (version !== this.readVersion) return;
       const nextOffset = page.nextOffset;
       let entries = page.entries;
@@ -151,7 +173,7 @@ export class LogComponent implements OnInit, AfterViewInit, OnDestroy {
         const previousOffset = page.beforeOffset;
         page = await this.logService.readPage({
           mode: 'before', beforeOffset: previousOffset, generation: page.generation, limit: 500,
-        });
+        }, streamId);
         if (version !== this.readVersion) return;
         if (page.reset) { await this.reloadTail(); return; }
         entries = [...page.entries, ...entries].slice(0, this.maxVisible);
@@ -160,6 +182,7 @@ export class LogComponent implements OnInit, AfterViewInit, OnDestroy {
       }
       if (target && index < 0) {
         // 清空后旧通知不再有对应记录，正常显示当前日志，不重新写入旧错误。
+        this.hostLogStreamId = undefined;
         this.focusedLog = undefined;
         await this.reloadTail();
         return;
@@ -192,6 +215,7 @@ export class LogComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   private matchesTarget(item: LogOptions, target: NoticeLogTarget): boolean {
+    if (target.streamId && item.streamId !== target.streamId) return false;
     if (target.mergeKey) return item.mergeKey === target.mergeKey;
     const detail = item.previewTruncated ? item.detail?.replace(/…$/, '') : item.detail;
     return item.timestamp === target.timestamp && item.title === target.title
@@ -201,6 +225,10 @@ export class LogComponent implements OnInit, AfterViewInit, OnDestroy {
 
   isFocusedLog(item: LogOptions): boolean {
     return !!this.focusedLog && this.matchesTarget(item, this.focusedLog);
+  }
+
+  returnToProjectLog(): void {
+    void this.reveal();
   }
 
   private normalizeSearchText(value: unknown): string {
@@ -219,7 +247,7 @@ export class LogComponent implements OnInit, AfterViewInit, OnDestroy {
     this.revealing = false;
     const version = ++this.readVersion;
     try {
-      const page = await this.logService.readPage({ mode: 'tail', ...this.readOptions() });
+      const page = await this.logService.readPage({ mode: 'tail', ...this.readOptions() }, this.visibleStreamId);
       if (version !== this.readVersion) return;
       this.generation = page.generation;
       this.beforeOffset = page.beforeOffset;
@@ -232,8 +260,8 @@ export class LogComponent implements OnInit, AfterViewInit, OnDestroy {
       if (this.normalizeSearchText(this.logSearchKeyword)) this.scrollToTop();
       else this.scrollToBottom();
     } catch (error) {
-      this.reportReadError(error);
       if (version === this.readVersion) {
+        this.reportReadError(error);
         this.logList = [];
         this.logCount.set(0);
         this.cdr.detectChanges();
@@ -264,7 +292,7 @@ export class LogComponent implements OnInit, AfterViewInit, OnDestroy {
         const previousOffset = this.nextOffset;
         const page = await this.logService.readPage({
           mode: 'after', afterOffset: this.nextOffset, generation: this.generation, ...this.readOptions(),
-        });
+        }, this.visibleStreamId);
         if (version !== this.readVersion) return;
         if (page.reset) { await this.reloadTail(); return; }
         this.nextOffset = page.nextOffset;
@@ -281,7 +309,7 @@ export class LogComponent implements OnInit, AfterViewInit, OnDestroy {
       }
       if (hasMore) this.pendingNew = true;
     } catch (error) {
-      this.reportReadError(error);
+      if (version === this.readVersion) this.reportReadError(error);
     } finally {
       this.readingNew = false;
       if (this.pendingNew) {
@@ -306,7 +334,7 @@ export class LogComponent implements OnInit, AfterViewInit, OnDestroy {
       const page = await this.logService.readPage({
         mode: 'before', beforeOffset: this.beforeOffset, generation: this.generation,
         ...this.readOptions(), limit: Math.min(500, this.maxVisible - this.logList.length),
-      });
+      }, this.visibleStreamId);
       if (version !== this.readVersion) return;
       if (page.reset) { await this.reloadTail(); return; }
       this.beforeOffset = page.beforeOffset;
@@ -319,7 +347,7 @@ export class LogComponent implements OnInit, AfterViewInit, OnDestroy {
         this.virtualizer.scrollToIndex(page.entries.length, { align: 'start' });
       }
     } catch (error) {
-      this.reportReadError(error);
+      if (version === this.readVersion) this.reportReadError(error);
     } finally {
       this.readingOlder = false;
     }
@@ -366,9 +394,11 @@ export class LogComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   async clear() {
+    const streamId = this.visibleStreamId;
     this.focusedLog = undefined;
     try {
-      await this.logService.clear();
+      await this.logService.clear(streamId);
+      if (this.destroyed || streamId !== this.visibleStreamId) return;
       this.logList = [];
       this.logCount.set(0);
       this.cdr.detectChanges();
@@ -395,9 +425,10 @@ export class LogComponent implements OnInit, AfterViewInit, OnDestroy {
 
   // 处理点击事件，区分单击和双击
   handleClick(item: any, event: MouseEvent) {
+    const generation = this.generation;
     this.clickTimeout = setTimeout(() => {
       if (!this.preventSingleClick) {
-        this.copyLogItemToClipboard(item);
+        this.copyLogItemToClipboard(item, generation);
       }
       this.preventSingleClick = false;
     }, 250);
@@ -445,9 +476,9 @@ export class LogComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   // 单击复制日志内容到剪切板
-  async copyLogItemToClipboard(item: LogOptions) {
+  async copyLogItemToClipboard(item: LogOptions, generation = this.generation) {
     try {
-      const fullItem = await this.logService.readEntry(item, this.generation);
+      const fullItem = await this.logService.readEntry(item, generation);
       const logContent = this.cleanLogContent(fullItem.detail);
       await this.electronService.clipboardWriteText(logContent);
       this.message.success(this.translate.instant('LOG.COPIED_TO_CLIPBOARD'));
@@ -473,9 +504,10 @@ export class LogComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   async exportData() {
+    const streamId = this.visibleStreamId;
     let preview;
     try {
-      preview = await this.logService.readPage({ mode: 'tail', limit: 1 });
+      preview = await this.logService.readPage({ mode: 'tail', limit: 1 }, streamId);
     } catch (error) {
       console.error('检查底部日志导出内容失败:', error);
       this.message.error(String(error));
@@ -509,7 +541,7 @@ export class LogComponent implements OnInit, AfterViewInit, OnDestroy {
     }
 
     try {
-      await this.logService.exportText(folderPath);
+      await this.logService.exportText(folderPath, streamId);
       this.message.success(this.translate.instant('LOG.EXPORT_SUCCESS') + folderPath);
     } catch (error) {
       console.error('导出底部日志失败:', error);

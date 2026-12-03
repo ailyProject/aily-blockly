@@ -1,14 +1,26 @@
 import { Injectable } from '@angular/core';
-import { ActionService } from '@core/app-shell/public-api';
+import { ActionService, OperationFailureNoticeService } from '@core/app-shell/public-api';
 import { ProjectService, type ProjectCopySnapshot } from '@domain/project/public-api';
 import { CoderBuildInfoService } from '@domain/build/public-api';
 
 export interface CodeEditorProPersistenceBridge {
-  saveAll(): Promise<{ ok: boolean; message?: string }>;
+  saveAll(): Promise<{ ok: boolean; message?: string; dirtyBefore?: number; dirtyAfter?: number }>;
   hasUnsavedChanges(): Promise<boolean>;
   captureCopy?(): Promise<{ token: string; files: Array<{ path: string; bytes: Uint8Array }> }>;
   checkCopy?(token: string): Promise<void>;
   completeCopy?(token: string): Promise<void>;
+}
+
+type CoderSaveStage = 'editor-connection' | 'editor-buffer' | 'library-dependencies' | 'code-hash';
+
+export class CoderProjectSaveError extends Error {
+  readonly code: string;
+
+  constructor(readonly stage: CoderSaveStage, readonly editorSaved: boolean, readonly reported: boolean, cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+    const code = (cause as { code?: unknown })?.code;
+    this.code = typeof code === 'string' ? code : 'CODER_PROJECT_SAVE_FAILED';
+  }
 }
 
 @Injectable({
@@ -27,6 +39,7 @@ export class CodeEditorProProjectService {
     private actionService: ActionService,
     private projectService: ProjectService,
     private coderBuildInfo: CoderBuildInfoService,
+    private operationFailures?: OperationFailureNoticeService,
   ) {}
 
   init() {
@@ -49,8 +62,14 @@ export class CodeEditorProProjectService {
       'project-save',
       async (action) => {
         const path = action.payload?.path || this.projectService.currentProjectPath;
-        await this.saveAll(path);
-        return { success: true, path };
+        try {
+          await this.saveAll(path);
+          return { success: true, path };
+        } catch (error) {
+          if (!(error instanceof CoderProjectSaveError)) throw error;
+          return { success: false, path, error: error.message, code: error.code,
+            coderSave: { stage: error.stage, editorSaved: error.editorSaved, failureReported: error.reported } };
+        }
       },
       'code-editor-pro-project-save',
     );
@@ -65,16 +84,57 @@ export class CodeEditorProProjectService {
   }
 
   async saveAll(requestedPath = this.projectService.currentProjectPath): Promise<{ ok: true }> {
-    const entry = this.persistenceBridges.get(this.key(requestedPath));
-    if (!entry) throw new Error(`aily Coder 保存通道尚未就绪: ${requestedPath}`);
-    const { path, bridge } = entry;
-    const result = await bridge.saveAll();
-    if (!result.ok) throw new Error(result.message || 'aily Coder 未能保存全部代码文件');
-    await this.projectService.saveLibraryChanges(path);
-    if (path && this.projectService.isAilyCodeProject(path)) {
-      await this.coderBuildInfo.updateCodeHash(path);
+    const key = this.key(requestedPath), entry = this.persistenceBridges.get(key);
+    const path = entry?.path ?? requestedPath;
+    const current = path === this.projectService.currentProjectPath ? this.projectService.captureCurrentProjectGuard?.() : undefined;
+    const attachment = () => {
+      const proof = window['fs']?.captureProjectAttachment?.(path);
+      return proof?.version === 1 && proof.identity ? JSON.stringify(proof) : undefined;
+    };
+    let original: string | undefined;
+    try { original = attachment(); } catch { /* An unavailable attachment cannot authorize continuation. */ }
+    const assertEditor = () => {
+      if (this.persistenceBridges.get(key) !== entry || original && attachment() !== original) {
+        throw new Error('Coder 保存对应的编辑器或项目目录已切换。');
+      }
+    };
+    let stage: CoderSaveStage = 'editor-connection', editorSaved = false;
+    let result: Awaited<ReturnType<CodeEditorProPersistenceBridge['saveAll']>> | undefined;
+    try {
+      if (!entry) throw new Error(`aily Coder 保存通道尚未就绪: ${requestedPath}`);
+      stage = 'editor-buffer';
+      result = await entry.bridge.saveAll();
+      if (!result.ok || result.dirtyAfter !== undefined && result.dirtyAfter !== 0) {
+        throw new Error(result.message || 'aily Coder 未能确认全部代码文件已保存');
+      }
+      editorSaved = true;
+      stage = 'library-dependencies';
+      assertEditor();
+      await this.projectService.saveLibraryChanges(path);
+      stage = 'code-hash';
+      assertEditor();
+      if (path && this.projectService.isAilyCodeProject(path)) await this.coderBuildInfo.updateCodeHash(path);
+      return { ok: true };
+    } catch (cause) {
+      const reporter = this.operationFailures;
+      const error = new CoderProjectSaveError(stage, editorSaved, !!reporter, cause);
+      const title = editorSaved ? 'Coder 代码已保存，工程保存尚未完成' : 'Coder 工程保存失败';
+      reporter?.report({ operation: 'project_save', title, error, projectPath: path, stage,
+        target: { editorSaved, ...(typeof result?.dirtyBefore === 'number' ? { dirtyBefore: result.dirtyBefore } : {}),
+          ...(typeof result?.dirtyAfter === 'number' ? { dirtyAfter: result.dirtyAfter } : {}) },
+        ...(editorSaved && entry && original && current?.() ? { retry: async () => {
+          if (!current()) throw new Error('原 Coder 工程视图已切换。');
+          assertEditor();
+          // A library save can fail after publication. Continue only once the editor and library manager verify clean state.
+          if (!await this.hasSavedProject(path)) throw error;
+          if (!current()) throw new Error('原 Coder 工程视图已切换。');
+          assertEditor();
+          if (this.projectService.isAilyCodeProject(path)) await this.coderBuildInfo.updateCodeHash(path);
+          return { ok: true };
+        } } : {}),
+      });
+      throw error;
     }
-    return { ok: true };
   }
 
   async saveAllOpenProjects(): Promise<{ ok: true }> {

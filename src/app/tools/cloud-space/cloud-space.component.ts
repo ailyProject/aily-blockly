@@ -2,7 +2,7 @@ import { Component } from '@angular/core';
 import { ToolContainerComponent } from '../../components/tool-container/tool-container.component';
 import { FormsModule } from '@angular/forms';
 import { CommonModule } from '@angular/common';
-import { UiService } from '@core/app-shell/public-api';
+import { OperationFailureNoticeService, UiService } from '@core/app-shell/public-api';
 import { NzButtonModule } from 'ng-zorro-antd/button';
 import { EditorComponent } from './editor/editor.component';
 import { CloudService } from './services/cloud.service';
@@ -13,7 +13,7 @@ import {
   extractStructuredAbsValues,
   detectProjectMode,
 } from '@domain/project/public-api';
-import { CmdService, ElectronService, PlatformService, CrossPlatformCmdService } from '@core/platform/public-api';
+import { CmdService, ElectronService, PlatformService, CrossPlatformCmdService, publishProjectText } from '@core/platform/public-api';
 import { NzMessageService } from 'ng-zorro-antd/message';
 import { AuthService } from '@core/auth/public-api';
 import { LoginDialogComponent } from '../../main-window/components/login-dialog/login-dialog.component';
@@ -25,7 +25,6 @@ import { AILY_LOCAL_LIBRARY_SOURCES_KEY } from '@domain/dependencies/public-api'
 import { TranslateService } from '@ngx-translate/core';
 import { ConfigService } from '@core/preferences/public-api';
 import { readSavedProjectProgram, type SavedProjectProgram } from '../../integrations/blockly/abs/abs-program-reader';
-import { publishProjectText } from '../../services/core/platform/project-file-publication';
 import { chooseCloudSyncConflictAction, confirmCloudSyncOverwrite } from './services/cloud-sync-conflict';
 import { listCloudProjectEntries } from './services/cloud-project-entries';
 import {
@@ -33,6 +32,13 @@ import {
   readCloudSyncConflict, readCloudSyncState, writeCloudSyncState, type CloudSyncState,
 } from './services/cloud-sync-state';
 
+interface DownloadedCloudProject {
+  path: string;
+  identity: string;
+  archiveSha256: string;
+  association?: { before: string; after: string };
+  readyToOpen?: boolean;
+}
 
 @Component({
   selector: 'app-cloud-space',
@@ -67,7 +73,7 @@ export class CloudSpaceComponent {
   private editorSubscription = new Subscription();
   private imageObjectUrls: string[] = [];
   private openIntent = 0;
-  private readonly incompleteOpens = new Map<string, { path: string; identity: string; archiveSha256: string }>();
+  private readonly incompleteOpens = new Map<string, DownloadedCloudProject>();
 
   private cloudScope(): string {
     const userId = this.authService.currentUser?.id;
@@ -88,6 +94,7 @@ export class CloudSpaceComponent {
     private crossPlatformCmdService: CrossPlatformCmdService,
     private translate: TranslateService,
     private configService: ConfigService,
+    private operationFailures?: OperationFailureNoticeService,
   ) { }
 
   // 分页参数
@@ -235,11 +242,30 @@ export class CloudSpaceComponent {
     const key = JSON.stringify([scope, String(item.id)]);
     const intent = ++this.openIntent;
     const currentView = this.projectService.projectViewRevision;
+    const sourceView = this.projectService.captureProjectNavigationGuard?.();
     const current = () => this.openIntent === intent && this.cloudScope() === scope
-      && this.projectService.projectViewRevision === currentView;
+      && this.projectService.projectViewRevision === currentView && (!sourceView || sourceView());
     this.openingProjectIds.add(item.id);
     let extracted: string | undefined;
+    let destination: string | undefined;
     let target = this.incompleteOpens.get(key);
+    let stage = 'download-archive';
+    let originalAfterOpen: (() => boolean) | undefined;
+    const assertDirectory = (copy: DownloadedCloudProject) => {
+      if (this.cloudScope() !== scope) throw new Error('原云项目所属的账号已切换。');
+      if (projectCloudIdentity(copy.path) !== copy.identity) throw new Error('原下载目录已被替换，请重新下载。');
+    };
+    const assertCopy = (copy: DownloadedCloudProject) => {
+      if (this.openIntent !== intent || this.incompleteOpens.get(key) !== copy) {
+        throw new Error('原云项目的打开操作已变化。');
+      }
+      assertDirectory(copy);
+    };
+    const activate = async (copy: DownloadedCloudProject) => {
+      assertCopy(copy);
+      await this.projectService.openImportedDirectory(copy.path, () => assertDirectory(copy));
+      if (this.incompleteOpens.get(key) === copy) this.incompleteOpens.delete(key);
+    };
     try {
       if (!target) {
         const result = await firstValueFrom(this.cloudService.openProjectArchive(item.id));
@@ -253,6 +279,8 @@ export class CloudSpaceComponent {
         const projectName = String(item.name || 'cloud_project').replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_')
           .replace(/^[.\s]+|[.\s]+$/g, '').slice(0, 60) || 'cloud_project';
         let targetPath = this.projectService.projectRootPath + this.platformService.getPlatformSeparator() + `${projectName}_${randomNum}`;
+        destination = targetPath;
+        stage = 'import-archive';
         if (useArchiveImport) targetPath = this.projectService.importProjectDirectory(extracted, targetPath, true);
         else await this.crossPlatformCmdService.copyItem(extracted, targetPath, true, true);
         target = { path: targetPath, identity: projectCloudIdentity(targetPath), archiveSha256: result.archiveSha256 };
@@ -264,28 +292,54 @@ export class CloudSpaceComponent {
         this.incompleteOpens.delete(key);
         throw new Error('原下载目录已被替换，请重新下载');
       }
-      const packagePath = `${target.path}/package.json`;
-      const original = this.electronService.readFile(packagePath);
-      const manifest = JSON.parse(original);
-      manifest.nickname = item.nickname;
-      manifest.description = item.description || '';
-      manifest.doc_url = item.doc_url || '';
-      manifest.keywords = item.tags ? JSON.parse(item.tags) : [];
-      manifest.cloudId = item.id;
-      await publishProjectText(projectPath, 'package.json', JSON.stringify(manifest, null, 2), original, () => {
-        if (!current() || projectCloudIdentity(projectPath) !== attachment) throw new Error('下载目标已切换');
-      });
-      if (current() && projectCloudIdentity(projectPath) === attachment && archiveHash(target.archiveSha256) && scope) {
-        writeCloudSyncState(projectPath, { version: 1, identity: attachment, scope,
-          binding: { cloudId: String(item.id), archiveSha256: target.archiveSha256 } });
+      const copy = target;
+      if (!copy.readyToOpen) {
+        stage = 'associate-downloaded-project';
+        const packagePath = `${projectPath}/package.json`;
+        const original = this.electronService.readFile(packagePath);
+        if (!copy.association) {
+          const manifest = JSON.parse(original);
+          manifest.nickname = item.nickname;
+          manifest.description = item.description || '';
+          manifest.doc_url = item.doc_url || '';
+          manifest.keywords = item.tags ? JSON.parse(item.tags) : [];
+          manifest.cloudId = item.id;
+          copy.association = { before: original, after: JSON.stringify(manifest, null, 2) };
+        }
+        const { before, after } = copy.association;
+        if (original !== after) {
+          if (original !== before) throw new Error('已下载项目的配置已变化，请先检查本地副本。');
+          await publishProjectText(projectPath, 'package.json', after, before, () => {
+            if (!current()) throw new Error('下载目标已切换。');
+            assertCopy(copy);
+          });
+        }
+        if (!current()) return;
+        assertCopy(copy);
+        if (archiveHash(copy.archiveSha256) && scope) writeCloudSyncState(projectPath, { version: 1, identity: attachment, scope,
+          binding: { cloudId: String(item.id), archiveSha256: copy.archiveSha256 } });
+        copy.readyToOpen = true;
       }
-      if (current() && await this.projectService.projectOpen(projectPath) === true) this.incompleteOpens.delete(key);
-      else if (this.openIntent === intent) this.message.warning(`项目已下载到 ${projectPath}，尚未打开，可点同一项目继续打开`);
+      stage = 'open-downloaded-project';
+      originalAfterOpen = this.projectService.captureProjectNavigationGuard?.(true);
+      await activate(copy);
     } catch (error) {
       if (this.openIntent === intent && this.cloudScope() === scope) {
         const detail = error instanceof Error ? error.message : String(error);
-        this.message.error(target
-          ? `项目已下载到 ${target.path}，打开失败：${detail}。可点同一项目继续打开`
+        const copy = target;
+        const sameView = originalAfterOpen?.() || this.projectService.currentProjectPath === copy?.path;
+        const guard = sameView ? this.projectService.captureProjectNavigationGuard?.() : undefined;
+        if (this.operationFailures) this.operationFailures.report({ operation: 'cloud_project_open',
+          title: copy ? '云项目已下载，打开未完成' : '云项目下载失败', error,
+          projectPath: copy?.path, stage, target: { cloudProjectId: String(item.id),
+            ...(destination ? { destination } : {}), ...(copy ? { archiveSha256: copy.archiveSha256 } : {}) },
+          ...(stage === 'open-downloaded-project' && copy?.readyToOpen && guard ? { retry: async () => {
+            if (!guard() || this.projectService.isProjectOpening) throw new Error('原云项目的工程视图已切换。');
+            await activate(copy);
+          } } : {}),
+        });
+        else this.message.error(copy
+          ? `项目已下载到 ${copy.path}，打开失败：${detail}。可点同一项目继续打开`
           : `下载失败：${detail}`);
       }
     } finally {

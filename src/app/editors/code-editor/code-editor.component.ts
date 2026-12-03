@@ -5,7 +5,6 @@ import { NzModalService } from 'ng-zorro-antd/modal';
 import { CommonModule } from '@angular/common';
 import { ProjectService } from '@domain/project/public-api';
 import { MonacoEditorComponent } from './components/monaco-editor/monaco-editor.component';
-import { NotificationComponent } from '../../components/notification/notification.component';
 import { ActivatedRoute } from '@angular/router';
 import { NzLayoutComponent, NzLayoutModule } from "ng-zorro-antd/layout";
 import { NzResizableModule, NzResizeEvent } from 'ng-zorro-antd/resizable';
@@ -39,7 +38,6 @@ export interface OpenedFile {
     NzTabsModule,
     MonacoEditorComponent,
     CommonModule,
-    NotificationComponent,
     NzLayoutComponent,
     NzLayoutModule,
     NzResizableModule,

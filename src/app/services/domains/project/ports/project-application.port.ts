@@ -13,6 +13,17 @@ export interface ProjectFooterState {
 export interface ProjectSaveDispatchResult extends Partial<ProjectSaveOutcome> {
   success: boolean;
   error?: string;
+  coderSave?: { stage: string; editorSaved: boolean; failureReported: boolean };
+}
+
+export interface ProjectOperationFailure {
+  operation: string;
+  title: string;
+  error: unknown;
+  projectPath?: string;
+  target?: Record<string, string | number | boolean>;
+  stage?: string;
+  retry?: () => Promise<unknown>;
 }
 
 /** A retained editor revision. Writing a copy must never acknowledge/save the source. */
@@ -40,6 +51,7 @@ export interface BlocklyLibraryRuntimeRebuildInput {
  * depending on application presentation or sibling domains.
  */
 export interface ProjectApplicationPort {
+  readonly operationFailures?: { report(failure: ProjectOperationFailure): void };
   openCoderBoardSelector(projectPath: string): Promise<void>;
   updateFooterState(state: ProjectFooterState): void;
   closeTerminal(): void;

@@ -157,6 +157,27 @@ const exactTerminal = (input, attachmentRoot = project) => ({
   },
 });
 
+test('the local save can show an editor diagnosis while original publication stays unknown', async () => {
+  const store = new ProjectSaveReceipts({ durableOnly: true, durableLookup: async () => null });
+  const input = durableRequest(1);
+  const diagnostic = { code: 'BLOCKLY_DUPLICATE_ID', message: 'Duplicate block identity', blockIds: ['block-1'] };
+  let attempts = 0;
+  const save = async () => {
+    attempts++;
+    return { success: false, code: diagnostic.code, error: diagnostic.message, diagnostic };
+  };
+  const result = await store.execute(project, input, [], save);
+  assert.deepEqual(result.diagnostic, diagnostic);
+  assert.equal(result.saveReceipt.state, 'unknown');
+  assert.equal(result.result, undefined);
+  result.diagnostic = undefined;
+  const observation = await store.status(project, input);
+  assert.equal(observation.saveReceipt.state, 'unknown');
+  assert.equal(observation.diagnostic, undefined);
+  await store.start(project, input, [], save);
+  assert.equal(attempts, 1);
+});
+
 function saveFixture(options = {}) {
   const native = new Map(), remembered = new Map();
   const durableLookup = async (target, input) => target === project ? native.get(input.requestId) ?? null : null;

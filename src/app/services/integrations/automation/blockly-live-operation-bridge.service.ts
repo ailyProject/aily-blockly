@@ -1,6 +1,6 @@
 import { CoderProjectRuntimeService } from '../../../integrations/coder/coder-project-runtime.service';
 import type { ProjectSaveRequest } from '@domain/project/public-api';
-import { Inject, Injectable, NgZone } from '@angular/core';
+import { Inject, Injectable, NgZone, Optional } from '@angular/core';
 import * as Blockly from 'blockly';
 
 import { ConfigService, ThemeService } from '@core/preferences/public-api';
@@ -28,6 +28,7 @@ import {
   UploaderService,
 } from '@domain/device/public-api';
 import { AbsGenerationToolsService } from '../../../integrations/blockly/abs/abs-generation-tools.service';
+import { BlocklyProjectFailureNoticeService } from '../../../integrations/blockly/blockly-project-failure-notice.service';
 import { readAbsBlockStateRequest, type AbsBlockStateUpdateRequest } from '../../../integrations/blockly/abs/abs-block-state';
 import { sameAbsProjectDirectory } from '../../../integrations/blockly/abs/abs-project-path';
 import { checkAbsDocumentation } from '../../../integrations/blockly/abs/abs-documentation';
@@ -80,6 +81,7 @@ type BlocklyLiveOperationPayload = {
 
 const PROJECT_MUTATIONS = new Set([
   'abs_apply', 'abs_projection', 'abs_validate', 'abs_recovery', 'abs_workspace_migrate',
+  'block_identity_recovery',
   'library_history_navigation', 'library_runtime_sync', 'library_mutation_prepare', 'library_mutation_abort', 'set_board_config', 'project_save', 'blocks_tidy',
   'project_build', 'project_upload',
   'project_media_import',
@@ -138,6 +140,7 @@ export class BlocklyLiveOperationBridgeService {
     private readonly uploaderService: UploaderService,
     private readonly ngZone: NgZone,
     private readonly coderRuntime: CoderProjectRuntimeService,
+    @Optional() private readonly projectFailureNotice?: BlocklyProjectFailureNoticeService,
   ) {}
 
   ensureInitialized(): void {
@@ -1332,8 +1335,21 @@ export class BlocklyLiveOperationBridgeService {
         message: '库依赖正在更新，请等待运行时同步结束。' };
     }
     switch (payload.operation) {
-      case 'abs_protocol':
-        return this.absGenerationTools.workspaceMigration('prepare', payload.params || {});
+      case 'abs_protocol': {
+        const current = this.projectService.captureCurrentProjectGuard?.();
+        const result = await this.absGenerationTools.workspaceMigration('prepare', payload.params || {});
+        if (current?.()) {
+          if (result.ok === true) this.projectFailureNotice?.clearWorkspaceFailure('migration');
+          else if (result.code !== 'ABS_REQUEST_INVALID') this.projectFailureNotice?.showWorkspaceFailure(currentProject, result);
+        }
+        return result;
+      }
+      case 'block_identity_recovery':
+        if (!requestedProject || !window['path']?.isAbsolute(requestedProject)) return {
+          ok: false, operation: payload.operation, code: 'ABS_REQUEST_INVALID',
+          message: '请指定当前打开的 Blockly 工程绝对路径。',
+        };
+        return this.absGenerationTools.blockIdentityRecovery(currentProject, payload.params || {});
       case 'abs_workspace_migrate':
         return this.runAbsOperation(() => this.absGenerationTools.workspaceMigration('select', payload.params || {}));
       case 'blocks_set_state':
@@ -1356,7 +1372,9 @@ export class BlocklyLiveOperationBridgeService {
         return this.absGenerationTools.authoring(payload.operation, payload.params || {});
       case 'abs_capabilities':
         return { ok: true, operation: 'abs_capabilities', project: this.projectService.currentProjectPath,
-          capabilities: this.absGenerationTools.capabilities(payload.params || {}) };
+          capabilities: payload.params && Object.hasOwn(payload.params, 'fields')
+            ? await this.absGenerationTools.configuredCapabilities(payload.params)
+            : this.absGenerationTools.capabilities(payload.params || {}) };
       case 'abs_check_documentation':
         return { ok: true, operation: 'abs_check_documentation', project: this.projectService.currentProjectPath,
           documentation: checkAbsDocumentation(payload.params) };
@@ -1448,6 +1466,7 @@ export class BlocklyLiveOperationBridgeService {
       'abs_projection',
       'abs_validate',
       'abs_recovery',
+      'block_identity_recovery',
       'abs_protocol',
       'abs_workspace_migrate',
       'abs_capabilities',
@@ -2438,6 +2457,7 @@ export class BlocklyLiveOperationBridgeService {
     await this.projectService.prepareResolvedLibraryChangesForSave?.(projectPath);
     await this.projectService.ensureBlocklyLibraryRuntimeReady(projectPath);
     if (projectPath !== this.projectService.currentProjectPath) throw new Error('保存操作所属项目已改变。');
+    const current = this.projectService.captureCurrentProjectGuard?.();
     let saveOutcome: Awaited<ReturnType<BlocklyLiveEditorPort['saveProject']>>;
     try {
       saveOutcome = request?.version === 2 ? await this.blocklyEditor.saveProject(projectPath, request)
@@ -2450,6 +2470,9 @@ export class BlocklyLiveOperationBridgeService {
         project: projectPath,
         ...this.saveFailureFacts(error),
       };
+    }
+    if (request?.version === 2 && saveOutcome && saveOutcome.projectSaved && !saveOutcome.partial && current?.()) {
+      this.projectFailureNotice?.clearSaveFailure();
     }
     return {
       ...(saveOutcome || {}),

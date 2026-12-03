@@ -21,16 +21,20 @@ describe('package watcher board reload acknowledgement', () => {
     component.stopPackageJsonDependencyWatch = () => {};
     component.startPackageJsonDependencyWatch = jasmine.createSpy('restart');
     component.message = { success: () => {}, error: () => {} };
+    component.translate = { instant: (key: string) => key };
+    component.operationFailures = { report: jasmine.createSpy('operation failure notice') };
     component.projectService = {
-      reloadAfterBoardSwitch: jasmine.createSpy('reload').and.rejectWith(error),
+      reconcileBlocklyEnvironment: jasmine.createSpy('reload').and.rejectWith(error),
       boardChangeSubject: { next: jasmine.createSpy('changed') },
       resolveBoardSwitchReload: jasmine.createSpy('resolve'),
-      rejectBoardSwitchReload: jasmine.createSpy('reject'),
+      rejectBoardSwitchReload: jasmine.createSpy('reject').and.returnValue(true),
+      captureCurrentProjectGuard: () => () => true,
     };
     await component.reloadProjectAfterBoardDependencyChange('/project');
     expect(component.projectService.rejectBoardSwitchReload).toHaveBeenCalledOnceWith(error);
     expect(component.projectService.resolveBoardSwitchReload).not.toHaveBeenCalled();
     expect(component.projectService.boardChangeSubject.next).not.toHaveBeenCalled();
+    expect(component.operationFailures.report).not.toHaveBeenCalled();
     expect(component.startPackageJsonDependencyWatch).toHaveBeenCalledOnceWith('/project');
     expect(component.boardDependencyReloadInProgress).toBeFalse();
   });

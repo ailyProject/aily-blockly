@@ -103,6 +103,7 @@ import { CodeViewerIpcService } from '../../services/code-viewer-ipc.service';
 import { canDeferGeneratedArtifactRecovery, isBuildWorkspaceBusyError, writePreparedArduinoGeneratedArtifacts } from '../../services/generated-code-artifacts';
 import { _BuilderService } from '../../services/builder.service';
 import { AilyChatDemandSessionService } from '@integration/simulator/public-api';
+import { BlocklyProjectFailureNoticeService } from '../../../../integrations/blockly/blockly-project-failure-notice.service';
 import { installPasteLibrariesManaged } from '../../services/paste-project-libraries';
 
 type BlocklyWorkspaceEvent = WorkspaceCodeEvent | null | undefined;
@@ -535,6 +536,7 @@ export class BlocklyComponent implements OnInit, AfterViewInit, OnDestroy {
     private projectDebugConfigurationService:
       ProjectDebugConfigurationService,
     private builderService: _BuilderService,
+    private projectFailureNotice: BlocklyProjectFailureNoticeService,
   ) {
     // Initialize GlobalServiceManager with BitmapUploadService
     const globalServiceManager = GlobalServiceManager.getInstance();
@@ -2252,9 +2254,11 @@ export class BlocklyComponent implements OnInit, AfterViewInit, OnDestroy {
         return;
       }
       this.backgroundCodeGenerationInProgress = true;
+      const projectPath = this.projectService.currentProjectPath;
+      const workspace = this.workspace;
+      const current = () => !this.destroy$.isStopped && workspace === this.workspace && workspace === this.blocklyService.workspace
+        && projectPath === this.projectService.currentProjectPath;
       try {
-        const projectPath = this.projectService.currentProjectPath;
-        const workspace = this.workspace;
         const force = this.forceNextCodeGeneration;
         this.forceNextCodeGeneration = false;
         const assertContext = () => {
@@ -2297,13 +2301,13 @@ export class BlocklyComponent implements OnInit, AfterViewInit, OnDestroy {
           }
         }, () => this.destroy$.isStopped || workspace !== this.workspace
           || isBlocklyWorkspaceInteracting(workspace), force);
-        if (!published && !this.destroy$.isStopped && workspace === this.workspace
-          && projectPath === this.projectService.currentProjectPath) {
+        if (published && current()) this.projectFailureNotice?.clearWorkspaceFailure('generation');
+        if (!published && current()) {
           this.forceNextCodeGeneration ||= force;
           this.codeGenerationSubject.next();
         }
       } catch (error) {
-        console.error('Code generation error:', error);
+        this.reportCodeGenerationError(current() ? projectPath : '', error);
         // 当代码生成失败时，输出更多诊断信息帮助定位缺失的生成器
         if (this.workspace && this.generator) {
           try {
@@ -2324,6 +2328,14 @@ export class BlocklyComponent implements OnInit, AfterViewInit, OnDestroy {
         this.backgroundCodeGenerationInProgress = false;
       }
     });
+  }
+
+  private reportCodeGenerationError(projectPath: string, error: unknown): void {
+    if (this.projectFailureNotice?.showWorkspaceFailure(projectPath, error, 'generation')) {
+      console.warn('Code generation error:', error);
+      return;
+    }
+    console.error('Code generation error:', error);
   }
 
   private clearGeneratedArtifactRetry(): void {
@@ -2365,10 +2377,8 @@ export class BlocklyComponent implements OnInit, AfterViewInit, OnDestroy {
         this.generatedArtifactRetryTimer = setTimeout(() => void attempt(), 1000);
         return;
       }
-      if (
-        revision !== this.blocklyService.getWorkspaceContentRevision()
-      ) return;
       try {
+        if (revision !== this.blocklyService.getWorkspaceContentRevision()) return;
         await writePreparedArduinoGeneratedArtifacts(projectPath, artifacts);
       } catch (error) {
         if (token !== this.generatedArtifactRetryToken) return;
@@ -2379,7 +2389,7 @@ export class BlocklyComponent implements OnInit, AfterViewInit, OnDestroy {
         if (await canDeferGeneratedArtifactRecovery(projectPath, error)) return;
         if (token !== this.generatedArtifactRetryToken || this.destroy$.isStopped
           || projectPath !== this.projectService.currentProjectPath) return;
-        console.error('Code generation error:', error);
+        this.reportCodeGenerationError(projectPath, error);
       }
     };
     this.generatedArtifactRetryTimer = setTimeout(() => void attempt(), 1000);
