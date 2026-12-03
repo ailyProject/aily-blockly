@@ -33,6 +33,7 @@ export interface ActiveBlocklyProjectBuildInput {
 
 export interface CoderSimulationBuildInput {
   requestId: string;
+  clearCache?: boolean;
   graphSemanticRevision: string;
   sceneDocument: SceneEditorDocumentV2;
   signal: AbortSignal;

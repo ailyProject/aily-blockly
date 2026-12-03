@@ -1,12 +1,10 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { stripTypeScriptTypes } = require('node:module');
 const Module = require('node:module');
 const { createHash } = require('node:crypto');
 const { test } = require('node:test');
-const load = name => import('data:text/javascript;base64,' + Buffer.from(stripTypeScriptTypes(
-  fs.readFileSync(path.join(__dirname, name + '.ts'), 'utf8'), { mode: 'transform' })).toString('base64'));
+
 const execution = load('simulator-coder-build-execution-port');
 const sources = load('simulator-coder-source-reader');
 const revision = 'a'.repeat(64), projectIdentity = 'project-original';
@@ -152,7 +150,7 @@ test('unsafe source paths and spoofed Blockly capture are refused', async () => 
 
 // Load the production authority and its relative TS dependency against the
 // installed public SDK, rather than substituting its artifact/read logic.
-async function loadAuthority() {
+async function load(name) {
   const names = ['@aily-project/simulator-host-sdk', '@aily-project/simulator-protocol/host', '@aily-project/simulator-protocol/scene', '@aily-project/simulator-protocol/artifact'];
   const dependencies = new Map(await Promise.all(names.map(async name => [name, await import(name)])));
   const ts = require('typescript'), cache = new Map();
@@ -173,10 +171,10 @@ async function loadAuthority() {
     }).outputText, filename);
     return mod.exports;
   }
-  return loadFile(path.join(__dirname, 'simulator-project-artifact-callback-authority.ts')).SimulatorProjectArtifactCallbackAuthority;
+  return loadFile(path.join(__dirname, name + '.ts'));
 }
 async function authorityFixture() {
-  const Authority = await loadAuthority(), hash = 'd'.repeat(64);
+  const { SimulatorProjectArtifactCallbackAuthority: Authority } = await load('simulator-project-artifact-callback-authority'), hash = 'd'.repeat(64);
   const artifact = { schemaVersion: 1, kind: 'aily-build-artifact', artifactId: hash, primaryFile: 'application.hex',
     target: { architecture: 'avr', fqbn: 'arduino:avr:uno', boardId: 'uno' },
     build: { builtAt: '2026-11-07T00:00:00Z', source: { path: 'src/main.cpp', sizeBytes: 1, sha256: hash }, toolVersions: {} },

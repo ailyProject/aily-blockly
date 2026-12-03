@@ -41,7 +41,7 @@ import { absWorkspaceProtocol } from '../../../integrations/blockly/abs/abs-work
 import { searchBoardsLibrariesTool } from '../../../integrations/blockly/board-library-search';
 import { runProjectBuild } from '../../../integrations/blockly/project-build-operation';
 import { SimulatorHostProviderProductService } from '../../../integrations/simulator/simulator-host-provider-product.service';
-import { isProjectSimulationMode, ProjectBuildReceipts, readNativeBuildReceipt, readProjectBuildRequest,
+import { isProjectSimulationMode, type ProjectSimulationMode, ProjectBuildReceipts, readNativeBuildReceipt, readProjectBuildRequest,
   unavailableSimulationArtifact } from './project-build-receipts';
 import { createProjectLifecycleAssertion, type ProjectLifecycleSnapshot } from './project-lifecycle-admission';
 import { ProjectCreateReceipts, readProjectCreateRequest, type ProjectCreateGuard } from './project-create-receipts';
@@ -418,7 +418,8 @@ export class BlocklyLiveOperationBridgeService {
 
         const receipts = this.buildReceipts ??= new ProjectBuildReceipts(undefined, undefined, (target, requestId) =>
           this.normalizePath(target) === this.normalizePath(this.projectService.currentProjectPath)
-            ? readNativeBuildReceipt(target, requestId) : undefined);
+            ? readNativeBuildReceipt(target, requestId) : undefined,
+          (target, requestId) => this.readSimulationBuildReceipt(target, requestId));
 
         const params: ProjectBuildParameters = { ...payload.params };
         const hasFallback = Object.hasOwn(params, 'local_fallback_from_request_id');
@@ -2705,7 +2706,19 @@ export class BlocklyLiveOperationBridgeService {
   private async executeCoderProjectOperation(path: string, operation: string, params: ProjectBuildParameters): Promise<Record<string, any>> {
     try {
       if (operation === 'project_build' && params['simulation'] !== undefined) {
-        throw new Error('SIMULATION_BUILD_UNSUPPORTED: Project simulation currently requires Blockly.');
+        const mode = params['simulation'];
+
+        if (mode !== 'scene' || params['preprocess_only'] === true) {
+          return { ok: false, operation, project: path, code: 'SIMULATION_BUILD_UNSUPPORTED',
+            buildOutcome: 'not-started', message: 'Coder supports a full simulation build of the saved scene.' };
+        }
+
+        if (this.normalizePath(path) !== this.normalizePath(this.projectService.currentProjectPath)) {
+          return { ok: false, operation, project: path, code: 'SIMULATION_PROJECT_INACTIVE',
+            buildOutcome: 'not-started', message: 'Open the requested Coder project before building its circuit.' };
+        }
+
+        return await this.runProjectBuildWithReceipt(path, params, mode, this.projectService.captureCurrentProjectGuard());
       }
 
       if (operation === 'project_upload' && params['expected_artifact_id'] !== undefined) {
@@ -2769,6 +2782,28 @@ export class BlocklyLiveOperationBridgeService {
         message: error instanceof Error ? error.message : String(error) };
     }
 
+    return this.runProjectBuildWithReceipt(projectPath, params, simulation, projectCurrent);
+  }
+
+  private async readSimulationBuildReceipt(project: string, requestId: string) {
+    if (this.normalizePath(project) !== this.normalizePath(this.projectService.currentProjectPath)) return undefined;
+    if (this.projectService.getProjectMode(project) !== 'coder') return readNativeBuildReceipt(project, requestId);
+
+    try {
+      const delivery = await window['ipcRenderer'].invoke('build-delivery-query', { projectPath: project, sceneBuildRequestId: requestId });
+      if (delivery?.status === 'source-current' && delivery.artifactManifest) {
+        return { state: 'completed' as const, result: { project, ok: true, simulation: 'scene',
+          artifacts: { artifactManifest: delivery.artifactManifest } } };
+      }
+    } catch (error) {
+      return { state: 'completed' as const, result: { project, ...unavailableSimulationArtifact('scene'),
+        message: error instanceof Error ? error.message : String(error) } };
+    }
+    return undefined;
+  }
+
+  private async runProjectBuildWithReceipt(projectPath: string, params: ProjectBuildParameters,
+    simulation: ProjectSimulationMode | undefined, isCurrent: () => boolean): Promise<Record<string, any>> {
     const requestId = params['buildLogRequestId'] ?? (simulation ? crypto.randomUUID() : undefined);
     const toolResult = await runProjectBuild(
       this.builderService,
@@ -2785,13 +2820,15 @@ export class BlocklyLiveOperationBridgeService {
       }) : undefined,
     );
 
-    assertCurrent();
+    if (!isCurrent()) throw Object.assign(new Error('The build project changed.'), { code: 'BUILD_SOURCE_STALE' });
+
     const persisted = simulation && requestId && toolResult.is_error !== true
-      ? readNativeBuildReceipt(projectPath, requestId)?.result : undefined;
+      ? (await this.readSimulationBuildReceipt(projectPath, requestId))?.result : undefined;
     const artifactManifest = persisted?.['ok'] === true && persisted['simulation'] === simulation
       ? persisted['artifacts']?.artifactManifest : undefined;
     if (isProjectSimulationMode(simulation) && toolResult.is_error !== true && !artifactManifest) {
       return { operation: 'project_build', project: projectPath, ...unavailableSimulationArtifact(simulation),
+        ...(persisted?.['message'] ? { message: persisted['message'] } : {}),
         ...(persisted?.['buildHistory'] ? { buildHistory: persisted['buildHistory'] } : {}),
         ...(persisted?.['buildLog'] ? { buildLog: persisted['buildLog'] } : {}) };
     }

@@ -158,7 +158,7 @@ export class SimulatorHostProviderProductService {
       if (isCoder && !this.coder) throw new Error('Coder simulation builder is unavailable.');
 
       const result = isCoder
-        ? await this.coder!.buildForSimulation(scope.activation.path, { ...input, signal: current })
+        ? await this.coder!.buildForSimulation(scope.activation.path, { ...input, signal: current, clearCache: options.clearCache })
 
         : await this.builder.buildActiveBlocklyProject({
           ...input, projectPath: scope.activation.path, clearCache: options.clearCache,

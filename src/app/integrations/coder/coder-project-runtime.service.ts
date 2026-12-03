@@ -251,7 +251,11 @@ export class CoderProjectRuntimeService implements CoderExecutionPort {
     if (this.projects.getProjectMode(path) !== 'coder') throw new Error('A Coder project is required.');
     return this.run(path, 'build', async session => {
       input.signal.throwIfAborted();
-      const result = await session.injector.get(BuilderService).buildCoderProjectForSimulation(path, input);
+      const builder = session.injector.get(BuilderService);
+
+      if (input.clearCache) await builder.clearBuildCache(path);
+
+      const result = await builder.buildCoderProjectForSimulation(path, input);
       input.signal.throwIfAborted();
       return result;
     });

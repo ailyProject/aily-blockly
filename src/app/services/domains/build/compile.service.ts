@@ -1013,6 +1013,7 @@ export class CompileService {
       ailyBuilderPath: context.cloud ? undefined : window['path'].getAilyBuilderPath(),
       devmode: this.configService.data.devmode || false,
       ...(options.recordProjectDelivery === true ? { recordProjectDelivery: true } : {}),
+      ...(isCoder && options.graphSemanticRevision && options.requestId ? { buildRequestId: options.requestId } : {}),
       partitionFilePath: isCoder ? this.electronService.pathJoin(root, 'sketch', 'src', 'partitions.csv')
         : this.electronService.pathJoin(root, 'partitions.csv'),
     };

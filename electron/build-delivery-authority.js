@@ -223,7 +223,7 @@ function createBuildDeliveryAuthority({ getOwner, querySource, childRoot, captur
                 abandon() { if (records.get(entry.key) === entry) records.delete(entry.key); },
             };
         },
-        async query(sender, { projectPath, handle, expectedArtifactId } = {}) {
+        async query(sender, { projectPath, handle, expectedArtifactId, sceneBuildRequestId } = {}) {
             ownerFor(sender);
 
             const entry = records.get(key(fs.realpathSync(projectPath)));
@@ -231,6 +231,10 @@ function createBuildDeliveryAuthority({ getOwner, querySource, childRoot, captur
             if (!entry || entry.sender !== sender || (handle !== undefined && handle !== entry.handle)) throw fault('No matching build in this host lifetime.');
 
             assertOwner(entry);
+
+            if (sceneBuildRequestId !== undefined && (entry.config.sourceCapture.mode !== 'coder'
+                || typeof sceneBuildRequestId !== 'string' || entry.config.buildRequestId !== sceneBuildRequestId
+                || !entry.config.graphSemanticRevision)) throw fault('The current delivery belongs to a different scene build.');
 
             if (expectedArtifactId !== undefined && (!/^[a-f0-9]{64}$/.test(expectedArtifactId)
                 || entry.receipt?.value.artifactId !== expectedArtifactId)) {
@@ -271,7 +275,16 @@ function createBuildDeliveryAuthority({ getOwner, querySource, childRoot, captur
                     require(path.join(childRoot, 'scripts/verified-upload.js')).verifyUploadArtifact(entry.root, verifiedBuild);
                 }
 
-                return { status: 'source-current', authority: 'host-observed-build', handle: entry.handle,
+                const artifactManifest = sceneBuildRequestId === undefined ? undefined : {
+                    path: path.join(entry.root, '.build', 'aily-artifact-manifest.json'), exists: true, readOnly: true,
+                    artifactId: current.artifact.value.artifactId, sha256: current.artifact.digest,
+                };
+
+                if (artifactManifest && current.artifact.value.build?.graph?.graphSemanticRevision !== entry.config.graphSemanticRevision) {
+                    throw fault('The firmware belongs to a different circuit revision.');
+                }
+
+                return { ...(artifactManifest ? { artifactManifest } : {}), status: 'source-current', authority: 'host-observed-build', handle: entry.handle,
                     buildId: entry.receipt.value.buildId, receiptSha256: entry.receipt.digest,
                     manifestSha256: entry.manifestDigest, sourceCaptureDigest: entry.config.sourceCapture.digest,
                     ...(verifiedBuild ? { verifiedBuild } : {}),
