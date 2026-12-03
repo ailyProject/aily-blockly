@@ -1223,6 +1223,10 @@ async function handleCliBridgeCommand(action, payload, commandSignal) {
     }
     case 'blockly-live-operation': {
       const operation = payload && payload.operation;
+      if (operation === 'block_identity_recovery' && !path.isAbsolute(requestedPath)) {
+        return { ok: false, operation, commandDispatched: false, code: 'ABS_REQUEST_INVALID',
+          message: 'Block identity recovery requires the absolute path of the currently opened Blockly project.' };
+      }
       if (operation === 'project_upload_status') {
         projectUploadReceipts ??= createProjectUploadReceipts(process.env.AILY_APPDATA_PATH);
         return projectUploadReceipts.status(requestedPath, payload?.params);
@@ -1636,6 +1640,7 @@ function startCliBridgeIfPossible() {
     cliBridge = startCliBridge({
       handleCommand: handleCliBridgeCommand,
       getStatus: getCliBridgeStatus,
+      quitApplication: () => app.quit(),
     });
   } catch (e) {
     console.error('启动 CLI bridge 失败:', e);
@@ -3773,7 +3778,7 @@ ipcMain.handle('project-manual-upload-receipt', (event, input) => {
 });
 
 ipcMain.handle("project-lock-try", (event, data) => {
-  const { projectPath, provisional, auxiliary } = data || {};
+  const { projectPath, provisional, auxiliary, recoveryToken } = data || {};
   if (!isCurrentMainRenderer(event.sender) || event.senderFrame !== mainWindow.webContents.mainFrame
     || typeof projectPath !== 'string' || !path.isAbsolute(projectPath))
     return { ok: false, code: 'PROJECT_VIEW_CHANGED', error: 'The current project view did not request this lock.' };
@@ -3785,7 +3790,7 @@ ipcMain.handle("project-lock-try", (event, data) => {
     const rejection = checkRepairProjectOpen(repairBootstrap.record, projectPath);
     if (rejection) return rejection;
   }
-  const r = projectLock.tryAcquireLock(projectPath, { strict: !!repairBootstrap });
+  const r = projectLock.tryAcquireLock(projectPath, { strict: !!repairBootstrap, recoveryToken, recoveryScope: rendererGeneration });
   if (r.ok && provisional === true && !r.alreadyHeld) {
     provisionalProjectViews.set(r.normalizedPath, { viewToken: r.viewToken, generation: rendererGeneration });
   } else if (r.ok && provisional !== true) {
@@ -3838,7 +3843,8 @@ ipcMain.handle('project-view-navigation', (event, request) => {
       }
       if (projectViewNavigation.currentProject() !== heldProjectLockNormalized)
         projectViewNavigation.selectLegacy(heldProjectLockNormalized, rendererGeneration);
-      return projectViewNavigation.reserve(request, { strict: !!repairBootstrap });
+      return projectViewNavigation.reserve(request, { strict: !!repairBootstrap,
+        recoveryToken: request.recoveryToken, recoveryScope: rendererGeneration });
     }
     case 'promote': {
       const result = projectViewNavigation.promote(request);

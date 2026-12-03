@@ -2,7 +2,7 @@ import { recordLibraryMutation } from '../../editors/blockly-editor/services/blo
 import type { ProjectSaveRequest } from '@domain/project/public-api';
 import type { BlocklyProjectDocument } from '../../editors/blockly-editor/services/blockly.service';
 import { Injectable, Injector } from '@angular/core';
-import { ActionService, UiService, WorkflowService, ProcessState } from '@core/app-shell/public-api';
+import { ActionService, OperationFailureNoticeService, UiService, WorkflowService, ProcessState } from '@core/app-shell/public-api';
 import { DEPENDENCY_APPLICATION_PORT, NpmService } from '@domain/dependencies/public-api';
 import { ConfigService } from '@core/preferences/public-api';
 import {
@@ -58,6 +58,10 @@ export class ProjectApplicationAdapter implements ProjectApplicationPort {
       runtime.assertCurrent();
       return { ...runtime, libraryNames };
     });
+  }
+
+  get operationFailures(): OperationFailureNoticeService {
+    return this.injector.get(OperationFailureNoticeService);
   }
 
   publishBlocklyEnvironmentMutation(project: string, mutate: (publication: unknown) => Promise<any>, request?: ProjectSaveRequest) {
@@ -230,6 +234,11 @@ export class ProjectApplicationAdapter implements ProjectApplicationPort {
         if (outcome?.code === 'ACTION_HANDLER_UNAVAILABLE') {
           resolve({ success: false, code: 'PROJECT_SAVE_HANDLER_UNAVAILABLE', projectSaved: false,
             generatedCodePublished: false, partial: false, error: '保存处理器尚未就绪，未开始保存。' });
+          return;
+        }
+        if (outcome?.success === false && outcome.coderSave) {
+          const { error, code, coderSave } = outcome;
+          resolve({ success: false, error, code, coderSave });
           return;
         }
         const structured = outcome && typeof outcome.projectSaved === 'boolean'

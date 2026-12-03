@@ -193,13 +193,13 @@
         width: 100%;
         height: 100%;
         display: none;
-        background: rgba(0, 0, 0, 0.6);
+        background: rgba(0, 0, 0, 0.7);
         gap: 15px;
 
         button {
             background: transparent;
             border: none;
-            color: var(--aily-text-primary);
+            color: #fff;
             cursor: pointer;
             display: flex;
             flex-direction: column;
@@ -209,14 +209,17 @@
                 margin-bottom: 5px;
             }
 
-            &:hover {
-                color: #00bfff;
+            &:enabled:hover {
+                color: #71d9ff;
+
+                &.delete {
+                    color: #ffb4b4;
+                }
             }
 
-            &.delete {
-                &:hover {
-                    color: #d8171b;
-                }
+            &:disabled {
+                color: #d1d5db;
+                cursor: wait;
             }
         }
     }

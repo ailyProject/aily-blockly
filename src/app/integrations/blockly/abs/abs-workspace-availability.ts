@@ -1,4 +1,5 @@
 import { BlocklyEditError } from '../../../editors/blockly-editor/services/blockly-workspace-edit-lease';
+import { BlocklyProjectModelError } from '../../../editors/blockly-editor/services/blockly-project-model';
 import type { AbsFailure } from './abs-diagnostics';
 
 const availability = {
@@ -16,8 +17,18 @@ const availability = {
   },
 } as const;
 
-/** Only our gate's error instance is authority for ownership/quarantine facts. */
+const blockIdentityFailure = {
+  code: 'ABS_BLOCK_IDENTITY_INVALID', reason: 'invalid-or-duplicate-block-id',
+  hint: 'Preserve the current canvas. Call project_recover(action="inspect_block_identities") to locate the conflict. '
+    + 'Only repair hidden defaults when the host returns a repair token.',
+} as const;
+
+/** Only host-owned error instances authorize these diagnostic codes. */
 export function trustedAbsWorkspaceFailure(error: unknown): AbsFailure | undefined {
+  if (error instanceof BlocklyProjectModelError && error.code === 'BLOCKLY_DUPLICATE_ID') {
+    const { code, reason, hint } = blockIdentityFailure;
+    return { code, message: error.message.slice(0, 2000), diagnostic: { reason, hint } };
+  }
   if (!(error instanceof BlocklyEditError)) return undefined;
   const state = availability[error.code];
   if (!state) return undefined;
@@ -26,6 +37,6 @@ export function trustedAbsWorkspaceFailure(error: unknown): AbsFailure | undefin
 }
 
 export function isReservedAbsWorkspaceCode(code: unknown): boolean {
-  return typeof code === 'string' && Object.values(availability).some(state => state.code === code)
+  return code === blockIdentityFailure.code || typeof code === 'string' && Object.values(availability).some(state => state.code === code)
     || typeof code === 'string' && Object.prototype.hasOwnProperty.call(availability, code);
 }

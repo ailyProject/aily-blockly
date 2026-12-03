@@ -18,6 +18,7 @@ export class AbsGenerationToolsService {
   constructor(private readonly sync: AbsWorkspaceSyncService) {}
 
   capabilities(input: Record<string, any>) { return this.sync.describeCapabilities(input); }
+  configuredCapabilities(input: Record<string, unknown>, signal?: AbortSignal) { return this.sync.describeConfiguredCapabilities(input, signal); }
   captureMediaImportTarget(target: MediaImportTarget) { return this.sync.captureMediaImportTarget(target); }
   observeApplication(requestId: string) { return this.sync.observeApplication(requestId); }
   async workspaceMigration(operation: 'prepare' | 'select', input: Record<string, any>) {
@@ -29,7 +30,24 @@ export class AbsGenerationToolsService {
         return await this.sync.prepareWorkspaceModeMigration();
       }
       return await this.sync.migrateWorkspaceMode(input);
-    } catch (error) { return { ok: false, operation: operation === 'prepare' ? 'abs_protocol' : 'abs_workspace_migrate', ...serializeAbsFailure(error) }; }
+    } catch (error) {
+      const failure = serializeAbsFailure(error);
+      return { ok: false, operation: operation === 'prepare' ? 'abs_protocol' : 'abs_workspace_migrate', ...failure,
+        ...(failure.code === 'ABS_BLOCK_IDENTITY_INVALID' ? { nextAction: {
+          tool: 'project_recover', input: { action: 'inspect_block_identities' },
+        } } : {}) };
+    }
+  }
+
+  async blockIdentityRecovery(path: string, input: Record<string, unknown>) {
+    const scope = { operation: 'block_identity_recovery', project: path };
+    const action = input['action'], token = input['token'];
+    if (!(action === 'inspect' && Object.keys(input).length === 1
+      || action === 'repair' && Object.keys(input).length === 2 && typeof token === 'string' && /^[a-f0-9]{64}$/.test(token))) {
+      return { ...scope, ok: false, code: 'ABS_REQUEST_INVALID', message: '积木 ID 修复需要本次检查返回的确认凭据。' };
+    }
+    try { return await this.sync.recoverBlockIdentities(path, action, typeof token === 'string' ? token : undefined); }
+    catch (error) { return { ...scope, ok: false, ...serializeAbsFailure(error) }; }
   }
 
   async candidateBackup(project: string, input: Record<string, any>, assertCurrent: () => void) {
@@ -102,7 +120,8 @@ export class AbsGenerationToolsService {
         const reply = { operation, receipt: { version: 2, requestId: params.requestId, action: params['action'] } };
         const historySourceEncoding = 'abs-tail-v1';
         if (params['action'] === 'candidate_capture') return { ...reply, ok: true, candidateApplied: false, historySourceEncoding,
-          capture: await this.sync.captureWorkingCandidate(readMergedAuthorSources(params['mergedAuthorSources']), params['view'] === 'canvas') };
+          capture: await this.sync.captureWorkingCandidate(readMergedAuthorSources(params['mergedAuthorSources']), params['view'] === 'canvas',
+            params['replacementVersion'] === true) };
         if (params['action'] === 'candidate_legacy_capture') return { ...reply, ok: true, candidateApplied: false, historySourceEncoding,
           capture: await this.sync.captureLegacyCandidate(params['legacy']) };
         if (params['originalTargetPid'] !== undefined

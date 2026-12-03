@@ -157,6 +157,17 @@ describe('Blockly dependency discard belongs to editor disposal', () => {
     });
   }
 
+  it('opens from the guide without discarding an unmounted remembered project', async () => {
+    const { service } = fixture();
+    service.router.url = '/main/guide';
+    service.loadedBlocklyProjectPath = '';
+    service.loadingBlocklyProjectPath = '';
+    service.application.prepareBlocklyRecoveryDiscard = jasmine.createSpy('departing view');
+    expect(await service.discardDepartingBlocklyProject('/source', false, 'discard')).toBeTrue();
+    expect(service.application.prepareBlocklyRecoveryDiscard).not.toHaveBeenCalled();
+    expect(service.discardLibraryChanges).not.toHaveBeenCalled();
+  });
+
   for (const decision of ['cancel', 'focus']) it(`retains the source activation after target lock ${decision}`, async () => {
     const { service, mounted } = fixture();
     const previous = window['projectLock'];
@@ -175,26 +186,25 @@ describe('Blockly dependency discard belongs to editor disposal', () => {
     } finally { window['projectLock'] = previous; }
   });
 
-  it('opens an unknown legacy lock as a copy after releasing the failed navigation', async () => {
+  it('reports unverified ownership without asking the user to unlock or open a copy', async () => {
     const { service, mounted } = fixture();
     const previous = window['projectLock'];
-    const focusProcess = jasmine.createSpy('focus');
-    window['projectLock'] = { tryAcquire: async () => ({ ok: false, code: 'PROJECT_VIEW_OWNER_UNKNOWN', holder: { pid: 123 } }), focusProcess };
+    const reserve = jasmine.createSpy('reserve').and.resolveTo({
+      ok: false, code: 'PROJECT_VIEW_OWNER_UNKNOWN', recoveryToken: 'old-renderer-token',
+    });
+    window['projectLock'] = { tryAcquire: reserve };
+    service.translate = { instant: (key: string) => key };
     service.electronService = { exists: () => true, isElectron: true };
     service.ensureProjectModeAllowed = async () => true;
-    service.promptProjectLockConflict = jasmine.createSpy('conflict').and.resolveTo('copy');
-    service.openProjectCopy = jasmine.createSpy('open copy').and.callFake(async (source: string, stillCurrent: () => boolean) => {
-      expect(source).toBe('/target'); expect(stillCurrent()).toBeTrue();
-      expect(service.projectOpenTask).toBeNull();
-      expect(service.projectLifecycle.hasActive('/target')).toBeFalse();
-      expect(mounted()).toBeTrue();
-      return true;
-    });
+    service.promptProjectLockConflict = jasmine.createSpy('modal');
+    service.openProjectCopy = jasmine.createSpy('copy');
     try {
-      expect(await service.projectOpen('/target')).toBeTrue();
-      expect(service.promptProjectLockConflict).toHaveBeenCalledOnceWith(true, true, false);
-      expect(service.openProjectCopy).toHaveBeenCalledTimes(1);
-      expect(focusProcess).not.toHaveBeenCalled();
+      expect(await service.projectOpen('/target')).toBeFalse();
+      expect(reserve).toHaveBeenCalledTimes(1);
+      expect(service.messageService.warning).toHaveBeenCalledOnceWith('PROJECT.LOCK_UNKNOWN_CONTENT');
+      expect(service.promptProjectLockConflict).not.toHaveBeenCalled();
+      expect(service.openProjectCopy).not.toHaveBeenCalled();
+      expect(mounted()).toBeTrue();
     } finally { window['projectLock'] = previous; }
   });
 
@@ -214,18 +224,6 @@ describe('Blockly dependency discard belongs to editor disposal', () => {
     expect(await service.projectOpen('/target')).toBeTrue();
     expect(service.promptProjectLockConflict).toHaveBeenCalledOnceWith(true, true, false);
     expect(service.openProjectCopy).toHaveBeenCalledTimes(1);
-  });
-
-  it('uses managed copy directly from the directory picker when requested', async () => {
-    const { service } = fixture();
-    const previous = window['ipcRenderer'];
-    window['ipcRenderer'] = { invoke: async () => ({ canceled: false, filePaths: ['/target'] }) };
-    service.translate = { instant: (key: string) => key };
-    service.openProjectCopy = jasmine.createSpy('copy').and.resolveTo(true);
-    try {
-      expect(await service.selectAndOpenProject({ asCopy: true })).toBeTrue();
-      expect(service.openProjectCopy).toHaveBeenCalledOnceWith('/target', jasmine.any(Function));
-    } finally { window['ipcRenderer'] = previous; }
   });
 
   it('leaves the current project untouched when the directory picker is cancelled', async () => {
@@ -278,7 +276,7 @@ describe('Blockly dependency discard belongs to editor disposal', () => {
     service.application.settleEnvironmentBeforeOpen = jasmine.createSpy('preflight').and.resolveTo();
     return {
       navigate, transition, expected,
-      open: () => service.projectOpen('/target', { interactive: false, navigation: { requestId, transition } }),
+      open: (interactive = false) => service.projectOpen('/target', { interactive, navigation: { requestId, transition } }),
       restore: () => { window['projectLock'] = previous; },
     };
   }

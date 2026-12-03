@@ -1,5 +1,7 @@
 {
     "LOG": {
+        "HOST_LOG": "Journal de l’application hôte",
+        "RETURN_TO_PROJECT_LOG": "Revenir au journal du projet",
         "TOOLTIP": "Cliquer pour copier, double-cliquer pour envoyer à l'assistant AI",
         "COPIED_TO_CLIPBOARD": "Contenu du journal copié dans le presse-papiers",
         "SENT_TO_AI": "Contenu du journal envoyé à l'assistant AI",

@@ -11,8 +11,11 @@ import { LogComponent } from './log.component';
 describe('通知定位虚拟日志', () => {
   let fixture: ComponentFixture<LogComponent>;
   let entries: LogOptions[];
+  let hostEntries: LogOptions[];
+  let projectStreamId: string;
   let updates: Subject<LogOptions>;
   let reads: jasmine.Spy;
+  let clears: jasmine.Spy;
 
   async function waitFor(check: () => boolean): Promise<void> {
     const deadline = Date.now() + 4000;
@@ -24,25 +27,38 @@ describe('通知定位虚拟日志', () => {
   }
 
   beforeEach(async () => {
+    projectStreamId = 'coder-a';
     entries = Array.from({ length: 1200 }, (_, i) => ({
       title: '编译', detail: `output-${i}\n${'variable-height line\n'.repeat(i % 6)}`,
-      timestamp: 1000 + i, state: i === 80 ? 'warn' : 'info', mergeKey: `entry-${i}`,
+      timestamp: 1000 + i, state: i === 80 ? 'warn' : 'info', mergeKey: `entry-${i}`, streamId: projectStreamId,
+    }));
+    hostEntries = Array.from({ length: 700 }, (_, i) => ({
+      title: '宿主', detail: i === 80 ? 'Original host error EACCES' : `host-${i}`,
+      timestamp: 1000 + i, mergeKey: `entry-${i}`, streamId: 'main',
     }));
     updates = new Subject<LogOptions>();
-    reads = jasmine.createSpy('readPage').and.callFake(async (options: LogReadOptions) => {
+    reads = jasmine.createSpy('readPage').and.callFake(async (options: LogReadOptions, streamId = projectStreamId) => {
+      const selected = streamId === 'main' ? hostEntries : entries;
       const limit = options.limit || 500;
-      const end = options.mode === 'before' ? options.beforeOffset! : entries.length;
+      const end = options.mode === 'before' ? options.beforeOffset! : selected.length;
       const start = options.mode === 'after' ? options.afterOffset! : 0;
-      const matches = entries.slice(start, end).filter(item =>
+      const matches = selected.slice(start, end).filter(item =>
         (!options.errorsOnly || item.state === 'error') && (!options.keyword || item.detail!.includes(options.keyword)));
       const page = options.mode === 'after' ? matches.slice(0, limit) : matches.slice(-limit);
-      return { generation: 0, entries: page, beforeOffset: Math.max(0, end - page.length), nextOffset: entries.length,
+      return { generation: 0, entries: page, beforeOffset: Math.max(0, end - page.length), nextOffset: selected.length,
         hasMore: options.mode !== 'after' && end > page.length };
+    });
+    clears = jasmine.createSpy('clear').and.callFake(async (streamId: string) => {
+      if (streamId === 'main') hostEntries = [];
+      else entries = [];
     });
     await TestBed.configureTestingModule({
       imports: [LogComponent, TranslateModule.forRoot()],
       providers: [
-        { provide: LogService, useValue: { stateSubject: updates, readPage: reads, clear: async () => { entries = []; } } },
+        { provide: LogService, useValue: {
+          stateSubject: updates, readPage: reads, clear: clears, ownStreamId: 'main',
+          get displayStreamId() { return projectStreamId; },
+        } },
         { provide: NzMessageService, useValue: { error: jasmine.createSpy('error') } },
         { provide: UiService, useValue: {} },
         { provide: ProjectService, useValue: {} },
@@ -92,6 +108,48 @@ describe('通知定位虚拟日志', () => {
     await component.reveal(oldTarget);
     await waitFor(() => fixture.nativeElement.querySelector('.item .text')?.textContent === 'new output');
     expect(component.logList).toEqual(entries);
+    expect(fixture.nativeElement.querySelector('.item.focused')).toBeNull();
+  });
+
+  it('从 Coder 工程日志定位宿主记录，原流的后续输出保持分开，并能返回工程', async () => {
+    const component = fixture.componentInstance;
+    await component.reveal(hostEntries[80]);
+    await waitFor(focusedRowIsAtTop);
+    expect(fixture.nativeElement.querySelector('.item.focused').textContent).toContain('Original host error EACCES');
+    expect(component.logList.every(item => item.streamId === 'main')).toBeTrue();
+    expect(reads.calls.allArgs().some(([options, streamId]) => options.mode === 'before' && streamId === 'main')).toBeTrue();
+
+    entries.push({ streamId: 'coder-a', detail: 'project output while inspecting host' });
+    updates.next(entries.at(-1)!);
+    hostEntries.push({ streamId: 'main', detail: 'host output while inspecting host' });
+    updates.next(hostEntries.at(-1)!);
+    await waitFor(() => component.logList.at(-1)?.detail === 'host output while inspecting host');
+    expect(focusedRowIsAtTop()).toBeTrue();
+    fixture.nativeElement.querySelector('.log-source button').click();
+    await waitFor(() => component.logList.at(-1)?.detail === 'project output while inspecting host');
+    expect(fixture.nativeElement.querySelector('.item.focused')).toBeNull();
+    expect(fixture.nativeElement.querySelector('.log-source')).toBeNull();
+  });
+
+  it('清空正在查看的宿主日志只清空该流，过期目标和工程切换都回到工程日志', async () => {
+    const component = fixture.componentInstance;
+    const target = hostEntries[80];
+    await component.reveal(target);
+    await component.clear();
+    expect(clears).toHaveBeenCalledOnceWith('main');
+    expect(component.logList.length).toBe(0);
+    await component.reveal(target);
+    expect(component.inspectingHostLog).toBeFalse();
+    expect(component.logList.at(-1)).toEqual(entries.at(-1));
+
+    hostEntries = [target];
+    await component.reveal(target);
+    expect(component.inspectingHostLog).toBeTrue();
+    projectStreamId = 'coder-b';
+    entries = [{ streamId: projectStreamId, detail: 'other project output' }];
+    updates.next({});
+    await waitFor(() => component.logList[0]?.detail === 'other project output');
+    expect(component.inspectingHostLog).toBeFalse();
     expect(fixture.nativeElement.querySelector('.item.focused')).toBeNull();
   });
 });

@@ -30,6 +30,12 @@ export interface NativeRepairPrimaryProof {
   origin: { sourceKind: 'workspace'; sourceAbiHash: string };
 }
 
+export interface ProjectSaveDiagnostic {
+  code: string;
+  message: string;
+  blockIds?: readonly string[];
+}
+
 export interface ProjectSaveOutcome {
   projectSaved: boolean;
   generatedCodePublished: boolean;
@@ -37,6 +43,7 @@ export interface ProjectSaveOutcome {
   partial: boolean;
   code?: string;
   error?: string;
+  diagnostic?: ProjectSaveDiagnostic;
   /** Recovery copies establish ABS only after loading a fresh target runtime. */
   projectionPending?: boolean;
   recoverySource?: ProjectRecoverySource;

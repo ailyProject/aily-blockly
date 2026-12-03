@@ -3,6 +3,7 @@ import type { ElectronService } from '@core/platform/public-api';
 import type { BuilderService } from '@domain/build/public-api';
 import type { ProjectSaveReceipt, ProjectService } from '@domain/project/public-api';
 import type { ProjectSaveRequest } from '../../services/domains/project/project-save-receipts';
+import { platformResourceRoots } from '../../../../child/scripts/platform-resource-layout.cjs';
 import { describeBuildEnvironment } from './build-environment';
 
 function configOptions(menu: IMenuItem[]): IMenuItem[] {
@@ -20,6 +21,12 @@ async function declaredBoardPackages(projectService: ProjectService, packageJson
     if (legacyTarget) return [legacyTarget];
   }
   return names;
+}
+
+async function readCoderPlatformRoots(appDataPath: string) {
+  const keys = ['AILY_SDK_PATH', 'AILY_COMPILERS_PATH', 'AILY_TOOLS_PATH'];
+  const overrides = Object.fromEntries(await Promise.all(keys.map(async key => [key, await window['env'].get(key)])));
+  return platformResourceRoots(appDataPath, overrides, window['path']);
 }
 
 export async function getBoardConfig(projectService: ProjectService, section: unknown = 'all'): Promise<Record<string, unknown>> {
@@ -43,15 +50,36 @@ export async function getBoardConfig(projectService: ProjectService, section: un
   if (section === 'pins') return { ok: true, operation: 'get_board_config', project, boardPackage, mcu };
   let buildEnvironment: Record<string, unknown>;
   try {
+    const coder = projectService.isAilyCodeProject(project);
+    const appDataPath = window['path'].getAppDataPath();
+    const [dependencies, platformRoots] = await Promise.all([
+      projectService.getBoardDependencies(),
+      coder ? readCoderPlatformRoots(appDataPath) : undefined,
+    ]);
+    const fs = window['fs'];
     buildEnvironment = describeBuildEnvironment({
       project,
-      appDataPath: window['path'].getAppDataPath(),
+      appDataPath,
       boardModule: boardPackage,
       board,
-      dependencies: await projectService.getBoardDependencies(),
+      dependencies,
       packageJson: packageJson || {},
-      coder: projectService.isAilyCodeProject(),
-    }, { join: (...segments) => window['path'].join(...segments), exists: path => window['fs'].existsSync(path) });
+      coder,
+      backend: coder && projectService.isCloudBuild(project) ? 'cloud' : 'local',
+      platformRoots,
+    }, {
+      join: (...segments) => window['path'].join(...segments),
+      exists: path => fs.existsSync(path),
+      list: path => fs.existsSync(path) && window['path'].isDir(path)
+        ? fs.readDirSync(path).map(entry => typeof entry === 'string' ? entry : entry.name)
+        : [],
+      isFile: path => {
+        if (!fs.existsSync(path)) return false;
+        const info = fs.statSync(path);
+        return info._isFile && info.size > 0;
+      },
+      windows: window['platform']?.isWindows === true,
+    });
   } catch (error) {
     buildEnvironment = { version: 1, status: 'unavailable', reason: error instanceof Error ? error.message : String(error) };
   }

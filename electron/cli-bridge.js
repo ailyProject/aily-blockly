@@ -52,10 +52,11 @@ function safeWriteDiscoveryFile(filePath, data) {
  * @param {(action: string, payload: object, signal: AbortSignal) => Promise<object>|object} deps.handleCommand
  *        处理 open/close/reload/refresh 等动作,返回 { ok, message, project? }。
  * @param {() => object} deps.getStatus 返回当前状态 { pid, project, serve }。
+ * @param {() => void} [deps.quitApplication] 通过正常应用流程请求退出。
  * @param {object} [deps.logger]
  * @returns {{ close: () => void, updateProject: (project: string|null) => void, getPort: () => number|null }}
  */
-function startCliBridge({ handleCommand, getStatus, logger = console }) {
+function startCliBridge({ handleCommand, getStatus, quitApplication, logger = console }) {
   const token = crypto.randomBytes(16).toString('hex');
   const pid = process.pid;
   const discoveryFile = getDiscoveryFilePath(pid);
@@ -63,11 +64,13 @@ function startCliBridge({ handleCommand, getStatus, logger = console }) {
   let identity = {};
   let closed = false, published = false;
   let currentProject = getStatus?.()?.project || null;
+  const quitCapability = quitApplication ? { applicationQuitVersion: 1 } : {};
 
   const writeDiscovery = (port) => {
     safeWriteDiscoveryFile(discoveryFile, {
       version: BRIDGE_VERSION,
       nativeSaveReceiptVersion: 2,
+      ...quitCapability,
       ...(getStatus?.()?.nativeSaveWriterVersion === 1 ? { nativeSaveWriterVersion: 1 } : {}),
       pid,
       port,
@@ -99,7 +102,7 @@ function startCliBridge({ handleCommand, getStatus, logger = console }) {
       } catch (_) {
         /* ignore */
       }
-      sendJson(200, { ok: true, pid, ...status, nativeSaveReceiptVersion: 2 });
+      sendJson(200, { ok: true, pid, ...status, nativeSaveReceiptVersion: 2, ...quitCapability });
       return;
     }
 
@@ -149,7 +152,34 @@ function startCliBridge({ handleCommand, getStatus, logger = console }) {
         } catch (_) {
           /* ignore */
         }
-        sendJson(200, { ok: true, ...status });
+        sendJson(200, { ok: true, ...status, ...quitCapability });
+        return;
+      }
+
+      if (action === 'application-quit') {
+        if (!quitApplication) {
+          sendJson(400, { ok: false, code: 'APPLICATION_QUIT_UNSUPPORTED', message: 'Application quit is unavailable.' });
+          return;
+        }
+        if (payload.confirm !== true || payload.targetPid !== pid || payload.instanceId !== instanceId) {
+          sendJson(400, {
+            ok: false,
+            code: 'APPLICATION_QUIT_SCOPE_MISMATCH',
+            message: 'Application quit requires confirmation for this exact host instance.',
+          });
+          return;
+        }
+        // Acknowledge the request before the native quit coordinator can close
+        // this bridge. Save prompts and final exit remain under that coordinator.
+        res.once('finish', () => setImmediate(() => {
+          if (closed) return;
+          try {
+            quitApplication();
+          } catch (error) {
+            logger.error('[cli-bridge] 应用退出请求失败:', error);
+          }
+        }));
+        sendJson(200, { ok: true, action, targetPid: pid, instanceId, state: 'accepted' });
         return;
       }
 

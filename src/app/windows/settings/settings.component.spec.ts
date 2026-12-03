@@ -24,6 +24,7 @@ describe('SettingsComponent development mode preference', () => {
       { observe: () => new Subject() } as any,
       { markForCheck() {} } as any,
       {} as any,
+      { report: jasmine.createSpy() } as any,
     );
   }
 
@@ -66,6 +67,45 @@ describe('SettingsComponent development mode preference', () => {
       component.ngOnDestroy();
     });
   }
+});
+
+describe('Settings managed tool update recovery', () => {
+  it('retains the original npm stage and attaches the host retry only to the failed tool', async () => {
+    const originalApis = { builder: window['builder'], linter: window['linter'], connector: window['connector'] };
+    const failure = {
+      ok: false, code: 'ETIMEDOUT', error: 'npm transfer timed out', stage: 'install-version',
+      packageName: '@aily-project/aily-builder', installedVersion: '1.0.0', targetVersion: '1.0.1', retryToken: 'receipt',
+    };
+    const installed = { installedVersion: '1.0.1' };
+    const retry = jasmine.createSpy('retryFailedUpdate').and.resolveTo({ ok: true, status: installed });
+    const report = jasmine.createSpy('report');
+    const otherTool = { checkForUpdate: jasmine.createSpy('checkForUpdate').and.resolveTo({ updated: false }) };
+    const settings = Object.assign(Object.create(SettingsComponent.prototype), {
+      operationFailures: { report },
+      translateService: { instant: (key: string) => key },
+      loadAilyBuilderStatus: jasmine.createSpy().and.resolveTo(),
+      loadAilyLinterStatus: jasmine.createSpy().and.resolveTo(),
+      loadAilyConnectorStatus: jasmine.createSpy().and.resolveTo(),
+    });
+    Object.assign(window, {
+      builder: { checkForUpdate: jasmine.createSpy('checkForUpdate').and.resolveTo(failure), retryFailedUpdate: retry },
+      linter: otherTool,
+      connector: otherTool,
+    });
+    try {
+      await settings.checkAilyToolsUpdates();
+      expect(report).toHaveBeenCalledOnceWith(jasmine.objectContaining({
+        operation: 'toolchain.check-update', stage: 'install-version', error: failure,
+        target: { toolId: 'aily-builder', packageName: '@aily-project/aily-builder', installedVersion: '1.0.0', targetVersion: '1.0.1' },
+      }));
+      expect(retry).not.toHaveBeenCalled();
+      await report.calls.mostRecent().args[0].retry();
+      expect(retry).toHaveBeenCalledOnceWith('receipt');
+      expect(settings.ailyBuilderStatus).toEqual(installed);
+    } finally {
+      Object.assign(window, originalApis);
+    }
+  });
 });
 
 describe('Settings cleanup dialogs', () => {

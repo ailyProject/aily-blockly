@@ -1,5 +1,12 @@
+@if (inspectingHostLog) {
+  <div class="log-source">
+    <span>{{ 'LOG.HOST_LOG' | translate }}</span>
+    <button type="button" (click)="returnToProjectLog()">{{ 'LOG.RETURN_TO_PROJECT_LOG' | translate }}</button>
+  </div>
+}
+
 @if (showSearchToolbar) {
-  <div class="log-toolbar">
+  <div class="log-toolbar" [class.with-source]="inspectingHostLog">
     <nz-input-group class="log-search" [nzSize]="'small'" [nzPrefix]="searchIcon">
       <input
         type="search"
@@ -24,7 +31,7 @@
   </div>
 }
 
-<div #scrollElement class="log-box" (scroll)="onLogScroll()">
+<div #scrollElement class="log-box" [class.with-source]="inspectingHostLog" (scroll)="onLogScroll()">
   <div class="log-inner" [style.height.px]="virtualizer.getTotalSize()">
     @for (row of virtualizer.getVirtualItems(); track row.key) {
       @if (logList[row.index]) {

@@ -17,7 +17,7 @@ const { replaceProjectText, PROJECT_FILE_PUBLICATION_VERSION, PROJECT_SHADOW_IDE
 const { openProjectSyncStorageBridge, PROJECT_SYNC_STORAGE_VERSION } = require("./project-sync-storage");
 const { rootAttachment, storageExecutor } = require('./project-file-lock-owner');
 const { selectProjectWorkspaceModeBridge } = require('./project-workspace-mode');
-const { copyProjectDirectory, copyCoderTemplateDirectory, copyRecoveryProjectDirectory, importProjectDirectory } = require("./project-file-copy");
+const { copyProjectDirectory, copyCoderTemplateDirectory, copyRecoveryProjectDirectory, importProjectDirectory, isIndependentCoderCopy } = require("./project-file-copy");
 const { publishArduinoGeneratedCode, patchBuildMetadata, captureBuildSource, canReuseBlocklyUpload, canReuseCoderUpload, inspectBlocklyCompileProof, GENERATED_SOURCE_ARCHIVE_VERSION,
     prepareBuildExecution, requiresIsolatedBuildRecovery, abandonPreparedPreprocess, resolveBuildExecution, resolveBuildExecutionInWorker, resolveBuildProjectPath, inspectBuildExecution, cancelBuildExecution,
     sharedBuildExecutionVersion, ISOLATED_BUILD_EXECUTION_VERSION } = require('./build-workspace-publication');
@@ -482,10 +482,11 @@ contextBridge.exposeInMainWorld("electronAPI", {
         projectPath,
         provisional: options?.provisional === true,
         auxiliary: options?.auxiliary === true,
+        recoveryToken: options?.recoveryToken,
       }),
     release: (projectPath, viewToken) => ipcRenderer.invoke("project-lock-release", { projectPath, viewToken }),
     navigate: (action, reservation, options) => ipcRenderer.invoke('project-view-navigation', {
-      ...reservation, action, pendingOnly: options?.pendingOnly,
+      ...reservation, action, pendingOnly: options?.pendingOnly, recoveryToken: options?.recoveryToken,
     }),
     checkStartupRestore: (projectPath, ticket) => ipcRenderer.invoke('project-navigation-startup-check', projectPath, ticket),
     cancelStartupRestore: () => ipcRenderer.send('project-navigation-startup-cancel'),
@@ -630,6 +631,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
     cancelBuildExecution,
     status: () => ipcRenderer.invoke("aily-builder-status"),
     checkForUpdate: () => ipcRenderer.invoke("aily-builder-check-update"),
+    retryFailedUpdate: token => ipcRenderer.invoke("aily-builder-retry-failed-update", token),
     update: () => ipcRenderer.invoke("aily-builder-update"),
     waitForReady: () => ipcRenderer.invoke("aily-builder-wait-ready"),
   },
@@ -665,6 +667,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
   connector: {
     status: () => ipcRenderer.invoke("aily-connector-status"),
     checkForUpdate: () => ipcRenderer.invoke("aily-connector-check-update"),
+    retryFailedUpdate: token => ipcRenderer.invoke("aily-connector-retry-failed-update", token),
     update: () => ipcRenderer.invoke("aily-connector-update"),
     waitForReady: () => ipcRenderer.invoke("aily-connector-wait-ready"),
     connect: (options) => invokeAilyConnector("aily-connector-connect", options),
@@ -744,6 +747,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
   linter: {
     status: () => ipcRenderer.invoke("aily-linter-status"),
     checkForUpdate: () => ipcRenderer.invoke("aily-linter-check-update"),
+    retryFailedUpdate: token => ipcRenderer.invoke("aily-linter-retry-failed-update", token),
     update: () => ipcRenderer.invoke("aily-linter-update"),
     waitForReady: () => ipcRenderer.invoke("aily-linter-wait-ready"),
   },
@@ -809,10 +813,11 @@ contextBridge.exposeInMainWorld("electronAPI", {
     },
     mkdirSync: (path) => require("fs").mkdirSync(path, { recursive: true }),
     copySync: (src, dest) => require("fs").cpSync(src, dest, { recursive: true }),
-    copyProjectDirectory: (src, dest) => copyProjectDirectory(src, dest),
+    copyProjectDirectory: (src, dest, independentCoder) => copyProjectDirectory(src, dest, true, false, independentCoder === true),
     copyCoderTemplateDirectory: (src, dest) => copyCoderTemplateDirectory(src, dest),
     copyRecoveryProjectDirectory: (src, dest) => copyRecoveryProjectDirectory(src, dest),
-    importProjectDirectory: (src, dest, unwrapArchive) => importProjectDirectory(src, dest, unwrapArchive),
+    importProjectDirectory: (src, dest, unwrapArchive, independentCoder) => importProjectDirectory(src, dest, unwrapArchive, independentCoder),
+    isIndependentCoderCopy: (path) => isIndependentCoderCopy(path),
     blocklyCoderConversionVersion: 2,
     convertBlocklyProjectToCoder: (src, entry, generatedSource) => require('./blockly-coder-conversion').convertBlocklyProjectToCoder(src, entry, generatedSource),
     existsSync: (path) => require("fs").existsSync(path),

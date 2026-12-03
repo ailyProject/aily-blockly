@@ -3275,7 +3275,13 @@ function createSubappManager(options = {}) {
     const id = validateId(payload.id);
     const entry = index[id];
     if (!entry) throw new Error(`Subapp is not present in the remote index: ${id}`);
+    if ((payload.expectedVersion !== undefined && payload.expectedVersion !== entry.version)
+      || (payload.expectedPackageName !== undefined && payload.expectedPackageName !== entry.packageName))
+      throw fault('SUBAPP_UPDATE_TARGET_CHANGED', 'The update version changed after the original download failed.');
     assertNotUninstalling(id, entry);
+    if (payload.expectedInstalledVersion !== undefined
+      && payload.expectedInstalledVersion !== readInstalledState(rootDir, entry).installedVersion)
+      throw fault('SUBAPP_UPDATE_SOURCE_CHANGED', 'The installed version changed after the original download failed.');
     ensureInstallProject(rootDir);
     await downloadUpdateEntry(entry, payload);
     return list({ locale: payload.locale || 'en' });
@@ -3290,6 +3296,9 @@ function createSubappManager(options = {}) {
       if (!entry) throw fault('SUBAPP_REPAIR_UNAVAILABLE', 'Subapp is not present in the managed catalog');
       assertNotUninstalling(id, entry);
       const original = readInstalledState(rootDir, entry);
+      if ((payload.expectedVersion !== undefined && payload.expectedVersion !== original.installedVersion)
+        || (payload.expectedPackageName !== undefined && payload.expectedPackageName !== entry.packageName))
+        throw fault('SUBAPP_REPAIR_SOURCE_CHANGED', 'The installed version changed after the original failure.');
       if (index.dev === true || original.development || original.localNext)
         throw fault('SUBAPP_REPAIR_DEVELOPMENT_LINK', 'Development/next links are read-only. Refresh the active locator; do not rewrite the link.');
       if (!semver.valid(original.installedVersion))
@@ -3470,7 +3479,15 @@ function registerSubappManagerHandlers(getMainWindow = () => null, handlerOption
   });
 
   const handleMutation = (action) => async (_event, payload = {}) => {
-    const result = await defaultManager[action](payload);
+    let result;
+    try {
+      result = await defaultManager[action](payload);
+    } catch (error) {
+      // Electron's invoke rejection preserves the message only.
+      return { ok: false, code: error?.code, error: error?.message || String(error),
+        requiresForceClose: error?.requiresForceClose === true, keepsPreviousVersion: error?.keepsPreviousVersion === true,
+        detail: error?.detail || error?.cause?.message };
+    }
     const mainWindow = getMainWindow();
     if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
       mainWindow.webContents.send('subapp-manager-changed', { action, id: payload.id });

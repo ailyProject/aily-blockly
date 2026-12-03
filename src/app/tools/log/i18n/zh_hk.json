@@ -1,5 +1,7 @@
 {
     "LOG": {
+        "HOST_LOG": "宿主日誌",
+        "RETURN_TO_PROJECT_LOG": "返回專案日誌",
         "TOOLTIP": "單擊複製到剪貼簿，雙擊複製到AI助手",
         "COPIED_TO_CLIPBOARD": "日誌內容已複製到剪貼簿",
         "SENT_TO_AI": "日誌內容已發送到AI助手",

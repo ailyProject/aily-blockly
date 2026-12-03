@@ -15,6 +15,7 @@ import { takeUntil } from 'rxjs/operators';
 import { CloudService } from '../../../tools/cloud-space/services/cloud.service';
 import { ProjectService } from '@domain/project/public-api';
 import { ElectronService, PlatformService } from '@core/platform/public-api';
+import { OperationFailureNoticeService } from '@core/app-shell/public-api';
 import { Buffer } from 'buffer';
 import { jsonrepair } from 'jsonrepair';
 import { normalizePlaygroundPage } from '../playground-search-history';
@@ -68,7 +69,8 @@ export class ExampleListComponent implements OnInit, AfterViewInit, OnDestroy {
     private electronService: ElectronService,
     private platformService: PlatformService,
     private messageService: NzMessageService,
-    private cd: ChangeDetectorRef
+    private cd: ChangeDetectorRef,
+    private operationFailures?: OperationFailureNoticeService,
   ) {
   }
 
@@ -289,14 +291,19 @@ export class ExampleListComponent implements OnInit, AfterViewInit, OnDestroy {
     this.loadingExampleIndex = index;
 
     const item = this.exampleList[index];
+    const currentView = this.projectService.captureProjectNavigationGuard?.();
     this.cloudService.getProjectArchive(item.archive_url)
       .pipe(takeUntil(this.destroy$))
       .subscribe({
         next: async res => {
+          let stage = 'import-archive';
+          let imported: string | undefined;
+          let retry: (() => Promise<void>) | undefined;
           try {
             // 直接添加随机数避免重名
             const randomNum = Math.floor(100000 + Math.random() * 900000);
             assertCurrent();
+            if (currentView && !currentView()) return;
             const safeName = String(item.name || 'cloud_project').replace(/[^a-zA-Z0-9_-]/g, '_');
             const uniqueName = `${safeName}_${randomNum}`;
             const targetPath = this.projectService.projectRootPath + this.platformService.getPlatformSeparator() + uniqueName;
@@ -308,7 +315,14 @@ export class ExampleListComponent implements OnInit, AfterViewInit, OnDestroy {
             }
             
             console.log('复制解压文件:', res, '->', targetPath);
-            const actualProjectPath = this.projectService.importProjectDirectory(res, targetPath, true);
+            const actualProjectPath = imported = this.projectService.importProjectDirectory(res, targetPath, true);
+            stage = 'prepare-copied-directory';
+            const attachment = () => JSON.stringify(window['fs']?.captureProjectAttachment?.(actualProjectPath));
+            const original = attachment();
+            const assertDirectory = () => {
+              if (original && attachment() !== original) throw new Error('原例程目录已被替换。');
+            };
+            const assertCopy = () => { assertCurrent(); assertDirectory(); };
 
             const packageJsonPath = `${actualProjectPath}${this.platformService.getPlatformSeparator()}package.json`;
             // 更新 package.json 中的项目信息
@@ -320,30 +334,39 @@ export class ExampleListComponent implements OnInit, AfterViewInit, OnDestroy {
             packageJson.cloudId = item.id;
 
             this.electronService.writeFile(packageJsonPath, JSON.stringify(packageJson, null, 2));
-            await this.projectService.initializeProjectDataSchema(actualProjectPath, assertCurrent, fieldUpdates, { deferToLoad: true });
+            await this.projectService.initializeProjectDataSchema(actualProjectPath, assertCopy, fieldUpdates, { deferToLoad: true });
+            assertCopy();
+            if (currentView && !currentView()) return;
+            stage = 'open-copied-directory';
+            const originalAfterOpen = this.projectService.captureProjectNavigationGuard?.(true);
+            try { await this.projectService.openImportedDirectory(actualProjectPath, assertDirectory); }
+            catch (error) {
+              const current = this.projectService.captureProjectNavigationGuard?.();
+              if (original && current && (originalAfterOpen?.() || this.projectService.currentProjectPath === actualProjectPath)) {
+                retry = async () => {
+                  if (!current() || this.projectService.isProjectOpening) throw new Error('原例程操作的工程视图已切换。');
+                  assertCopy();
+                  return this.projectService.openImportedDirectory(actualProjectPath, assertDirectory);
+                };
+              }
+              throw error;
+            }
             assertCurrent();
-            await this.projectService.projectOpen(actualProjectPath);
-            assertCurrent();
-            this.loadingExampleIndex = null;
           } catch (error) {
             if (generation !== this.exampleLoadGeneration) return;
-            console.error('加载示例处理失败:', error);
-            // 将错误写入日志文件
-            if ((window as any)['electronAPI']?.log) {
-              (window as any)['electronAPI'].log.error('加载示例处理失败', error);
-            }
-            this.messageService.error('加载示例失败: ' + (error?.message || '未知错误'));
-            this.loadingExampleIndex = null;
+            if (this.operationFailures) this.operationFailures.report({ operation: 'project_example_import', error, stage,
+              title: imported ? '例程已导入，打开未完成' : '例程导入失败', projectPath: imported,
+              target: { exampleId: String(item.id ?? index) }, retry });
+            else this.messageService.error('加载示例失败: ' + (error?.message || '未知错误'));
+          } finally {
+            if (generation === this.exampleLoadGeneration) this.loadingExampleIndex = null;
           }
         },
         error: (error) => {
           if (generation !== this.exampleLoadGeneration) return;
-          console.error('加载示例失败:', error);
-          // 将错误写入日志文件
-          if ((window as any)['electronAPI']?.log) {
-            (window as any)['electronAPI'].log.error('加载示例失败', error);
-          }
-          this.messageService.error('加载示例失败: ' + (error?.message || '网络错误或文件下载失败'));
+          if (this.operationFailures) this.operationFailures.report({ operation: 'project_example_import', title: '例程下载失败',
+            error, stage: 'download-archive', target: { exampleId: String(item.id ?? index) } });
+          else this.messageService.error('加载示例失败: ' + (error?.message || '网络错误或文件下载失败'));
           this.loadingExampleIndex = null;
         }
       });

@@ -18,6 +18,12 @@
     overflow: hidden;
     z-index: 1100;
 
+    &.workspace-overlay-notice {
+        position: relative;
+        right: auto;
+        bottom: auto;
+    }
+
     .box {
         width: 60px;
         height: 60px;

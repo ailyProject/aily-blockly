@@ -4,6 +4,7 @@ const { copyProjectLibraryLink } = require('./project-library-copy');
 const { readProjectMode } = require('./project-companion');
 const SAVE_AS_EXCLUDED_DIRECTORIES = new Set(['.workspace-history', '.temp', '.log', '.build']);
 const CODER_HISTORY_COPY_INPUTS = ['.workspace-history', '.aily/workspace-mode.json'];
+const CODER_WORKSPACE_ISOLATION_MARKER = 'coder-workspace-isolated';
 const BLOCKLY_HISTORY_COPY_INPUTS = [...CODER_HISTORY_COPY_INPUTS, '.aily/abs-sync', 'project.abs.map.json'];
 const BUILD_WORKSPACE_OWNER_FILES = new Set([
   '.build/aily-workspace.lock', '.build/aily-builder.lock', '.build/aily-workspace-recovery.lock',
@@ -100,18 +101,33 @@ function blocklyImportHistory(root) {
   return identifyHistoryCopyInputs(root, metadata, readHistoryCopyInputs(root, metadata, names));
 }
 
+function ensureWritableCopyMetadataDirectory(directory) {
+  try { fs.mkdirSync(directory, { mode: 0o700 }); }
+  catch (error) { if (error.code !== 'EEXIST') throw error; }
+  const stat = fs.lstatSync(directory);
+  if (!stat.isDirectory()) throw new Error('Project copy metadata requires a regular directory.');
+  // Extracted archives may carry read-only metadata. Only the new copy owns this path.
+  if (!(stat.mode & 0o200)) fs.chmodSync(directory, (stat.mode & 0o7777) | 0o200);
+}
+
+function isIndependentCoderCopy(project) {
+  const metadata = path.join(project, '.aily');
+  return fs.lstatSync(metadata, { throwIfNoEntry: false })?.isDirectory() === true
+    && fs.lstatSync(path.join(metadata, CODER_WORKSPACE_ISOLATION_MARKER), { throwIfNoEntry: false })?.isFile() === true;
+}
+
+function markIndependentCoderCopy(target) {
+  const metadata = path.join(target, '.aily');
+  ensureWritableCopyMetadataDirectory(metadata);
+  fs.writeFileSync(path.join(metadata, CODER_WORKSPACE_ISOLATION_MARKER), '', { flag: 'wx' });
+}
+
 function archiveCopyHistory(target, history) {
   if (!history.size) return;
   const metadata = path.join(target, '.aily');
   const recovery = path.join(metadata, 'history-recovery');
-  for (const directory of [metadata, recovery]) {
-    try { fs.mkdirSync(directory, { mode: 0o700 }); }
-    catch (error) { if (error.code !== 'EEXIST') throw error; }
-    const stat = fs.lstatSync(directory);
-    if (!stat.isDirectory()) throw new Error('Project History recovery requires a regular directory.');
-    // Extracted archives may carry read-only metadata. Only the new copy owns this path.
-    if (!(stat.mode & 0o200)) fs.chmodSync(directory, (stat.mode & 0o7777) | 0o200);
-  }
+  ensureWritableCopyMetadataDirectory(metadata);
+  ensureWritableCopyMetadataDirectory(recovery);
   const archive = fs.mkdtempSync(path.join(recovery, 'copy-'));
   for (const { source, name } of history.values()) {
     fs.cpSync(source, path.join(archive, name), {
@@ -121,7 +137,7 @@ function archiveCopyHistory(target, history) {
 }
 
 /** Filtered directory copy, not a point-in-time snapshot or a multi-file transaction. */
-function copyProjectContents(source, destination, { excludeRuntimeDirectories, recoveryCopy, coderTemplate, imported }) {
+function copyProjectContents(source, destination, { excludeRuntimeDirectories, recoveryCopy, coderTemplate, imported, independentCoder }) {
   if (!path.isAbsolute(source) || !path.isAbsolute(destination)) throw new Error('Project copy requires absolute paths.');
   const root = fs.realpathSync(source);
   const target = fs.realpathSync(destination); // Caller must reserve the destination first.
@@ -141,6 +157,7 @@ function copyProjectContents(source, destination, { excludeRuntimeDirectories, r
       if (history.has(relativePath)) return false;
       const name = process.platform === 'win32' ? relativePath.toLowerCase() : relativePath;
       const normalized = name.split(path.sep).join('/');
+      if (independentCoder && normalized === `.aily/${CODER_WORKSPACE_ISOLATION_MARKER}`) return false;
       if (coderTemplate && ['package.json', 'project.aci'].includes(normalized)) return false;
       if (relativePath && fs.lstatSync(file).isSymbolicLink()) {
         if (coderTemplate) throw new Error('Coder project templates must not contain symbolic links.');
@@ -160,10 +177,11 @@ function copyProjectContents(source, destination, { excludeRuntimeDirectories, r
   // A fresh project owns a new History. Keep its predecessor outside the active
   // store; the existing cloud rule excludes the enclosing .aily directory.
   archiveCopyHistory(target, history);
+  if (independentCoder) markIndependentCoderCopy(target);
 }
 
-function copyProjectDirectory(source, destination, excludeRuntimeDirectories = true, recoveryCopy = false) {
-  return copyProjectContents(source, destination, { excludeRuntimeDirectories, recoveryCopy });
+function copyProjectDirectory(source, destination, excludeRuntimeDirectories = true, recoveryCopy = false, independentCoder = false) {
+  return copyProjectContents(source, destination, { excludeRuntimeDirectories, recoveryCopy, independentCoder });
 }
 
 function copyCoderTemplateDirectory(source, destination) {
@@ -191,8 +209,9 @@ function hasPackage(directory) {
 }
 
 /** Resolve a downloaded archive's single wrapper before copying its extracted project. */
-function importProjectDirectory(source, destination, unwrapArchive = false) {
-  if (!path.isAbsolute(source) || !path.isAbsolute(destination) || typeof unwrapArchive !== 'boolean') {
+function importProjectDirectory(source, destination, unwrapArchive = false, independentCoder = false) {
+  if (!path.isAbsolute(source) || !path.isAbsolute(destination)
+    || typeof unwrapArchive !== 'boolean' || typeof independentCoder !== 'boolean') {
     throw new Error('Project import requires absolute paths and an explicit archive option.');
   }
   let root = fs.realpathSync(source);
@@ -212,7 +231,7 @@ function importProjectDirectory(source, destination, unwrapArchive = false) {
   fs.mkdirSync(target);
   const created = fs.lstatSync(target, { bigint: true });
   try {
-    copyProjectContents(root, target, { imported: true });
+    copyProjectContents(root, target, { imported: true, independentCoder });
     // Folder and cloud archive imports may have read-only source metadata.
     for (const name of ['package.json', 'project.abi', 'project.abs', 'project.abs.map.json']) {
       const file = path.join(target, name);
@@ -232,5 +251,5 @@ function importProjectDirectory(source, destination, unwrapArchive = false) {
   return destination;
 }
 
-module.exports = { copyProjectDirectory, copyCoderTemplateDirectory, copyRecoveryProjectDirectory,
+module.exports = { copyProjectDirectory, copyCoderTemplateDirectory, copyRecoveryProjectDirectory, isIndependentCoderCopy,
   importProjectDirectory, isProjectWriterTransient };

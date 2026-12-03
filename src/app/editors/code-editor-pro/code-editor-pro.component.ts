@@ -7,14 +7,13 @@ import { NzModalService } from 'ng-zorro-antd/modal';
 import { UnsaveDialogComponent } from '../../main-window/components/unsave-dialog/unsave-dialog.component';
 import { ProjectService } from '@domain/project/public-api';
 import { CodeEditorFrameComponent } from './code-editor-frame.component';
-import { CodeEditorProProjectService } from './services/code-editor-pro-project.service';
+import { CodeEditorProProjectService, CoderProjectSaveError } from './services/code-editor-pro-project.service';
 import { CoderProjectRuntimeService } from '../../integrations/coder/coder-project-runtime.service';
-import { NotificationComponent } from '../../components/notification/notification.component';
 import { DevToolComponent } from '../blockly-editor/components/dev-tool/dev-tool.component';
 
 @Component({
   selector: 'app-code-editor-pro',
-  imports: [TranslateModule, CodeEditorFrameComponent, DevToolComponent, NotificationComponent],
+  imports: [TranslateModule, CodeEditorFrameComponent, DevToolComponent],
   templateUrl: './code-editor-pro.component.html',
   styleUrl: './code-editor-pro.component.scss',
 })
@@ -94,7 +93,11 @@ export class CodeEditorProComponent implements OnInit, OnDestroy {
         if (!next || !await this.projectService.projectOpen(next.path)) return;
       }
       await this.projectService.removeCoderProject(path);
-    } catch (error) { this.message.error(error instanceof Error ? error.message : String(error)); }
+    } catch (error) {
+      if (!(error instanceof CoderProjectSaveError && error.reported)) {
+        this.message.error(error instanceof Error ? error.message : String(error));
+      }
+    }
     finally { this.closing.delete(path); }
   }
 }

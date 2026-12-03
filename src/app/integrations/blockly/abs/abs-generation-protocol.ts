@@ -16,12 +16,15 @@ export interface AbsGenerationBinding {
 }
 export interface AbsGenerationEvidence { binding: AbsGenerationBinding; absBytes: number }
 export interface AbsGenerationRequest { version: 2; requestId: string }
+export const ABS_FULL_REPLACEMENT_VERSION = 1;
+export interface AbsFullReplacementIntent { version: typeof ABS_FULL_REPLACEMENT_VERSION; workingVersion: string }
 export interface AbsGenerationCandidateRequest extends AbsGenerationRequest {
   workingCandidate?: WorkingCandidateRef;
   base: AbsGenerationBinding;
   candidate: { hash: string; bytes: number };
   createVariables?: AbsVariableCreation[];
   sourceEdits?: AbsSourceEdits;
+  replacement?: AbsFullReplacementIntent;
   /** Legacy intent selector. All paths now use strict overlapping-edit checks. */
   concurrentEdits?: 'request-priority';
   intentGeneration?: string;
@@ -35,6 +38,13 @@ export interface AbsGenerationValidation extends AbsGenerationCandidateRequest {
 }
 
 const hash = (value: unknown) => typeof value === 'string' && /^sha256:[a-f0-9]{64}$/.test(value);
+export function assertFullReplacementIntent(value: unknown): asserts value is AbsFullReplacementIntent {
+  const intent = value as AbsFullReplacementIntent | undefined;
+  if (typeof intent !== 'object' || Array.isArray(intent) || intent?.version !== ABS_FULL_REPLACEMENT_VERSION || !hash(intent.workingVersion)
+    || Object.keys(intent).some(key => key !== 'version' && key !== 'workingVersion')) {
+    throw new AbsSyncError('ABS_REQUEST_INVALID', 'Full replacement requires the exact current canvas version from export.');
+  }
+}
 export function assertGenerationProtocolVersion(value: any): void {
   if (value?.version !== 2) {
     const received = value?.version;
@@ -74,6 +84,10 @@ export function assertGenerationCandidate(value: any): asserts value is AbsGener
   assertGenerationRequest(value);
   assertAbsVariableCreations(value['createVariables']);
   assertAbsSourceEdits(value['sourceEdits']);
+  if (value['replacement'] !== undefined) {
+    assertFullReplacementIntent(value['replacement']);
+    assertWorkingCandidateRef(value['workingCandidate']);
+  }
   if (value['concurrentEdits'] !== undefined && value['concurrentEdits'] !== 'request-priority'
     || value['concurrentEdits'] === 'request-priority' && (typeof value['intentGeneration'] !== 'string' || !/^[A-Za-z0-9_-]{1,96}$/.test(value['intentGeneration']))
     || value['concurrentEdits'] === undefined && value['intentGeneration'] !== undefined) {
@@ -120,6 +134,8 @@ export function readGenerationApplyValidation(input: any): AbsGenerationValidati
     assertGenerationValidation(validation);
     if (validation.requestId !== input.requestId || validation['validation']?.scope !== 'prepared-generation'
       || validation['validation']?.ok !== true || input['chunk'] !== undefined && typeof input['chunk'] !== 'boolean'
+      || absJson(input['replacement'] ?? null) !== absJson(validation.replacement ?? null)
+      || input['replacement'] === null
       || input['workingCandidate'] !== undefined && absJson(input['workingCandidate']) !== absJson(validation.workingCandidate)) {
       throw new Error('The preparation receipt must match this request and scope.');
     }

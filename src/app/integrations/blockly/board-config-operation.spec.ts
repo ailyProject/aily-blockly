@@ -3,12 +3,18 @@ import { getBoardConfig, setBoardConfig } from './board-config-operation';
 describe('board config build facts', () => {
   let previousPath: any;
   let previousFs: any;
+  let previousEnv: any;
   beforeEach(() => {
-    previousPath = window['path']; previousFs = window['fs'];
-    window['path'] = { getAppDataPath: () => '/app', join: (...parts: string[]) => parts.join('/') };
-    window['fs'] = { existsSync: () => true };
+    previousPath = window['path']; previousFs = window['fs']; previousEnv = window['env'];
+    window['path'] = {
+      getAppDataPath: () => '/app', join: (...parts: string[]) => parts.join('/'),
+      isAbsolute: (path: string) => path.startsWith('/'), resolve: (path: string) => path,
+      isDir: () => true,
+    };
+    window['fs'] = { existsSync: () => true, statSync: () => ({ _isFile: true, size: 1 }), readDirSync: () => [] };
+    window['env'] = { get: async () => undefined };
   });
-  afterEach(() => { window['path'] = previousPath; window['fs'] = previousFs; });
+  afterEach(() => { window['path'] = previousPath; window['fs'] = previousFs; window['env'] = previousEnv; });
 
   function project() {
     return {
@@ -18,6 +24,7 @@ describe('board config build facts', () => {
       getBoardModule: async () => '@aily-project/board-test',
       getBoardDependencies: async () => ({ '@aily-project/sdk-test': '1.0.0' }),
       isAilyCodeProject: () => false,
+      isCloudBuild: () => false,
       getBoardConfigMenu: jasmine.createSpy('menu').and.resolveTo([]),
     };
   }
@@ -28,6 +35,84 @@ describe('board config build facts', () => {
     expect(result['ok']).toBeTrue();
     expect((result['buildEnvironment'] as any).artifacts[0].root).toBe('/app/sdk/test_1.0.0');
     expect(service.getBoardConfigMenu).not.toHaveBeenCalled();
+  });
+
+  it('resolves Coder SDK aliases using Builder markers and current platform overrides', async () => {
+    const service = project();
+    service.isAilyCodeProject = () => true;
+    service.getBoardDependencies = async () => ({
+      '@aily-project/sdk-test': '1.0.0',
+      '@aily-project/compiler-xpack-arm-none-eabi-gcc': '14.2.1',
+      '@aily-project/tool-idf_esp32s3': '5.5.1',
+    });
+    const overrides = {
+      AILY_SDK_PATH: '/shared/sdk', AILY_COMPILERS_PATH: '/shared/compiler', AILY_TOOLS_PATH: '/shared/tools',
+    };
+    window['env'].get = async (key: string) => overrides[key];
+    const sdk = '/shared/sdk/test@1.0.0';
+    const compiler = '/shared/compiler/xpack-arm-none-eabi-gcc@14.2.1-1.1';
+    const tool = '/shared/tools/esp32-arduino-libs@5.5.1/esp32s3';
+    const context = '/project/sketch/target-compile.json';
+    const files = new Set([
+      '/app/sdk/test_1.0.0/boards.txt', '/app/sdk/test_1.0.0/platform.txt',
+      '/shared/sdk/test_1.0.0/boards.txt', sdk + '/boards.txt', sdk + '/platform.txt',
+      tool + '/flags/includes', tool + '/flags/defines', context,
+    ]);
+    const directories = new Set(['/shared/tools', tool, compiler + '/bin']);
+    window['fs'].existsSync = (path: string) => files.has(path) || directories.has(path);
+    window['fs'].statSync = (path: string) => ({ _isFile: files.has(path), size: 1 });
+
+    const result = await getBoardConfig(service as any, 'build');
+    const facts = result['buildEnvironment'] as any;
+    expect(facts.backend).toBe('local');
+    expect(facts.status).toBe('available');
+    expect(facts.artifacts.map(({ root, installed }) => [root, installed])).toEqual([
+      [sdk, true], [compiler, true], [tool, true],
+    ]);
+    expect(facts.searchRoots).toEqual([sdk, tool]);
+    expect(facts.targetCompileContext).toEqual(jasmine.objectContaining({ path: context, exists: true, readOnly: true }));
+
+    service.isCloudBuild = () => true;
+    const cloud = (await getBoardConfig(service as any, 'build'))['buildEnvironment'] as any;
+    expect(cloud.backend).toBe('cloud');
+    expect(cloud.status).toBe('unavailable');
+    expect(cloud.searchRoots).toEqual([]);
+    expect(cloud.targetCompileContext.exists).toBeTrue();
+  });
+
+  it('does not reuse a same-version SDK left in the former root after a Coder root change', async () => {
+    const service = project();
+    service.isAilyCodeProject = () => true;
+    let selectedSdkRoot = '/old-sdk';
+    window['env'].get = async (key: string) => key === 'AILY_SDK_PATH' ? selectedSdkRoot : undefined;
+    const ready = new Set(['/old-sdk/test_1.0.0', '/app/sdk/test_1.0.0']);
+    const directories = new Set([...ready, '/new-sdk/test_1.0.0', '/new-sdk/test@1.0.0']);
+    window['fs'].existsSync = (path: string) => directories.has(path)
+      || [...ready].some(root => path === root + '/platform.txt' || path === root + '/boards.txt')
+      || path === '/new-sdk/test@1.0.0/boards.txt';
+
+    const getFacts = async () => (await getBoardConfig(service as any, 'build'))['buildEnvironment'] as any;
+    expect((await getFacts()).searchRoots).toEqual(['/old-sdk/test_1.0.0']);
+    selectedSdkRoot = '/new-sdk';
+    const result = await getFacts();
+    expect(result.status).toBe('unavailable');
+    expect(result.artifacts[0]).toEqual(jasmine.objectContaining({
+      root: '/new-sdk/test_1.0.0', version: '1.0.0', installed: false,
+    }));
+    expect(result.searchRoots).toEqual([]);
+    expect(result.targetCompileContext.exists).toBeFalse();
+  });
+
+  it('rejects relative Coder resource overrides without changing Blockly build facts', async () => {
+    const service = project();
+    window['env'].get = async (key: string) => key === 'AILY_SDK_PATH' ? 'relative' : undefined;
+    const blockly = (await getBoardConfig(service as any, 'build'))['buildEnvironment'] as any;
+    expect(blockly.artifacts[0].root).toBe('/app/sdk/test_1.0.0');
+    expect(blockly.backend).toBeUndefined();
+    service.isAilyCodeProject = () => true;
+    const coder = (await getBoardConfig(service as any, 'build'))['buildEnvironment'] as any;
+    expect(coder.status).toBe('unavailable');
+    expect(coder.reason).toContain('AILY_SDK_PATH');
   });
 
   for (const coder of [false, true]) it('reports the declared MCU in every section without requiring an SDK; coder=' + coder, async () => {

@@ -1,5 +1,7 @@
 {
     "LOG": {
+        "HOST_LOG": "Registro de la aplicación",
+        "RETURN_TO_PROJECT_LOG": "Volver al registro del proyecto",
         "TOOLTIP": "Clic para copiar al portapapeles, doble clic para enviar al asistente AI",
         "COPIED_TO_CLIPBOARD": "Contenido del registro copiado al portapapeles",
         "SENT_TO_AI": "Contenido del registro enviado al asistente AI",

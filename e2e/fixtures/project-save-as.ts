@@ -88,8 +88,7 @@ export class SaveAsApp {
   readonly model: BusyModel;
   private catalog?: http.Server;
   private log?: fs.WriteStream;
-  private frame?: Frame;
-  private sessionId?: string;
+  private launchDesktop?: () => Promise<void>;
   private workspaceBefore?: string;
   readonly evidence: Record<string, unknown> = { simulatedModel: false, realChatAndAgent: false, realNativeIpc: true };
   constructor(readonly mode: 'blockly' | 'coder', readonly info: TestInfo) {
@@ -156,10 +155,26 @@ export class SaveAsApp {
     const modelEnvironment = withChat ? await this.model.environment() : {};
     const { ELECTRON_RUN_AS_NODE, ...environment } = process.env;
     this.log = fs.createWriteStream(this.info.outputPath('electron.log'));
+    this.launchDesktop = () => this.launch(stage, work, {
+      ...environment, ...modelEnvironment, HOME: home, AILY_E2E: '1', AILY_APPDATA_PATH: appdata,
+      AILY_PRODUCT_ACCEPTANCE_ROOT: work, AILY_BUILD_PRODUCT: this.mode, AILY_SUBAPP_INSTALL_ROOT: appRoot, AILY_SUBAPP_INDEX_URL: `${catalogUrl}/subapp-index.json`,
+    });
+    await this.launchDesktop();
+    await this.open(this.source);
+    await this.save(); // Finish normal template migration before freezing source bytes.
+    this.evidence['builds'] = Object.fromEntries([
+      ['hostRenderer', path.join(ROOT, 'renderer/index.html')],
+      ['coderRuntime', coder && path.join(coder, 'runtime/index.js')],
+      ['chatReceipt', withChat && chat && path.join(chat, 'runtime/build-evidence.json')],
+    ].filter((entry): entry is [string, string] => typeof entry[1] === 'string' && fs.existsSync(entry[1]))
+      .map(([name, file]) => [name, { file, sha256: createHash('sha256').update(fs.readFileSync(file)).digest('hex') }]));
+    this.evidence['mode'] = this.mode;
+    this.evidence['renderer'] = 'production-file';
+    this.evidence['seed'] = 'read-only installed board, libraries and toolchain';
+  }
+  private async launch(stage: string, work: string, env: NodeJS.ProcessEnv) {
     const record = (data: unknown) => { if (!this.log?.writableEnded) this.log?.write(String(data).replace(/([?&]token=)[^&\s"']+/g, '$1[redacted]')); };
-    this.app = await _electron.launch({ cwd: stage, args: [stage, `--user-data-dir=${path.join(work, 'profile')}`], timeout: 60_000,
-      env: { ...environment, ...modelEnvironment, HOME: home, AILY_E2E: '1', AILY_APPDATA_PATH: appdata,
-        AILY_PRODUCT_ACCEPTANCE_ROOT: work, AILY_BUILD_PRODUCT: this.mode, AILY_SUBAPP_INSTALL_ROOT: appRoot, AILY_SUBAPP_INDEX_URL: `${catalogUrl}/subapp-index.json` } });
+    this.app = await _electron.launch({ cwd: stage, args: [stage, `--user-data-dir=${path.join(work, 'profile')}`], timeout: 60_000, env });
     await this.app.context().tracing.start({ screenshots: true, snapshots: true });
     this.app.process().stdout?.on('data', record); this.app.process().stderr?.on('data', record);
     this.page = await until(async () => { for (const page of this.app.windows()) if (await page.locator('app-header').count().catch(() => 0)) return page; }, '主窗口');
@@ -186,17 +201,15 @@ export class SaveAsApp {
     const skip = this.page.getByText('跳过', { exact: true });
     if (await skip.isVisible()) await skip.click();
     await this.page.locator('.onboarding-overlay').waitFor({ state: 'hidden' });
-    await this.open(this.source);
-    await this.save(); // Finish normal template migration before freezing source bytes.
-    this.evidence['builds'] = Object.fromEntries([
-      ['hostRenderer', path.join(ROOT, 'renderer/index.html')],
-      ['coderRuntime', coder && path.join(coder, 'runtime/index.js')],
-      ['chatReceipt', withChat && chat && path.join(chat, 'runtime/build-evidence.json')],
-    ].filter((entry): entry is [string, string] => typeof entry[1] === 'string' && fs.existsSync(entry[1]))
-      .map(([name, file]) => [name, { file, sha256: createHash('sha256').update(fs.readFileSync(file)).digest('hex') }]));
-    this.evidence['mode'] = this.mode;
-    this.evidence['renderer'] = 'production-file';
-    this.evidence['seed'] = 'read-only installed board, libraries and toolchain';
+  }
+  async restart(beforeStart?: () => void) {
+    assert.ok(this.launchDesktop);
+    const trace = this.info.outputPath('trace-before-restart.zip');
+    await this.app.context().tracing.stop({ path: trace });
+    await this.info.attach('Electron trace before restart', { path: trace, contentType: 'application/zip' });
+    await closeAilyElectronApp(this.app);
+    beforeStart?.();
+    await this.launchDesktop();
   }
   async menu(icon: string) {
     // Do not mistake a previous operation's still-visible toast for this operation's result.
@@ -218,10 +231,13 @@ export class SaveAsApp {
     }, `菜单操作 ${icon}`);
   }
   active() { return new URLSearchParams(new URL(this.page.url()).hash.split('?')[1]).get('path'); }
-  async open(directory: string) {
-    const before = this.mode === 'blockly' ? await this.page.evaluate(() => (globalThis as any).blocklyWorkspace?.id as string | undefined) : undefined;
+  async chooseOpen(directory: string) {
     await this.app.evaluate((_, directory) => { (globalThis as any).__saveAsDialog.openQueue.push(directory); }, directory);
     await this.menu('fa-folder-open');
+  }
+  async open(directory: string) {
+    const before = this.mode === 'blockly' ? await this.page.evaluate(() => (globalThis as any).blocklyWorkspace?.id as string | undefined) : undefined;
+    await this.chooseOpen(directory);
     await expect.poll(() => this.active(), { timeout: 120_000 }).toBe(directory);
     if (this.mode === 'blockly') {
       await this.page.waitForFunction(before => { const workspace = (globalThis as any).blocklyWorkspace; return workspace && workspace.id !== before && workspace.getAllBlocks(false).length > 0; }, before, { timeout: 120_000 });
@@ -321,8 +337,8 @@ export class SaveAsApp {
     }
   }
   async warning(pattern: RegExp) { await this.page.locator('.ant-message-notice-content').filter({ hasText: pattern }).last().waitFor(); }
-  async chat() {
-    this.frame = await until(async () => {
+  async chatFrame(): Promise<Frame> {
+    const ready = await until(async () => {
       for (const iframe of await this.page.locator('app-main-window nz-sider app-child-tool-host iframe').all()) {
         const frame = await (await iframe.elementHandle())?.contentFrame();
         if (frame && await frame.locator('.aily-chat-wrapper').count().catch(() => 0)) return frame;
@@ -333,33 +349,37 @@ export class SaveAsApp {
         if (!element.classList.contains('selected')) (element as HTMLElement).click();
       });
     }, '真实 Chat iframe', 120_000);
-    await this.frame.locator('.aily-chat-composer-input[role="textbox"]').waitFor({ timeout: 60_000 });
-    const url = new URL(this.frame.url());
+    await ready.locator('.aily-chat-composer-input[role="textbox"]').waitFor({ timeout: 60_000 });
+    return ready;
+  }
+  async chat() {
+    const frame = await this.chatFrame();
+    const url = new URL(frame.url());
     const inspect = async (method: string, values = {}) => {
       const response = await fetch(`${url.origin}/api/agent/e2e`, { method: 'POST', headers: { authorization: `Bearer ${url.searchParams.get('token')}`, 'content-type': 'application/json' }, body: JSON.stringify({ protocol: 'aily-agent-e2e', version: 4, method, ...values }) });
       const result = await response.json(); assert.ok(response.ok && result.ok, JSON.stringify(result.error)); return result.result;
     };
-    await this.frame.locator('button[title="新建会话"],button[title="New chat"]').click();
-    this.sessionId = await until(async () => {
+    await frame.locator('button[title="新建会话"],button[title="New chat"]').click();
+    const sessionId = await until(async () => {
       const { sessions } = await inspect('session.list'); const match = sessions.filter((session: any) => path.resolve(session.cwd) === this.source);
       return match.length === 1 && match[0].sessionId;
     }, '空白 Chat 会话');
-    await this.frame.locator('.permission-mode-indicator').click();
-    await this.frame.getByText('完全访问权限', { exact: true }).click();
-    await this.frame.locator('.full-access-permission-dialog .confirm-btn').click();
-    await expect(this.frame.locator('.permission-mode-indicator')).toHaveText(/完全|Full/i);
-    await this.frame.locator('.composer-model-chip').click();
-    await this.frame.locator('.popup-menu-model input').fill(this.model.model);
-    await this.frame.locator('.popup-menu-model .popup-menu-entry button').filter({ hasText: this.model.model }).first().click();
-    await expect(this.frame.locator('.composer-model-chip')).toContainText(this.model.model);
-    const snapshot = (await inspect('session.read', { sessionId: this.sessionId })).session;
+    await frame.locator('.permission-mode-indicator').click();
+    await frame.getByText('完全访问权限', { exact: true }).click();
+    await frame.locator('.full-access-permission-dialog .confirm-btn').click();
+    await expect(frame.locator('.permission-mode-indicator')).toHaveText(/完全|Full/i);
+    await frame.locator('.composer-model-chip').click();
+    await frame.locator('.popup-menu-model input').fill(this.model.model);
+    await frame.locator('.popup-menu-model .popup-menu-entry button').filter({ hasText: this.model.model }).first().click();
+    await expect(frame.locator('.composer-model-chip')).toContainText(this.model.model);
+    const snapshot = (await inspect('session.read', { sessionId })).session;
     expect(snapshot.permissionMode).toBe('full');
-    await expect(this.frame.locator('.permission-mode-indicator')).toContainText(/完全|Full/i); expect(snapshot.model).toMatchObject({ provider: this.model.provider, id: this.model.model });
+    await expect(frame.locator('.permission-mode-indicator')).toContainText(/完全|Full/i); expect(snapshot.model).toMatchObject({ provider: this.model.provider, id: this.model.model });
     expect(snapshot.entries.some((entry: any) => entry.message?.role === 'user')).toBe(false);
-    Object.assign(this.evidence, { simulatedModel: true, realChatAndAgent: true, permissionMode: snapshot.permissionMode, model: snapshot.model, sessionId: this.sessionId });
-    return { inspect, snapshot: async () => (await inspect('session.read', { sessionId: this.sessionId })).session,
-      send: async (phase: string) => { const composer = this.frame!.locator('.aily-chat-composer-input[role="textbox"]'); await composer.fill(phase); await composer.press('Enter'); },
-      stop: async () => { await this.frame!.locator('button:has(i.fa-stop)').click(); } };
+    Object.assign(this.evidence, { simulatedModel: true, realChatAndAgent: true, permissionMode: snapshot.permissionMode, model: snapshot.model, sessionId });
+    return { sessionId: String(sessionId), inspect, snapshot: async () => (await inspect('session.read', { sessionId })).session,
+      send: async (phase: string) => { const composer = frame.locator('.aily-chat-composer-input[role="textbox"]'); await composer.fill(phase); await composer.press('Enter'); },
+      stop: async () => { await frame.locator('button:has(i.fa-stop)').click(); } };
   }
   async close() {
     this.model.release();
