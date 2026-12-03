@@ -1401,11 +1401,26 @@ export class BlocklyLiveOperationBridgeService {
         ? params['context'] as Record<string, unknown>
         : {};
 
+      let workspaceRoot = String(agentContext['workspaceRoot'] || '').trim();
+      const activeProject = this.projectService.currentProjectPath;
+
+      if (params['toolId'] === 'simulator' && activeProject) {
+        const sameProject = !workspaceRoot || await sameAbsProjectDirectory(workspaceRoot, activeProject,
+          window['fs']?.realpathAsync, window['platform']?.isWindows === true);
+
+        if (!sameProject || activeProject !== this.projectService.currentProjectPath) {
+          return { ok: false, errorCode: 'PROJECT_CONTEXT_MISMATCH',
+            error: 'Chat 的工程与当前开发窗口不一致，请切换到对应工程后再使用仿真工具。' };
+        }
+
+        workspaceRoot = activeProject;
+      }
+
       return this.subappAgentBridgeService.execute(params, undefined, {
         sessionId: String(params['sessionId'] || '').trim(),
         ownerLeaseId: String(params['ownerLeaseId'] || '').trim(),
         toolCallId: String(params['requestId'] || '').trim(),
-        workspaceRoot: String(agentContext['workspaceRoot'] || '').trim(),
+        workspaceRoot,
         developmentMode: agentContext['developmentMode'] === 'coder' ? 'coder' : 'blockly',
       });
     }
