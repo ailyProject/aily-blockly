@@ -236,17 +236,21 @@ export class SubappAgentBridgeService implements OnDestroy {
       const mapped = this.mapRpc(resolved.definition, rpcParams);
       let presentation: Record<string, unknown> | undefined;
 
-      if (presentationPolicy.uiMode === 'window' && browserPresentation && isWindowOnlyChildTool(resolved.config.id)) {
+      // These operations acquire the desktop project's circuit. Its window owns
+      // that circuit even when Chat is the first caller and the window is hidden.
+      const needsCircuit = mapped.method === 'simulator.scene.apply' || mapped.method === 'simulator.session.open'
+        || mapped.method === 'simulator.scene.build-request' || mapped.method === 'simulator.scene-generation.open';
+      if (browserPresentation && isWindowOnlyChildTool(resolved.config.id) && (presentationPolicy.uiMode === 'window' || needsCircuit)) {
         await this.prepareRuntime(resolved.config.id, ownerSessionId, signal);
         this.throwIfCancelled(signal);
 
         const opened = await this.automation.openChildApp({
-          toolId: resolved.config.id, mode: 'window', reveal: tool !== 'simulator_open',
+          toolId: resolved.config.id, mode: 'window', reveal: presentationPolicy.uiMode === 'window' && tool !== 'simulator_open',
         });
 
         if (opened['ok'] !== true) throw new SubappRpcError(String(opened['message']), 'SUBAPP_PRESENTATION_NOT_READY');
 
-        presentation = { ...opened, mode: 'window' };
+        if (presentationPolicy.uiMode === 'window') presentation = { ...opened, mode: 'window' };
       } else if (presentationPolicy.uiMode === 'window' && browserPresentation) {
         // Browser execution stays on its original Agent owner. Ordinary
         // window opening has no trusted View grant and selects a default UI.
