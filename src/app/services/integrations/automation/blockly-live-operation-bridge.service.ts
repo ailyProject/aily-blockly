@@ -41,6 +41,7 @@ import { absWorkspaceProtocol } from '../../../integrations/blockly/abs/abs-work
 import { searchBoardsLibrariesTool } from '../../../integrations/blockly/board-library-search';
 import { runProjectBuild } from '../../../integrations/blockly/project-build-operation';
 import { SimulatorHostProviderProductService } from '../../../integrations/simulator/simulator-host-provider-product.service';
+
 import { isProjectSimulationMode, type ProjectSimulationMode, ProjectBuildReceipts, readNativeBuildReceipt, readProjectBuildRequest,
   unavailableSimulationArtifact } from './project-build-receipts';
 import { createProjectLifecycleAssertion, type ProjectLifecycleSnapshot } from './project-lifecycle-admission';
@@ -1731,17 +1732,21 @@ export class BlocklyLiveOperationBridgeService {
       case 'abs_protocol': {
         const current = this.projectService.captureCurrentProjectGuard?.();
         const result = await this.absGenerationTools.workspaceMigration('prepare', payload.params || {});
+
         if (current?.()) {
           if (result.ok === true) this.projectFailureNotice?.clearWorkspaceFailure('migration');
           else if (result.code !== 'ABS_REQUEST_INVALID') this.projectFailureNotice?.showWorkspaceFailure(currentProject, result);
         }
+
         return result;
       }
+
       case 'block_identity_recovery':
         if (!requestedProject || !window['path']?.isAbsolute(requestedProject)) return {
           ok: false, operation: payload.operation, code: 'ABS_REQUEST_INVALID',
           message: '请指定当前打开的 Blockly 工程绝对路径。',
         };
+
         return this.absGenerationTools.blockIdentityRecovery(currentProject, payload.params || {});
       case 'abs_workspace_migrate':
         return this.runAbsOperation(() => this.absGenerationTools.workspaceMigration('select', payload.params || {}));
@@ -2806,6 +2811,7 @@ export class BlocklyLiveOperationBridgeService {
 
     try {
       const delivery = await window['ipcRenderer'].invoke('build-delivery-query', { projectPath: project, sceneBuildRequestId: requestId });
+
       if (delivery?.status === 'source-current' && delivery.artifactManifest) {
         return { state: 'completed' as const, result: { project, ok: true, simulation: 'scene',
           artifacts: { artifactManifest: delivery.artifactManifest } } };
@@ -2814,12 +2820,13 @@ export class BlocklyLiveOperationBridgeService {
       return { state: 'completed' as const, result: { project, ...unavailableSimulationArtifact('scene'),
         message: error instanceof Error ? error.message : String(error) } };
     }
+
     return undefined;
   }
-
   private async runProjectBuildWithReceipt(projectPath: string, params: ProjectBuildParameters,
     simulation: ProjectSimulationMode | undefined, isCurrent: () => boolean): Promise<Record<string, any>> {
     const requestId = params['buildLogRequestId'] ?? (simulation ? crypto.randomUUID() : undefined);
+
     const toolResult = await runProjectBuild(
       this.builderService,
       {
@@ -2839,8 +2846,10 @@ export class BlocklyLiveOperationBridgeService {
 
     const persisted = simulation && requestId && toolResult.is_error !== true
       ? (await this.readSimulationBuildReceipt(projectPath, requestId))?.result : undefined;
+
     const artifactManifest = persisted?.['ok'] === true && persisted['simulation'] === simulation
       ? persisted['artifacts']?.artifactManifest : undefined;
+
     if (isProjectSimulationMode(simulation) && toolResult.is_error !== true && !artifactManifest) {
       return { operation: 'project_build', project: projectPath, ...unavailableSimulationArtifact(simulation),
         ...(persisted?.['message'] ? { message: persisted['message'] } : {}),
@@ -3150,6 +3159,7 @@ export class BlocklyLiveOperationBridgeService {
     await this.projectService.ensureBlocklyLibraryRuntimeReady(projectPath);
 
     if (projectPath !== this.projectService.currentProjectPath) throw new Error('保存操作所属项目已改变。');
+
     const current = this.projectService.captureCurrentProjectGuard?.();
     let saveOutcome: Awaited<ReturnType<BlocklyLiveEditorPort['saveProject']>>;
 
@@ -3165,9 +3175,11 @@ export class BlocklyLiveOperationBridgeService {
         ...this.saveFailureFacts(error),
       };
     }
+
     if (request?.version === 2 && saveOutcome && saveOutcome.projectSaved && !saveOutcome.partial && current?.()) {
       this.projectFailureNotice?.clearSaveFailure();
     }
+
     return {
       ...(saveOutcome || {}),
       ok: request?.version === 2 ? Boolean(saveOutcome && saveOutcome.projectSaved === true && !saveOutcome.partial) : true,
