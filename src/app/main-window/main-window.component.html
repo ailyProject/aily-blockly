@@ -7,6 +7,7 @@
           <!-- <ngx-simplebar [options]="options"> -->
             <router-outlet ailyRoutedContent></router-outlet>
           <!-- </ngx-simplebar> -->
+          <app-notification></app-notification>
         </div>
         @if (showBbox) {
         <div nz-resizable class="resizable-box" [style.height.px]="bottomHeight" [nzMaxHeight]="600" [nzMinHeight]="50"
@@ -102,7 +103,6 @@
   <app-footer></app-footer>
 </div>
 
-<app-notification></app-notification>
 <app-coder-subapp-install-notice></app-coder-subapp-install-notice>
 
 <!-- 新手引导组件 -->
