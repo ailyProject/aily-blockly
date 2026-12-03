@@ -9,6 +9,8 @@ const { spawn } = require('child_process');
 const ACTIVE_SCHEMA_VERSION = 2;
 const READY_SCHEMA_VERSION = 2;
 const ROUTER_FILE = 'subapp-bin-router.cjs';
+const CHAT_PACKAGE = '@aily-project/subapp-aily-chat';
+const EXTERNAL_MCP_BIN = 'aily-blockly-mcp';
 const MAX_JSON_BYTES = 1024 * 1024;
 const PACKAGE_PATTERN = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
 const BIN_PATTERN = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
@@ -368,6 +370,9 @@ function runRouter(argv = process.argv) {
       AILY_SUBAPP_PACKAGE_PATH: resolved.packagePath,
       AILY_SUBAPP_VERSION: resolved.version,
       AILY_SUBAPP_SOURCE: resolved.source,
+      // Older installed Chat generations rely on this marker to read the
+      // external MCP preference. The router is the stable public entry.
+      ...(packageName === CHAT_PACKAGE && binName === EXTERNAL_MCP_BIN ? { AILY_MCP_EXTERNAL: '1' } : {}),
     },
     shell: false,
     stdio: 'inherit',

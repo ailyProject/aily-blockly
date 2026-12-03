@@ -1640,6 +1640,7 @@ function startCliBridgeIfPossible() {
     cliBridge = startCliBridge({
       handleCommand: handleCliBridgeCommand,
       getStatus: getCliBridgeStatus,
+      quitApplication: () => app.quit(),
     });
   } catch (e) {
     console.error('启动 CLI bridge 失败:', e);
