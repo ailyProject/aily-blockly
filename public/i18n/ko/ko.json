@@ -30,15 +30,6 @@
         "WORKSPACE_PROJECT_LOCAL_DEPENDENCY_PATH_INVALID": "로컬 종속성 경로가 공개 요구 사항을 충족하지 않습니다",
         "WORKSPACE_PROJECT_BUILD_REQUIRED": "먼저 프로젝트를 빌드하고 동기화하세요"
     },
-    "ABS_REPLACEMENT": {
-        "HINT": "현재 캔버스를 교체합니다. 새 소스에서 생략한 삭제 가능한 블록은 제거됩니다.",
-        "LOADING": "현재 캔버스를 읽는 중…",
-        "SOURCE": "전체 ABS 소스",
-        "APPLY": "교체 및 저장",
-        "SAVED": "ABS를 교체하고 프로젝트를 저장했습니다.",
-        "NOT_APPLIED": "교체를 적용하지 못했습니다. 소스는 편집기에 남아 있습니다.",
-        "CHECK_RESULT": "교체 결과를 확인하지 못했습니다. 다시 제출하기 전에 프로젝트를 확인하세요."
-    },
     "MENU": {
         "SHOW_CODER_SIDEBAR": "편집기 사이드바 표시",
         "HIDE_CODER_SIDEBAR": "편집기 사이드바 숨기기",
@@ -49,7 +40,6 @@
         "RECENT_PROJECTS_EMPTY": "최근 연 프로젝트 없음",
         "PROJECT_SAVE": "프로젝트 저장",
         "PROJECT_SAVE_AS": "다른 이름으로 저장",
-        "PROJECT_REPLACE_ABS": "전체 ABS 교체",
         "PROJECT_CLOSE": "프로젝트 닫기",
         "OPEN_IN_EXPLORER": "탐색기에서 열기",
         "BUILD": "컴파일",
@@ -506,6 +496,8 @@
         "REMOVE": "제거",
         "INSTALLING": "설치 중",
         "INSTALL_FAILED": "설치 실패",
+        "LIST_REFRESH_FAILED": "라이브러리 목록을 새로 고치지 못했습니다",
+        "RUNTIME_REFRESH_FAILED": "라이브러리 변경 후 Blockly 작업 공간을 새로 고치지 못했습니다",
         "UNINSTALLING": "제거 중",
         "UNINSTALLED": "제거됨",
         "IMPORTING": "가져오는 중",
@@ -1150,6 +1142,8 @@
         "INSTALLING_NEW_BOARD": "새 보드 설치 중...",
         "APPLYING_BOARD_SETTINGS": "보드 설정을 적용하는 중",
         "BOARD_SETTINGS_APPLIED": "보드 설정을 적용했습니다",
+        "BOARD_SETTINGS_APPLY_FAILED": "보드 설정을 적용하지 못했습니다",
+        "BOARD_RUNTIME_RELOAD_FAILED": "보드 변경 후 프로젝트를 다시 불러오지 못했습니다",
         "UPDATING_PROJECT_CONFIG": "프로젝트 구성 업데이트 중...",
         "BOARD_SWITCH_FAILED": "보드 전환 실패: ",
         "LOCK_CONFLICT_TITLE": "Project already open",

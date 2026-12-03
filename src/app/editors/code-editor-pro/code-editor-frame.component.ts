@@ -33,6 +33,7 @@ import { ConfigService, ThemeService, ToolI18nService } from '@core/preferences/
 
 import {
   CodeEditorProProjectService,
+  CoderProjectSaveError,
   type CodeEditorProPersistenceBridge,
 } from './services/code-editor-pro-project.service';
 
@@ -40,7 +41,7 @@ import { CodeSuggestionHostBridgeService } from './services/code-suggestion-host
 import { NpmService } from '@domain/dependencies/public-api';
 import { resolveActualBuildOutputs, type BuildArtifactV1 } from '../../utils/builder.utils';
 import { resolvePlatformPackagesForCurrentProject } from '../../utils/platform-packages.utils';
-import { UiService, ProjectSaveMessageService, type ProjectSaveMessage } from '@core/app-shell/public-api';
+import { OperationFailureNoticeService, UiService, ProjectSaveMessageService, type ProjectSaveMessage } from '@core/app-shell/public-api';
 import { AiCoderDiffBridgeService } from '@integration/automation/public-api';
 
 import {
@@ -148,6 +149,10 @@ type CoderLibraryOperationFeedback = {
   libraryName?: string;
   command?: string;
   error?: string;
+  code?: string;
+  stage?: string;
+  libraryRef?: string;
+  libraryVersion?: string;
 };
 
 function normalizeCoderNativeSearchRequestId(value: unknown): string {
@@ -290,13 +295,12 @@ export class CodeEditorFrameComponent implements OnInit, OnDestroy, AfterViewIni
   private readonly coderPersistenceBridge: CodeEditorProPersistenceBridge = {
     saveAll: async () => {
       const result = await this.requestCoderLifecycle('save-all');
-
-      return { ok: result.ok, ...(result.message ? { message: result.message } : {}) };
+      return { ok: result.ok && result.dirtyAfter === 0, message: result.message,
+        dirtyBefore: result.dirtyBefore ?? undefined, dirtyAfter: result.dirtyAfter ?? undefined };
     },
     hasUnsavedChanges: async () => {
       const result = await this.requestCoderLifecycle('status');
-
-      if (!result.ok) {
+      if (!result.ok || result.dirtyAfter === null) {
         throw new Error(result.message || '无法检查 aily Coder 未保存状态');
       }
 
@@ -378,6 +382,7 @@ export class CodeEditorFrameComponent implements OnInit, OnDestroy, AfterViewIni
     private readonly coderRuntime: CoderProjectRuntimeService,
     private readonly boardAuthPrompt: BoardAuthPromptService,
     private readonly projectSaveMessages: ProjectSaveMessageService,
+    private readonly operationFailures?: OperationFailureNoticeService,
   ) {
     toObservable(this.themeService.theme)
       .pipe(takeUntilDestroyed())
@@ -818,15 +823,15 @@ export class CodeEditorFrameComponent implements OnInit, OnDestroy, AfterViewIni
     action: 'status' | 'save-all' | 'copy-snapshot' | 'check-copy-snapshot' | 'complete-copy-snapshot',
     timeoutMs = 10_000,
     snapshotToken?: string,
-  ): Promise<{ ok: boolean; dirtyBefore: number; dirtyAfter: number; message?: string;
+  ): Promise<{ ok: boolean; dirtyBefore: number | null; dirtyAfter: number | null; message?: string;
     snapshotToken?: string; files?: Array<{ path: string; bytes: Uint8Array }> }> {
     const target = this.coderEmbedFrame?.nativeElement?.contentWindow;
 
     if (!target || !this.coderWorkbenchReady) {
       return Promise.resolve({
         ok: false,
-        dirtyBefore: 0,
-        dirtyAfter: 0,
+        dirtyBefore: null,
+        dirtyAfter: null,
         message: 'aily Coder 编辑器尚未就绪',
       });
     }
@@ -835,8 +840,7 @@ export class CodeEditorFrameComponent implements OnInit, OnDestroy, AfterViewIni
 
     return new Promise(resolve => {
       let settled = false;
-
-      const finish = (result: { ok: boolean; dirtyBefore: number; dirtyAfter: number; message?: string;
+      const finish = (result: { ok: boolean; dirtyBefore: number | null; dirtyAfter: number | null; message?: string;
         snapshotToken?: string; files?: Array<{ path: string; bytes: Uint8Array }> }) => {
         if (settled) return;
 
@@ -853,6 +857,7 @@ export class CodeEditorFrameComponent implements OnInit, OnDestroy, AfterViewIni
         const payload = event.data as {
           channel?: string;
           requestId?: string;
+          action?: string;
           ok?: boolean;
           dirtyBefore?: number;
           dirtyAfter?: number;
@@ -863,15 +868,15 @@ export class CodeEditorFrameComponent implements OnInit, OnDestroy, AfterViewIni
 
         if (
           payload?.channel !== AILY_CODER_EDITOR_HOST_LIFECYCLE_RESPONSE_CHANNEL ||
-          payload.requestId !== requestId
+          payload.requestId !== requestId || payload.action !== action
         ) {
           return;
         }
 
         finish({
           ok: payload.ok === true,
-          dirtyBefore: Number.isFinite(payload.dirtyBefore) ? Number(payload.dirtyBefore) : 0,
-          dirtyAfter: Number.isFinite(payload.dirtyAfter) ? Number(payload.dirtyAfter) : 0,
+          dirtyBefore: typeof payload.dirtyBefore === 'number' && Number.isSafeInteger(payload.dirtyBefore) && payload.dirtyBefore >= 0 ? payload.dirtyBefore : null,
+          dirtyAfter: typeof payload.dirtyAfter === 'number' && Number.isSafeInteger(payload.dirtyAfter) && payload.dirtyAfter >= 0 ? payload.dirtyAfter : null,
           ...(typeof payload.snapshotToken === 'string' ? { snapshotToken: payload.snapshotToken } : {}),
           ...(Array.isArray(payload.files) ? { files: payload.files } : {}),
           ...(typeof payload.message === 'string' && payload.message ? { message: payload.message } : {}),
@@ -880,8 +885,8 @@ export class CodeEditorFrameComponent implements OnInit, OnDestroy, AfterViewIni
 
       const timer = setTimeout(() => finish({
         ok: false,
-        dirtyBefore: 0,
-        dirtyAfter: 0,
+        dirtyBefore: null,
+        dirtyAfter: null,
         message: '等待 aily Coder 保存确认超时',
       }), timeoutMs);
 
@@ -1184,8 +1189,7 @@ export class CodeEditorFrameComponent implements OnInit, OnDestroy, AfterViewIni
       ) {
         return;
       }
-
-      if (!saveResult.ok || saveResult.dirtyAfter > 0) {
+      if (!saveResult.ok || saveResult.dirtyAfter !== 0) {
         console.warn('[CodeEditorPro] language reload skipped because editors could not be saved', saveResult);
 
         const detail = saveResult.message || this.translate.instant('UPDATE_DIALOG.SAVE_FAILED');
@@ -2819,6 +2823,19 @@ export class CodeEditorFrameComponent implements OnInit, OnDestroy, AfterViewIni
       return;
     }
 
+    const operation = action === 'install'
+      ? this.translate.instant('LIB_MANAGER.INSTALL_FAILED')
+      : this.translate.instant('NPM.UNINSTALL_FAILED_TITLE');
+    const title = `${libraryName} ${operation}`;
+    if (this.operationFailures) {
+      const bounded = (value: unknown) => typeof value === 'string' ? value.trim().slice(0, 240) : '';
+      const libraryRef = bounded(payload.libraryRef), version = bounded(payload.libraryVersion);
+      this.operationFailures.report({ operation: action === 'install' ? 'library_install' : 'library_remove',
+        title, projectPath: this.projectPath, stage: bounded(payload.stage) || 'library-mutation',
+        error: { message: rawError, code: bounded(payload.code), detail: command },
+        target: { libraryName, ...(libraryRef ? { libraryRef } : {}), ...(version ? { version } : {}) } });
+      return;
+    }
     this.coderRuntime.getSession(this.projectPath).log.update({
       title: '命令执行失败',
       detail: `${command}\n${rawError}`,
@@ -2826,12 +2843,7 @@ export class CodeEditorFrameComponent implements OnInit, OnDestroy, AfterViewIni
     });
 
     const readableError = rawError.length > 240 ? `${rawError.slice(0, 240)}...` : rawError;
-
-    const operation = action === 'install'
-      ? this.translate.instant('LIB_MANAGER.INSTALL_FAILED')
-      : this.translate.instant('NPM.UNINSTALL_FAILED_TITLE');
-
-    this.message.error(`${libraryName} ${operation}: ${readableError}`);
+    this.message.error(`${title}: ${readableError}`);
   }
 
   private clearShortcutSaveMessage(): void {
@@ -2853,18 +2865,17 @@ export class CodeEditorFrameComponent implements OnInit, OnDestroy, AfterViewIni
     this.clearShortcutSaveMessage();
 
     const save = this.shortcutSave = { notice: this.active ? this.projectSaveMessages.saving(project) : undefined };
-    let failure: string | undefined;
-
+    let failure: { error: unknown } | undefined;
     try { await this.proProject.saveAll(project); }
-
-    catch (error) { failure = error instanceof Error ? error.message : String(error); }
-
+    catch (error) { failure = { error }; }
     if (this.shortcutSave !== save) return;
     if (!current() || (save.notice && !this.active)) { this.clearShortcutSaveMessage(); return; }
-
-    if (failure !== undefined) {
-      if (!save.notice || this.projectSaveMessages.clear(save.notice)) this.message.error(failure);
-
+    if (failure) {
+      const { error } = failure;
+      const ownsMessage = !save.notice || this.projectSaveMessages.clear(save.notice);
+      if (ownsMessage && !(error instanceof CoderProjectSaveError && error.reported)) {
+        this.message.error(error instanceof Error ? error.message : String(error));
+      }
       this.shortcutSave = undefined;
     } else if (save.notice) {
       save.notice = this.projectSaveMessages.saved(project, save.notice);

@@ -1,4 +1,6 @@
-import { ChangeDetectorRef, Component } from '@angular/core';
+import { ChangeDetectorRef, Component, Input, Optional, TemplateRef, ViewChild, ViewContainerRef } from '@angular/core';
+import { Overlay, type OverlayRef } from '@angular/cdk/overlay';
+import { TemplatePortal } from '@angular/cdk/portal';
 import { NzProgressModule } from 'ng-zorro-antd/progress';
 import { CommonModule } from '@angular/common';
 import { NoticeOptions, NoticeService, UiService } from '@core/app-shell/public-api';
@@ -17,6 +19,10 @@ import { Subscription } from 'rxjs';
 })
 export class NotificationComponent {
 
+  @Input() workspaceOrigin?: HTMLElement;
+  @ViewChild('card', { static: true }) private card?: TemplateRef<{ onWorkspaceOverlay: boolean }>;
+  protected workspaceOverlay?: OverlayRef;
+
   data: NoticeOptions;
   isClosable = true;
 
@@ -30,11 +36,15 @@ export class NotificationComponent {
   // 通知重建或更新时释放旧订阅、关闭定时器，避免旧任务把新进度弹窗关闭。
   private noticeSubscription?: Subscription;
   private closeTimer?: ReturnType<typeof setTimeout>;
+  private presentation?: NoticeOptions;
+  private workspaceResize?: ResizeObserver;
 
   constructor(
     private noticeService: NoticeService,
     private cd: ChangeDetectorRef,
-    private uiService: UiService
+    private uiService: UiService,
+    @Optional() private overlay?: Overlay,
+    @Optional() private viewContainer?: ViewContainerRef,
   ) { }
 
   timer;
@@ -43,7 +53,16 @@ export class NotificationComponent {
     this.noticeSubscription = this.noticeService.stateSubject.subscribe(data => this.showNotice(data));
     // Editor reload replaces this view without changing its operation owner.
     // Restore only its live presentation, without repeating work or logs.
-    this.noticeService.restoreOwnedPresentation();
+    if (!this.noticeService.restoreOwnedPresentation() && this.noticeService.data?.state === 'error') {
+      this.showNotice(this.noticeService.data);
+    }
+    if (this.workspaceOrigin) {
+      this.noticeSubscription.add(this.uiService.projectSettingsOpen$.subscribe(open => {
+        if (open) this.showOverProjectSettings();
+        else this.closeWorkspaceOverlay();
+        this.cd.markForCheck();
+      }));
+    }
   }
 
   private showNotice(data: NoticeOptions): void {
@@ -55,6 +74,7 @@ export class NotificationComponent {
 
     const closable = data ? (data.closable ?? data.state !== 'doing') : true;
     this.isClosable = closable;
+    this.presentation = data;
     this.data = data ? { ...data, closable, showProgress: data.showProgress !== false,
       text: data.text ? this.cleanAnsi(data.text) : data.text } : data;
 
@@ -73,10 +93,12 @@ export class NotificationComponent {
     }
     // 尺寸交给 CSS 计算，进度更新时不再同步测量整个 Blockly 工作区。
     this.cd.detectChanges();
+    this.workspaceOverlay?.updatePosition();
   }
 
   ngOnDestroy(): void {
     this.noticeSubscription?.unsubscribe();
+    this.closeWorkspaceOverlay();
     if (this.animationFrameId !== undefined) {
       cancelAnimationFrame(this.animationFrameId);
       this.animationFrameId = undefined;
@@ -87,9 +109,39 @@ export class NotificationComponent {
     if (this.closeTimer) clearTimeout(this.closeTimer);
   }
 
+  private showOverProjectSettings(): void {
+    if (!this.workspaceOrigin || !this.overlay || !this.viewContainer || !this.card || this.workspaceOverlay) return;
+    const positionStrategy = this.overlay.position()
+      .flexibleConnectedTo(this.workspaceOrigin)
+      .withFlexibleDimensions(false)
+      .withPush(false)
+      .withPositions([
+        { originX: 'end', originY: 'bottom', overlayX: 'end', overlayY: 'bottom', offsetX: -16, offsetY: -16 },
+      ]);
+    const overlay = this.overlay.create({ positionStrategy, scrollStrategy: this.overlay.scrollStrategies.reposition() });
+    this.workspaceOverlay = overlay;
+    // The Settings modal already owns its backdrop and Escape handling. The
+    // card joins its overlay stack without its own backdrop or keyboard listener.
+    overlay.attach(new TemplatePortal(this.card, this.viewContainer, { onWorkspaceOverlay: true }));
+    if (typeof ResizeObserver !== 'undefined') {
+      this.workspaceResize = new ResizeObserver(() => overlay.updatePosition());
+      this.workspaceResize.observe(this.workspaceOrigin);
+      this.workspaceResize.observe(overlay.overlayElement);
+    }
+  }
+
+  private closeWorkspaceOverlay(): void {
+    this.workspaceResize?.disconnect();
+    this.workspaceResize = undefined;
+    const overlay = this.workspaceOverlay;
+    this.workspaceOverlay = undefined;
+    overlay?.dispose();
+  }
+
   close() {
     if (this.closeTimer) return;
     const closing = this.data;
+    const presentation = this.presentation;
     closing?.onClose?.();
     if (this.data !== closing) return; // Owner dismissal may reveal another current notice.
     if (this.timer) clearTimeout(this.timer);
@@ -99,6 +151,7 @@ export class NotificationComponent {
       this.data = null;
       this.willClose = false;
       this.cd.detectChanges();
+      if (presentation) this.noticeService.revealOwnedAfterClose(presentation);
     }, 500);
   }
 
@@ -181,7 +234,14 @@ export class NotificationComponent {
     return cleaned;
   }
 
-  sendAI() {
+  async sendAI() {
+    if (this.data?.allowAiProcess === false) return;
+    const presentation = this.presentation;
+    if (!await this.uiService.ensureNotificationAiLogin() || presentation !== this.presentation) return;
+    if (this.data?.onAiProcess) {
+      this.data.onAiProcess();
+      return;
+    }
     const detail = this.cleanLogContent(this.data?.detail || '');
     this.uiService.openAndSendToChat(`log:\n${detail}`, {
       sender: 'NotificationComponent',

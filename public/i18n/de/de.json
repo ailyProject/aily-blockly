@@ -30,15 +30,6 @@
         "WORKSPACE_PROJECT_LOCAL_DEPENDENCY_PATH_INVALID": "Lokale Abhängigkeitspfade erfüllen die Veröffentlichungsanforderungen nicht",
         "WORKSPACE_PROJECT_BUILD_REQUIRED": "Erstellen und synchronisieren Sie zuerst das Projekt"
     },
-    "ABS_REPLACEMENT": {
-        "HINT": "Die aktuelle Zeichenfläche wird ersetzt. Löschbare Blöcke, die im neuen Quelltext fehlen, werden entfernt.",
-        "LOADING": "Aktuelle Zeichenfläche wird gelesen…",
-        "SOURCE": "Vollständiger ABS-Quelltext",
-        "APPLY": "Ersetzen und speichern",
-        "SAVED": "ABS ersetzt und Projekt gespeichert.",
-        "NOT_APPLIED": "Die Ersetzung wurde nicht angewendet. Der Quelltext bleibt im Editor.",
-        "CHECK_RESULT": "Das Ergebnis ist unklar. Prüfen Sie das Projekt vor einer erneuten Übermittlung."
-    },
     "MENU": {
         "SHOW_CODER_SIDEBAR": "Editor-Seitenleiste anzeigen",
         "HIDE_CODER_SIDEBAR": "Editor-Seitenleiste ausblenden",
@@ -49,7 +40,6 @@
         "RECENT_PROJECTS_EMPTY": "Keine zuletzt geöffneten Projekte",
         "PROJECT_SAVE": "Projekt speichern",
         "PROJECT_SAVE_AS": "Speichern unter",
-        "PROJECT_REPLACE_ABS": "Gesamtes ABS ersetzen",
         "PROJECT_CLOSE": "Projekt schließen",
         "OPEN_IN_EXPLORER": "Im Explorer öffnen",
         "BUILD": "Kompilieren",
@@ -508,6 +498,8 @@
         "REMOVE": "Entfernen",
         "INSTALLING": "Installiere",
         "INSTALL_FAILED": "Installation fehlgeschlagen",
+        "LIST_REFRESH_FAILED": "Die Bibliotheksliste konnte nicht aktualisiert werden",
+        "RUNTIME_REFRESH_FAILED": "Der Blockly-Arbeitsbereich konnte nach der Bibliotheksänderung nicht aktualisiert werden",
         "UNINSTALLING": "Deinstalliere",
         "UNINSTALLED": "Deinstalliert",
         "IMPORTING": "Importiere",
@@ -1150,6 +1142,8 @@
         "INSTALLING_NEW_BOARD": "Neues Board wird installiert...",
         "APPLYING_BOARD_SETTINGS": "Board-Einstellungen werden angewendet",
         "BOARD_SETTINGS_APPLIED": "Board-Einstellungen übernommen",
+        "BOARD_SETTINGS_APPLY_FAILED": "Die Board-Einstellungen konnten nicht übernommen werden",
+        "BOARD_RUNTIME_RELOAD_FAILED": "Das Projekt konnte nach dem Board-Wechsel nicht neu geladen werden",
         "UPDATING_PROJECT_CONFIG": "Projektkonfiguration wird aktualisiert...",
         "BOARD_SWITCH_FAILED": "Board-Wechsel fehlgeschlagen: ",
         "LOCK_CONFLICT_TITLE": "Project already open",

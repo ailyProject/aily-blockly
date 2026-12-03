@@ -321,16 +321,13 @@ function getStatus() {
   return lifecycle.getStatus();
 }
 
-function checkForUpdate() {
-  return lifecycle.checkForUpdate();
-}
-
 function registerHandlers() {
   if (handlersRegistered) return;
   handlersRegistered = true;
 
   ipcMain.handle('aily-connector-status', async () => getStatus());
-  ipcMain.handle('aily-connector-check-update', async () => checkForUpdate());
+  ipcMain.handle('aily-connector-check-update', event => lifecycle.checkForUpdateForRenderer(event.sender.id));
+  ipcMain.handle('aily-connector-retry-failed-update', (event, token) => lifecycle.retryFailedUpdate(token, event.sender.id));
   ipcMain.handle('aily-connector-update', async () => {
     const result = await installCompatibleVersion('latest', { force: true });
     return { version: result.version, status: getStatus() };

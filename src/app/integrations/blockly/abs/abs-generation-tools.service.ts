@@ -30,7 +30,24 @@ export class AbsGenerationToolsService {
         return await this.sync.prepareWorkspaceModeMigration();
       }
       return await this.sync.migrateWorkspaceMode(input);
-    } catch (error) { return { ok: false, operation: operation === 'prepare' ? 'abs_protocol' : 'abs_workspace_migrate', ...serializeAbsFailure(error) }; }
+    } catch (error) {
+      const failure = serializeAbsFailure(error);
+      return { ok: false, operation: operation === 'prepare' ? 'abs_protocol' : 'abs_workspace_migrate', ...failure,
+        ...(failure.code === 'ABS_BLOCK_IDENTITY_INVALID' ? { nextAction: {
+          tool: 'project_recover', input: { action: 'inspect_block_identities' },
+        } } : {}) };
+    }
+  }
+
+  async blockIdentityRecovery(path: string, input: Record<string, unknown>) {
+    const scope = { operation: 'block_identity_recovery', project: path };
+    const action = input['action'], token = input['token'];
+    if (!(action === 'inspect' && Object.keys(input).length === 1
+      || action === 'repair' && Object.keys(input).length === 2 && typeof token === 'string' && /^[a-f0-9]{64}$/.test(token))) {
+      return { ...scope, ok: false, code: 'ABS_REQUEST_INVALID', message: '积木 ID 修复需要本次检查返回的确认凭据。' };
+    }
+    try { return await this.sync.recoverBlockIdentities(path, action, typeof token === 'string' ? token : undefined); }
+    catch (error) { return { ...scope, ok: false, ...serializeAbsFailure(error) }; }
   }
 
   async candidateBackup(project: string, input: Record<string, any>, assertCurrent: () => void) {

@@ -237,6 +237,29 @@ describe('ProjectService save as mode isolation', () => {
     expect(service.coderWorkspace).toBeNull();
   });
 
+  it('continues only the exact landed import and refuses a directory replacement', async () => {
+    let inode = '1';
+    fs.captureProjectAttachment = (path: string) => ({ version: 1, root: path, identity: { dev: '1', ino: inode, birthtimeNs: '5' } });
+    fs.importProjectDirectory = jasmine.createSpy('import').and.returnValue(target);
+    service.getDefaultProjectParentPath = async () => '/aily Projects';
+    service.projectNavigationIntentRevision = 4;
+    const report = jasmine.createSpy('failure notice');
+    service.injector = { get: () => ({ operationFailures: { report } }) };
+    service.projectOpen.and.callFake(async (_path: string, options: any) => {
+      service.projectNavigationIntentRevision++;
+      options.assertCopyCurrent();
+      throw new Error('workspace engine unavailable');
+    });
+
+    expect(await service.openProjectCopy(source, () => true)).toBeFalse();
+    const failure = report.calls.mostRecent().args[0];
+    expect(failure).toEqual(jasmine.objectContaining({ projectPath: target, stage: 'open-copied-directory', retry: jasmine.any(Function) }));
+    inode = '2';
+    await expectAsync(failure.retry()).toBeRejected();
+    expect(service.projectOpen).toHaveBeenCalledTimes(1);
+    expect(fs.importProjectDirectory).toHaveBeenCalledTimes(1);
+  });
+
   it('removes an old workspace membership when Save As recreates a deleted directory', async () => {
     const peer = '/aily Projects/peer';
     const originalGroup = {

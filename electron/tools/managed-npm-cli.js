@@ -2,6 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { randomUUID } = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 const { spawn } = require('../owned-process');
 const semver = require('semver');
@@ -411,6 +412,7 @@ function createManagedToolLifecycle(config, hooks = {}) {
   let pendingMutationCount = 0;
   let activeMutationCount = 0;
   let checkPromise = null;
+  let failedUpdate = null;
   const mutationFlights = new Map();
   const readinessFlights = new Map();
   let prerequisiteBarrier = Promise.resolve();
@@ -482,6 +484,8 @@ function createManagedToolLifecycle(config, hooks = {}) {
       ok: false,
       installed: false,
       error: error instanceof Error ? error.message : String(error || 'Managed tool operation failed'),
+      code: error?.code,
+      detail: error?.detail || error?.stderr,
     });
   }
 
@@ -504,6 +508,33 @@ function createManagedToolLifecycle(config, hooks = {}) {
     prerequisiteBarrier = Promise.resolve(prerequisitePromise).catch(() => undefined);
   }
 
+  function installedIdentity(state) {
+    return JSON.stringify([state.ok, state.version, state.packageRoot, state.entryPath]);
+  }
+
+  function installIsAbsent(context) {
+    if (!context.prefix) return false;
+    const candidates = [...packageRootCandidates(context.prefix, config.packageName),
+      ...managedBinCandidates(context.prefix, config.toolKey)];
+    return candidates.every(candidate => {
+      try {
+        fs.lstatSync(candidate);
+        return false;
+      } catch (error) {
+        return error.code === 'ENOENT';
+      }
+    });
+  }
+
+  function assertSameFailedUpdate(context, recovery) {
+    const current = probe(context);
+    if (!isCurrentReadinessContext(recovery.context) || installedIdentity(current) !== recovery.installedIdentity
+      || (recovery.sourceAbsent && !installIsAbsent(context))) {
+      throw Object.assign(new Error('The managed tool configuration or installed version changed after the original failure.'),
+        { code: 'MANAGED_TOOL_UPDATE_TARGET_CHANGED' });
+    }
+  }
+
   async function runInstallMutation(options, context) {
     if (typeof hooks.assertMutationAllowed === 'function') {
       try {
@@ -513,6 +544,7 @@ function createManagedToolLifecycle(config, hooks = {}) {
       }
     }
 
+    if (options.failedUpdate) assertSameFailedUpdate(context, options.failedUpdate);
     if (options.onlyIfNewer === true) {
       const currentState = probe(context);
       const currentVersion = semver.clean(String(currentState.version || '').trim());
@@ -533,6 +565,7 @@ function createManagedToolLifecycle(config, hooks = {}) {
     }
 
     await hooks.beforeMutation?.(context);
+    if (options.failedUpdate) assertSameFailedUpdate(context, options.failedUpdate);
     let installResult;
     let readyResult;
     try {
@@ -815,52 +848,87 @@ function createManagedToolLifecycle(config, hooks = {}) {
   }
 
   async function runCheckForUpdate() {
-    if (mutationTail) await mutationTail;
-    const context = getContext({ reason: 'check-update' });
-    if (!context.childPath && config.requireChildPath !== false) {
-      throw new Error(config.missingChildPathError || 'AILY_CHILD_PATH is not configured');
-    }
-    const currentState = probe(context);
-    const currentVersion = semver.clean(String(currentState.version || '').trim());
-    const latestVersion = await (hooks.getLatestVersion || getLatestManagedPackageVersion)({
-      packageName: config.packageName,
-      childPath: context.childPath,
-      prefix: context.prefix,
-      onLog: hooks.onNpmLog,
-      logMessages: config.npmLogMessages,
-    }, context);
+    let stage = 'resolve-configuration';
+    let context;
+    let initialState;
+    let initiallyAbsent = false;
+    let currentVersion;
+    let latestVersion;
+    try {
+      if (mutationTail) await mutationTail;
+      context = getContext({ reason: 'check-update' });
+      if (!context.childPath && config.requireChildPath !== false) {
+        throw new Error(config.missingChildPathError || 'AILY_CHILD_PATH is not configured');
+      }
+      const currentState = probe(context);
+      initialState = currentState;
+      currentVersion = semver.clean(String(currentState.version || '').trim());
+      initiallyAbsent = !initialState.ok && !currentVersion && installIsAbsent(context);
+      stage = 'resolve-version';
+      latestVersion = await (hooks.getLatestVersion || getLatestManagedPackageVersion)({
+        packageName: config.packageName,
+        childPath: context.childPath,
+        prefix: context.prefix,
+        onLog: hooks.onNpmLog,
+        logMessages: config.npmLogMessages,
+      }, context);
 
-    if (currentState.ok && currentVersion && !semver.gt(latestVersion, currentVersion)) {
-      rememberReadyResult(currentState);
+      if (currentState.ok && currentVersion && !semver.gt(latestVersion, currentVersion)) {
+        rememberReadyResult(currentState);
+        return {
+          updated: false,
+          previousVersion: currentVersion,
+          version: currentVersion,
+          latestVersion,
+          status: getStatus(),
+        };
+      }
+
+      stage = 'install-version';
+      const { installResult, readyResult } = await performInstallMutation({
+        onlyIfNewer: true,
+        reason: 'check-update',
+        targetVersion: latestVersion,
+      });
+      if (!installResult.ok || !readyResult.ok) {
+        const failed = installResult.ok ? readyResult : installResult;
+        throw Object.assign(new Error(installResult.error || readyResult.error || config.installError || `${config.packageName} npm installation failed`),
+          { code: failed.code, detail: failed.detail });
+      }
       return {
-        updated: false,
+        updated: !installResult.skipped,
         previousVersion: currentVersion,
-        version: currentVersion,
+        version: readyResult.version,
         latestVersion,
         status: getStatus(),
       };
+    } catch (error) {
+      if (stage === 'install-version' && semver.valid(latestVersion) && isCurrentReadinessContext(context)) {
+        const current = probe(context);
+        const identity = installedIdentity(current);
+        const alreadyInstalled = current.ok && semver.clean(String(current.version || '').trim()) === latestVersion;
+        const sourceUnchanged = identity === installedIdentity(initialState);
+        const healthySource = initialState.ok && currentVersion && semver.gt(latestVersion, currentVersion);
+        const sourceAbsent = initiallyAbsent && !current.ok && installIsAbsent(context);
+        if (alreadyInstalled || (sourceUnchanged && (healthySource || sourceAbsent))) {
+          failedUpdate = { context, installedIdentity: identity, targetVersion: latestVersion,
+            sourceAbsent, token: randomUUID(), expiresAt: Date.now() + 30 * 60_000, owner: undefined };
+        }
+      }
+      throw Object.assign(new Error(error?.message || String(error), { cause: error }), {
+        code: error?.code,
+        detail: error?.detail || error?.stderr,
+        stage,
+        packageName: config.packageName,
+        installedVersion: currentVersion,
+        targetVersion: latestVersion,
+      });
     }
-
-    const { installResult, readyResult } = await performInstallMutation({
-      onlyIfNewer: true,
-      reason: 'check-update',
-      targetVersion: latestVersion,
-    });
-    if (!installResult.ok || !readyResult.ok) {
-      throw new Error(installResult.error || readyResult.error
-        || config.installError || `${config.packageName} npm installation failed`);
-    }
-    return {
-      updated: !installResult.skipped,
-      previousVersion: currentVersion,
-      version: readyResult.version,
-      latestVersion,
-      status: getStatus(),
-    };
   }
 
   function checkForUpdate() {
     if (checkPromise) return checkPromise;
+    failedUpdate = null;
     let trackedCheck;
     trackedCheck = runCheckForUpdate().finally(() => {
       if (checkPromise === trackedCheck) checkPromise = null;
@@ -869,8 +937,47 @@ function createManagedToolLifecycle(config, hooks = {}) {
     return trackedCheck;
   }
 
+  async function checkForUpdateForRenderer(owner) {
+    try {
+      return await checkForUpdate();
+    } catch (error) {
+      const recoverable = failedUpdate?.owner === undefined || failedUpdate?.owner === owner;
+      if (recoverable && failedUpdate) failedUpdate.owner = owner;
+      return { ok: false, error: error.message, code: error.code == null ? undefined : String(error.code),
+        detail: error.detail, stage: error.stage, packageName: error.packageName,
+        installedVersion: error.installedVersion, targetVersion: error.targetVersion,
+        ...(recoverable && failedUpdate ? { retryToken: failedUpdate.token } : {}) };
+    }
+  }
+
+  async function retryFailedUpdate(token, owner) {
+    const recovery = failedUpdate;
+    if (!recovery || recovery.token !== token || recovery.owner !== owner || Date.now() > recovery.expiresAt) {
+      return { ok: false, code: 'MANAGED_TOOL_UPDATE_EXPIRED', error: 'The original managed tool update could no longer be identified.' };
+    }
+    failedUpdate = null;
+    const { targetVersion } = recovery;
+    const options = { onlyIfNewer: true, reason: 'retry-failed-update', targetVersion, failedUpdate: recovery };
+    try {
+      const { installResult, readyResult } = await performInstallMutation(options, { ...recovery.context, options });
+      if (!installResult.ok || !readyResult.ok) {
+        const failed = installResult.ok ? readyResult : installResult;
+        return { ok: false, code: failed.code == null ? undefined : String(failed.code),
+          error: installResult.error || readyResult.error, detail: failed.detail };
+      }
+      if (semver.clean(String(readyResult.version || '').trim()) !== targetVersion) {
+        return { ok: false, code: 'MANAGED_TOOL_VERSION_MISMATCH', error: 'The managed tool did not report the requested version.' };
+      }
+      return { ok: true, version: targetVersion, status: getStatus() };
+    } catch (error) {
+      return { ok: false, code: error?.code || 'MANAGED_TOOL_UPDATE_RETRY_FAILED', error: error?.message || String(error) };
+    }
+  }
+
   return {
     checkForUpdate,
+    checkForUpdateForRenderer,
+    retryFailedUpdate,
     configure,
     ensureReady,
     getStatus,
@@ -903,6 +1010,7 @@ function mutationSignature(context) {
     context.packageName,
     context.options.targetVersion || 'latest',
     context.options.force === true,
+    context.options.failedUpdate?.token || '',
     context.readinessPolicy?.key || '',
     context.readinessGeneration,
   ]);

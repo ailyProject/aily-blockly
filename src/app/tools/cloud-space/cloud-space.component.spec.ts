@@ -112,6 +112,10 @@ describe('CloudSpace project packaging and sync mode isolation', () => {
     component.projectService = {
       currentProjectPath: root,
       captureCurrentProjectGuard: () => () => component.projectService.currentProjectPath === root,
+      openImportedDirectory: async (path: string, assertCurrent: () => void) => {
+        assertCurrent();
+        if (!await component.projectService.projectOpen(path)) throw new Error('open failed');
+      },
       hasUnsavedChanges: async () => false,
       save: jasmine.createSpy('save').and.resolveTo({ success: true }),
       getPackageJson: async () => JSON.parse(files.get(`${root}/package.json`)!),
@@ -804,6 +808,29 @@ describe('CloudSpace project packaging and sync mode isolation', () => {
     expect(component.projectService.importProjectDirectory).toHaveBeenCalledTimes(1);
     expect(component.cloudService.openProjectArchive).toHaveBeenCalledTimes(2);
     expect(component.projectService.projectOpen.calls.allArgs()).toEqual([[root], [root]]);
+  });
+
+  it('continues opening the original downloaded directory without another download or manifest write', async () => {
+    const item = { id: 'copied', category: 'coder', name: 'copy' };
+    component.cloudService.openProjectArchive = jasmine.createSpy('download').and.returnValue(of({ path: '/tmp/archive', archiveSha256: baseline }));
+    component.platformService.getPlatformSeparator = () => '/';
+    component.projectService.projectRootPath = '/projects';
+    component.projectService.importProjectDirectory = jasmine.createSpy('import').and.returnValue(root);
+    component.projectService.projectOpen = jasmine.createSpy('open').and.rejectWith(new Error('router unavailable'));
+    component.projectService.captureProjectNavigationGuard = () => () => true;
+    component.operationFailures = { report: jasmine.createSpy('report') };
+
+    await component.openInNewTab(item);
+    const failure = component.operationFailures.report.calls.mostRecent().args[0];
+    expect(failure).toEqual(jasmine.objectContaining({ projectPath: root, stage: 'open-downloaded-project', retry: jasmine.any(Function) }));
+    const manifest = `${root}/package.json`;
+    const local = JSON.parse(files.get(manifest)!);
+    files.set(manifest, JSON.stringify({ ...local, nickname: 'local edits' }));
+    component.projectService.projectOpen.and.resolveTo(true);
+    await failure.retry();
+    expect(component.cloudService.openProjectArchive).toHaveBeenCalledTimes(1);
+    expect(component.projectService.importProjectDirectory).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(files.get(manifest)!).nickname).toBe('local edits');
   });
 });
 

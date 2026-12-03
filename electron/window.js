@@ -1,5 +1,6 @@
 // 管理主窗口和子窗口的创建、状态同步及窗口控制操作。
 const { ipcMain, BrowserWindow, MessageChannelMain, app, screen, webContents, safeStorage } = require("electron");
+const { randomUUID } = require('node:crypto');
 const { createWindowStateController } = require('./window-state');
 const { createConfiguredBrowserExecutionHost } = require('./subapp-browser-resource-config');
 
@@ -2859,6 +2860,33 @@ function registerWindowHandlers(mainWindow, options = {}) {
         senderWindow.setAlwaysOnTop(alwaysOnTop);
     });
 
+    ipcMain.handle('operation-failure:retry-origin', (event, payload = {}) => {
+        const origin = Number.isSafeInteger(payload.origin) ? BrowserWindow.fromId(payload.origin) : undefined;
+        if (event.sender !== mainWindow?.webContents || !origin || origin.isDestroyed()
+            || typeof payload.id !== 'string' || !/^[0-9a-f-]{36}$/i.test(payload.id)) {
+            return { ok: false, error: '原操作窗口已关闭或不可用。' };
+        }
+        const target = origin.webContents;
+        const requestId = randomUUID();
+        return new Promise(resolve => {
+            const finish = result => {
+                ipcMain.removeListener('operation-failure:result', receive);
+                target.removeListener('destroyed', onClosed);
+                clearTimeout(timer);
+                resolve(result);
+            };
+            const receive = (response, reply) => {
+                if (response.sender === target && reply?.requestId === requestId) finish(reply.result);
+            };
+            const onClosed = () => finish({ ok: false, error: '原操作窗口已关闭，恢复结果待核实。' });
+            const timer = setTimeout(() => finish({ ok: false, error: '原操作恢复等候超时，结果待核实。' }), 12 * 60_000);
+            ipcMain.on('operation-failure:result', receive);
+            target.once('destroyed', onClosed);
+            try { target.send('operation-failure:retry', { id: payload.id, requestId }); }
+            catch { onClosed(); }
+        });
+    });
+
     ipcMain.handle("window-send", (event, data) => {
         const senderWindow = BrowserWindow.fromWebContents(event.sender);
 
@@ -2890,6 +2918,8 @@ function registerWindowHandlers(mainWindow, options = {}) {
 
                 if (data?.data?.action === 'open-project-in-coder'
                     || data?.data?.action === 'request-login'
+                    || data?.data?.action === 'repair-operation-failure'
+                    || data?.data?.action === 'open-notice-log'
                     || data?.data?.action === 'switch-service-region'
                     || data?.data?.action === 'auth-token-invalid') {
                     if (mainWindow.isMinimized()) {

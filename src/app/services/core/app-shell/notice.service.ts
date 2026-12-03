@@ -87,6 +87,18 @@ export class NoticeService {
     return true;
   }
 
+  /** A completed foreground panel can uncover notices it previously kept queued. */
+  revealOwnedAfterClose(presentation: NoticeOptions): void {
+    if (this.data === presentation && !this.owner && this.ownedNotices.size) this.clear();
+  }
+
+  updateAiProcessError(action: () => void, error?: string): void {
+    const notice = [this.data, ...this.ownedNotices.values()].find(candidate => candidate?.onAiProcess === action);
+    if (!notice || notice.aiProcessError === error) return;
+    notice.aiProcessError = error;
+    if (notice === this.data) this.publish(notice, false);
+  }
+
   private publish(opts: NoticeOptions, writeLog = true): void {
     this.data = opts;
     opts['showDetail'] = false;

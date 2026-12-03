@@ -50,7 +50,7 @@ import { runCloudBuildWithProgress, cloudBuildProgressPresentation, CLOUD_BUILD_
 import { withLocalBuildSwitch, CLOUD_BUILD_CLOUD_REQUESTED } from '../../../utils/local-build-switch.utils';
 import type { CloudBoardProfile } from '../../../utils/cloud-build-settings.utils';
 import { createCloudBuildLocalRetry } from '../../../utils/cloud-build-local-retry.utils';
-
+import { BlocklyProjectFailureNoticeService } from '../../../integrations/blockly/blockly-project-failure-notice.service';
 import {
   PYTHON_PROJECT_ENTRY,
   normalizeProjectMode,
@@ -120,6 +120,7 @@ export class _BuilderService {
     private builderService: BuilderService,
     @Optional() private blocklyProjectService?: BlocklyProjectService,
     @Optional() private buildSourceQuery?: BuildSourceQueryService,
+    @Optional() private projectFailureNotice?: BlocklyProjectFailureNoticeService,
   ) { }
 
   // buildInProgress = false;
@@ -731,7 +732,7 @@ export class _BuilderService {
         const preparation = { projectPath: action.payload?.projectPath, clearCache: action.payload?.clearCache === true,
           localFallback: action.payload?.localFallback, sceneDocument: action.payload?.sceneDocument,
           sourceDocumentSchemaVersion: action.payload?.sourceDocumentSchemaVersion,
-          simulationDebug: action.payload?.simulationDebug === true };
+          source: action.payload?.source, simulationDebug: action.payload?.simulationDebug === true };
 
         const result = action.payload?.preprocessOnly === true
           ? await this.preprocessProject(requestId ?? crypto.randomUUID(), checkpoint, preparation)
@@ -1676,7 +1677,8 @@ export class _BuilderService {
     return message === `BLOCKLY_EDITOR.BUILD.${key}` ? detail : message;
   }
 
-  private handleCompileError(errorMessage: string, sendToLog: boolean = true, details?: string, onRetryLocally?: () => void, logSummaryOnly = false): void {
+  private handleCompileError(errorMessage: string, sendToLog: boolean = true, details?: string,
+    onRetryLocally?: () => void, logSummaryOnly = false, onAiProcess?: () => void): void {
     // 计算编译耗时
     const buildEndTime = Date.now();
     const buildDuration = this.buildStartTime > 0 ? ((buildEndTime - this.buildStartTime) / 1000).toFixed(2) : '0.00';
@@ -1693,6 +1695,7 @@ export class _BuilderService {
       state: 'error',
       detail: cleanDetailMessage,
       onRetryLocally,
+      ...(onAiProcess ? { onAiProcess } : {}),
       setTimeout: 600000,
       sendToLog: sendToLog && !logSummaryOnly
     });
@@ -1795,7 +1798,10 @@ export class _BuilderService {
         return result;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error || 'Python build failed');
-
+        const repair = preparation.source === 'manual' && projectCurrent()
+          ? this.projectFailureNotice?.compileFailure(project, error) : undefined;
+        if (repair) this.handleCompileError(repair.summary, true, error instanceof Error ? error.stack : message,
+          undefined, false, repair.onAiProcess);
         this.workflowService.finishBuild(false, message);
 
         throw error;
@@ -1835,8 +1841,7 @@ export class _BuilderService {
         const checkpoint: BuildCheckpoint = {};
 
         try {
-          const result = await this.buildAttemptWithBackend(graphSemanticRevision, undefined, checkpoint, true);
-
+          const result = await this.buildAttemptWithBackend(graphSemanticRevision, undefined, checkpoint, true, { source: preparation.source });
           persistBuildResult(requestedProjectPath, true, result, undefined, checkpoint, 'manual');
 
           return result;
@@ -2846,8 +2851,10 @@ export class _BuilderService {
 
         const detail = (error?.fullStdErr || error?.error || error?.stack || error?.message || String(error)).toString();
         const fullErrorMessage = message === error?.message || detail.includes(message) ? detail : `${message}\n${detail}`;
-
-        this.handleCompileError(message, true, fullErrorMessage, cloudBuild ? retry : undefined, cloudBuild);
+        const repair = preparation.source === 'manual' && projectCurrent()
+          ? this.projectFailureNotice?.compileFailure(requestedProjectPath, error) : undefined;
+        if (repair) this.handleCompileError(repair.summary, true, fullErrorMessage, cloudBuild ? retry : undefined, false, repair.onAiProcess);
+        else this.handleCompileError(message, true, fullErrorMessage, cloudBuild ? retry : undefined, cloudBuild);
         this.workflowService.finishBuild(false, message);
 
         reject({ state: 'error', text: message, fullStdErr: fullErrorMessage,

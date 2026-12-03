@@ -1,4 +1,4 @@
-import { cloneBlocklyJson } from '@domain/project/project-document/public-api';
+import { canonicalProjectJsonStringify, cloneBlocklyJson } from '@domain/project/project-document/public-api';
 import { Injectable, NgZone } from '@angular/core';
 import { BehaviorSubject, Subject, debounceTime, filter, firstValueFrom, fromEvent, map, switchMap, take, takeUntil, timer } from 'rxjs';
 import * as Blockly from 'blockly';
@@ -44,8 +44,10 @@ import { BlocklyGeneratorRuntimeService, getActiveProjectGenerator, getActivePro
 import { SerialOperationQueue } from '@shared/public-api';
 import {
   BlocklyWorkspaceViewState, BlocklySharedModel, BlocklyPageSnapshot, BlocklyProjectDocument,
-  composeBlocklyPage, normalizeBlocklyOwnership, normalizeBlocklyWorkspace, normalizeBlocklyViewState, replaceBlocklyPageWorkspace,
+  captureBlocklyIdentityRecoveryDocument, composeBlocklyPage, normalizeBlocklyOwnership, normalizeBlocklyWorkspace,
+  normalizeBlocklyViewState, replaceBlocklyPageWorkspace,
 } from './blockly-project-model';
+import { planBlocklyIdentityRecovery } from './blockly-identity-recovery';
 import { captureBlocklyRootClassifier } from './blockly-root-role';
 import { captureCustomFunctionRegistration } from './blockly-custom-function-contract';
 import { BlocklyProjectRevision, projectBuildDocument } from './blockly-project-revision';
@@ -1379,6 +1381,46 @@ export class BlocklyService {
     const document = projectBuildDocument(this.getProjectDocument(owner));
     const revision = this.buildRevision.observe(document);
     return { document, revision, documentText: this.buildRevision.documentText! };
+  }
+
+  /** Inspect the latest native canvas without admitting an invalid document
+   * to the regular snapshot, build or publication paths. */
+  inspectBlockIdentityRecovery(owner: BlocklyWorkspaceEditLease) {
+    this.assertWorkspaceEditAvailable(owner);
+    const workspace = this.workspace;
+    if (!workspace) throw new BlocklyEditError('BLOCKLY_EDIT_STALE', 'The original workspace is no longer available.');
+    const source = this.readStoredProjectDocument();
+    const read = () => Blockly.serialization.workspaces.save(workspace);
+    const capture = (stored: BlocklyProjectDocument) => captureBlocklyIdentityRecoveryDocument(stored, read(),
+      captureBlocklyRootClassifier(workspace, Blockly.Blocks), this.captureWorkspaceViewState());
+    const document = capture(source);
+    const snapshot = canonicalProjectJsonStringify({ source, document });
+    const { issues, reason, repair } = planBlocklyIdentityRecovery(document, workspace);
+    return {
+      snapshot, issues, reason,
+      apply: repair && (() => {
+        owner.assertCurrent();
+        if (this.workspace !== workspace) throw new BlocklyEditError('BLOCKLY_EDIT_STALE', 'The original workspace changed.');
+        const latest = this.readStoredProjectDocument();
+        if (canonicalProjectJsonStringify({ source: latest, document: capture(latest) }) !== snapshot) {
+          throw new BlocklyEditError('BLOCKLY_EDIT_STALE', 'The original workspace changed before identity repair.');
+        }
+        repair.applyNativeChanges();
+        try {
+          this.applyProjectDocument(repair.document, false);
+          if (canonicalProjectJsonStringify(this.readProjectDocumentSnapshot(read()))
+            !== canonicalProjectJsonStringify(repair.document)) {
+            throw new Error('The native canvas did not preserve the verified identity repair.');
+          }
+          owner.assertCurrent();
+          return repair.changes;
+        } catch (error) {
+          repair.restoreNativeChanges();
+          this.applyProjectDocument(source, false);
+          throw error;
+        }
+      }),
+    };
   }
 
   private clearPreparedCode(): void {

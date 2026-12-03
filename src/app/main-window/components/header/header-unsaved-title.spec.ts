@@ -11,6 +11,7 @@ describe('project title unsaved marker', () => {
     view.hasUnsavedProjectChanges = false;
     view.autoSaveState = '';
     view.uiService = { updateFooterState: jasmine.createSpy('footer') };
+    view.projectFailureNotice = { clearSaveFailure() {}, clearWorkspaceFailure() {}, showSaveFailure() {} };
     view.translate = { instant: (key: string) => key };
     view.unsavedCheckRevision = 0;
     view.unsavedCheckRunning = false;

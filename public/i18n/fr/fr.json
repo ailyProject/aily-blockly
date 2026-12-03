@@ -30,15 +30,6 @@
         "WORKSPACE_PROJECT_LOCAL_DEPENDENCY_PATH_INVALID": "Les chemins des dépendances locales ne respectent pas les exigences de publication",
         "WORKSPACE_PROJECT_BUILD_REQUIRED": "Compilez et synchronisez d'abord le projet"
     },
-    "ABS_REPLACEMENT": {
-        "HINT": "Le canevas actuel sera remplacé. Les blocs supprimables absents du nouveau code seront retirés.",
-        "LOADING": "Lecture du canevas actuel…",
-        "SOURCE": "Code source ABS complet",
-        "APPLY": "Remplacer et enregistrer",
-        "SAVED": "Code ABS remplacé et projet enregistré.",
-        "NOT_APPLIED": "Le remplacement a échoué. Le code source reste dans l’éditeur.",
-        "CHECK_RESULT": "Le résultat est incertain. Vérifiez le projet avant de renvoyer la demande."
-    },
     "MENU": {
         "SHOW_CODER_SIDEBAR": "Afficher la barre latérale de l’éditeur",
         "HIDE_CODER_SIDEBAR": "Masquer la barre latérale de l’éditeur",
@@ -49,7 +40,6 @@
         "RECENT_PROJECTS_EMPTY": "Aucun projet récent",
         "PROJECT_SAVE": "Sauvegarder Projet",
         "PROJECT_SAVE_AS": "Enregistrer Sous",
-        "PROJECT_REPLACE_ABS": "Remplacer tout le code ABS",
         "PROJECT_CLOSE": "Fermer Projet",
         "OPEN_IN_EXPLORER": "Ouvrir dans l'Explorateur",
         "BUILD": "Compiler",
@@ -508,6 +498,8 @@
         "REMOVE": "Supprimer",
         "INSTALLING": "Installation en cours",
         "INSTALL_FAILED": "Échec de l'installation",
+        "LIST_REFRESH_FAILED": "Impossible d’actualiser la liste des bibliothèques",
+        "RUNTIME_REFRESH_FAILED": "Impossible d’actualiser l’espace de travail Blockly après le changement de bibliothèque",
         "UNINSTALLING": "Désinstallation en cours",
         "UNINSTALLED": "Désinstallé",
         "IMPORTING": "Importation en cours",
@@ -1150,6 +1142,8 @@
         "INSTALLING_NEW_BOARD": "Installation de la nouvelle carte...",
         "APPLYING_BOARD_SETTINGS": "Application des paramètres de la carte en cours",
         "BOARD_SETTINGS_APPLIED": "Paramètres de la carte appliqués",
+        "BOARD_SETTINGS_APPLY_FAILED": "Impossible d’appliquer les paramètres de la carte",
+        "BOARD_RUNTIME_RELOAD_FAILED": "Impossible de recharger le projet après le changement de carte",
         "UPDATING_PROJECT_CONFIG": "Mise à jour de la configuration du projet...",
         "BOARD_SWITCH_FAILED": "Échec du changement de carte: ",
         "LOCK_CONFLICT_TITLE": "Project already open",

@@ -1483,7 +1483,10 @@ async function handleCliBridgeCommand(action, payload, commandSignal) {
 
     case 'blockly-live-operation': {
       const operation = payload && payload.operation;
-
+      if (operation === 'block_identity_recovery' && !path.isAbsolute(requestedPath)) {
+        return { ok: false, operation, commandDispatched: false, code: 'ABS_REQUEST_INVALID',
+          message: 'Block identity recovery requires the absolute path of the currently opened Blockly project.' };
+      }
       if (operation === 'project_upload_status') {
         projectUploadReceipts ??= createProjectUploadReceipts(process.env.AILY_APPDATA_PATH);
 

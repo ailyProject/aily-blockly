@@ -788,6 +788,19 @@ test('installed Node control projection requires exact opt-in and an existing pr
   assert.match(check({ nodeControl: { ...nodeControl, url: 'http://arbitrary' }, processMessagePort }).installError, /Unsupported/);
 });
 
+test('failure continuation refuses a changed subapp version before any download or install', async t => {
+  const f = fixture(t);
+  const installedVersion = '0.1.32';
+  writeRunnablePackage(packagePathFor(f.rootDir, PACKAGE), installedVersion);
+  await assert.rejects(f.manager.downloadUpdate({ id: ID, expectedVersion: '0.1.31' }), { code: 'SUBAPP_UPDATE_TARGET_CHANGED' });
+  await assert.rejects(f.manager.downloadUpdate({ id: ID, expectedVersion: f.entry.version, expectedInstalledVersion: '0.1.31' }),
+    { code: 'SUBAPP_UPDATE_SOURCE_CHANGED' });
+  await assert.rejects(f.manager.repair({ id: ID, expectedVersion: '0.1.31' }), { code: 'SUBAPP_REPAIR_SOURCE_CHANGED' });
+  assert.equal(f.downloads.length, 0);
+  assert.equal(f.calls.length, 0);
+  assert.equal(readInstalledState(f.rootDir, f.entry).installedVersion, installedVersion);
+});
+
 test('Agent repair rejects active holders before download without stopping anything', async t => {
   const f = fixture(t, { managerOptions: {
     listChildToolHolders: async () => [{ pid: 12345, toolId: ID }],

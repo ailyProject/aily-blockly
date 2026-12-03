@@ -5,6 +5,26 @@
   position: relative;
 }
 
+.log-source {
+  height: 26px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 10px;
+  background: var(--aily-bg-elevated);
+  border-bottom: 1px solid var(--aily-border-input);
+  color: var(--aily-text-secondary);
+  font-size: 12px;
+
+  button {
+    border: 0;
+    background: none;
+    color: var(--aily-color-primary);
+    cursor: pointer;
+  }
+}
+
 .log-toolbar {
   position: absolute;
   top: 5px;
@@ -22,6 +42,10 @@
   border-radius: 4px;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
   z-index: 1;
+
+  &.with-source {
+    top: 31px;
+  }
 
   .log-search {
     width: 220px;
@@ -60,6 +84,10 @@
   color: var(--aily-text-primary);
 
   overflow-y: auto;
+
+  &.with-source {
+    top: 26px;
+  }
 
   .log-inner {
     position: relative;

@@ -39,7 +39,8 @@ import {
 import { BlocklyService } from '../../editors/blockly-editor/services/blockly.service';
 import { ElectronService, LogService, PlatformService } from '@core/platform/public-api';
 import { MainUiAutomationService, AiOperationRegistryService } from '@integration/automation/public-api';
-import { NoticeService, UiService } from '@core/app-shell/public-api';
+import { NoticeService, OperationFailureNoticeService, UiService } from '@core/app-shell/public-api';
+import { NotificationComponent } from '../../components/notification/notification.component';
 import { ProjectService, type CoderWorkspaceContext } from '@domain/project/public-api';
 import { SerialService, type HostSerialPort } from '@domain/device/public-api';
 import { SubappActivityDockComponent } from '../../components/subapp-activity-dock/subapp-activity-dock.component';
@@ -74,6 +75,7 @@ interface HostAuthContext {
 
 interface NormalizedHostMessage {
   title: string;
+  code?: string;
   text: string;
   detail: string;
   state: HostMessageState;
@@ -107,6 +109,7 @@ interface ChatResourcePickerRequest {
     SubappActivityDockComponent,
     ChildToolNativeObserverComponent,
     ChildToolBrowserSurfaceComponent,
+    NotificationComponent,
   ],
   templateUrl: './child-tool-host.component.html',
   styleUrl: './child-tool-host.component.scss'
@@ -243,6 +246,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
     platformService: PlatformService,
     private workspaceHostProviders: SubappWorkspaceHostProviderService,
     private serialService: SerialService,
+    private operationFailures: OperationFailureNoticeService,
   ) {
     this.windowButtons = platformService.isWindows()
       ? ['go-main', 'minimize', 'maximize', 'close']
@@ -468,6 +472,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.initialized = false;
     this.closedNavigationListenerCleanup?.();
     this.closedNavigationListenerCleanup = null;
     this.serialPortSubscription?.unsubscribe();
@@ -592,11 +597,22 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
     return task;
   }
 
+  async restartFromSurface(): Promise<void> {
+    const item = this.currentSubappCatalogItem;
+    try {
+      const result = await this.restart();
+      if (result['ok'] !== true) this.reportSubappFailure('subapp.restart', 'restart-runtime', result, item);
+    } catch (error) {
+      this.reportSubappFailure('subapp.restart', 'restart-runtime', error, item);
+    }
+  }
+
   async prepareUpdate(options: ChildAppLifecycleOptions = {}): Promise<Record<string, unknown>> {
     const prepared = await this.notifyChildBeforeClose('update', options.strict === true);
     return prepared
       ? { ok: true, toolId: this.resolvedToolId, action: 'prepareUpdate' }
-      : { ok: false, toolId: this.resolvedToolId, action: 'prepareUpdate', message: '子应用拒绝更新，可能存在未完成操作。' };
+      : { ok: false, toolId: this.resolvedToolId, action: 'prepareUpdate', code: 'SUBAPP_UPDATE_BLOCKED',
+        message: '子应用拒绝更新，可能存在未完成操作。' };
   }
 
   async runSubappVersionAction(event: Event): Promise<void> {
@@ -640,7 +656,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
     } catch (error) {
       this.hostStatus = 'error';
       this.errorMessage = error instanceof Error ? error.message : String(error);
-      this.logError('reload child UI failed', this.errorMessage);
+      this.reportSubappFailure('subapp.reload-ui', 'reload-surface', error);
       this.cdr.markForCheck();
     }
   }
@@ -689,9 +705,9 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
 
   private async performRestart(force = false): Promise<Record<string, unknown>> {
     if (this.isBrowserExecution) return { ok: false, message: 'A Browser View cannot restart the shared execution Runtime.' };
-    if (!this.config) return { ok: false, message: '子应用配置未就绪' };
+    if (!this.config) return { ok: false, code: 'SUBAPP_CONFIG_UNAVAILABLE', message: '子应用配置未就绪' };
     if (!force && !await this.notifyChildBeforeClose('restart')) {
-      return { ok: false, message: '子应用拒绝重启，可能存在未完成操作。' };
+      return { ok: false, code: 'SUBAPP_RESTART_BLOCKED', message: '子应用拒绝重启，可能存在未完成操作。' };
     }
 
     const itemBeforeRestart = this.currentSubappCatalogItem;
@@ -706,7 +722,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
     }
     const updatedConfig = getChildToolConfig(this.resolvedToolId);
     if (!updatedConfig) {
-      return { ok: false, message: `子应用配置未找到: ${this.resolvedToolId}` };
+      return { ok: false, code: 'SUBAPP_CONFIG_UNAVAILABLE', message: `子应用配置未找到: ${this.resolvedToolId}` };
     }
     this.config = updatedConfig;
     this.childVersion = updatedConfig.version || '';
@@ -718,7 +734,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
     this.iframeSrc = null;
     this.frameLoaded = false;
     this.hostStatus = 'closed';
-    await this.startServer(true);
+    const startFailure = await this.startServer(true);
     const restartedStatus = this.hostStatus as HostStatus;
     if (restartedStatus === 'ready') {
       await this.subappManager.refresh(false);
@@ -727,6 +743,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
         this.subappRestartRequired = true;
         return {
           ok: false,
+          code: 'SUBAPP_RUNTIME_VERSION_MISMATCH',
           toolId: this.resolvedToolId,
           action: 'restart',
           message: `子应用运行版本校验失败：应为 ${expectedVersion}，实际为 ${runningVersion || '未知'}`
@@ -735,7 +752,8 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
       this.subappRestartRequired = false;
       return { ok: true, toolId: this.resolvedToolId, action: 'restart', host: this.hostAutomationStatus() };
     }
-    return { ok: false, toolId: this.resolvedToolId, action: 'restart', message: this.errorMessage || '子应用重启失败' };
+    return { ok: false, toolId: this.resolvedToolId, action: 'restart', ...startFailure,
+      message: this.errorMessage || '子应用重启失败' };
   }
 
   async detach(options: ChildAppWindowPlacement = {}): Promise<Record<string, unknown>> {
@@ -788,7 +806,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
     if (!iframe.contentWindow) {
       this.hostStatus = 'error';
       this.errorMessage = `${this.resolvedToolId} iframe did not expose contentWindow`;
-      this.logError('iframe missing contentWindow', this.errorMessage);
+      this.reportSubappFailure('subapp.start', 'attach-surface', { code: 'SUBAPP_IFRAME_UNAVAILABLE', message: this.errorMessage });
       return;
     }
 
@@ -927,10 +945,18 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
   }
 
   private async retrySubappUpdateDownload(item: SubappCatalogItem): Promise<void> {
+    const version = item.updateStatus.targetVersion || item.availableVersion;
     try {
-      await this.subappManager.downloadUpdate(item.id);
+      await this.subappManager.downloadUpdate(item.id, version || undefined);
     } catch (error) {
-      this.showSubappActionError(error);
+      this.reportSubappFailure('subapp.download-update', 'download', error, item, version ? async () => {
+        if (!this.initialized || this.closing || this.resolveToolId() !== item.toolId) {
+          throw new Error('原下载的子应用或版本已变更。');
+        }
+        return this.subappManager.resumeFailedUpdateDownload({
+          id: item.id, toolId: item.toolId, packageName: item.packageName, installedVersion: item.installedVersion, version,
+        });
+      } : undefined);
     }
   }
 
@@ -950,16 +976,19 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
     this.subappUpdateInProgress = true;
     this.subappUpdateProgress = 1;
     this.cdr.markForCheck();
+    let stage = 'prepare';
     try {
       const preparation = await this.prepareUpdate({ strict: true });
       if (preparation['ok'] !== true) {
-        throw new Error(String(preparation['message'] || '子应用尚未准备好更新'));
+        throw Object.assign(new Error(String(preparation['message'] || '子应用尚未准备好更新')), { code: preparation['code'] });
       }
       // 宿主内更新：先停进程，界面保留并显示「正在更新」，完成后自动重启。
       if (this.resolvedToolId) {
+        stage = 'stop-runtime';
         await this.processService.forceStop(this.resolvedToolId);
         processStopped = true;
       }
+      stage = staged ? 'install-staged-update' : 'update-package';
       try {
         await (staged
           ? this.subappManager.installUpdate(item.id, { forceClose })
@@ -980,6 +1009,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
         updateInstalled = true;
       }
 
+      stage = 'verify-version';
       const updatedItem = this.currentSubappCatalogItem;
       const updatedInstalledVersion = String(updatedItem?.installedVersion || '').trim();
       const shouldRestart = !!updatedItem?.installed
@@ -994,13 +1024,13 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
       }
     } catch (error) {
       if (!this.isBusyCancelledError(error)) {
-        this.showSubappActionError(error);
+        this.reportSubappFailure('subapp.update', stage, error, item);
       }
       if (processRunning && processStopped && !updateInstalled) {
         try {
           await this.restartUpdatedSubapp();
         } catch (restartError) {
-          this.showSubappActionError(restartError);
+          this.reportSubappFailure('subapp.restart', 'restore-runtime', restartError, item);
         }
       }
     } finally {
@@ -1047,6 +1077,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
   }
 
   private async restartUpdatedSubapp(): Promise<void> {
+    const item = this.currentSubappCatalogItem;
     this.subappRestartInProgress = true;
     try {
       const result = await this.mainUiAutomation.controlChildApp({
@@ -1054,7 +1085,9 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
         action: 'restart',
       });
       if (result['ok'] !== true) {
-        throw new Error(String(result['message'] || this.translate.instant('APP_STORE.RESTART_FAILED')));
+        throw Object.assign(new Error(String(result['message'] || this.translate.instant('APP_STORE.RESTART_FAILED'))), {
+          code: result['code'], detail: result['detail'],
+        });
       }
       this.subappRestartRequired = false;
       this.message.success(this.translate.instant('APP_STORE.RESTART_SUCCESS', {
@@ -1062,7 +1095,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
       }));
     } catch (error) {
       this.subappRestartRequired = true;
-      this.showSubappActionError(error);
+      this.reportSubappFailure('subapp.restart', 'restart-runtime', error, item);
     } finally {
       this.subappRestartInProgress = false;
       this.cdr.markForCheck();
@@ -1082,10 +1115,23 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
     });
   }
 
-  private showSubappActionError(error: unknown): void {
-    const raw = error instanceof Error ? error.message : String(error || 'Unknown error');
-    const actionError = raw.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, '');
-    this.message.error(this.translate.instant('APP_STORE.ACTION_FAILED', { message: actionError }));
+  private reportSubappFailure(operation: string, stage: string, error: unknown, item = this.currentSubappCatalogItem,
+    retry?: () => Promise<unknown>, title = this.getToolDisplayName()): void {
+    const toolId = item?.toolId || this.resolvedToolId || this.resolveToolId();
+    this.operationFailures.report({
+      operation, stage, error, retry, title,
+      target: {
+        ...(toolId ? { toolId } : {}),
+        ...(this.childVersion ? { runningVersion: this.childVersion } : {}),
+        ...(this.serverInfo?.pid ? { runtimePid: this.serverInfo.pid } : {}),
+        ...(item ? {
+          catalogId: item.id, packageName: item.packageName,
+          installedVersion: item.installedVersion || '',
+          targetVersion: item.updateStatus.targetVersion || item.availableVersion,
+          updateStage: item.updateStatus.state,
+        } : {}),
+      },
+    });
   }
 
   private registerHostController(): void {
@@ -1132,12 +1178,14 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
     }
   }
 
-  private async startServer(restart: boolean): Promise<void> {
+  private async startServer(restart: boolean, repairedVersion?: string): Promise<{ code?: string; detail?: string } | void> {
     if (!this.config) return;
     if (!restart && (this.hostStatus === 'starting' || this.hostStatus === 'ready')) {
       return;
     }
 
+    const toolId = this.config.id;
+    const item = this.currentSubappCatalogItem;
     this.hostStatus = 'starting';
     this.errorMessage = '';
     this.frameLoaded = false;
@@ -1152,11 +1200,11 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
     }
 
     try {
-      const deferPreparedUpdate = !restart && this.deferPreparedUpdateOnInitialLaunch;
+      const deferPreparedUpdate = !restart && (Boolean(repairedVersion) || this.deferPreparedUpdateOnInitialLaunch);
       this.deferPreparedUpdateOnInitialLaunch = false;
       this.serverInfo = restart
-        ? await this.processService.restart(this.config.id)
-        : await this.processService.acquire(this.config.id, { deferPreparedUpdate });
+        ? await this.processService.restart(toolId)
+        : await this.processService.acquire(toolId, { deferPreparedUpdate });
       this.acquired = true;
       this.adoptRuntimeConfig(this.serverInfo);
       const childToolUrl = this.buildChildToolUrl(this.serverInfo.url);
@@ -1169,6 +1217,31 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
       this.hostStatus = 'error';
       this.errorMessage = error instanceof Error ? error.message : String(error || '');
       this.logError('start failed', this.errorMessage);
+      if (!restart && !repairedVersion) {
+        const installedVersion = item?.installedVersion;
+        const retry = item?.installed && installedVersion && !this.acquired ? async () => {
+          const current = () => {
+            const selected = this.currentSubappCatalogItem;
+            return this.initialized && !this.closing && this.resolveToolId() === toolId && this.resolvedToolId === toolId &&
+              this.hostStatus === 'error' && !this.acquired && selected?.id === item.id &&
+              selected.packageName === item.packageName && selected.installedVersion === installedVersion;
+          };
+          if (!current()) throw new Error('原启动失败的子应用或版本已变更。');
+          const result = await this.subappManager.repair(item.id, installedVersion, item.packageName);
+          if (result['ok'] !== true) return result;
+          if (!current()) throw new Error('子应用已修复，但当前启动目标已变更。');
+          const startFailure = await this.startServer(false, installedVersion);
+          return this.hostStatus === 'ready' && this.childVersion === installedVersion ? result
+            : { ok: false, ...startFailure, error: this.errorMessage || '子应用未按原版本启动。' };
+        } : undefined;
+        this.reportSubappFailure('subapp.start', 'start-runtime', error, item, retry);
+      }
+      const issue = error as { code?: unknown; detail?: unknown; stderr?: unknown } | null;
+      const detail = issue?.detail ?? issue?.stderr;
+      return {
+        code: typeof issue?.code === 'string' ? issue.code : undefined,
+        detail: typeof detail === 'string' ? detail : undefined,
+      };
     }
   }
 
@@ -1262,7 +1335,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
           this.uiHealthFailed = true;
           this.hostStatus = 'error';
           this.errorMessage = `${this.resolvedToolId} UI did not report ready`;
-          this.logError('child ready timeout', this.errorMessage);
+          this.reportSubappFailure('subapp.start', 'wait-ui-ready', { code: 'SUBAPP_UI_READY_TIMEOUT', message: this.errorMessage });
         });
       }
     }, 10000);
@@ -1304,7 +1377,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
         },
         requestRestart: () => {
           this.ngZone.run(() => {
-            void this.restart();
+            void this.restartFromSurface();
           });
         },
         openExternal: (url: string) => {
@@ -1367,7 +1440,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
           this.penpalState = 'failed';
           this.hostStatus = 'error';
           this.errorMessage = error instanceof Error ? error.message : String(error || 'Penpal connection failed');
-          this.logError('penpal failed', this.errorMessage);
+          this.reportSubappFailure('subapp.start', 'connect-surface', error);
           this.clearChildReadyTimer();
         });
       });
@@ -1387,12 +1460,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
     this.hostStatus = 'error';
     this.errorMessage = message;
     this.logError('child error', this.errorMessage);
-    this.reportHostMessage({
-      state: 'error',
-      title: this.getToolDisplayName(),
-      message,
-      detail
-    });
+    this.reportSubappFailure('subapp.ui-error', 'child-surface', { message, detail, code: error?.code });
     this.clearChildReadyTimer();
   }
 
@@ -1471,6 +1539,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
     const state = this.normalizeHostMessageState(data['state'] ?? data['level'] ?? data['type']);
     return {
       title,
+      ...(typeof data['code'] === 'string' ? { code: data['code'] } : {}),
       text: text || detail,
       detail: detail || text,
       state,
@@ -1496,8 +1565,10 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
           this.message.warning(text, options);
           break;
         case 'error':
-          this.message.error(text, options);
-          break;
+          this.reportSubappFailure('subapp.reported-error', 'child-report', {
+            message: hostMessage.text, detail: hostMessage.detail, code: hostMessage.code,
+          }, undefined, undefined, hostMessage.title);
+          return;
         case 'loading':
           this.message.loading(text, options);
           break;
@@ -2881,6 +2952,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
     this.titleKey = 'MENU.TOOL';
     this.routePath = '';
     this.logError('config error', message);
+    this.reportSubappFailure('subapp.start', 'resolve-config', { code: 'SUBAPP_CONFIG_UNAVAILABLE', message });
   }
 
   private log(stage: string, details?: any): void {

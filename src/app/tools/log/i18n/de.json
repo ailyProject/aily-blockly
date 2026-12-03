@@ -1,5 +1,7 @@
 {
     "LOG": {
+        "HOST_LOG": "Host-Protokoll",
+        "RETURN_TO_PROJECT_LOG": "Zurück zum Projektprotokoll",
         "TOOLTIP": "Klicken zum Kopieren, Doppelklick zum Senden an AI-Assistent",
         "COPIED_TO_CLIPBOARD": "Protokollinhalt in die Zwischenablage kopiert",
         "SENT_TO_AI": "Protokollinhalt an AI-Assistent gesendet",

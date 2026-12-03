@@ -5,7 +5,8 @@ import { NzButtonModule } from 'ng-zorro-antd/button';
 import { NzInputModule } from 'ng-zorro-antd/input';
 import { FormsModule } from '@angular/forms';
 import { CommonModule } from '@angular/common';
-import { UiService } from '@core/app-shell/public-api';
+import { OperationFailureNoticeService, UiService } from '@core/app-shell/public-api';
+import { NotificationComponent } from '../../components/notification/notification.component';
 import { NzRadioModule } from 'ng-zorro-antd/radio';
 import {
   SettingsService,
@@ -60,6 +61,7 @@ interface HostAuthState {
 @Component({
   selector: 'app-settings',
   imports: [
+    NotificationComponent,
     CommonModule,
     FormsModule,
     SubWindowComponent,
@@ -534,18 +536,20 @@ export class SettingsComponent implements OnDestroy {
     if (this.coderDependencyState.installing) {
       return;
     }
+    let stage = 'install-editor';
     try {
       const { installedNow } = await this.requiredSubapps.ensureInstalled(AILY_CODER_EDITOR_SUBAPP_ID);
+      stage = 'save-development-mode';
       await this.configService.setDevelopmentModePreference('coder', 'settings');
       if (installedNow) {
         this.message.success(this.translateService.instant('SETTINGS.FIELDS.CODER_EXTENSION_INSTALLED'));
       }
     } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error || '');
-      this.message.error(
-        this.translateService.instant('SETTINGS.FIELDS.CODER_EXTENSION_INSTALL_FAILED')
-        + (detail ? `: ${detail}` : ''),
-      );
+      this.operationFailures.report({
+        operation: 'settings.coder-editor', stage, error,
+        title: this.translateService.instant('SETTINGS.FIELDS.CODER_EXTENSION_INSTALL_FAILED'),
+        target: { catalogId: AILY_CODER_EDITOR_SUBAPP_ID, developmentMode: 'coder' },
+      });
     }
   }
 
@@ -569,6 +573,7 @@ export class SettingsComponent implements OnDestroy {
     private readonly requiredSubapps: RequiredSubappService,
     private readonly cdr: ChangeDetectorRef,
     private childAppSafety: ChildAppSafetyService,
+    private operationFailures: OperationFailureNoticeService,
   ) {
     this.coderDependencySubscription = this.requiredSubapps.observe(AILY_CODER_EDITOR_SUBAPP_ID)
       .subscribe((state) => {
@@ -785,16 +790,19 @@ export class SettingsComponent implements OnDestroy {
       {
         name: 'aily-builder',
         api: window['builder'],
+        status: this.ailyBuilderStatus,
         setStatus: (status: any) => this.ailyBuilderStatus = status
       },
       {
         name: 'aily-linter',
         api: window['linter'],
+        status: this.ailyLinterStatus,
         setStatus: (status: any) => this.ailyLinterStatus = status
       },
       {
         name: 'aily-connector',
         api: window['connector'],
+        status: this.ailyConnectorStatus,
         setStatus: (status: any) => this.ailyConnectorStatus = status
       }
     ];
@@ -802,6 +810,7 @@ export class SettingsComponent implements OnDestroy {
     for (const tool of tools) {
       try {
         const result = await tool.api.checkForUpdate();
+        if (result?.ok === false) throw result;
         if (result?.status) {
           tool.setStatus(result.status);
         }
@@ -809,8 +818,27 @@ export class SettingsComponent implements OnDestroy {
           updatedTools.push(tool.name);
         }
       } catch (error) {
-        console.error(`${tool.name} 检查更新失败:`, error);
         failedTools.push(tool.name);
+        const evidence = error as {
+          stage?: string; packageName?: string; installedVersion?: string | null; targetVersion?: string; retryToken?: string;
+        } | null;
+        const retryToken = evidence?.retryToken;
+        this.operationFailures.report({
+          operation: 'toolchain.check-update', stage: evidence?.stage || 'check-and-update', error,
+          title: this.translateService.instant('SETTINGS.FIELDS.AILY_TOOLS_UPDATE_FAILED', { tools: tool.name }),
+          target: {
+            toolId: tool.name,
+            packageName: evidence?.packageName || String(tool.status?.packageName || tool.name),
+            installedVersion: evidence?.installedVersion === undefined
+              ? String(tool.status?.installedVersion || '') : evidence.installedVersion || '',
+            ...(evidence?.targetVersion ? { targetVersion: evidence.targetVersion } : {}),
+          },
+          retry: retryToken && tool.api.retryFailedUpdate ? async () => {
+            const result = await tool.api.retryFailedUpdate(retryToken);
+            if (result?.status) tool.setStatus(result.status);
+            return result;
+          } : undefined,
+        });
       }
     }
 
@@ -829,11 +857,6 @@ export class SettingsComponent implements OnDestroy {
         this.message.success(this.translateService.instant('SETTINGS.FIELDS.AILY_TOOLS_UP_TO_DATE'));
       }
 
-      if (failedTools.length) {
-        this.message.error(this.translateService.instant('SETTINGS.FIELDS.AILY_TOOLS_UPDATE_FAILED', {
-          tools: failedTools.join(', ')
-        }));
-      }
     } finally {
       this.ailyToolsCheckingUpdates = false;
     }

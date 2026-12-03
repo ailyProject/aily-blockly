@@ -30,15 +30,6 @@
         "WORKSPACE_PROJECT_LOCAL_DEPENDENCY_PATH_INVALID": "Las rutas de dependencias locales no cumplen los requisitos de publicación",
         "WORKSPACE_PROJECT_BUILD_REQUIRED": "Compila y sincroniza primero el proyecto"
     },
-    "ABS_REPLACEMENT": {
-        "HINT": "Se reemplazará el lienzo actual. Se eliminarán los bloques borrables que se omitan en el nuevo código.",
-        "LOADING": "Leyendo el lienzo actual…",
-        "SOURCE": "Código fuente ABS completo",
-        "APPLY": "Reemplazar y guardar",
-        "SAVED": "ABS reemplazado y proyecto guardado.",
-        "NOT_APPLIED": "No se aplicó el reemplazo. El código permanece en el editor.",
-        "CHECK_RESULT": "El resultado no está confirmado. Revisa el proyecto antes de volver a enviar."
-    },
     "MENU": {
         "SHOW_CODER_SIDEBAR": "Mostrar barra lateral del editor",
         "HIDE_CODER_SIDEBAR": "Ocultar barra lateral del editor",
@@ -49,7 +40,6 @@
         "RECENT_PROJECTS_EMPTY": "Sin proyectos recientes",
         "PROJECT_SAVE": "Guardar Proyecto",
         "PROJECT_SAVE_AS": "Guardar Como",
-        "PROJECT_REPLACE_ABS": "Reemplazar todo el ABS",
         "PROJECT_CLOSE": "Cerrar Proyecto",
         "OPEN_IN_EXPLORER": "Abrir en Explorador",
         "BUILD": "Compilar",
@@ -508,6 +498,8 @@
         "REMOVE": "Eliminar",
         "INSTALLING": "Instalando",
         "INSTALL_FAILED": "Instalación fallida",
+        "LIST_REFRESH_FAILED": "No se pudo actualizar la lista de bibliotecas",
+        "RUNTIME_REFRESH_FAILED": "No se pudo actualizar el espacio de trabajo de Blockly tras cambiar la biblioteca",
         "UNINSTALLING": "Desinstalando",
         "UNINSTALLED": "Desinstalado",
         "IMPORTING": "Importando",
@@ -1150,6 +1142,8 @@
         "INSTALLING_NEW_BOARD": "Instalando nueva placa...",
         "APPLYING_BOARD_SETTINGS": "Aplicando los ajustes de la placa",
         "BOARD_SETTINGS_APPLIED": "Ajustes de la placa aplicados",
+        "BOARD_SETTINGS_APPLY_FAILED": "No se pudieron aplicar los ajustes de la placa",
+        "BOARD_RUNTIME_RELOAD_FAILED": "No se pudo volver a cargar el proyecto tras cambiar la placa",
         "UPDATING_PROJECT_CONFIG": "Actualizando configuración del proyecto...",
         "BOARD_SWITCH_FAILED": "Error al cambiar la placa: ",
         "LOCK_CONFLICT_TITLE": "Project already open",

@@ -44,6 +44,7 @@ interface AilyConnectorEvent {
 interface AilyConnectorApi {
   status(): Promise<Record<string, unknown>>;
   checkForUpdate(): Promise<Record<string, unknown>>;
+  retryFailedUpdate(token: string): Promise<Record<string, unknown>>;
   update(): Promise<Record<string, unknown>>;
   waitForReady(): Promise<{ version: string; protocolVersion: number }>;
   connect(options: {

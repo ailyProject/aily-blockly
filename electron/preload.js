@@ -656,6 +656,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
     cancelBuildExecution,
     status: () => ipcRenderer.invoke("aily-builder-status"),
     checkForUpdate: () => ipcRenderer.invoke("aily-builder-check-update"),
+    retryFailedUpdate: token => ipcRenderer.invoke("aily-builder-retry-failed-update", token),
     update: () => ipcRenderer.invoke("aily-builder-update"),
     waitForReady: () => ipcRenderer.invoke("aily-builder-wait-ready"),
   },
@@ -691,6 +692,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
   connector: {
     status: () => ipcRenderer.invoke("aily-connector-status"),
     checkForUpdate: () => ipcRenderer.invoke("aily-connector-check-update"),
+    retryFailedUpdate: token => ipcRenderer.invoke("aily-connector-retry-failed-update", token),
     update: () => ipcRenderer.invoke("aily-connector-update"),
     waitForReady: () => ipcRenderer.invoke("aily-connector-wait-ready"),
     connect: (options) => invokeAilyConnector("aily-connector-connect", options),
@@ -705,6 +707,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
   linter: {
     status: () => ipcRenderer.invoke("aily-linter-status"),
     checkForUpdate: () => ipcRenderer.invoke("aily-linter-check-update"),
+    retryFailedUpdate: token => ipcRenderer.invoke("aily-linter-retry-failed-update", token),
     update: () => ipcRenderer.invoke("aily-linter-update"),
     waitForReady: () => ipcRenderer.invoke("aily-linter-wait-ready"),
   },

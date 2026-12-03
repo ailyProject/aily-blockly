@@ -1,4 +1,4 @@
-import { AfterViewInit, ChangeDetectorRef, Component, computed, ElementRef, EventEmitter, Input, NgZone, OnDestroy, Output, signal, viewChild } from '@angular/core';
+import { AfterViewInit, ChangeDetectorRef, Component, computed, ElementRef, EventEmitter, inject, Input, NgZone, OnDestroy, Output, signal, viewChild } from '@angular/core';
 import { injectVirtualizer } from '@tanstack/angular-virtual';
 import { NzInputModule } from 'ng-zorro-antd/input';
 import { NzButtonModule } from 'ng-zorro-antd/button';
@@ -18,7 +18,7 @@ import { NzModalService } from 'ng-zorro-antd/modal';
 import { CompatibleDialogComponent } from '../compatible-dialog/compatible-dialog.component';
 import { ElectronService, CrossPlatformCmdService } from '@core/platform/public-api';
 import { BlocklyService } from '../../services/blockly.service';
-import { WorkflowService } from '@core/app-shell/public-api';
+import { OperationFailureNoticeService, WorkflowService } from '@core/app-shell/public-api';
 import { LibManagerService, type PackageInfo } from './lib-manager.service';
 
 @Component({
@@ -118,6 +118,7 @@ export class LibManagerComponent implements AfterViewInit, OnDestroy {
   private initialDataLoadToken = 0;
   private searchRequestToken = 0;
   private isDestroyed = false;
+  private readonly operationFailures = inject(OperationFailureNoticeService);
 
   constructor(
     private zone: NgZone,
@@ -371,7 +372,6 @@ export class LibManagerComponent implements AfterViewInit, OnDestroy {
   output = '';
   private libraryOperationQueue: LibraryOperation[] = [];
   private isProcessingLibraryOperationQueue = false;
-  private libraryOperationRequiresRuntimeRebuild = false;
   private libraryOperationStates = new Map<string, LibraryOperationState>();
 
   async installLib(lib: PackageInfo) {
@@ -379,7 +379,8 @@ export class LibManagerComponent implements AfterViewInit, OnDestroy {
       return;
     }
 
-    if (!await this.checkCompatibility(lib.compatibility, this.projectService.currentBoardConfig)) {
+    const current = this.projectService.captureCurrentProjectGuard();
+    if (!await this.checkCompatibility(lib.compatibility, this.projectService.currentBoardConfig) || !current()) {
       return;
     }
 
@@ -409,7 +410,7 @@ export class LibManagerComponent implements AfterViewInit, OnDestroy {
     const state = type === 'install' ? 'installing' : 'uninstalling';
 
     this.setLibraryOperationState(lib.name, state);
-    this.libraryOperationQueue.push({ type, lib: queuedLib });
+    this.libraryOperationQueue.push({ type, lib: queuedLib, current: this.projectService.captureCurrentProjectGuard() });
     void this.processLibraryOperationQueue();
   }
 
@@ -420,96 +421,86 @@ export class LibManagerComponent implements AfterViewInit, OnDestroy {
 
     this.isProcessingLibraryOperationQueue = true;
     const projectPath = this.projectService.currentProjectPath;
+    const current = this.projectService.captureCurrentProjectGuard();
     const workflowStarted = this.workflowService.startInstall();
     const errors: string[] = [];
+    const changedPackages = new Set<string>();
+    let retry: (() => Promise<void>) | undefined;
 
     try {
-      while (this.libraryOperationQueue.length > 0 && this.projectService.currentProjectPath === projectPath) {
+      while (this.libraryOperationQueue.length > 0 && current()) {
         const operation = this.libraryOperationQueue.shift();
-        if (!operation) {
+        if (!operation.current()) {
+          this.clearLibraryOperationState(operation.lib.name);
           continue;
         }
 
-        const result = operation.type === 'install'
-          ? await this.runInstallOperation(operation.lib)
-          : await this.runUninstallOperation(operation.lib);
+        const result = await this.runLibraryOperation(operation, projectPath);
+        if (result.changed) changedPackages.add(result.packageSpec);
 
         if (!result.success) {
           const detail = result.error ? `: ${result.error}` : '';
-          errors.push(`${this.getLibraryDisplayName(result.lib)}${detail}`);
+          errors.push(`${this.getLibraryDisplayName(operation.lib)}${detail}`);
         }
       }
     } finally {
       try {
-        if (this.libraryOperationRequiresRuntimeRebuild && this.projectService.currentProjectPath === projectPath) {
-          this.libraryOperationRequiresRuntimeRebuild = false;
+        if (changedPackages.size && current()) {
+          retry = this.projectService.captureBlocklyLibraryRuntimeRetry(projectPath, current);
           await this.projectService.rebuildBlocklyRuntimeAfterLibraryChange(projectPath);
         }
       } catch (error) {
-        errors.push(this.getErrorMessage(error, 'Library runtime refresh failed'));
-        this.message.error(errors[errors.length - 1]);
+        const title = this.translate.instant('LIB_MANAGER.RUNTIME_REFRESH_FAILED');
+        errors.push(this.getErrorMessage(error, title));
+        if (current()) this.operationFailures.report({
+          operation: 'blockly-library-runtime-refresh', title, error, projectPath, stage: 'runtime-rebuild',
+          target: { packageSpecs: [...changedPackages].join(', ') },
+          retry: this.projectService.hasBlocklyRuntimeRecovery(projectPath) ? undefined : retry,
+        });
       } finally {
         this.isProcessingLibraryOperationQueue = false;
         if (workflowStarted) this.workflowService.finishInstall(errors.length === 0, errors.join('\n'));
-        if (this.libraryOperationQueue.length && this.projectService.currentProjectPath === projectPath) void this.processLibraryOperationQueue();
+        if (this.libraryOperationQueue.length) void this.processLibraryOperationQueue();
       }
     }
   }
 
-  private async runInstallOperation(lib: PackageInfo): Promise<LibraryOperationResult> {
-    // console.log('当前项目路径：', this.projectService.currentProjectPath);
-
-    this.setLibraryOperationState(lib.name, 'installing');
-    this.message.loading(`${this.getLibraryDisplayName(lib)} ${this.translate.instant('LIB_MANAGER.INSTALLING')}...`);
-    this.output = '';
-    try {
-      const packageSpec = lib.version ? `${lib.name}@${lib.version}` : lib.name;
-      await this.projectService.changeLibraries('install', [packageSpec]);
-      this.libraryOperationRequiresRuntimeRebuild = true;
-
-      this.clearLibraryOperationState(lib.name);
-      await this.refreshCurrentLibraryList();
-      // lib.state = 'default';
-      this.message.success(`${this.getLibraryDisplayName(lib)} ${this.translate.instant('LIB_MANAGER.INSTALLED')}`);
-
-      return { type: 'install', lib, success: true };
-    } catch (error) {
-      const errorMessage = this.getErrorMessage(error, 'Install failed');
-      this.clearLibraryOperationState(lib.name);
-      await this.refreshCurrentLibraryList();
-      this.setDisplayedLibraryState(lib.name, 'error');
-      this.message.error(`${this.getLibraryDisplayName(lib)} ${this.translate.instant('LIB_MANAGER.INSTALL_FAILED')}: ${errorMessage}`);
-      return { type: 'install', lib, success: false, error: errorMessage };
-    }
-  }
-
-  private async runUninstallOperation(lib: PackageInfo): Promise<LibraryOperationResult> {
-    this.setLibraryOperationState(lib.name, 'uninstalling');
-    this.message.loading(`${this.getLibraryDisplayName(lib)} ${this.translate.instant('LIB_MANAGER.UNINSTALLING')}...`);
+  private async runLibraryOperation({ type, lib, current }: LibraryOperation, projectPath: string): Promise<LibraryOperationResult> {
+    const installing = type === 'install';
+    const packageSpec = installing && lib.version ? `${lib.name}@${lib.version}` : lib.name;
+    const progress = installing ? 'LIB_MANAGER.INSTALLING' : 'LIB_MANAGER.UNINSTALLING';
+    this.message.loading(`${this.getLibraryDisplayName(lib)} ${this.translate.instant(progress)}...`);
     this.output = '';
 
+    let changed = false;
     try {
-      if (this.checkLibUsage(lib)) {
-        const message = this.translate.instant('LIB_MANAGER.LIB_IN_USE');
-        this.message.warning(message, { nzDuration: 5000 });
-        throw new Error(message);
+      if (!installing && this.checkLibUsage(lib)) {
+        throw Object.assign(new Error(this.translate.instant('LIB_MANAGER.LIB_IN_USE')), { code: 'LIBRARY_IN_USE' });
       }
 
-      await this.projectService.changeLibraries('remove', [lib.name]);
-
+      await this.projectService.changeLibraries(installing ? 'install' : 'remove', [packageSpec]);
+      changed = true;
       this.clearLibraryOperationState(lib.name);
-      await this.refreshCurrentLibraryList();
-      // lib.state = 'default';
-      this.message.success(`${this.getLibraryDisplayName(lib)} ${this.translate.instant('LIB_MANAGER.UNINSTALLED')}`);
-      this.libraryOperationRequiresRuntimeRebuild = true;
-      return { type: 'uninstall', lib, success: true };
+      if (current() && !this.isDestroyed) {
+        await this.refreshCurrentLibraryList();
+        const done = installing ? 'LIB_MANAGER.INSTALLED' : 'LIB_MANAGER.UNINSTALLED';
+        if (current()) this.message.success(`${this.getLibraryDisplayName(lib)} ${this.translate.instant(done)}`);
+      }
+      return { packageSpec, changed, success: true };
     } catch (error) {
-      const errorMessage = this.getErrorMessage(error, 'Uninstall failed');
+      const failure = installing ? 'LIB_MANAGER.INSTALL_FAILED' : 'NPM.UNINSTALL_FAILED_TITLE';
+      const title = this.translate.instant(changed ? 'LIB_MANAGER.LIST_REFRESH_FAILED' : failure);
       this.clearLibraryOperationState(lib.name);
-      await this.refreshCurrentLibraryList();
-
-      this.message.error(`${this.getLibraryDisplayName(lib)} ${this.translate.instant('NPM.UNINSTALL_FAILED_TITLE')}: ${errorMessage}`);
-      return { type: 'uninstall', lib, success: false, error: errorMessage };
+      if (current()) this.operationFailures.report({
+        operation: installing ? 'blockly-library-install' : 'blockly-library-uninstall',
+        title: `${this.getLibraryDisplayName(lib)} ${title}`, error, projectPath,
+        stage: changed ? 'library-list-refresh' : 'dependency-change', target: { packageSpec },
+      });
+      if (current() && !this.isDestroyed && !changed) {
+        await this.refreshCurrentLibraryList().catch(refreshError => console.warn('刷新积木库列表失败', refreshError));
+      }
+      if (installing && current() && !this.isDestroyed) this.setDisplayedLibraryState(lib.name, 'error');
+      return { packageSpec, changed, success: false, error: this.getErrorMessage(error, title) };
     }
   }
 
@@ -680,43 +671,59 @@ export class LibManagerComponent implements AfterViewInit, OnDestroy {
   }
 
   async importLib() {
+    const projectPath = this.projectService.currentProjectPath;
+    if (!projectPath) return;
+    const current = this.projectService.captureCurrentProjectGuard();
+    let stage = 'folder-selection';
+    let packageSpec: string | undefined;
     try {
       // 弹出文件夹选择对话框
       const folderPath = await window['ipcRenderer'].invoke('select-folder', {
-        path: this.projectService.currentProjectPath,
+        path: projectPath,
       });
 
       // 如果用户取消选择，返回
-      if (!folderPath || folderPath === this.projectService.currentProjectPath) {
+      if (!folderPath || folderPath === projectPath || !current()) {
         return;
       }
 
       // console.log('选择的文件夹路径：', folderPath);
 
       // 检查选择的路径下是否有package.json、block.json、generator.js文件
+      stage = 'library-validation';
       const hasPackageJson = await this.electronService.exists(this.electronService.pathJoin(folderPath, 'package.json'));
       const hasBlockJson = await this.electronService.exists(this.electronService.pathJoin(folderPath, 'block.json'));
       const hasGeneratorJs = await this.electronService.exists(this.electronService.pathJoin(folderPath, 'generator.js'));
 
       if (!hasPackageJson || !hasBlockJson || !hasGeneratorJs) {
-        this.message.error(`${this.translate.instant('LIB_MANAGER.IMPORT_FAILED')}: 该路径下不是aily blockly库`);
-        return;
+        throw Object.assign(new Error('该路径下不是 Aily Blockly 库'), { code: 'BLOCKLY_LIBRARY_IMPORT_INVALID' });
       }
 
+      if (!current()) return;
       this.message.loading(`${this.translate.instant('LIB_MANAGER.IMPORTING')}...`);
 
       // 先复制库到当前项目目录下，再从项目内的副本执行安装（file: 相对路径，便于整项目拷贝/压缩）
+      stage = 'copy-source';
       const { importedLibraryPath, packageName } = await this.copyLibraryToProject(folderPath);
+      if (!current()) return;
 
       const fileDep = this.fileDependencyFromProject(importedLibraryPath);
-      const installSpec = `${packageName}@file:${fileDep}`;
-      await this.projectService.changeLibraries('install', [installSpec], { [packageName]: folderPath });
-      await this.projectService.rebuildBlocklyRuntimeAfterLibraryChange();
+      packageSpec = `${packageName}@file:${fileDep}`;
+      stage = 'dependency-change';
+      await this.projectService.changeLibraries('install', [packageSpec], { [packageName]: folderPath });
+      if (!current()) return;
+      stage = 'runtime-rebuild';
+      await this.projectService.rebuildBlocklyRuntimeAfterLibraryChange(projectPath);
+      if (!current()) return;
 
+      stage = 'local-library-sync';
+      const packageJson = await this.projectService.getPackageJson(projectPath);
+      if (!current()) return;
       this.localLibrarySyncService.stop();
-      this.localLibrarySyncService.start(this.projectService.currentProjectPath, await this.projectService.getPackageJson());
+      this.localLibrarySyncService.start(projectPath, packageJson);
 
       // 重新检查已安装的库
+      stage = 'library-list-refresh';
       this.libraryList = this.libManagerService.applyLocalization(
         await this.checkInstalled(),
         this.translate.currentLang,
@@ -725,7 +732,10 @@ export class LibManagerComponent implements AfterViewInit, OnDestroy {
       this.message.success(`${this.translate.instant('LIB_MANAGER.IMPORTED')}`);
     } catch (error) {
       console.error('导入库失败：', error);
-      this.message.error(`${this.translate.instant('LIB_MANAGER.IMPORT_FAILED')}: ${error.message || error}`);
+      if (current()) this.operationFailures.report({
+        operation: 'blockly-library-import', title: this.translate.instant('LIB_MANAGER.IMPORT_FAILED'), error,
+        projectPath, stage, target: packageSpec ? { packageSpec } : undefined,
+      });
     }
   }
 
@@ -748,9 +758,12 @@ type LibraryOperationState = 'installing' | 'uninstalling';
 interface LibraryOperation {
   type: LibraryOperationType;
   lib: PackageInfo;
+  current: () => boolean;
 }
 
-interface LibraryOperationResult extends LibraryOperation {
+interface LibraryOperationResult {
+  packageSpec: string;
+  changed: boolean;
   success: boolean;
   error?: string;
 }

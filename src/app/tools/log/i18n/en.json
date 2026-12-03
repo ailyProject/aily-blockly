@@ -1,5 +1,7 @@
 {
     "LOG": {
+        "HOST_LOG": "Host log",
+        "RETURN_TO_PROJECT_LOG": "Return to project log",
         "TOOLTIP": "Click to copy to clipboard, double-click to send to AI assistant",
         "COPIED_TO_CLIPBOARD": "Log content copied to clipboard",
         "SENT_TO_AI": "Log content sent to AI assistant",

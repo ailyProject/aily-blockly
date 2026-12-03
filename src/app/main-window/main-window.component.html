@@ -3,10 +3,11 @@
   <div class="content-box">
     <div class="aily-window-layout" [class.app-layout-has-sider]="showRbox">
       <nz-content>
-        <div class="middle-box">
+        <div class="middle-box" #workspaceNoticeOrigin>
           <!-- <ngx-simplebar [options]="options"> -->
             <router-outlet ailyRoutedContent></router-outlet>
           <!-- </ngx-simplebar> -->
+          <app-notification [workspaceOrigin]="workspaceNoticeOrigin"></app-notification>
         </div>
         @if (showBbox) {
         <div nz-resizable class="resizable-box" [style.height.px]="bottomHeight" [nzMaxHeight]="600" [nzMinHeight]="50"
