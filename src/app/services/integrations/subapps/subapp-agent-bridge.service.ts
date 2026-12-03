@@ -1423,8 +1423,6 @@ export class SubappAgentBridgeService implements OnDestroy {
 
     if (serializedBytes <= maxOutputBytes) return response;
 
-    const result = this.record(response['result']);
-
     return {
       ok: false,
       toolId,
@@ -1434,7 +1432,6 @@ export class SubappAgentBridgeService implements OnDestroy {
       details: {
         serializedBytes,
         maxOutputBytes,
-        evidence: result['evidence'],
       },
     };
   }

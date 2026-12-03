@@ -61,3 +61,21 @@ describe('SubappAgentBridgeService dependency materialization', () => {
     expect(service.releaseSession).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('SubappAgentBridgeService tool response budget', () => {
+  it('keeps byte diagnostics without returning the oversized tool evidence', () => {
+    const bridge = Object.create(SubappAgentBridgeService.prototype);
+    const maxOutputBytes = 1024;
+    const response = { ok: true, result: { evidence: 'x'.repeat(maxOutputBytes * 2) } };
+    const serializedBytes = new TextEncoder().encode(JSON.stringify(response)).byteLength;
+
+    const result = bridge.enforceResponseBudget(response, 'aily-simulator', 'simulator.scene.read', { maxOutputBytes });
+
+    expect(result).toEqual(jasmine.objectContaining({
+      ok: false,
+      errorCode: 'SUBAPP_RESULT_TOO_LARGE',
+      details: { serializedBytes, maxOutputBytes },
+    }));
+    expect(new TextEncoder().encode(JSON.stringify(result)).byteLength).toBeLessThan(maxOutputBytes);
+  });
+});
