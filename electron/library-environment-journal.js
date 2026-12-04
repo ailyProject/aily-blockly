@@ -16,7 +16,11 @@ const librarySubmission = (operation, request) => ({
 });
 const fail = message => Object.assign(new Error(message), { code: 'LIBRARY_ENVIRONMENT_UNCERTAIN' });
 const raw = file => { try { return fs.readFileSync(file, 'utf8'); } catch (error) { if (error.code === 'ENOENT') return null; throw error; } };
-const inputNames = ['package.json', 'package-lock.json', '.npmrc', 'npm-shrinkwrap.json', 'yarn.lock', 'node_modules/.package-lock.json'];
+const dependencyInputs = { package: 'package.json', lock: 'package-lock.json', npmrc: '.npmrc',
+  shrinkwrap: 'npm-shrinkwrap.json', yarn: 'yarn.lock' };
+const inputNames = [...Object.values(dependencyInputs), 'node_modules/.package-lock.json'];
+const inputHashes = files => Object.fromEntries(Object.entries(dependencyInputs).map(([key, name]) =>
+  [key, files[name] === null ? null : digest(files[name])]));
 const inputs = root => Object.fromEntries(inputNames.map(name => {
   const file = path.join(root, name), stat = fs.lstatSync(file, { throwIfNoEntry: false });
   if (stat && (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1)) throw fail('Dependency input must remain a regular unlinked file.');
@@ -696,7 +700,9 @@ class LibraryEnvironmentJournal {
     if (!fs.existsSync(path.join(folder, 'result.json'))) return { ...identity, status: 'unknown', requestId, current: false, candidateApplied: false };
     const result = readEnvironmentResult(folder, record, fs.existsSync(path.join(folder, 'restoration.json')) ? 'restoration.json' : 'result.json');
     const actual = inputs(root), expected = result.after ?? record.before;
-    let current = ['package.json', 'package-lock.json', '.npmrc', 'npm-shrinkwrap.json', 'yarn.lock'].every(name => name === 'package.json'
+    const coderInstall = record.request.operation === 'library-change' && record.request.historyTracking === 'coder-install';
+    const exact = coderInstall || record.request.operation === 'coder-history';
+    let current = Object.values(dependencyInputs).every(name => !exact && name === 'package.json'
       ? same(relevantPackage(actual[name]), relevantPackage(expected[name])) : actual[name] === expected[name]);
     for (const value of result.trees ?? []) {
       if (logicalRoot(value.relative) !== value.relative) throw fail('Environment result path changed.');
@@ -710,11 +716,8 @@ class LibraryEnvironmentJournal {
         }) } } : {}),
       ...(record.request.localSource ? { ownedPaths: (result.trees ?? []).filter(value => value.relative === `local-libraries/${record.request.localSource.packageName}`)
         .map(value => ({ path: value.relative, exists: value.exists, ...(value.exists ? { hash: value.hash } : {}) })) } : {}),
-      hashes: { package: actual['package.json'] === null ? null : digest(actual['package.json']),
-        lock: actual['package-lock.json'] === null ? null : digest(actual['package-lock.json']),
-        npmrc: actual['.npmrc'] === null ? null : digest(actual['.npmrc']),
-        shrinkwrap: actual['npm-shrinkwrap.json'] === null ? null : digest(actual['npm-shrinkwrap.json']),
-        yarn: actual['yarn.lock'] === null ? null : digest(actual['yarn.lock']) } };
+      ...(coderInstall && result.status === 'completed' ? { beforeHashes: inputHashes(record.before) } : {}),
+      hashes: inputHashes(exact ? expected : actual) };
   }
 }
 

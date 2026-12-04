@@ -4,10 +4,12 @@ const { spawn, getOwnedProcessInfo } = require('./owned-process');
 const { captureRegisteredProcessIdentity, killRegisteredProcessTree } = require('./process-tree');
 const { createProjectFileAccess, acquireProjectFileLock, assertNoPendingAbsGeneration } = require('./project-file-access');
 const { readProjectMode } = require('./project-companion');
+const { openProjectSyncStorage } = require('./project-sync-storage');
 const { mergeDependencies, LibraryDependencyConflicts, archiveDependencyResolution, digest, fault } = require('./library-dependency-conflicts');
 const { manifestInput, retainDerivedManifest } = require('./library-manifest-input');
 
 const fields = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'];
+const isInputHash = value => value === null || (typeof value === 'string' && /^sha256:[0-9a-f]{64}$/.test(value));
 const clone = value => JSON.parse(JSON.stringify(value));
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const deps = manifest => Object.assign({}, ...fields.map(field => manifest[field]));
@@ -169,6 +171,8 @@ class LibraryDependencies {
   beginEnvironmentAttempt(project, request, control) {
     return this.queue(project, root => this.locked(root, assertCurrent => {
       control?.assertActive();
+      if (request?.historyTracking === 'coder-install' && !isCoderProject(root))
+        throw fault('CODER_PROJECT_REQUIRED', 'A Coder project is required to record library install history.');
       this.environment.begin(root, request ? { ...request, operation: 'library-change' } : { operation: 'library-edit-session' },
         this.states.get(root), assertCurrent, control?.submission);
       return this.environment.beginAttempt(root, this.states.get(root), assertCurrent);
@@ -452,6 +456,11 @@ class LibraryDependencies {
 
   configure(project, request) {
     return this.queue(project, root => this.locked(root, async assertCurrent => {
+      const coderHistory = request?.operation === 'coder-history';
+      if (coderHistory) {
+        if (!isCoderProject(root)) throw fault('CODER_PROJECT_REQUIRED', 'A Coder project is required to restore library history.');
+        if (this.status(root).dirty) throw fault('LIBRARY_CHANGES_UNSAVED', '请先保存或放弃手动库变更。');
+      }
       if (request?.requestId) {
         const original = this.environment.find(root, request.requestId);
         if (original) {
@@ -461,20 +470,34 @@ class LibraryDependencies {
         }
       }
       const originalFiles = request?.files;
-      const files = originalFiles && JSON.parse(JSON.stringify(originalFiles));
-      if (!files || !files['package.json'] || Object.keys(files).some(name => !['package.json', 'package-lock.json', '.npmrc', 'npm-shrinkwrap.json', 'yarn.lock'].includes(name))) {
+      if (!originalFiles || !originalFiles['package.json'] || Object.keys(originalFiles).some(name => !['package.json', 'package-lock.json', '.npmrc', 'npm-shrinkwrap.json', 'yarn.lock'].includes(name))) {
         throw fault('LIBRARY_ENVIRONMENT_INVALID', 'Environment publication requires exact whitelisted target files.');
       }
+      const targetKey = coderHistory ? 'contentHash' : 'content';
+      for (const value of Object.values(originalFiles)) {
+        if (!value || Object.keys(value).some(key => key !== 'expectedHash' && key !== targetKey)
+          || !isInputHash(value.expectedHash)
+          || (coderHistory ? !isInputHash(value.contentHash) : value.content !== null && typeof value.content !== 'string'))
+          throw fault('LIBRARY_ENVIRONMENT_INVALID', 'Invalid environment file binding.');
+      }
+      const files = clone(originalFiles);
+      if (coderHistory) {
+        const storage = await openProjectSyncStorage(root, assertCurrent);
+        for (const [name, { expectedHash, contentHash }] of Object.entries(originalFiles)) {
+          const content = contentHash === null ? null : await storage.read(`history-objects/${contentHash.slice(7)}`);
+          if (contentHash !== (content === null ? null : digest(content)))
+            throw fault('LIBRARY_ENVIRONMENT_INVALID', 'The original Coder dependency history object is missing or changed.');
+          files[name] = { expectedHash, content };
+        }
+      }
       for (const [name, value] of Object.entries(files)) {
-        if (!value || Object.keys(value).some(key => !['expectedHash', 'content'].includes(key))
-          || value.content !== null && typeof value.content !== 'string'
-          || value.expectedHash !== null && !/^sha256:[0-9a-f]{64}$/.test(value.expectedHash)) throw fault('LIBRARY_ENVIRONMENT_INVALID', 'Invalid environment file binding.');
         const file = path.join(root, name), actual = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null;
         if ((actual === null ? null : digest(actual)) !== value.expectedHash) throw conflict();
       }
       const manifest = JSON.parse(files['package.json'].content);
       if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) throw fault('LIBRARY_ENVIRONMENT_INVALID', 'Invalid target manifest.');
-      files['package.json'].content = retainDerivedManifest(files['package.json'].content, fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+      if (!coderHistory)
+        files['package.json'].content = retainDerivedManifest(files['package.json'].content, fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
       this.environment.begin(root, { operation: request.operation || 'environment-configure', requestId: request.requestId,
         files: originalFiles, effectiveFiles: files, ...(request.programRef ? { programRef: request.programRef } : {}) }, this.states.get(root), assertCurrent);
       // The desired bytes are durable before the first manifest/lock write.
@@ -490,7 +513,7 @@ class LibraryDependencies {
       }
       await this.run(root, { add: [], remove: [], options: { ...request.options, installLinks: false }, reconcileOnly: true });
       assertCurrent();
-      if (!['package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock'].some(name => Object.hasOwn(files, name))) {
+      if (!coderHistory && !['package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock'].some(name => Object.hasOwn(files, name))) {
         // A normal board/config change asks npm to produce its own matching
         // lock. History supplied an exact lock and must retain those bytes.
         await this.run(root, { add: [], remove: [], options: { ...request.options, installLinks: false }, save: true });
