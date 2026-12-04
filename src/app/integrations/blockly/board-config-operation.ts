@@ -1,4 +1,3 @@
-import { readBoardSimulationCapabilities } from '../simulator/board-capability-check';
 import type { IMenuItem } from '../../configs/menu.config';
 import type { ElectronService } from '@core/platform/public-api';
 import type { BuilderService } from '@domain/build/public-api';
@@ -87,8 +86,7 @@ export async function getBoardConfig(projectService: ProjectService, section: un
   if (projectService.currentProjectPath !== project || projectService.currentBoardConfig !== board) {
     return { ok: false, operation: 'get_board_config', reason: 'project_changed', message: 'Project/board changed during inspection; query the current project again.' };
   }
-  if (section === 'build') return { ok: true, operation: 'get_board_config', project, boardPackage, mcu, buildEnvironment,
-    simulationCapabilities: await readBoardSimulationCapabilities(projectService) };
+  if (section === 'build') return { ok: true, operation: 'get_board_config', project, boardPackage, mcu, buildEnvironment };
   const menu = await projectService.getBoardConfigMenu({ persistDefaults: false });
   if (projectService.currentProjectPath !== project || projectService.currentBoardConfig !== board) {
     return { ok: false, reason: 'project_changed', message: 'Project/board changed during menu inspection.' };
@@ -105,7 +103,6 @@ export async function getBoardConfig(projectService: ProjectService, section: un
     config_type: board['type'] || '',
     mcu,
     buildEnvironment,
-    simulationCapabilities: await readBoardSimulationCapabilities(projectService, menu),
     config_items: menu.filter(item => !item.sep && configOptions([item]).length > 0).map(item => {
       const options = configOptions([item]);
       const key = item.key || options[0].key!;

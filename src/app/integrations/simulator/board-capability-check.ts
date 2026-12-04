@@ -53,7 +53,7 @@ export function installedBoardCapabilityPath(): string | undefined {
   return dir && window['path'].join(dir, 'instruments', 'board-capabilities.json');
 }
 
-export async function readBoardSimulationCapabilities(project: ProjectService, rows?: IMenuItem[]) {
+export async function readBoardSimulationCapabilities(project: ProjectService) {
   const active = project.currentProjectPath;
   const fqbn = project.currentBoardConfig?.type;
   const name = project.getRuntimeBoardModule();
@@ -75,7 +75,7 @@ export async function readBoardSimulationCapabilities(project: ProjectService, r
   const board = boards[0];
   const pkg = await project.getPackageJson();
   const version = name ? pkg?.dependencies?.[name] : undefined;
-  const menu = rows ?? await project.getBoardConfigMenu({persistDefaults: false});
+  const menu = await project.getBoardConfigMenu({ persistDefaults: false });
   if (project.currentProjectPath !== active || project.getRuntimeBoardModule() !== name) throw new Error('核对仿真能力时当前工程或板卡已切换。');
 
   const selected = Object.fromEntries(menu.flatMap(row => {

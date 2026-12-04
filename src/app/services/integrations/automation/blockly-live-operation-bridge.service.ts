@@ -1827,6 +1827,12 @@ export class BlocklyLiveOperationBridgeService {
       case 'project_build':
         return this.executeProjectBuild(payload.params || {}, currentProject);
 
+      case 'simulator_abilities': {
+        const capabilities = await readBoardSimulationCapabilities(this.projectService);
+
+        return { ok: true, operation: payload.operation, project: currentProject, ...capabilities };
+      }
+
       case 'get_board_config':
         return getBoardConfig(this.projectService, payload.params?.['section']);
 
