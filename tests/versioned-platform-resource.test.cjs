@@ -122,4 +122,12 @@ test('installing an exact IDF payload preserves sibling chips, previous versions
     await assert.rejects(install('5.5.3'), { message: /Package did not materialize/ });
     assert.equal(fs.existsSync(path.join(tools, 'esp32-arduino-libs@5.5.3')), false);
     checkPreserved();
+
+    await assert.rejects(install('5.5.99'), error => {
+        assert.match(error.stderr, /npm (?:error|ERR!) code ETARGET/i);
+        assert.ok(error.stderr.includes(`No matching version found for ${name}@5.5.99`));
+        return true;
+    });
+    assert.equal(fs.existsSync(path.join(tools, 'esp32-arduino-libs@5.5.99')), false);
+    checkPreserved();
 });

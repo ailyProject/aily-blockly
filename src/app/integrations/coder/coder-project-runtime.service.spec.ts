@@ -58,6 +58,7 @@ describe('Coder concurrent process integration', () => {
       getProjectMode: () => 'coder',
       isProjectTransitionInProgress: jasmine.createSpy('transition').and.returnValue(false),
       getProjectDependencyBlockMessage: jasmine.createSpy('dependencyBlock').and.returnValue(undefined),
+      getProjectPlatformDependencyFailure: jasmine.createSpy('platformFailure').and.returnValue(undefined),
       getProjectDependencyStatus: jasmine.createSpy('dependencyStatus').and.returnValue('idle'),
       hasCoderCloudPreflightFailure: jasmine.createSpy('cloudPreflightFailure').and.returnValue(false),
       beginCoderOperation: () => () => {},
@@ -104,6 +105,22 @@ describe('Coder concurrent process integration', () => {
 
   function started(command: typeof commands[number]): void { command.output.next({ type: 'stdout', data: 'running\n', streamId: command.id }); }
   function finish(command: typeof commands[number]): void { command.output.next({ type: 'close', code: 0, streamId: command.id }); command.output.complete(); }
+
+  it('reports the blocked pinned SDK without starting a build or granting a backend fallback', async () => {
+    const dependencyFailure = { packageName: '@aily-project/sdk-esp32', version: '1.0.0', disposition: 'unavailable' };
+    const builder = spyOn(runtime.getSession('/a').injector.get(BuilderService), 'build');
+    project.getProjectDependencyBlockMessage.and.returnValue('dependency failure');
+    project.getProjectPlatformDependencyFailure.and.returnValue(dependencyFailure);
+    const recordCloudFailure = jasmine.createSpy('record failure');
+
+    await expectAsync(runtime.build('/a', { requestId: 'ordinary', localFallback: { recordCloudFailure } }))
+      .toBeRejectedWith(jasmine.objectContaining({
+        code: 'CODER_PLATFORM_DEPENDENCY_FAILED', buildOutcome: 'not-started', details: { dependencyFailure },
+      }));
+    expect(project.getProjectPlatformDependencyFailure).toHaveBeenCalledOnceWith('/a');
+    expect(builder).not.toHaveBeenCalled();
+    expect(recordCloudFailure).not.toHaveBeenCalled();
+  });
 
   it('admits only the active Coder build with request-bound fallback controls after a cloud preflight failure', async () => {
     const builder = spyOn(runtime.getSession('/a').injector.get(BuilderService), 'build').and.resolveTo({ state: 'done' });

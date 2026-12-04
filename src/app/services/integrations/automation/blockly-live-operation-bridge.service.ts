@@ -2175,8 +2175,10 @@ export class BlocklyLiveOperationBridgeService {
           requestId: params['buildLogRequestId'], ...(params[buildFallbackControl] ? { localFallback: params[buildFallbackControl] } : {}) });
       return { ok: true, operation, project: path, message: result?.text || '', result, ...(result?.buildLog ? { buildLog: result.buildLog } : {}) };
     } catch (error: any) {
+      const dependencyFailure = error?.details?.dependencyFailure ?? error?.buildResult?.details?.dependencyFailure;
       return { ok: false, operation, project: path, buildOutcome: error?.buildOutcome, ...(error?.code ? { code: error.code } : {}),
         message: error?.text || error?.message || String(error), result: error?.result || error?.buildResult,
+        ...(dependencyFailure ? { details: { dependencyFailure } } : {}),
         ...(error?.buildLog || error?.buildResult?.buildLog ? { buildLog: error.buildLog || error.buildResult.buildLog } : {}) };
     }
   }

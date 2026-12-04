@@ -178,7 +178,10 @@ export class CoderProjectRuntimeService implements CoderExecutionPort {
     const recoverCloudPreflight = dependencyBlock && requestBoundFallback && this.isActive(path)
       && this.projects.hasCoderCloudPreflightFailure(path);
     if (dependencyBlock && !repairLocalDependencies && !recoverCloudPreflight && !joiningCloudPreparation) {
-      throw Object.assign(new Error(dependencyBlock), { state: 'warn' });
+      const dependencyFailure = this.projects.getProjectPlatformDependencyFailure(path);
+      throw Object.assign(new Error(dependencyBlock), { state: 'warn',
+        ...(dependencyFailure ? { buildOutcome: 'not-started', code: 'CODER_PLATFORM_DEPENDENCY_FAILED',
+          details: { dependencyFailure } } : {}) });
     }
     const session = this.getSession(path);
     if (session.busy) throw new Error(`工程正在${session.busy === 'build' ? '编译' : '上传'}: ${path}`);

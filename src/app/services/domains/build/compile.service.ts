@@ -10,7 +10,7 @@ import {
   LogService,
   PlatformService,
 } from '@core/platform/public-api';
-import { ProjectService, coderSourceDirectory, CODER_BOARD_REQUIRED_MESSAGE } from '@domain/project/public-api';
+import { ProjectService, coderSourceDirectory, CODER_BOARD_REQUIRED_MESSAGE, type PlatformDependencyFailure } from '@domain/project/public-api';
 import { NpmService } from '@domain/dependencies/public-api';
 import { ConfigService } from '@core/preferences/public-api';
 import { MetricsService } from '@core/metrics/public-api';
@@ -56,7 +56,8 @@ interface DiskCompileOptions {
 
 interface DiskCompileResult {
   success: boolean;
-  result: BuildActionState & { fullStdErr?: string; buildLog?: ProjectBuildLogReference; buildOutcome?: string; buildInput?: BuildInput; code?: string };
+  result: BuildActionState & { fullStdErr?: string; buildLog?: ProjectBuildLogReference; buildOutcome?: string; buildInput?: BuildInput; code?: string;
+    details?: { dependencyFailure?: PlatformDependencyFailure } };
 }
 
 interface DiskCompileProgressState {
@@ -350,6 +351,7 @@ export class CompileService {
       return { success: false, result: this.cancelled ? buildCancelledResult(text) : { state: 'error', text,
         ...(unsupported ? { fullStdErr: detail } : {}),
         ...(typeof error?.code === 'string' ? { code: error.code } : {}),
+        ...(error?.details?.dependencyFailure ? { details: { dependencyFailure: error.details.dependencyFailure } } : {}),
         ...(error?.buildOutcome ? { buildOutcome: error.buildOutcome } : {}) } };
     } finally {
       if (this.application.currentProcessState === 'BUILDING') this.application.finishBuild(false, 'Build preparation failed');
@@ -380,7 +382,9 @@ export class CompileService {
     const dependencyBlock = this.projectService.getProjectDependencyBlockMessage(root);
     if (dependencyBlock) {
       this.message.warning(dependencyBlock);
-      return { success: false, result: { state: 'warn', text: dependencyBlock, buildOutcome: 'not-started' } };
+      const dependencyFailure = this.projectService.getProjectPlatformDependencyFailure(root);
+      return { success: false, result: { state: 'warn', text: dependencyBlock, buildOutcome: 'not-started',
+        ...(dependencyFailure ? { code: 'CODER_PLATFORM_DEPENDENCY_FAILED', details: { dependencyFailure } } : {}) } };
     }
 
     try {
@@ -391,11 +395,12 @@ export class CompileService {
     } catch (error) {
       if (cloud && canRetryCloudBuildLocally(error)) throw error;
       const text = error instanceof Error ? error.message : String(error);
-      const { code, fullStdErr } = (error ?? {}) as { code?: string; fullStdErr?: string };
+      const { code, fullStdErr, details } = (error ?? {}) as NonNullable<DiskCompileResult['result']>;
       if (code || fullStdErr) this.activeBuildLog?.append(`Dependency validation: ${code ?? 'failed'} ${fullStdErr ?? text}\n`);
       this.message.warning(text);
       return { success: false, result: { state: 'warn', text, buildOutcome: 'not-started',
-        ...(code ? { code } : {}), ...(fullStdErr ? { fullStdErr } : {}) } };
+        ...(code ? { code } : {}), ...(fullStdErr ? { fullStdErr } : {}),
+        ...(details?.dependencyFailure ? { details: { dependencyFailure: details.dependencyFailure } } : {}) } };
     }
 
     return undefined;
