@@ -601,9 +601,18 @@ export class SimulatorProjectArtifactCallbackAuthority {
     }
 
     try {
-      const head = await validateProjectSceneHeadV1(value, {
-        projectIdentity: this.projectIdentity,
+      // A project copy keeps the detached circuit and its original storage hash.
+      // Verify those bytes before projecting the circuit into the open directory.
+      const storedProject = (value as Partial<ProjectSceneHeadV1> | null)?.descriptor?.projectIdentity;
+      if (typeof storedProject !== 'string') throw new Error('Missing stored project identity.');
+
+      const stored = await validateProjectSceneHeadV1(value, {
+        projectIdentity: storedProject,
         sceneId: this.sceneId,
+      });
+      const head = storedProject === this.projectIdentity ? stored : await createProjectSceneHeadV1({
+        commitId: stored.commitId,
+        descriptor: { ...stored.descriptor, projectIdentity: this.projectIdentity },
       });
 
       return { head, bytes };
