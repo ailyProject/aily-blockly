@@ -39,6 +39,57 @@ test('verification rejects corrupt bytes, wrong architecture and a DLL masquerad
 test('unsupported target fails rather than shipping x64 bytes under another architecture', () => {
   assert.throws(() => runtime.build('arm64'), /supports x64/);
 });
+test('MSVC builds both Windows binaries for SSE2 even with inherited ISA overrides', t => {
+  const f = fixture(t);
+  fs.writeFileSync(path.join(f.directory, 'node_api.h'), '');
+  const dumpbin = path.join(f.directory, 'dumpbin.exe');
+  fs.writeFileSync(dumpbin, '');
+  const module = { exports: {} }, file = path.join(root, 'scripts/build-windows-process-runtime.cjs');
+  const invocations = [], audited = [];
+  let instructions = '  0000000000000000: 66 0F EF C0        pxor xmm0,xmm0\r\n  0000000000000008: C5 6D FF';
+  vm.runInNewContext(fs.readFileSync(file, 'utf8'), {
+    module, __filename: file, __dirname: path.dirname(file), console: { info() {} }, Buffer,
+    process: { platform: 'win32', env: {
+      NODE_INCLUDE_DIR: f.directory, VCINSTALLDIR: 'toolchain', VSCMD_ARG_TGT_ARCH: 'x64',
+      WINDOWS_CXX: 'cl.exe', Cl: '/arch:AVX2', _cl_: '/arch:AVX512', INCLUDE: 'toolchain/include',
+      PATH: f.directory, VCToolsVersion: '14.52.37029',
+    } },
+    require: name => name === 'node:child_process' ? { execFileSync: (compiler, args, options) => {
+      if (compiler === dumpbin) {
+        assert.deepEqual(Array.from(args.slice(0, 2)), ['/NOLOGO', '/DISASM:BYTES']);
+        audited.push(path.basename(args[2]));
+        return instructions;
+      }
+      invocations.push({ compiler, args, env: options.env });
+      const output = args.find(arg => arg.startsWith('/OUT:')).slice('/OUT:'.length);
+      fs.writeFileSync(output, f.files[path.basename(output)]);
+    } } : require(name),
+  });
+  const destinationRoot = path.join(f.directory, 'output');
+  const output = module.exports.build('x64', { destinationRoot });
+  assert.equal(invocations.length, 2);
+  assert(invocations[0].args.includes('/Bv'));
+  assert.deepEqual(audited, ['job.cc.obj', 'launcher.cc.obj']);
+  const toolchain = JSON.parse(fs.readFileSync(path.join(output, 'runtime.json'), 'utf8')).toolchain;
+  assert.equal(toolchain.baseline, 'sse2');
+  assert.equal(toolchain.version, '14.52.37029');
+  for (const { compiler, args, env } of invocations) {
+    assert.equal(compiler, 'cl.exe');
+    assert(args.includes('/arch:SSE2'));
+    assert(args.includes('/O1'));
+    assert(args.includes('/D_USE_STD_VECTOR_ALGORITHMS=0'));
+    assert.equal(env.Cl, undefined);
+    assert.equal(env._cl_, undefined);
+    assert.equal(env.INCLUDE, 'toolchain/include');
+  }
+  instructions = '  0000000000004FAA: C5 F9 EF C0        vpxor xmm0,xmm0,xmm0';
+  assert.throws(() => module.exports.build('x64', { destinationRoot }), /baseline violation.*4FAA.*vpxor/);
+  instructions = '  0000000000000000: 62 F1 7D 08 EF C0  vpxord xmm0,xmm0,xmm0';
+  assert.throws(() => module.exports.build('x64', { destinationRoot }), /baseline violation.*vpxord/);
+  instructions = 'No disassembly of this object';
+  assert.throws(() => module.exports.build('x64', { destinationRoot }), /No instruction bytes/);
+  assert.equal(module.exports.verify('x64', { directory: output }), output);
+});
 test('macOS packaging skips compilation and Windows runtime validation', async () => {
   await runtime.prepareForPack({ electronPlatformName: 'darwin' });
   runtime.verifyPackaged({ electronPlatformName: 'darwin' });
@@ -93,34 +144,59 @@ test('ASAR verification uses Windows separators when executed on Windows', t => 
     appOutDir: 'C:\\app', packager: { getResourcesDir: () => 'C:\\app\\resources' } });
   assert.deepEqual(files, ['aily-job.node', 'aily-job-launcher.exe', 'runtime.json'].map(name => `electron\\native\\windows-process\\x64\\${name}`));
 });
-test('Windows packaged smoke observes target readiness and joins native cleanup with a clean load environment', async () => {
-  let invocation;
+test('Windows packaged smoke checks descriptor removal and joins native cleanup with a clean load environment', async t => {
+  const invocations = [];
   const module = { exports: {} }, file = path.join(root, 'scripts/build-windows-process-runtime.cjs');
   vm.runInNewContext(fs.readFileSync(file, 'utf8'), {
     module, __filename: file, __dirname: path.dirname(file), console: { info() {} },
     process: { platform: 'win32', env: { NODE_PATH: 'developer-modules', AILY_CHILD_PATH: 'developer-child' } },
     require: name => name === 'node:child_process' ? { execFileSync: (...args) => {
-      invocation = args;return 'PACKAGED_WINDOWS_JOB_OK';
+      invocations.push(args);
+      return args[1][0] === '-e' ? 'PACKAGED_WINDOWS_JOB_OK' : 'PACKAGED_WINDOWS_CLI_DISCOVERY_OK';
     } } : require(name),
   });
   const resources = path.join(os.tmpdir(), 'native-smoke/resources');
   module.exports.smokePackaged({ electronPlatformName: 'win32', appOutDir: path.dirname(resources),
     packager: { getResourcesDir: () => resources, appInfo: { productFilename: 'aily blockly' } } });
+  assert.equal(invocations.length, 2);
+  const [invocation, cliProbe] = invocations;
+  const profile = path.join(invocation[1][3], 'cli-profile');
+  assert.deepEqual(Array.from(cliProbe[1]), [path.join(root, 'tests/electron/fixtures/windows-packaged-cli-smoke.cjs'), resources, profile]);
+  assert.equal(cliProbe[2].env.HOME, profile);
+  assert.equal(cliProbe[2].env.USERPROFILE, profile);
+  assert.equal(cliProbe[2].env.ELECTRON_RUN_AS_NODE, '1');
+  assert.equal(cliProbe[2].env.NODE_PATH, undefined);
+  assert.equal(cliProbe[2].env.AILY_CHILD_PATH, undefined);
   assert.equal(invocation[2].env.NODE_PATH, undefined);
   assert.equal(invocation[2].env.AILY_CHILD_PATH, undefined);
   assert.equal(invocation[2].env.ELECTRON_RUN_AS_NODE, '1');
+  assert.equal(fs.existsSync(invocation[1][3]), false);
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'aily-native-smoke-test-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const removals = [];
   const child = new EventEmitter();child.stdout = new EventEmitter();child.stderr = { pipe() {} };
   const messages = [];let stopped = false;
   vm.runInNewContext(invocation[1][1], {
-    process: { argv: ['electron', resources], execPath: 'electron.exe', env: {}, stderr: {}, exit: assert.fail },
+    process: { argv: ['electron', resources, directory], pid: 1234, execPath: 'electron.exe', env: {}, stderr: {}, exit: assert.fail },
     console: { log: message => messages.push(message), error: assert.fail },
     setTimeout: () => ({}), clearTimeout() {},
     require: name => name.includes('owned-process.js') ? {
-      runtime: () => ({}), spawn: () => child,
+      runtime: () => ({ binding: {
+        removeDescriptor: (filename, field, identity) => {
+          assert.equal(filename, path.join(directory, '1234.json'));
+          removals.push(identity);
+          const descriptor = JSON.parse(fs.readFileSync(filename, 'utf8'));
+          if (descriptor[field] !== identity) return false;
+          fs.unlinkSync(filename);
+          return true;
+        },
+      } }), spawn: () => child,
       stopOwnedProcess: async target => { assert.equal(target, child);stopped = true;return true; },
       getOwnedProcessInfo: () => ({ active: 0 }),
     } : require(name),
   });
+  assert.deepEqual(removals, ['b'.repeat(32), 'a'.repeat(32)]);
+  assert.deepEqual(fs.readdirSync(directory), []);
   child.stdout.emit('data', Buffer.from('ready:1234\n'));
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(stopped, true);assert.deepEqual(messages, ['PACKAGED_WINDOWS_JOB_OK']);

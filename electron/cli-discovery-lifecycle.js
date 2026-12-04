@@ -1,11 +1,9 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
-const { spawn } = require('node:child_process');
-const { Worker } = require('node:worker_threads');
-const { runtime } = require('./owned-process');
+const childProcess = require('node:child_process');
 
-async function pruneDiscoveryFiles(directory, { native = runtime(), isAlive = pid => {
+async function pruneDiscoveryFiles(directory, { native, isAlive = pid => {
   try { process.kill(pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; }
 } } = {}) {
   let files;try { files = await fs.promises.readdir(directory); } catch (_) { return; }
@@ -29,43 +27,89 @@ async function pruneDiscoveryFiles(directory, { native = runtime(), isAlive = pi
     } catch (_) { /* Transient writes and other owners' files remain untouched. */ }
   }
 }
-function watchDiscoveryFileSync(filename, instanceId, logger) {
-  const native = runtime();if (!native) return {};
-  try {
-    const processCreated = native.binding.identity(process.pid);
-    // This observer must outlive a forced main-process exit. It owns no task
-    // Job and holds an exact process HANDLE, not a polling PID identity.
-    const observer = spawn(native.launcher, ['--watch', String(process.pid), processCreated, filename, instanceId],
-      { detached: true, windowsHide: true, stdio: 'ignore' });
-    observer.on('error', error => logger.warn('[cli-bridge] discovery observer:', error.message));observer.unref();
-    return { processCreated };
-  } catch (error) { logger.warn('[cli-bridge] discovery observer:', error.message);return {}; }
+
+function spawnDiscoveryHelper() {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (/^(?:ELECTRON_RUN_AS_NODE|ELECTRON_NO_ASAR|NODE_OPTIONS|NODE_PATH|AILY_CHILD_PATH)$/i.test(key)) delete env[key];
+  }
+  env.ELECTRON_RUN_AS_NODE = '1';
+  const entry = path.join(__dirname, 'cli-discovery-helper.js');
+  // RunAsNode can require the bundled entry directly from app.asar. An OS
+  // process keeps native exceptions out of Electron even during cold launch.
+  return childProcess.spawn(process.execPath, ['-e', 'require(process.argv[1])', entry],
+    { env, windowsHide: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
 }
-function watchDiscoveryFile(filename, instanceId, logger) {
-  if (process.platform !== 'win32') return Promise.resolve({});
-  return new Promise(resolve => {
-    // Worker bootstrap from static bundled text also works inside app.asar.
-    // Native DLL loading, CreateProcess and stale-file maintenance never block
-    // the main thread while Chromium is preparing the first window.
-    let worker;
+
+function startDiscoveryFileMaintenance(filename, instanceId, logger, {
+  platform = process.platform, startupTimeoutMs = 3500, pruneTimeoutMs = 5000,
+} = {}) {
+  if (platform !== 'win32') return { ready: Promise.resolve({}), prune() {}, close() {} };
+
+  const { promise: ready, resolve: resolveIdentity } = Promise.withResolvers();
+  let helper, timer;
+  let phase = 'starting';
+
+  function close() {
+    if (phase === 'closed') return;
+    phase = 'closed';
+    clearTimeout(timer);
+    resolveIdentity({});
+    helper?.kill();
+  }
+
+  function fail(reason) {
+    if (phase === 'closed') return;
+    logger.warn('[cli-bridge] discovery helper:', reason);
+    close();
+  }
+
+  function send(message) {
     try {
-      worker = new Worker(fs.readFileSync(path.join(__dirname, 'cli-discovery-observer-worker.js'), 'utf8'),
-        { eval: true, workerData: { moduleRoot: __dirname, filename, instanceId } });
-    } catch (error) {
-      logger.warn('[cli-bridge] discovery worker:', error.message);
-      resolve(watchDiscoveryFileSync(filename, instanceId, logger));return;
+      helper.send(message, error => { if (error) fail('IPC send failed'); });
+    } catch {
+      fail('IPC send failed');
     }
-    let settled = false;
-    const finish = identity => { if (!settled) { settled = true;resolve(identity); } };
-    const fallback = error => {
-      if (settled) return;
-      logger.warn('[cli-bridge] discovery worker:', error.message);
-      finish(watchDiscoveryFileSync(filename, instanceId, logger));
-    };
-    worker.on('message', message => message.ready ? finish(message.identity) : fallback(new Error(message.error || 'Observer initialization failed')));
-    worker.once('error', fallback);
-    worker.once('exit', code => { if (!settled) fallback(new Error('Observer worker exited: ' + code)); });
-    worker.unref();
+  }
+
+  function prune() {
+    if (phase !== 'ready') return;
+    phase = 'pruning';
+    timer = setTimeout(() => fail('stale descriptor cleanup timed out'), pruneTimeoutMs);
+    send({ type: 'prune' });
+  }
+
+  try {
+    helper = spawnDiscoveryHelper();
+  } catch {
+    fail('could not start');
+    return { ready, prune, close };
+  }
+
+  helper.on('error', error => fail(`process error (${error.code || 'unknown'})`));
+  // IPC can disconnect before exit. The deadlines still bound missing replies,
+  // and the exit event preserves the native failure code for diagnosis.
+  helper.once('exit', (code, signal) => {
+    const hex = Number.isInteger(code) ? ` [0x${(code >>> 0).toString(16).toUpperCase().padStart(8, '0')}]` : '';
+    fail(`exited (${signal || code})${hex}`);
   });
+  helper.on('message', message => {
+    if (phase === 'starting' && message?.type === 'ready' && typeof message.processCreated === 'string'
+        && /^[1-9]\d{0,19}$/.test(message.processCreated)) {
+      clearTimeout(timer);
+      phase = 'ready';
+      resolveIdentity({ processCreated: message.processCreated });
+    } else if (phase === 'pruning' && message?.type === 'pruned') {
+      clearTimeout(timer);
+      phase = 'closed';
+    } else {
+      fail('invalid or unsuccessful response');
+    }
+  });
+  helper.unref();
+  timer = setTimeout(() => fail('observer startup timed out'), startupTimeoutMs);
+  send({ type: 'watch', filename, instanceId, pid: process.pid });
+  return { ready, prune, close };
 }
-module.exports = { pruneDiscoveryFiles, watchDiscoveryFile };
+
+module.exports = { pruneDiscoveryFiles, startDiscoveryFileMaintenance };
