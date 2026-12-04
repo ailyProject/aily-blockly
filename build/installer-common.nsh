@@ -56,6 +56,63 @@
   !endif
 !macroend
 
+!ifndef BUILD_UNINSTALLER
+  !ifdef AILY_UPDATE_SHORTCUT_DESCRIPTION
+    !include LogicLib.nsh
+
+    Function ailyUpdateShortcutDescription
+      Exch $0 ; Shortcut path.
+      Push $1
+      Push $2
+      Push $3
+      Push $4
+
+      ; Windows ShellLink, IShellLinkW and IPersistFile. Load and save the same
+      ; link so its target, launch options and property store are retained.
+      System::Call 'ole32::CoCreateInstance(g "{00021401-0000-0000-C000-000000000046}", p 0, i 1, g "{000214F9-0000-0000-C000-000000000046}", *p .r1) i .r3'
+      ${If} $3 != 0
+        Goto shortcutDescriptionDone
+      ${EndIf}
+      System::Call '$1->0(g "{0000010B-0000-0000-C000-000000000046}", *p .r2) i .r3' ; QueryInterface
+      ${If} $3 != 0
+        Goto releaseShellLink
+      ${EndIf}
+
+      System::Call '$2->5(w r0, i 0) i .r3' ; IPersistFile::Load
+      ${If} $3 != 0
+        Goto releasePersistFile
+      ${EndIf}
+      System::Call '$1->6(w .r4, i ${NSIS_MAX_STRLEN}) i .r3' ; IShellLinkW::GetDescription
+      ${If} $3 != 0
+      ${OrIf} $4 S== "${APP_DESCRIPTION}"
+        Goto releasePersistFile
+      ${EndIf}
+
+      System::Call '$1->7(w "${APP_DESCRIPTION}") i .r3' ; IShellLinkW::SetDescription
+      ${If} $3 == 0
+        System::Call '$2->6(w r0, i 1) i .r3' ; IPersistFile::Save
+        ${If} $3 == 0
+          System::Call 'shell32::SHChangeNotify(i 0x2000, i 5, w r0, p 0)' ; SHCNE_UPDATEITEM, SHCNF_PATHW
+        ${EndIf}
+      ${EndIf}
+
+      releasePersistFile:
+      System::Call '$2->2()' ; Release
+      releaseShellLink:
+      System::Call '$1->2()' ; Release
+      shortcutDescriptionDone:
+      ${If} $3 != 0
+        DetailPrint "Unable to update shortcut description: $0 ($3)"
+      ${EndIf}
+      Pop $4
+      Pop $3
+      Pop $2
+      Pop $1
+      Pop $0
+    FunctionEnd
+  !endif
+!endif
+
 !macro customInstall
   ${If} $ailyLegacyDesktopHandle != 0
     System::Call 'kernel32::CloseHandle(p $ailyLegacyDesktopHandle)'
@@ -72,8 +129,7 @@
     CreateShortcut "$newDesktopLink" "$appExe" "" "$appExe" 0 "" "" "${APP_DESCRIPTION}"
     WinShell::SetLnkAUMI "$newDesktopLink" "${APP_ID}"
   ${ElseIf} $ailyShortcutSchema != 1
-    ; One-time migration of the legacy hand-created link. Subsequent upgrades
-    ; do not save or replace existing links, even with identical properties.
+    ; Set the AppUserModelID once for legacy hand-created links.
     WinShell::SetLnkAUMI "$newDesktopLink" "${APP_ID}"
   ${EndIf}
   ${IfNot} ${FileExists} "$newStartMenuLink"
@@ -81,6 +137,15 @@
     Abort "Unable to create application shortcuts. Check Start Menu and desktop folder permissions, then retry."
   ${EndIf}
   WriteRegDWORD SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" AilyShortcutSchema 1
+
+  !ifdef AILY_UPDATE_SHORTCUT_DESCRIPTION
+    ${If} $ailyUpgradeInPlace == "true"
+      Push "$newStartMenuLink"
+      Call ailyUpdateShortcutDescription
+      Push "$newDesktopLink"
+      Call ailyUpdateShortcutDescription
+    ${EndIf}
+  !endif
 
   ; Retained legacy links use the external icon; continue distributing it.
   System::Call 'shell32::SHChangeNotify(i 0x8000000, i 0, p 0, p 0)'

@@ -3,7 +3,7 @@
   "productName": "aily blockly",
   "version": "0.9.117",
   "author": "coloz",
-  "description": "aily blockly dev",
+  "description": "aily blockly",
   "main": "electron/main.js",
   "build": {
     "publish": [
