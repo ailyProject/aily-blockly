@@ -8,6 +8,15 @@ export interface SimulatorCoderSourceReaderOptions {
     sourceCapture?: { mode?: unknown; sourceSha256?: unknown; digest?: unknown } } | null;
 }
 
+export function resolveSimulatorCoderEntry(manifest: Record<string, any>) {
+  if (manifest['type'] !== 'coder') throw new Error('The bound project is not a Coder project.');
+  const entry = String(manifest['entry'] || 'src/main.cpp').replaceAll('\\', '/');
+  if (entry.startsWith('/') || /^[A-Za-z]:/u.test(entry) || entry.split('/').some(part => !part || part === '..' || part === '.')) {
+    throw new Error('Coder source entry must stay within its saved workspace.');
+  }
+  return { manifest, entry, nativeArduino: manifest['arduinoSketch'] === true };
+}
+
 /** Reuse the trusted Builder source capture for disk inputs (including Coder
  * headers/local libraries), rather than inventing a second source enumerator.
  * No editor buffer is presented as a saved Blockly workspace. */
@@ -15,12 +24,7 @@ export function createSimulatorCoderSourceReader(options: SimulatorCoderSourceRe
   function readProject() {
     options.requireCurrent();
     const manifest = options.readManifest();
-    if (manifest['type'] !== 'coder') throw new Error('The bound project is not a Coder project.');
-    const entry = String(manifest['entry'] || 'src/main.cpp').replaceAll('\\', '/');
-    if (entry.startsWith('/') || /^[A-Za-z]:/u.test(entry) || entry.split('/').some(part => !part || part === '..' || part === '.')) {
-      throw new Error('Coder source entry must stay within its saved workspace.');
-    }
-    return { manifest, entry, nativeArduino: manifest['arduinoSketch'] === true };
+    return resolveSimulatorCoderEntry(manifest);
   }
   function snapshot() {
     const { manifest, entry, nativeArduino } = readProject();

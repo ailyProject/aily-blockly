@@ -645,11 +645,12 @@ export class CompileService {
       const buildConfig = this.createBuildConfig(root, boardModule, source.code, isAilyCodeProject, context, options);
 
       const configurationBoard = options.sceneDocument?.extensions?.['simulationConfigurationBoard'];
-      if (options.graphSemanticRevision && configurationBoard) {
-        const check = await readBoardSimulationCapabilities(this.projectService, configurationBoard);
+      if (options.graphSemanticRevision) {
+        const check = await readBoardSimulationCapabilities(this.projectService, configurationBoard, { code: source.code });
         this.activeBuildLog?.append(check.message + '\n');
         this.publishBuildLog(root, check.message, 'stdout', 'doing', buildTitle);
         if (check.status === 'unsupported') throw Object.assign(new Error(check.message), { code: 'SIMULATION_CONFIGURATION_UNSUPPORTED' });
+        if (check.wifi?.status === 'unsupported') Object.assign(buildConfig, { simulationWifiRestriction: check.wifi.message });
         if (Object.keys(check.overrides).length) Object.assign(buildConfig, { simulationOverrides: check.overrides });
       }
 

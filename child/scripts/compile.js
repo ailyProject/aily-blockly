@@ -313,6 +313,13 @@ async function main() {
 
         let simulatorArtifactRequested = config.graphSemanticRevision !== undefined && (!config.hardwareSceneMetadata || hardwareSceneSupported);
         const simulatorDebugRequested = (simulatorArtifactRequested && !config.hardwareSceneMetadata) || config.simulationDebug === true;
+        if (simulatorDebugRequested && config.simulationWifiRestriction) {
+            const { dependencies } = JSON.parse(fs.readFileSync(preprocessCachePath, 'utf8'));
+            if (dependencies.some(item => item.type === 'library' && item.name === 'WiFi')) {
+                throw Object.assign(new Error('依赖分析已选择 WiFi。\n' + config.simulationWifiRestriction), { code: 'SIMULATION_CONFIGURATION_UNSUPPORTED' });
+            }
+        }
+
         if (simulatorArtifactRequested && config.hardwareSceneMetadata && boardType.startsWith('esp32:')) {
             const { dependencies } = JSON.parse(fs.readFileSync(preprocessCachePath, 'utf8'));
             const providerLibraries = ['WiFi', 'BLE', 'BluetoothSerial', 'NimBLE-Arduino'];

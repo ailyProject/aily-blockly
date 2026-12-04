@@ -2,9 +2,11 @@ import type { IMenuItem } from '../../configs/menu.config';
 import { getChildToolConfig } from '../../configs/tool.config';
 import type { ProjectService } from '@domain/project/public-api';
 
+import { checkWifiSdk, type WifiSdkCapability } from './wifi-sdk-capability';
+
 type Values = Record<string, string>;
 type Board = { boardId: string; componentPackageId?: string; packageName: string | null; fqbn: string; requiredMenuOptions: Values;
-  requiredProperties: Values; allowedPropertySets?: Values[];
+  requiredProperties: Values; wifi?: WifiSdkCapability; allowedPropertySets?: Values[];
   verifiedProfiles?: { boardPackageVersion: string; options: Record<string, string | string[]> }[]; psramInterface?: string; flashBytes: number | null };
 type Verdict = 'supported' | 'unsupported' | 'runtime-check';
 
@@ -61,14 +63,14 @@ export function savedSimulationConfigurationBoard(projectPath: string): string |
   return scene.descriptor?.document?.extensions?.simulationConfigurationBoard;
 }
 
-export async function readBoardSimulationCapabilities(project: ProjectService, configurationBoard?: unknown) {
+export async function readBoardSimulationCapabilities(project: ProjectService, configurationBoard?: unknown, source?: { code: string | null }) {
   const active = project.currentProjectPath;
   const fqbn = project.currentBoardConfig?.type;
   const name = project.getRuntimeBoardModule();
   const path = installedBoardCapabilityPath();
   const overrides: Values = {};
   const unknown = (message: string) => ({
-    status: (configurationBoard ? 'unsupported' : 'runtime-check') as Verdict, message, options: [], boards: [], overrides,
+    wifi: undefined, status: (configurationBoard ? 'unsupported' : 'runtime-check') as Verdict, message, options: [], boards: [], overrides,
   });
 
 
@@ -84,7 +86,7 @@ export async function readBoardSimulationCapabilities(project: ProjectService, c
   const boards = configurationBoard ? matchingBoards.filter(b => b.componentPackageId === configurationBoard) : matchingBoards;
   if (configurationBoard && !boards.length) return unknown('仿真配置与当前主板模型不匹配，请在仿真窗口关闭或重新选择配置。');
   if (!boards.length && candidates.length) return unknown('此编译目标有仿真模型，尚未确认与当前板卡包的对应关系。');
-  if (!boards.length) return { status: 'unsupported' as Verdict, message: '当前仿真器没有此目标的板卡模型：' + fqbn, options: [], boards: [], overrides };
+  if (!boards.length) return { wifi: undefined, status: 'unsupported' as Verdict, message: '当前仿真器没有此目标的板卡模型：' + fqbn, options: [], boards: [], overrides };
   if (boards.length !== 1) return unknown('当前编译目标对应多个板卡模型，须按电路中的实际主板核验。');
   const board = boards[0];
   const pkg = await project.getPackageJson();
@@ -131,7 +133,10 @@ export async function readBoardSimulationCapabilities(project: ProjectService, c
   const mismatches = options.filter(o => o.status === 'unsupported');
   const pending = options.filter(o => o.status === 'runtime-check').map(o => o.key);
   for (const key of Object.keys(board.requiredMenuOptions)) if (!options.some(o => o.key === key)) pending.push(key);
-  const status: Verdict = mismatches.length ? 'unsupported' : pending.length ? 'runtime-check' : 'supported';
+  const wifi = board.wifi && source ? await checkWifiSdk(project, board.wifi, source.code, selected) : undefined;
+  if (project.currentProjectPath !== active || project.getRuntimeBoardModule() !== name) throw new Error('核对仿真能力时工程或板卡已切换。');
+  const unsupported = mismatches.length > 0 || (wifi?.requested && wifi.status === 'unsupported');
+  const status: Verdict = unsupported ? 'unsupported' : pending.length || wifi?.requested && wifi.status === 'runtime-check' ? 'runtime-check' : 'supported';
   const lines = options.map(o => {
     const selected = o.values.find(v => v.selected);
     const allowed = o.values.filter(v => v.status === 'supported' && v.selectable).map(v => v.label + ' (' + v.value + ')');
@@ -143,11 +148,12 @@ export async function readBoardSimulationCapabilities(project: ProjectService, c
       o.status === 'unsupported' && '需调整为 ' + (allowed.join('、') || board.requiredMenuOptions[o.key] || '模型支持的组合'),
     ].filter(Boolean).join(' | ');
   });
+  if (wifi?.requested) lines.unshift(wifi.message);
   if (pending.length) lines.push('需运行时核验：' + pending.join('、'));
   if (!configurationBoard && mismatches.some(option => option.key in board.requiredMenuOptions)) {
     lines.push('如需保留硬件设置，可在仿真窗口主菜单开启“使用仿真配置”，再编译仿真固件。');
   }
   if (configurationBoard) lines.unshift('使用仿真配置：' + Object.entries(board.requiredMenuOptions).map(([k, v]) => k + '=' + v).join('、'));
-  return { status, boards: [board], overrides, options, message: ['仿真能力检查 ' + board.boardId + ' · ' +
-    (mismatches.length ? '当前配置不支持仿真' : pending.length ? '已知约束通过，部分配置待核验' : '配置通过'), ...lines].join('\n') };
+  return { status, wifi, boards: [board], overrides, options, message: ['仿真能力检查 ' + board.boardId + ' · ' +
+    (unsupported ? '当前配置不支持仿真' : status === 'runtime-check' ? '已知约束通过，部分配置待核验' : '配置通过'), ...lines].join('\n') };
 }

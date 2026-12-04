@@ -43,6 +43,7 @@ import { isBlocklyWorkspaceInteracting } from '../utils/blockly-performance';
 import { patchBuildMetadata, captureBuildSource } from '../../../utils/build-publication.utils';
 import { getActiveProjectGeneratorRevision } from './blockly-generator-runtime.service';
 import { readBoardSimulationCapabilities, savedSimulationConfigurationBoard } from '../../../integrations/simulator/board-capability-check';
+import { includesWifi } from '../../../integrations/simulator/wifi-sdk-capability';
 import { validateProjectSceneHeadV1 } from '@aily-project/simulator-protocol/scene';
 import type { SceneEditorDocumentV2 } from '@aily-project/scene-model';
 import { BuildSourceQueryService } from '../../../integrations/build/build-source-query.service';
@@ -1870,6 +1871,7 @@ export class _BuilderService {
     const requestLog = await createProjectBuildLog(requestedProjectPath, requestId);
 
     this.activeBuildLog = requestLog;
+    let simulationWifiRestriction: string | undefined;
     let simulationOverrides: Record<string, string> | undefined;
     let simulationCapabilities: { status: string; message: string } | undefined;
 
@@ -1939,11 +1941,18 @@ export class _BuilderService {
           this.appendCompileLog(message);
           requestLog.append(message + '\n');
         };
+        const rejectWifiBuild = (message: string): never => {
+          logSimulation(message);
+          throw Object.assign(new Error(message), { code: 'SIMULATION_CONFIGURATION_UNSUPPORTED', buildOutcome: 'not-started' });
+        };
+
         if (simulation) {
           const selectedBoard = preparation.sceneDocument
             ? preparation.sceneDocument.extensions?.['simulationConfigurationBoard']
             : savedSimulationConfigurationBoard(requestedProjectPath);
-          const check = await readBoardSimulationCapabilities(this.projectService, selectedBoard);
+          const check = await readBoardSimulationCapabilities(this.projectService, selectedBoard,
+            { code: this.blocklyService.getReusableGeneratedCode() });
+          if (check.wifi?.status === 'unsupported') simulationWifiRestriction = check.wifi.message;
           if (Object.keys(check.overrides).length) simulationOverrides = check.overrides;
           simulationCapabilities = { status: check.status, message: check.message };
           logSimulation(check.message);
@@ -1955,6 +1964,9 @@ export class _BuilderService {
               projectPath: requestedProjectPath, simulationGraphRevision: graphSemanticRevision,
             }).catch(() => undefined);
             if (delivery?.status === 'source-current' && delivery.artifactManifest && projectCurrent() && !cancellation.signal.aborted) {
+              if (simulationWifiRestriction && delivery.simulationProviders?.includes('aily.esp32s3-wifi-sdk-driver-v1')) {
+                rejectWifiBuild(simulationWifiRestriction);
+              }
               const text = '仿真复用已校验的编译产物 ' + delivery.artifactManifest.artifactId;
               logSimulation(text);
               this.passed = this.buildCompleted = true;
@@ -2209,6 +2221,8 @@ export class _BuilderService {
           assertPackage = captureBuildRequestGuard(() => readManifest());
           this.lastCode = code;
           capturedCode = code;
+          if (simulationWifiRestriction && includesWifi(code)) rejectWifiBuild(simulationWifiRestriction);
+
           
           const boardName = boardJson.name;
           const savedConfigPath = this.electronService.pathJoin(tempPath, 'build-config.json');
@@ -2251,6 +2265,7 @@ export class _BuilderService {
             appDataPath: window['path'].getAppDataPath(), za7Path: this.platformService.za7,
             devmode: this.configService.data.devmode || false,
             partitionFilePath: this.electronService.pathJoin(projectPath, 'partitions.csv'),
+            ...(simulationWifiRestriction ? { simulationWifiRestriction } : {}),
             ...(simulationOverrides ? { simulationOverrides } : {}),
             ...(isolatedCloudBuild ? { isolatedCloudBuild: true } : {}),
             ...(simulation || graphSemanticRevision || savedConfig.recordProjectDelivery === true ? { recordProjectDelivery: true } : {}),

@@ -335,6 +335,8 @@ function createBuildDeliveryAuthority({ getOwner, querySource, childRoot, captur
                 return { ...(artifactManifest ? { artifactManifest } : {}), status: 'source-current', authority: 'host-observed-build', handle: entry.handle,
                     buildId: entry.receipt.value.buildId, receiptSha256: entry.receipt.digest,
                     manifestSha256: entry.manifestDigest, sourceCaptureDigest: entry.config.sourceCapture.digest,
+                    ...(simulationGraphRevision && current.artifact.value.build?.simulationProviders
+                        ? { simulationProviders: current.artifact.value.build.simulationProviders } : {}),
                     ...(verifiedBuild ? { verifiedBuild } : {}),
                     scope: 'captured-source-and-project-boundary', currentProjectAcceptance: false };
             } catch (error) { entry.state = 'stale'; entry.error = error.message; throw error; }
