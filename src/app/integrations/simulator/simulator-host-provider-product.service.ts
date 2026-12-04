@@ -388,7 +388,14 @@ export class SimulatorHostProviderProductService {
 
           const source = await readWorkspaceSource(signal);
 
-          return source !== null && source.sha256 === artifact.build.source.sha256 && source.isCurrent();
+          if (!source || source.sha256 !== artifact.build.source.sha256 || !source.isCurrent()) return false;
+
+          if (artifact.build.graph && window['builder']?.isolatedBuildExecutionVersion === 1) {
+            const delivery = await window['ipcRenderer'].invoke('build-delivery-query', { projectPath: projectRoot,
+              simulationGraphRevision: artifact.build.graph.graphSemanticRevision, expectedArtifactId: artifact.artifactId }).catch(() => null);
+            return delivery?.status === 'source-current' && source.isCurrent();
+          }
+          return source.isCurrent();
         },
         ...(coderSource ? {
           createExecution: (readers) => {

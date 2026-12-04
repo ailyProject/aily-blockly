@@ -65,7 +65,7 @@ export class ProjectBuildReceipts {
 
   constructor(private readonly retentionMs = 10 * 60_000, private readonly completedLimit = 32,
     private readonly readPersisted?: (project: string, requestId: string) => PersistedBuild | undefined,
-    private readonly readCurrentSimulation?: (project: string, requestId: string) => Promise<PersistedBuild | undefined>) {}
+    private readonly readCurrentSimulation?: (project: string, requestId: string, retained: Record<string, any>) => Promise<PersistedBuild | undefined>) {}
 
   start(project: string, request: ProjectBuildRequest, signature: string,
     run: (control: BuildLocalFallbackControl) => Promise<Record<string, any>>, fallbackFromRequestId?: string): Promise<ProjectBuildReceiptResponse> {
@@ -149,7 +149,7 @@ export class ProjectBuildReceipts {
     const mode = retained?.['simulation'];
     if (retained?.['ok'] === true && isProjectSimulationMode(mode) && this.readPersisted) {
       const observed = this.readCurrentSimulation
-        ? await this.readCurrentSimulation(project, request.requestId) : this.readPersisted(project, request.requestId);
+        ? await this.readCurrentSimulation(project, request.requestId, retained) : this.readPersisted(project, request.requestId);
       const current = observed?.result;
       const artifactManifest = current?.['simulation'] === mode && current['ok'] === true
         ? verifiedArtifact(current['artifacts']?.artifactManifest) : undefined;

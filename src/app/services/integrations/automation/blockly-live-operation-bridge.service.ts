@@ -1,3 +1,5 @@
+import { appendProjectLog } from '../../../utils/project-log.utils';
+import { readBoardSimulationCapabilities } from '../../../integrations/simulator/board-capability-check';
 import { CoderProjectRuntimeService } from '../../../integrations/coder/coder-project-runtime.service';
 import type { ProjectSaveRequest } from '@domain/project/public-api';
 import { Inject, Injectable, NgZone, Optional } from '@angular/core';
@@ -420,7 +422,7 @@ export class BlocklyLiveOperationBridgeService {
         const receipts = this.buildReceipts ??= new ProjectBuildReceipts(undefined, undefined, (target, requestId) =>
           this.normalizePath(target) === this.normalizePath(this.projectService.currentProjectPath)
             ? readNativeBuildReceipt(target, requestId) : undefined,
-          (target, requestId) => this.readSimulationBuildReceipt(target, requestId));
+          (target, requestId, retained) => this.readSimulationBuildReceipt(target, requestId, retained));
 
         const params: ProjectBuildParameters = { ...payload.params };
         const hasFallback = Object.hasOwn(params, 'local_fallback_from_request_id');
@@ -1415,6 +1417,15 @@ export class BlocklyLiveOperationBridgeService {
         }
 
         workspaceRoot = activeProject;
+      }
+
+      if (params['toolId'] === 'simulator' && params['tool'] === 'simulator_scene_build_request' && activeProject) {
+        const check = await readBoardSimulationCapabilities(this.projectService);
+        if (check.status === 'unsupported') {
+          appendProjectLog(activeProject, 'compile', 'ERROR', check.message);
+          console.warn(check.message);
+          return { ok: false, errorCode: 'SIMULATION_CONFIGURATION_UNSUPPORTED', error: check.message, simulationCapabilities: check };
+        }
       }
 
       return this.subappAgentBridgeService.execute(params, undefined, {
@@ -2805,12 +2816,13 @@ export class BlocklyLiveOperationBridgeService {
     return this.runProjectBuildWithReceipt(projectPath, params, simulation, projectCurrent);
   }
 
-  private async readSimulationBuildReceipt(project: string, requestId: string) {
+  private async readSimulationBuildReceipt(project: string, requestId: string, retained?: Record<string, any>) {
     if (this.normalizePath(project) !== this.normalizePath(this.projectService.currentProjectPath)) return undefined;
-    if (this.projectService.getProjectMode(project) !== 'coder') return readNativeBuildReceipt(project, requestId);
+    const reuse = retained?.['result']?.reused === true && retained['result'].graphSemanticRevision;
+    if (!reuse && this.projectService.getProjectMode(project) !== 'coder') return readNativeBuildReceipt(project, requestId);
 
     try {
-      const delivery = await window['ipcRenderer'].invoke('build-delivery-query', { projectPath: project, sceneBuildRequestId: requestId });
+      const delivery = await window['ipcRenderer'].invoke('build-delivery-query', { projectPath: project, ...(reuse ? { simulationGraphRevision: reuse, expectedArtifactId: retained!['artifacts']?.artifactManifest?.artifactId } : { sceneBuildRequestId: requestId }) });
 
       if (delivery?.status === 'source-current' && delivery.artifactManifest) {
         return { state: 'completed' as const, result: { project, ok: true, simulation: 'scene',
@@ -2847,8 +2859,9 @@ export class BlocklyLiveOperationBridgeService {
     const persisted = simulation && requestId && toolResult.is_error !== true
       ? (await this.readSimulationBuildReceipt(projectPath, requestId))?.result : undefined;
 
-    const artifactManifest = persisted?.['ok'] === true && persisted['simulation'] === simulation
-      ? persisted['artifacts']?.artifactManifest : undefined;
+    const built = toolResult.metadata?.['buildResult'] as { reused?: boolean; artifactManifest?: any } | undefined;
+    const artifactManifest = simulation === 'scene' && built?.reused ? built.artifactManifest
+      : persisted?.['ok'] === true && persisted['simulation'] === simulation ? persisted['artifacts']?.artifactManifest : undefined;
 
     if (isProjectSimulationMode(simulation) && toolResult.is_error !== true && !artifactManifest) {
       return { operation: 'project_build', project: projectPath, ...unavailableSimulationArtifact(simulation),

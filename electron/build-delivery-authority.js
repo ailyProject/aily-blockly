@@ -88,6 +88,42 @@ function createBuildDeliveryAuthority({ getOwner, querySource, childRoot, captur
         return state.activationId;
     }
 
+    // A completed normal hardware build can survive a desktop restart. Validate
+    // the selected native execution and the live saved canvas without minting an upload handle.
+    async function savedSimulationArtifact(projectPath, graph, expectedArtifactId, sender) {
+        const execution = require(path.join(childRoot, 'scripts/build-execution-workspace.js'));
+        const selected = execution.resolveBuildExecution(projectPath);
+        if (!selected || selected.layout !== 'shared') return { status: 'not-reusable' };
+        const root = selected.currentProjectPath;
+        const request = path.join(root, selected.storage === 'cache' ? '.build/requests' : '.aily/build-executions',
+            selected.executionId, 'config.json');
+        const captured = readJson(request, 160 * 1024 * 1024);
+        const config = captured.value;
+        if (config.sourceCapture?.mode !== 'blockly' || config.graphSemanticRevision !== graph) return { status: 'not-reusable' };
+
+        const generation = ownerFor(sender).generation;
+        const state = (await querySource(projectPath))?.source;
+        const workspace = config.sourceCapture?.workspace;
+        if (!state || state.mode !== 'blockly' || state.boardModule !== config.boardModule
+            || !workspace || state.workspace?.documentSha256 !== workspace.documentSha256
+            || key(fs.realpathSync(state.projectPath)) !== key(fs.realpathSync(projectPath))
+            || ownerFor(sender).generation !== generation) return { status: 'not-reusable' };
+
+        const filename = path.join(root, '.build', 'aily-artifact-manifest.json');
+        const manifest = readJson(filename, 2 * 1024 * 1024);
+        const artifactId = manifest.value.artifactId;
+        if (expectedArtifactId !== undefined && expectedArtifactId !== artifactId
+            || manifest.value.build?.graph?.graphSemanticRevision !== graph || manifest.value.build?.simulationProviders?.includes(PROVIDER)) {
+            return { status: 'not-reusable' };
+        }
+        require(path.join(childRoot, 'scripts/verified-upload.js')).verifyUploadArtifact(root,
+            { artifactId, manifestSha256: manifest.digest, buildRequestPath: request, requestDigest: captured.digest });
+        if (execution.resolveBuildExecution(projectPath)?.executionId !== selected.executionId) return { status: 'not-reusable' };
+
+        return { status: 'source-current', authority: 'verified-saved-simulation-firmware',
+            artifactManifest: { path: filename, artifactId, sha256: manifest.digest, exists: true, readOnly: true } };
+    }
+
     function files(entry) {
         const directory = path.join(entry.root, '.build');
 
@@ -223,10 +259,14 @@ function createBuildDeliveryAuthority({ getOwner, querySource, childRoot, captur
                 abandon() { if (records.get(entry.key) === entry) records.delete(entry.key); },
             };
         },
-        async query(sender, { projectPath, handle, expectedArtifactId, sceneBuildRequestId } = {}) {
+        async query(sender, { projectPath, handle, expectedArtifactId, sceneBuildRequestId, simulationGraphRevision } = {}) {
             ownerFor(sender);
 
             const entry = records.get(key(fs.realpathSync(projectPath)));
+
+            if (!entry && simulationGraphRevision !== undefined && handle === undefined && /^[a-f0-9]{64}$/.test(simulationGraphRevision)) {
+                return savedSimulationArtifact(projectPath, simulationGraphRevision, expectedArtifactId, sender);
+            }
 
             if (!entry || entry.sender !== sender || (handle !== undefined && handle !== entry.handle)) throw fault('No matching build in this host lifetime.');
 
@@ -235,6 +275,10 @@ function createBuildDeliveryAuthority({ getOwner, querySource, childRoot, captur
             if (sceneBuildRequestId !== undefined && (entry.config.sourceCapture.mode !== 'coder'
                 || typeof sceneBuildRequestId !== 'string' || entry.config.buildRequestId !== sceneBuildRequestId
                 || !entry.config.graphSemanticRevision)) throw fault('The current delivery belongs to a different scene build.');
+
+            if (simulationGraphRevision !== undefined && (entry.config.sourceCapture.mode !== 'blockly'
+                || !/^[a-f0-9]{64}$/.test(simulationGraphRevision)
+                || entry.config.graphSemanticRevision !== simulationGraphRevision)) return { status: 'not-reusable' };
 
             if (expectedArtifactId !== undefined && (!/^[a-f0-9]{64}$/.test(expectedArtifactId)
                 || entry.receipt?.value.artifactId !== expectedArtifactId)) {
@@ -266,8 +310,12 @@ function createBuildDeliveryAuthority({ getOwner, querySource, childRoot, captur
                 if (JSON.stringify(sources.readBuildDeliveryInputBinding(entry.root, current.artifact.value.build.inputs,
                     entry.config.sourceCapture?.sketchInputs)) !== JSON.stringify(entry.inputBinding)) throw fault('Input evidence changed.');
 
-                const verifiedBuild = expectedArtifactId === undefined ? undefined : {
-                    artifactId: expectedArtifactId, manifestSha256: entry.manifestDigest,
+                if (simulationGraphRevision !== undefined && current.artifact.value.build?.graph?.graphSemanticRevision !== simulationGraphRevision) {
+                    return { status: 'not-reusable' };
+                }
+
+                const verifiedBuild = expectedArtifactId === undefined && simulationGraphRevision === undefined ? undefined : {
+                    artifactId: expectedArtifactId ?? current.artifact.value.artifactId, manifestSha256: entry.manifestDigest,
                     buildRequestPath: entry.requestPath, requestDigest: entry.requestFileDigest,
                 };
 
@@ -275,7 +323,7 @@ function createBuildDeliveryAuthority({ getOwner, querySource, childRoot, captur
                     require(path.join(childRoot, 'scripts/verified-upload.js')).verifyUploadArtifact(entry.root, verifiedBuild);
                 }
 
-                const artifactManifest = sceneBuildRequestId === undefined ? undefined : {
+                const artifactManifest = sceneBuildRequestId === undefined && simulationGraphRevision === undefined ? undefined : {
                     path: path.join(entry.root, '.build', 'aily-artifact-manifest.json'), exists: true, readOnly: true,
                     artifactId: current.artifact.value.artifactId, sha256: current.artifact.digest,
                 };

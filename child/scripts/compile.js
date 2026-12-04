@@ -307,8 +307,16 @@ async function main() {
         ];
 
         const builderCommand = 'aily-builder';
-        const simulatorArtifactRequested = config.graphSemanticRevision !== undefined;
-        const simulatorDebugRequested = simulatorArtifactRequested || config.simulationDebug === true;
+        let simulatorArtifactRequested = config.graphSemanticRevision !== undefined;
+        const simulatorDebugRequested = (simulatorArtifactRequested && !config.hardwareSceneMetadata) || config.simulationDebug === true;
+        if (simulatorArtifactRequested && config.hardwareSceneMetadata && boardType.startsWith('esp32:')) {
+            const { dependencies } = JSON.parse(fs.readFileSync(preprocessCachePath, 'utf8'));
+            const providerLibraries = ['WiFi', 'BLE', 'BluetoothSerial', 'NimBLE-Arduino'];
+            if (dependencies.some(item => item.type === 'library' && providerLibraries.includes(item.name))) {
+                simulatorArtifactRequested = false;
+                console.log('当前依赖需要独立的仿真传输实现；保留实体板固件，进入仿真时另行构建。');
+            }
+        }
         const capabilities = readBuilderCapabilities(builderCommand);
         const recordBuildInputs = projectSnapshot !== null || config.recordBuildInputs === true;
         const simulationTransport = await authorizeSimulationTransportProfile(config, preprocessCachePath, boardType);

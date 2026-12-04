@@ -18,7 +18,7 @@ const exact = (value, fields) => value && typeof value === 'object' && !Array.is
 function captureSppCompileIntent(config, filename, fqbn) {
     if (config.simulationTransportProfile !== undefined && config.simulationTransportProfile !== PROFILE) throw fault();
     const explicit = config.simulationTransportProfile === PROFILE;
-    if (config.simulationDebug !== true && config.graphSemanticRevision === undefined) {
+    if (config.simulationDebug !== true && (config.graphSemanticRevision === undefined || config.hardwareSceneMetadata === true)) {
         if (explicit) throw fault();
         return null;
     }

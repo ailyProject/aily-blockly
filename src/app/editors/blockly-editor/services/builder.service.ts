@@ -42,6 +42,8 @@ import { publishGeneratorMacros } from './prepared-generator-config';
 import { isBlocklyWorkspaceInteracting } from '../utils/blockly-performance';
 import { patchBuildMetadata, captureBuildSource } from '../../../utils/build-publication.utils';
 import { getActiveProjectGeneratorRevision } from './blockly-generator-runtime.service';
+import { installedBoardCapabilityPath, readBoardSimulationCapabilities } from '../../../integrations/simulator/board-capability-check';
+import { validateProjectSceneHeadV1 } from '@aily-project/simulator-protocol/scene';
 import type { SceneEditorDocumentV2 } from '@aily-project/scene-model';
 import { BuildSourceQueryService } from '../../../integrations/build/build-source-query.service';
 import { createSimulatorSceneGpioBuildMetadata } from '../../../integrations/simulator/simulator-scene-gpio-build-metadata';
@@ -1868,6 +1870,7 @@ export class _BuilderService {
     const requestLog = await createProjectBuildLog(requestedProjectPath, requestId);
 
     this.activeBuildLog = requestLog;
+    let simulationCapabilities: { status: string; message: string } | undefined;
 
     const fallback = preparation.localFallback?.local;
     let assertCloudFailureSource: (() => void) | undefined;
@@ -1929,6 +1932,48 @@ export class _BuilderService {
         }
 
         this.currentProjectPath = requestedProjectPath;
+
+        const scenePath = window['path'].join(requestedProjectPath, '.aily', 'simulator', 'scene-network-v2.json');
+        const savedScene = window['fs'].existsSync(scenePath);
+        const logSimulation = (message: string) => {
+          console.info(message);
+          this.appendCompileLog(message);
+          requestLog.append(message + '\n');
+        };
+        if (simulation || savedScene || installedBoardCapabilityPath()) {
+          const check = await readBoardSimulationCapabilities(this.projectService);
+          simulationCapabilities = { status: check.status, message: check.message };
+          logSimulation(check.message);
+          if (simulation && check.status === 'unsupported') throw Object.assign(new Error(check.message),
+            { code: 'SIMULATION_CONFIGURATION_UNSUPPORTED', buildOutcome: 'not-started' });
+
+          if (!simulation && !cloudBuild && check.boards.length && check.status !== 'unsupported' && savedScene) {
+            try {
+              const raw = JSON.parse(await this.electronService.readFileAsync(scenePath));
+              const head = await validateProjectSceneHeadV1(raw, { projectIdentity: raw.descriptor.projectIdentity, sceneId: 'main' });
+              graphSemanticRevision = head.descriptor.document.graphSemanticRevision;
+              preparation = { ...preparation, sceneDocument: head.descriptor.document, sourceDocumentSchemaVersion: 2 };
+            } catch {
+              logSimulation('保存的电路暂时无法校验。本次继续编译实体板固件，无法绑定该电路。');
+            }
+          }
+
+          if (simulation && graphSemanticRevision && !preparation.clearCache) {
+            const delivery = await window['ipcRenderer'].invoke('build-delivery-query', {
+              projectPath: requestedProjectPath, simulationGraphRevision: graphSemanticRevision,
+            }).catch(() => undefined);
+            if (delivery?.status === 'source-current' && delivery.artifactManifest && projectCurrent() && !cancellation.signal.aborted) {
+              const text = '仿真复用已校验的编译产物 ' + delivery.artifactManifest.artifactId;
+              logSimulation(text);
+              this.passed = this.buildCompleted = true;
+              this.safeUpdateNotice({ title: this.t('COMPLETE_TITLE'), text, state: 'done', setTimeout: 600000 });
+              this.workflowService.finishBuild(true);
+              const cached = { state: 'done', text, reused: true, graphSemanticRevision, artifactManifest: delivery.artifactManifest };
+              resolve(cached);
+              return;
+            }
+          }
+        }
 
         if (fallback) {
           if (!cloudBuild || backendOperation.isNested || graphSemanticRevision !== undefined) {
@@ -2147,9 +2192,12 @@ export class _BuilderService {
             if (requestedSettingsKey !== this.compileSettingsKey()) throw buildSourceStale('settings', 'Build settings changed.');
           });
 
-          const savedSource = simulation
-            ? await this.buildSourceQuery!.readSavedProjectBoundary(projectPath)
-            : undefined;
+          const savedSource = simulation ? await this.buildSourceQuery!.readSavedProjectBoundary(projectPath)
+            : graphSemanticRevision ? await this.buildSourceQuery?.readSavedProjectBoundary(projectPath).catch(() => undefined) : undefined;
+          if (!simulation && graphSemanticRevision && !savedSource) {
+            graphSemanticRevision = undefined;
+            logSimulation('当前画布尚未形成已保存的版本，本次实体板编译不发布可复用的场景固件。');
+          }
 
           // 获取最新代码，并在同一次同步 generator 调用内冻结其块映射。
           const {
@@ -2188,7 +2236,8 @@ export class _BuilderService {
             devmode: this.configService.data.devmode || false,
             partitionFilePath: this.electronService.pathJoin(projectPath, 'partitions.csv'),
             ...(isolatedCloudBuild ? { isolatedCloudBuild: true } : {}),
-            ...(simulation || savedConfig.recordProjectDelivery === true ? { recordProjectDelivery: true } : {}),
+            ...(simulation || graphSemanticRevision || savedConfig.recordProjectDelivery === true ? { recordProjectDelivery: true } : {}),
+            ...(!simulation && graphSemanticRevision ? { hardwareSceneMetadata: true } : {}),
             ...(preparation.simulationDebug === true ? { simulationDebug: true } : {}) };
 
           if (buildConfig.recordProjectDelivery) assertCloudFailureSource = undefined;
@@ -2909,7 +2958,7 @@ export class _BuilderService {
     const buildInput = capturedBuildInput(this.activeExecutionConfig?.execution, requestId);
     const buildSnapshot = this.activeExecutionConfig?.execution?.buildSnapshot ?? cloudBuildSnapshot;
 
-    return { ...outcome, ...(buildInput ? { buildInput } : {}),
+    return { ...outcome, ...(simulationCapabilities ? { simulationCapabilities } : {}), ...(buildInput ? { buildInput } : {}),
       ...(buildSnapshot ? { buildSnapshot } : {}),
       ...(cloudBuild && !(outcome as any).buildSource ? { buildSource: unavailableCloudSource() } : {}) };
     } catch (error) {

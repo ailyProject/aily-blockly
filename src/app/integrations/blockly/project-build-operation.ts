@@ -26,6 +26,7 @@ export async function runProjectBuild(
       content: JSON.stringify({
         success: true,
         message: input.preprocessOnly ? '预处理成功。' : '编译成功。',
+        ...('simulationCapabilities' in result ? { simulationCapabilities: result.simulationCapabilities } : {}),
       }),
     };
   } catch (error: any) {

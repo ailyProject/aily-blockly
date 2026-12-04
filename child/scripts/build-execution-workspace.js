@@ -35,7 +35,7 @@ const artifactManifestLimit = 2 * 1024 * 1024;
 const isSimulationMode = value => value === 'headless' || value === 'scene';
 
 function simulationBuildMode(config, operation) {
-    if (operation !== 'compile') return;
+    if (operation !== 'compile' || config.hardwareSceneMetadata === true) return;
     if (config.graphSemanticRevision !== undefined) return 'scene';
     if (config.simulationDebug === true) return 'headless';
 }

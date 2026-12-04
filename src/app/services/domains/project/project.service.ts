@@ -6985,6 +6985,7 @@ export class ProjectService {
         check: false,
         // // 其他属性 如 build.variant
         extra: {
+          sdkMenuProperties: properties,
           build: {
             variant: variant.variant,
             variant_h: variant.header
