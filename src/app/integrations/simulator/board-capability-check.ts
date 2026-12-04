@@ -3,7 +3,7 @@ import { getChildToolConfig } from '../../configs/tool.config';
 import type { ProjectService } from '@domain/project/public-api';
 
 type Values = Record<string, string>;
-type Board = { boardId: string; packageName: string | null; fqbn: string; requiredMenuOptions: Values;
+type Board = { boardId: string; componentPackageId?: string; packageName: string | null; fqbn: string; requiredMenuOptions: Values;
   requiredProperties: Values; allowedPropertySets?: Values[];
   verifiedProfiles?: { boardPackageVersion: string; options: Record<string, string | string[]> }[]; psramInterface?: string; flashBytes: number | null };
 type Verdict = 'supported' | 'unsupported' | 'runtime-check';
@@ -53,12 +53,24 @@ export function installedBoardCapabilityPath(): string | undefined {
   return dir && window['path'].join(dir, 'instruments', 'board-capabilities.json');
 }
 
-export async function readBoardSimulationCapabilities(project: ProjectService) {
+export function savedSimulationConfigurationBoard(projectPath: string): string | undefined {
+  const file = window['path'].join(projectPath, '.aily', 'simulator', 'scene-network-v2.json');
+  if (!window['fs'].existsSync(file)) return undefined;
+
+  const scene = JSON.parse(window['fs'].readFileSync(file, 'utf8'));
+  return scene.descriptor?.document?.extensions?.simulationConfigurationBoard;
+}
+
+export async function readBoardSimulationCapabilities(project: ProjectService, configurationBoard?: unknown) {
   const active = project.currentProjectPath;
   const fqbn = project.currentBoardConfig?.type;
   const name = project.getRuntimeBoardModule();
   const path = installedBoardCapabilityPath();
-  const unknown = (message: string) => ({ status: 'runtime-check' as Verdict, message, options: [], boards: [] });
+  const overrides: Values = {};
+  const unknown = (message: string) => ({
+    status: (configurationBoard ? 'unsupported' : 'runtime-check') as Verdict, message, options: [], boards: [], overrides,
+  });
+
 
   if (!fqbn || !name) return unknown('当前工程的板卡信息尚未就绪，配置需在运行时核验。');
   if (!path || !window['fs'].existsSync(path)) return unknown('当前仿真器未提供板卡能力清单，配置需在运行时核验。');
@@ -68,15 +80,33 @@ export async function readBoardSimulationCapabilities(project: ProjectService) {
   if (manifest?.schemaVersion !== 1 || !Array.isArray(manifest.boards)) return unknown('无法识别仿真器的板卡能力清单版本。');
   const candidates = manifest.boards.filter(b => b.fqbn === fqbn);
   const named = candidates.filter(b => b.packageName === name);
-  const boards = named.length ? named : candidates.filter(b => !b.packageName);
+  const matchingBoards = named.length ? named : candidates.filter(b => !b.packageName);
+  const boards = configurationBoard ? matchingBoards.filter(b => b.componentPackageId === configurationBoard) : matchingBoards;
+  if (configurationBoard && !boards.length) return unknown('仿真配置与当前主板模型不匹配，请在仿真窗口关闭或重新选择配置。');
   if (!boards.length && candidates.length) return unknown('此编译目标有仿真模型，尚未确认与当前板卡包的对应关系。');
-  if (!boards.length) return { status: 'unsupported' as Verdict, message: '当前仿真器没有此目标的板卡模型：' + fqbn, options: [], boards: [] };
+  if (!boards.length) return { status: 'unsupported' as Verdict, message: '当前仿真器没有此目标的板卡模型：' + fqbn, options: [], boards: [], overrides };
   if (boards.length !== 1) return unknown('当前编译目标对应多个板卡模型，须按电路中的实际主板核验。');
   const board = boards[0];
   const pkg = await project.getPackageJson();
   const version = name ? pkg?.dependencies?.[name] : undefined;
-  const menu = await project.getBoardConfigMenu({ persistDefaults: false });
+  const hardwareMenu = await project.getBoardConfigMenu({ persistDefaults: false });
   if (project.currentProjectPath !== active || project.getRuntimeBoardModule() !== name) throw new Error('核对仿真能力时当前工程或板卡已切换。');
+
+  let menu = hardwareMenu;
+  if (configurationBoard) {
+    for (const [key, value] of Object.entries(board.requiredMenuOptions)) {
+      const row = hardwareMenu.find(item => item.key === key);
+      const choice = row?.children?.find(item => String(item.data) === value && !item.extra?.selectAction);
+      if (!choice || (!choice.check && (row.disabled || choice.disabled))) {
+        return unknown('当前板卡 SDK 无法选择仿真配置 ' + key + '=' + value + '。');
+      }
+      if (!choice.check) overrides[key] = value;
+    }
+
+    menu = hardwareMenu.map(row => row.key && Object.hasOwn(overrides, row.key)
+      ? { ...row, children: row.children!.map(choice => ({ ...choice, check: String(choice.data) === overrides[row.key!] })) }
+      : row);
+  }
 
   const selected = Object.fromEntries(menu.flatMap(row => {
     const item = row.children?.find(v => v.check);
@@ -114,6 +144,10 @@ export async function readBoardSimulationCapabilities(project: ProjectService) {
     ].filter(Boolean).join(' | ');
   });
   if (pending.length) lines.push('需运行时核验：' + pending.join('、'));
-  return { status, boards: [board], options, message: ['仿真能力检查 ' + board.boardId + ' · ' +
+  if (!configurationBoard && mismatches.some(option => option.key in board.requiredMenuOptions)) {
+    lines.push('如需保留硬件设置，可在仿真窗口主菜单开启“使用仿真配置”，再编译仿真固件。');
+  }
+  if (configurationBoard) lines.unshift('使用仿真配置：' + Object.entries(board.requiredMenuOptions).map(([k, v]) => k + '=' + v).join('、'));
+  return { status, boards: [board], overrides, options, message: ['仿真能力检查 ' + board.boardId + ' · ' +
     (mismatches.length ? '当前配置不支持仿真' : pending.length ? '已知约束通过，部分配置待核验' : '配置通过'), ...lines].join('\n') };
 }

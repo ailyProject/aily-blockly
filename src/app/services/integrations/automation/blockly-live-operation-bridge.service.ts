@@ -1,5 +1,5 @@
 import { appendProjectLog } from '../../../utils/project-log.utils';
-import { readBoardSimulationCapabilities } from '../../../integrations/simulator/board-capability-check';
+import { readBoardSimulationCapabilities, savedSimulationConfigurationBoard } from '../../../integrations/simulator/board-capability-check';
 import { CoderProjectRuntimeService } from '../../../integrations/coder/coder-project-runtime.service';
 import type { ProjectSaveRequest } from '@domain/project/public-api';
 import { Inject, Injectable, NgZone, Optional } from '@angular/core';
@@ -1420,7 +1420,7 @@ export class BlocklyLiveOperationBridgeService {
       }
 
       if (params['toolId'] === 'simulator' && params['tool'] === 'simulator_scene_build_request' && activeProject) {
-        const check = await readBoardSimulationCapabilities(this.projectService);
+        const check = await readBoardSimulationCapabilities(this.projectService, savedSimulationConfigurationBoard(activeProject));
         if (check.status === 'unsupported') {
           appendProjectLog(activeProject, 'compile', 'ERROR', check.message);
           console.warn(check.message);
@@ -1828,7 +1828,7 @@ export class BlocklyLiveOperationBridgeService {
         return this.executeProjectBuild(payload.params || {}, currentProject);
 
       case 'simulator_abilities': {
-        const capabilities = await readBoardSimulationCapabilities(this.projectService);
+        const capabilities = await readBoardSimulationCapabilities(this.projectService, savedSimulationConfigurationBoard(currentProject));
 
         return { ok: true, operation: payload.operation, project: currentProject, ...capabilities };
       }

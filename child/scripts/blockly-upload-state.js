@@ -23,6 +23,8 @@ function captureBlocklyUploadInputs(config, generatorDigest) {
     const pkg = JSON.parse(manifest);
     if (pkg.type === 'coder') throw new Error('Blockly upload reuse cannot inspect a Coder project.');
     const records = [];
+    if (config.simulationOverrides) records.push(['simulation-board-options', Object.entries(config.simulationOverrides).sort()]);
+
     const add = filename => {
         if (!fs.existsSync(filename)) { records.push([filename, null]); return; }
         const captured = captureLibrarySource(filename);
@@ -226,6 +228,7 @@ function readBlocklyUploadArtifacts(buildPath) {
     const stat = fs.lstatSync(filename);
     if (!stat.isFile() || stat.size > 65536) throw new Error('BUILD_ARTIFACT_INVALID: Invalid upload receipt; build again.');
     const saved = JSON.parse(fs.readFileSync(filename, 'utf8'));
+    if (saved.simulationOnly) throw new Error('此固件使用了仿真配置，请使用硬件配置编译后烧录。');
     if (saved.schemaVersion !== 2) return []; // Older/custom builds retain safe discovery.
     if (saved.firmware !== captureFirmware(root) || !Array.isArray(saved.uploadFiles)
         || (saved.executionId && saved.preprocess !== readSharedPreprocess(root, { parse: false }).fingerprint)
@@ -250,6 +253,7 @@ function publishBlocklyUploadState(config, inputs) {
         const sharedPreprocess = executionId ? readSharedPreprocess(root) : undefined;
         const uploadFiles = captureGeneratedUploadFiles(root, sharedPreprocess);
         fs.writeFileSync(temporary, JSON.stringify({ schemaVersion: 2, inputs, firmware, uploadFiles,
+            ...(config.simulationOverrides ? { simulationOnly: true } : {}),
             ...(executionId ? { executionId, preprocess: sharedPreprocess.fingerprint } : {}) }), { flag: 'wx' });
         fs.renameSync(temporary, target);
     } finally { fs.rmSync(temporary, { force: true }); }

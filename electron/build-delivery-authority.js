@@ -117,7 +117,7 @@ function createBuildDeliveryAuthority({ getOwner, querySource, childRoot, captur
             return { status: 'not-reusable' };
         }
         require(path.join(childRoot, 'scripts/verified-upload.js')).verifyUploadArtifact(root,
-            { artifactId, manifestSha256: manifest.digest, buildRequestPath: request, requestDigest: captured.digest });
+            { artifactId, manifestSha256: manifest.digest, buildRequestPath: request, requestDigest: captured.digest }, { simulation: true });
         if (execution.resolveBuildExecution(projectPath)?.executionId !== selected.executionId) return { status: 'not-reusable' };
 
         return { status: 'source-current', authority: 'verified-saved-simulation-firmware',
@@ -320,7 +320,7 @@ function createBuildDeliveryAuthority({ getOwner, querySource, childRoot, captur
                 };
 
                 if (verifiedBuild) {
-                    require(path.join(childRoot, 'scripts/verified-upload.js')).verifyUploadArtifact(entry.root, verifiedBuild);
+                    require(path.join(childRoot, 'scripts/verified-upload.js')).verifyUploadArtifact(entry.root, verifiedBuild, { simulation: simulationGraphRevision !== undefined });
                 }
 
                 const artifactManifest = sceneBuildRequestId === undefined && simulationGraphRevision === undefined ? undefined : {

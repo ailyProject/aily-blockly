@@ -64,7 +64,7 @@ const cancellation = load('src/app/services/domains/build/build-cancellation.ts'
 const { runProjectBuild } = load('src/app/integrations/blockly/project-build-operation.ts', { '@domain/build/public-api': cancellation });
 const cloudProgress = load('src/app/utils/cloud-build-progress.utils.ts');
 
-const { ProjectBuildReceipts } = load('src/app/services/integrations/automation/project-build-receipts.ts', {
+const { ProjectBuildReceipts, isProjectSimulationMode } = load('src/app/services/integrations/automation/project-build-receipts.ts', {
   '../../../utils/cloud-build-progress.utils': cloudProgress,
 });
 
@@ -94,7 +94,8 @@ const domain = methods('src/app/services/domains/build/builder.service.ts', 'Bui
   });
 
 const bridge = methods('src/app/services/integrations/automation/blockly-live-operation-bridge.service.ts',
-  'BlocklyLiveOperationBridgeService', ['executeProjectBuild'], {
+  'BlocklyLiveOperationBridgeService', ['executeProjectBuild', 'runProjectBuildWithReceipt'], {
+    isProjectSimulationMode,
     runProjectBuild, buildFallbackControl: Symbol('buildFallbackControl'),
   });
 
@@ -148,7 +149,7 @@ function fixture(t) {
 
   const previousWindow = global.window;
 
-  global.window = { fs: { existsSync: fs.existsSync, readFileSync: fs.readFileSync } };
+  global.window = { path: { join: path.join }, fs: { existsSync: fs.existsSync, readFileSync: fs.readFileSync } };
 
   t.after(() => { global.window = previousWindow; });
 

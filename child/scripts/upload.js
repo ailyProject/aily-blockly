@@ -470,6 +470,8 @@ async function main() {
                 ({ workspace, selected } = require('./shared-build-firmware').acquireSharedBuildFirmware(original));
             } else selected = require('./build-execution-workspace').resolveBuildExecution(original.logicalProjectPath);
 
+            if (selected?.simulationOnly) throw new Error('此固件使用了仿真配置，请使用硬件配置编译后烧录。');
+
             if (!selected || selected.currentProjectPath !== currentProjectPath || selected.buildPath !== buildPath
                 || selected.buildRequestId !== original.buildRequestId || selected.inputDigest !== original.inputDigest) {
                 throw new Error('BUILD_ARTIFACT_STALE: Upload does not belong to the current completed build execution.');

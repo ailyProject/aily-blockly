@@ -42,7 +42,7 @@ import { publishGeneratorMacros } from './prepared-generator-config';
 import { isBlocklyWorkspaceInteracting } from '../utils/blockly-performance';
 import { patchBuildMetadata, captureBuildSource } from '../../../utils/build-publication.utils';
 import { getActiveProjectGeneratorRevision } from './blockly-generator-runtime.service';
-import { installedBoardCapabilityPath, readBoardSimulationCapabilities } from '../../../integrations/simulator/board-capability-check';
+import { readBoardSimulationCapabilities, savedSimulationConfigurationBoard } from '../../../integrations/simulator/board-capability-check';
 import { validateProjectSceneHeadV1 } from '@aily-project/simulator-protocol/scene';
 import type { SceneEditorDocumentV2 } from '@aily-project/scene-model';
 import { BuildSourceQueryService } from '../../../integrations/build/build-source-query.service';
@@ -1870,6 +1870,7 @@ export class _BuilderService {
     const requestLog = await createProjectBuildLog(requestedProjectPath, requestId);
 
     this.activeBuildLog = requestLog;
+    let simulationOverrides: Record<string, string> | undefined;
     let simulationCapabilities: { status: string; message: string } | undefined;
 
     const fallback = preparation.localFallback?.local;
@@ -1933,32 +1934,23 @@ export class _BuilderService {
 
         this.currentProjectPath = requestedProjectPath;
 
-        const scenePath = window['path'].join(requestedProjectPath, '.aily', 'simulator', 'scene-network-v2.json');
-        const savedScene = window['fs'].existsSync(scenePath);
         const logSimulation = (message: string) => {
           console.info(message);
           this.appendCompileLog(message);
           requestLog.append(message + '\n');
         };
-        if (simulation || savedScene || installedBoardCapabilityPath()) {
-          const check = await readBoardSimulationCapabilities(this.projectService);
+        if (simulation) {
+          const selectedBoard = preparation.sceneDocument
+            ? preparation.sceneDocument.extensions?.['simulationConfigurationBoard']
+            : savedSimulationConfigurationBoard(requestedProjectPath);
+          const check = await readBoardSimulationCapabilities(this.projectService, selectedBoard);
+          if (Object.keys(check.overrides).length) simulationOverrides = check.overrides;
           simulationCapabilities = { status: check.status, message: check.message };
           logSimulation(check.message);
-          if (simulation && check.status === 'unsupported') throw Object.assign(new Error(check.message),
+          if (check.status === 'unsupported') throw Object.assign(new Error(check.message),
             { code: 'SIMULATION_CONFIGURATION_UNSUPPORTED', buildOutcome: 'not-started' });
 
-          if (!simulation && !cloudBuild && check.boards.length && check.status !== 'unsupported' && savedScene) {
-            try {
-              const raw = JSON.parse(await this.electronService.readFileAsync(scenePath));
-              const head = await validateProjectSceneHeadV1(raw, { projectIdentity: raw.descriptor.projectIdentity, sceneId: 'main' });
-              graphSemanticRevision = head.descriptor.document.graphSemanticRevision;
-              preparation = { ...preparation, sceneDocument: head.descriptor.document, sourceDocumentSchemaVersion: 2 };
-            } catch {
-              logSimulation('保存的电路暂时无法校验。本次继续编译实体板固件，无法绑定该电路。');
-            }
-          }
-
-          if (simulation && graphSemanticRevision && !preparation.clearCache) {
+          if (graphSemanticRevision && !preparation.clearCache) {
             const delivery = await window['ipcRenderer'].invoke('build-delivery-query', {
               projectPath: requestedProjectPath, simulationGraphRevision: graphSemanticRevision,
             }).catch(() => undefined);
@@ -2192,12 +2184,7 @@ export class _BuilderService {
             if (requestedSettingsKey !== this.compileSettingsKey()) throw buildSourceStale('settings', 'Build settings changed.');
           });
 
-          const savedSource = simulation ? await this.buildSourceQuery!.readSavedProjectBoundary(projectPath)
-            : graphSemanticRevision ? await this.buildSourceQuery?.readSavedProjectBoundary(projectPath).catch(() => undefined) : undefined;
-          if (!simulation && graphSemanticRevision && !savedSource) {
-            graphSemanticRevision = undefined;
-            logSimulation('当前画布尚未形成已保存的版本，本次实体板编译不发布可复用的场景固件。');
-          }
+          let savedSource = simulation ? await this.buildSourceQuery!.readSavedProjectBoundary(projectPath) : undefined;
 
           // 获取最新代码，并在同一次同步 generator 调用内冻结其块映射。
           const {
@@ -2231,10 +2218,40 @@ export class _BuilderService {
           const savedConfig = window['path'].isExists(savedConfigPath)
             ? JSON.parse(window['fs'].readFileSync(savedConfigPath, 'utf8')) : {};
 
+          let hardwareSceneMetadata: ReturnType<typeof createSimulatorSceneGpioBuildMetadata> | undefined;
+          if (!simulation && !cloudBuild && this.isolatedBuilds()) {
+            const scenePath = window['path'].join(projectPath, '.aily', 'simulator', 'scene-network-v2.json');
+            if (window['fs'].existsSync(scenePath)) {
+              // A normal build may also supply a scene artifact. Its firmware never depends on that optional metadata.
+              try {
+                const raw = JSON.parse(await this.electronService.readFileAsync(scenePath));
+                const head = await validateProjectSceneHeadV1(raw, { projectIdentity: raw.descriptor.projectIdentity, sceneId: 'main' });
+                const document = head.descriptor.document;
+                const check = await readBoardSimulationCapabilities(this.projectService);
+                if (check.boards.length && check.status !== 'unsupported') {
+                  const boundary = await this.buildSourceQuery!.readSavedProjectBoundary(projectPath);
+                  if (boundary.boardModule === boardModule && sourceWorkspace
+                    && boundary.workspace.documentSha256 === await sha256Hex(sourceWorkspace.documentText)
+                    && boundary.workspace.revision === sourceWorkspace.revision
+                    && boundary.workspace.runtimeRevision === sourceWorkspace.runtimeRevision
+                    && boundary.workspace.pageId === sourceWorkspace.pageId) {
+                    hardwareSceneMetadata = createSimulatorSceneGpioBuildMetadata(document, code, document.graphSemanticRevision);
+                    graphSemanticRevision = document.graphSemanticRevision;
+                    preparation = { ...preparation, sceneDocument: document, sourceDocumentSchemaVersion: 2 };
+                    savedSource = boundary;
+                  }
+                }
+              } catch {
+                // No reusable scene binding. The normal build captures its own hardware inputs below.
+              }
+            }
+          }
+
           const buildConfig: any = { currentProjectPath: projectPath, boardModule, code, blockSourceMappings, projectMacros, generatedArtifacts,
             appDataPath: window['path'].getAppDataPath(), za7Path: this.platformService.za7,
             devmode: this.configService.data.devmode || false,
             partitionFilePath: this.electronService.pathJoin(projectPath, 'partitions.csv'),
+            ...(simulationOverrides ? { simulationOverrides } : {}),
             ...(isolatedCloudBuild ? { isolatedCloudBuild: true } : {}),
             ...(simulation || graphSemanticRevision || savedConfig.recordProjectDelivery === true ? { recordProjectDelivery: true } : {}),
             ...(!simulation && graphSemanticRevision ? { hardwareSceneMetadata: true } : {}),
@@ -2243,7 +2260,7 @@ export class _BuilderService {
           if (buildConfig.recordProjectDelivery) assertCloudFailureSource = undefined;
           if (!sourceWorkspace) throw new Error('Build source workspace capture is unavailable.');
 
-          if (savedSource && (savedSource.boardModule !== boardModule
+          if (simulation && savedSource && (savedSource.boardModule !== boardModule
             || savedSource.workspace.documentSha256 !== await sha256Hex(sourceWorkspace.documentText)
             || savedSource.workspace.revision !== sourceWorkspace.revision
             || savedSource.workspace.runtimeRevision !== sourceWorkspace.runtimeRevision
@@ -2333,7 +2350,7 @@ export class _BuilderService {
             delete localConfig.isolatedCloudBuild;
 
             if (graphSemanticRevision && this.isolatedBuilds()) {
-              localConfig.sceneGpioMetadata = createSimulatorSceneGpioBuildMetadata(
+              localConfig.sceneGpioMetadata = hardwareSceneMetadata ?? createSimulatorSceneGpioBuildMetadata(
                 preparation.sceneDocument!, code, graphSemanticRevision,
               );
             }

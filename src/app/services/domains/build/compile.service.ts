@@ -1,3 +1,4 @@
+import { readBoardSimulationCapabilities } from '../../../integrations/simulator/board-capability-check';
 import type { SceneEditorDocumentV2 } from '@aily-project/scene-model';
 import { Inject, Injectable } from '@angular/core';
 import { TranslateService } from '@ngx-translate/core';
@@ -642,6 +643,15 @@ export class CompileService {
       assertManifest(); assertCloudContext();
 
       const buildConfig = this.createBuildConfig(root, boardModule, source.code, isAilyCodeProject, context, options);
+
+      const configurationBoard = options.sceneDocument?.extensions?.['simulationConfigurationBoard'];
+      if (options.graphSemanticRevision && configurationBoard) {
+        const check = await readBoardSimulationCapabilities(this.projectService, configurationBoard);
+        this.activeBuildLog?.append(check.message + '\n');
+        this.publishBuildLog(root, check.message, 'stdout', 'doing', buildTitle);
+        if (check.status === 'unsupported') throw Object.assign(new Error(check.message), { code: 'SIMULATION_CONFIGURATION_UNSUPPORTED' });
+        if (Object.keys(check.overrides).length) Object.assign(buildConfig, { simulationOverrides: check.overrides });
+      }
 
       if (options.graphSemanticRevision) Object.assign(buildConfig, {
         graphSemanticRevision: options.graphSemanticRevision,

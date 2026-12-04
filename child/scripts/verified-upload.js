@@ -46,7 +46,7 @@ function readFile(root, relative, limit) {
 
 /** Reuse the host-observed build boundary; this does not decide whether a
  * simulation passed. The Agent supplies the ID from its verified run. */
-function verifyUploadArtifact(projectPath, expected) {
+function verifyUploadArtifact(projectPath, expected, { simulation = false } = {}) {
     if (!expected || !sha(expected.artifactId) || !sha(expected.manifestSha256) || !sha(expected.requestDigest)) {
         fail('Verified build identity is missing.');
     }
@@ -64,6 +64,7 @@ function verifyUploadArtifact(projectPath, expected) {
     if (hash(requestBytes) !== expected.requestDigest) fail('Build request changed.');
 
     const config = JSON.parse(requestBytes);
+    if (config.simulationOverrides && !simulation) unsupported('此固件使用了仿真配置，请使用硬件配置编译后烧录。');
 
     if (sharedRequest && (config.execution?.layout !== 'shared' || config.execution.id !== sharedRequest[1]
         || (config.execution.storage === 'cache') !== relativeRequest.startsWith('.build/requests/'))) {

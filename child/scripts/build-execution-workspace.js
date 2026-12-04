@@ -306,6 +306,8 @@ function snapshot(config, target, copy, { compilerInputsOnly = false, retainedAb
         } else fail('Unsupported execution source entry.');
     };
 
+    if (config.simulationOverrides) inputs.push(['simulation-board-options', hash(JSON.stringify(canonical(config.simulationOverrides)))]);
+
     inputs.push(['package.json', hash(JSON.stringify(compilerInputsOnly ? canonical(manifest) : manifest))]);
 
     if (copy) fs.writeFileSync(path.join(target, 'package.json'), JSON.stringify(manifest, null, 2), { flag: 'wx' });
@@ -484,7 +486,7 @@ function prepareBuildExecution(config, workspace, operation = 'compile', { share
         delete prepared.sceneGpioMetadata;
     }
 
-    const record = { ...execution, status: 'prepared', sourceCapture: prepared.sourceCapture,
+    const record = { ...execution, ...(config.simulationOverrides ? { simulationOverrides: config.simulationOverrides } : {}), status: 'prepared', sourceCapture: prepared.sourceCapture,
         ...(shared ? { boardModule: config.boardModule, generator, generatedHeaders: config.generatedArtifacts !== undefined, compilerInputDigest, configDigest: hash(JSON.stringify(prepared)),
             ...(savedDocumentHash ? { savedDocumentHash } : {}) } : {}) };
 
@@ -1114,7 +1116,7 @@ function completedExecution(projectPath) {
     // A directory or exit code alone is never a firmware receipt.
     const upload = require('./blockly-upload-state');
 
-    const config = store.cache ? { currentProjectPath: root, execution: record, boardModule: record.boardModule }
+    const config = store.cache ? { currentProjectPath: root, execution: record, boardModule: record.boardModule, simulationOverrides: record.simulationOverrides }
         : json(path.join(folder, 'config.json'), configurationLimit);
 
     if (store.cache ? !SHA256.test(record.generator) || record.storage !== 'cache'
@@ -1179,7 +1181,8 @@ function resolveBuildExecution(projectPath, liveConfig) {
             || !samePath(currentExecutionStore(projectPath).pointer, store.pointer)
             || JSON.stringify(json(store.pointer)) !== JSON.stringify(pointer)) return null;
 
-        return { currentProjectPath: root, logicalProjectPath: store.root, buildPath: path.join(root, '.build'),
+        return { ...(config.simulationOverrides ? { simulationOnly: true } : {}),
+            currentProjectPath: root, logicalProjectPath: store.root, buildPath: path.join(root, '.build'),
             preprocessPath: path.join(root, '.temp', 'preprocess.json'), buildRequestId: record.buildRequestId, inputDigest: record.inputDigest,
             ...(record.isolatedRecovery ? { isolatedRecovery: true, executionId: record.id } : {}),
             ...(record.layout === SHARED ? { executionId: record.id, layout: SHARED, ...(store.cache ? { storage: 'cache' } : {}) } : {}) };

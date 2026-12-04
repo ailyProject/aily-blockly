@@ -18,6 +18,7 @@ function acquireSharedBuildFirmware(reference) {
         if (!selected || selected.layout !== 'shared' || selected.executionId !== reference.executionId
             || selected.buildRequestId !== reference.buildRequestId || selected.inputDigest !== reference.inputDigest
             || selected.buildPath !== reference.buildPath) throw stale();
+        if (selected.simulationOnly) throw new Error('此固件使用了仿真配置，请使用硬件配置编译后烧录。');
         return { workspace, selected };
     } catch (error) { workspace.release(); throw error; }
 }

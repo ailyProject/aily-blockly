@@ -197,7 +197,13 @@ async function preprocessProject(config, workspace) {
 
     const dependencies = projectPackageJson.dependencies || {};
     const macros = projectPackageJson.macros || projectPackageJson.MACROS || (projectPackageJson.projectConfig && projectPackageJson.projectConfig.macros) || [];
-    const projectConfig = projectPackageJson.projectConfig || {};
+    const projectConfig = { ...projectPackageJson.projectConfig };
+    if (config.simulationOverrides) {
+        if (config.hardwareSceneMetadata || (!config.graphSemanticRevision && !config.simulationDebug)) {
+            throw new Error('Simulation board options require a simulation build.');
+        }
+        Object.assign(projectConfig, config.simulationOverrides);
+    }
     // 3. 读取板子信息
     const boardModulePath = path.join(currentProjectPath, 'node_modules', boardModule);
     const boardJsonPath = path.join(boardModulePath, 'board.json');

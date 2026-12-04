@@ -168,7 +168,12 @@ async function main() {
         confirmSharedBuildInputs(config);
         invalidateBuildDelivery(currentProjectPath);
 
-        const projectSnapshot = config.recordProjectDelivery === true ? captureProjectSources(config) : null;
+        const builderCommand = 'aily-builder';
+        const capabilities = readBuilderCapabilities(builderCommand);
+        const hardwareSceneSupported = capabilities.artifact && capabilities.graph && capabilities.workspace
+            && (capabilities.inputs || capabilities.verification);
+        const recordDelivery = config.recordProjectDelivery === true && (!config.hardwareSceneMetadata || hardwareSceneSupported);
+        const projectSnapshot = recordDelivery ? captureProjectSources(config) : null;
 
         // 1. 路径准备（Coder 编译入口见 package.json.entry，产物输出到 .aily/build/<framework>）
         if (!isAilyCode) invalidateBlocklyUploadState(currentProjectPath);
@@ -306,18 +311,15 @@ async function main() {
             '--preprocess-result', `"${preprocessCachePath}"`,
         ];
 
-        const builderCommand = 'aily-builder';
-        let simulatorArtifactRequested = config.graphSemanticRevision !== undefined;
+        let simulatorArtifactRequested = config.graphSemanticRevision !== undefined && (!config.hardwareSceneMetadata || hardwareSceneSupported);
         const simulatorDebugRequested = (simulatorArtifactRequested && !config.hardwareSceneMetadata) || config.simulationDebug === true;
         if (simulatorArtifactRequested && config.hardwareSceneMetadata && boardType.startsWith('esp32:')) {
             const { dependencies } = JSON.parse(fs.readFileSync(preprocessCachePath, 'utf8'));
             const providerLibraries = ['WiFi', 'BLE', 'BluetoothSerial', 'NimBLE-Arduino'];
             if (dependencies.some(item => item.type === 'library' && providerLibraries.includes(item.name))) {
                 simulatorArtifactRequested = false;
-                console.log('当前依赖需要独立的仿真传输实现；保留实体板固件，进入仿真时另行构建。');
             }
         }
-        const capabilities = readBuilderCapabilities(builderCommand);
         const recordBuildInputs = projectSnapshot !== null || config.recordBuildInputs === true;
         const simulationTransport = await authorizeSimulationTransportProfile(config, preprocessCachePath, boardType);
 
@@ -330,7 +332,7 @@ async function main() {
             throw new Error('Current Builder cannot record build-graph facts with workspace ownership; upgrade it before requesting project delivery.');
         }
 
-        if (simulatorArtifactRequested && (!capabilities.artifact || !capabilities.graph || !capabilities.debug)) {
+        if (simulatorArtifactRequested && !config.hardwareSceneMetadata && (!capabilities.artifact || !capabilities.graph || !capabilities.debug)) {
             throw new Error('Current Builder does not support Scene-bound simulation debug artifacts; upgrade it before simulating.');
         }
 
@@ -515,7 +517,7 @@ async function main() {
             throw new Error(`编译进程异常退出，退出码: ${exitCode}`);
         }
 
-        if (isAilyCode) publishCoderUploadState(config, uploadInputs);
+        if (isAilyCode && !config.simulationOverrides) publishCoderUploadState(config, uploadInputs);
 
         logger.log('编译完成');
     } catch (error) {
