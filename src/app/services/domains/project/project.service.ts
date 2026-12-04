@@ -2645,8 +2645,8 @@ export class ProjectService {
     } finally { lifecycle.release(); }
   }
 
-  async selectAndOpenProject({ defaultPath, beforeOpen, asCopy = false }: {
-    defaultPath?: string; beforeOpen?: () => Promise<boolean>; asCopy?: boolean;
+  async selectAndOpenProject({ defaultPath, beforeOpen }: {
+    defaultPath?: string; beforeOpen?: () => Promise<boolean>;
   } = {}): Promise<boolean> {
     const current = this.captureCurrentProjectGuard();
     const revision = this.projectNavigationIntentRevision;
@@ -2655,18 +2655,18 @@ export class ProjectService {
     try {
       const selection = await window['ipcRenderer'].invoke('dialog-select-files', {
         defaultPath,
-        title: this.translate.instant(asCopy ? 'PROJECT.LOCK_OPEN_COPY' : 'MENU.PROJECT_OPEN'),
+        title: this.translate.instant('MENU.PROJECT_OPEN'),
         properties: ['openDirectory'],
       });
       selected = selection?.filePaths?.[0];
       if (selection?.canceled || !selected || !stillCurrent()) return false;
       if ((beforeOpen && !await beforeOpen()) || !stillCurrent()) return false;
 
-      return asCopy ? await this.openProjectCopy(selected, stillCurrent) : await this.projectOpen(selected);
+      return await this.projectOpen(selected);
     } catch (error) {
       const title = this.translate.instant('PROJECT.CANNOT_OPEN_PROJECT').trim();
       const failures = this.operationFailures;
-      if (failures?.report) failures.report({ operation: asCopy ? 'project_import' : 'project_open', title, error,
+      if (failures?.report) failures.report({ operation: 'project_open', title, error,
         projectPath: selected, stage: selected ? 'open-directory' : 'select-directory' });
       else this.message.error(`${title} ${error instanceof Error ? error.message : String(error)}`);
       return false;
