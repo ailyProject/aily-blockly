@@ -353,18 +353,13 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
     const needsDependencyRepair = !dependenciesInstalled && !await this.npmService.installedOk(projectPath, session);
     assertCurrent();
     if (needsDependencyRepair) {
-      // 终端进入项目目录，安装项目依赖
-      // this.uiService.updateFooterState({ state: 'doing', text: this.translate.instant('BLOCKLY_EDITOR.INSTALLING_DEPS') });
-      setTimeout(() => {
-        try { assertCurrent(); } catch { return; }
-        this.noticeService.update({
-          title: this.translate.instant('NPM.INSTALLING_TITLE'),
-          text: this.translate.instant('BLOCKLY_EDITOR.INSTALLING_DEPS'),
-          state: 'doing',
-          icon: 'fa-light fa-cubes',
-          showProgress: false,
-        });
-      }, 0);
+      const preparation = this.noticeService.beginPreparation({
+        title: this.translate.instant('NPM.INSTALLING_TITLE'),
+        text: this.translate.instant('BLOCKLY_EDITOR.INSTALLING_DEPS'),
+        state: 'doing',
+        icon: 'fa-light fa-cubes',
+        showProgress: false,
+      }, false);
       try {
         // 项目依赖安装随 devmode 选择 Linux 仓库；Arduino 项目不附加专用 registry。
         const host = window['libraryDependencies'];
@@ -375,6 +370,8 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
         assertCurrent();
         dependencyInstallError = (error as Error)?.message || String(error);
         console.warn('[ProjectLoad] npm install failed:', error);
+      } finally {
+        preparation?.close();
       }
       assertCurrent();
       const installedAfterAttempt = await this.npmService.installedOk(projectPath);
@@ -407,7 +404,7 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
         }
 
         missingDeclaredLibraries.push(...missingLibraries);
-        console.error('[ProjectLoad] continuing with missing Blockly libraries:', missingLibraries);
+        console.warn('[ProjectLoad] opening missing Blockly library recovery:', missingLibraries);
       }
     }
     // 3. 加载开发板module中的board.json
@@ -555,11 +552,11 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
     this.scheduleProjectLoadedCodeRefresh();
     void this.promptLoginForAuthRequiredBoard(projectPath, session);
 
-    if (missingDeclaredLibraries.length > 0) {
-      const libraryNames = missingDeclaredLibraries.join(', ');
+    const stillMissingLibraries = missingDeclaredLibraries.filter(name => !this.isBlocklyLibraryPackageReady(projectPath, name));
+    if (stillMissingLibraries.length > 0) {
       this.noticeService.update({
         title: '项目已加载，部分积木库缺失',
-        text: `缺失积木库：${libraryNames}`,
+        text: `缺失积木库：${stillMissingLibraries.join(', ')}`,
         detail: dependencyInstallError || '请检查 package.json 中的库版本或本地 file: 路径。',
         state: 'error',
         sendToLog: false,
@@ -576,12 +573,12 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
       void this.projectService.hydrateCloudBoardAfterOpen(boardJson, assertCurrent,
         publish => this.blocklyService.runProjectOperation(async () => publish())).then(profile => {
         if (profile && !session.signal.aborted) return this.finishOpenedBoardDependencies(
-          session, assertCurrent, missingDeclaredLibraries.length, profile);
+          session, assertCurrent, stillMissingLibraries.length, profile);
       }).catch(error => {
         if (!session.signal.aborted) console.warn('[ProjectLoad] Background board resources:', error);
       });
     } else {
-      await this.finishOpenedBoardDependencies(session, assertCurrent, missingDeclaredLibraries.length);
+      await this.finishOpenedBoardDependencies(session, assertCurrent, stillMissingLibraries.length);
     }
   }
 

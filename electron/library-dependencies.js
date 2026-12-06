@@ -498,37 +498,50 @@ class LibraryDependencies {
       if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) throw fault('LIBRARY_ENVIRONMENT_INVALID', 'Invalid target manifest.');
       if (!coderHistory)
         files['package.json'].content = retainDerivedManifest(files['package.json'].content, fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
-      this.environment.begin(root, { operation: request.operation || 'environment-configure', requestId: request.requestId,
+      const restoreOnFailure = request.operation === 'environment-reconcile' && !request.programRef && !this.environment.owned.has(root);
+      const preparation = this.environment.begin(root, { operation: request.operation || 'environment-configure', requestId: request.requestId,
         files: originalFiles, effectiveFiles: files, ...(request.programRef ? { programRef: request.programRef } : {}) }, this.states.get(root), assertCurrent);
-      // The desired bytes are durable before the first manifest/lock write.
-      for (const [name, value] of Object.entries(files)) {
-        const file = path.join(root, name), temporary = `${file}.${require('node:crypto').randomUUID()}.tmp`;
-        if (value.content === null) {
-          if (fs.existsSync(file)) fs.renameSync(file, path.join(this.environment.owned.get(root).folder, `replaced-${name.replace(/\W/g, '-')}`));
-        } else {
-          const descriptor = fs.openSync(temporary, 'wx', 0o600);
-          try { fs.writeFileSync(descriptor, value.content); fs.fsyncSync(descriptor); } finally { fs.closeSync(descriptor); }
-          assertCurrent(); fs.renameSync(temporary, file);
+      try {
+        // The desired bytes are durable before the first manifest/lock write.
+        for (const [name, value] of Object.entries(files)) {
+          const file = path.join(root, name), temporary = `${file}.${require('node:crypto').randomUUID()}.tmp`;
+          if (value.content === null) {
+            if (fs.existsSync(file)) fs.renameSync(file, path.join(preparation.folder, `replaced-${name.replace(/\W/g, '-')}`));
+          } else {
+            const descriptor = fs.openSync(temporary, 'wx', 0o600);
+            try { fs.writeFileSync(descriptor, value.content); fs.fsyncSync(descriptor); } finally { fs.closeSync(descriptor); }
+            assertCurrent(); fs.renameSync(temporary, file);
+          }
         }
-      }
-      await this.run(root, { add: [], remove: [], options: { ...request.options, installLinks: false }, reconcileOnly: true });
-      assertCurrent();
-      if (!coderHistory && !['package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock'].some(name => Object.hasOwn(files, name))) {
-        // A normal board/config change asks npm to produce its own matching
-        // lock. History supplied an exact lock and must retain those bytes.
-        await this.run(root, { add: [], remove: [], options: { ...request.options, installLinks: false }, save: true });
+        await this.run(root, { add: [], remove: [], options: { ...request.options, installLinks: false }, reconcileOnly: true });
         assertCurrent();
-        if (!sameLibraryInput(files['package.json'].content, fs.readFileSync(path.join(root, 'package.json'), 'utf8'))) throw conflict();
-        const temporary = path.join(root, `.package.json.${require('node:crypto').randomUUID()}.tmp`);
-        try {
-          fs.writeFileSync(temporary, files['package.json'].content, { flag: 'wx' });
-          assertCurrent(); fs.renameSync(temporary, path.join(root, 'package.json'));
-        } finally { fs.rmSync(temporary, { force: true }); }
-      }
-      await this.prepareSources(root, assertCurrent);
-      for (const [name, value] of Object.entries(files)) {
-        const actual = fs.existsSync(path.join(root, name)) ? fs.readFileSync(path.join(root, name), 'utf8') : null;
-        if (actual !== value.content) throw conflict();
+        if (!coderHistory && !['package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock'].some(name => Object.hasOwn(files, name))) {
+          // A normal board/config change asks npm to produce its own matching
+          // lock. History supplied an exact lock and must retain those bytes.
+          await this.run(root, { add: [], remove: [], options: { ...request.options, installLinks: false }, save: true });
+          assertCurrent();
+          if (!sameLibraryInput(files['package.json'].content, fs.readFileSync(path.join(root, 'package.json'), 'utf8'))) throw conflict();
+          const temporary = path.join(root, `.package.json.${require('node:crypto').randomUUID()}.tmp`);
+          try {
+            fs.writeFileSync(temporary, files['package.json'].content, { flag: 'wx' });
+            assertCurrent(); fs.renameSync(temporary, path.join(root, 'package.json'));
+          } finally { fs.rmSync(temporary, { force: true }); }
+        }
+        await this.prepareSources(root, assertCurrent);
+        for (const [name, value] of Object.entries(files)) {
+          const actual = fs.existsSync(path.join(root, name)) ? fs.readFileSync(path.join(root, name), 'utf8') : null;
+          if (actual !== value.content) throw conflict();
+        }
+      } catch (error) {
+        // Once a standalone reconcile fails, the manual recovery needs its own
+        // request. Restore this checkpoint while its original lock is held.
+        if (restoreOnFailure) {
+          try { this.environment.restore(root, preparation, assertCurrent); }
+          catch (rollback) {
+            throw new AggregateError([error, rollback], `依赖修复失败，恢复原依赖也失败：${error.message}；${rollback.message}`);
+          }
+        }
+        throw error;
       }
       this.states.delete(root);
       const completed = this.environment.complete(root, assertCurrent);
