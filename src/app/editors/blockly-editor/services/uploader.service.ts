@@ -994,8 +994,10 @@ export class _UploaderService {
         let fullErrorText = '';
         let firmwareWriteObserved = false;
         const reportSerialOpenFailure = (detail: string) => {
-          if (this.cancelled || firmwareWriteObserved || typeof capturedSerialPort !== 'string'
-            || (capturedPortInfo?.type && capturedPortInfo.type !== 'serial') || !isSerialPortOpenBusy(detail)) return;
+          if (this.cancelled || active.cleanupUnconfirmed || firmwareWriteObserved
+            || reportsFirmwareWrite(detail) || typeof capturedSerialPort !== 'string'
+            || (capturedPortInfo?.type && capturedPortInfo.type !== 'serial')
+            || !isSerialPortOpenBusy(detail, capturedSerialPort)) return;
           const text = this.uploadT('SERIAL_PORT_BUSY', { port: capturedSerialPort });
           return serialUploadConflict(capturedSerialPort, { status: 'unconfirmed' }, text, detail);
         };
@@ -1100,6 +1102,7 @@ export class _UploaderService {
 
               if (trailingLine) {
                 errorText = trailingLine;
+                firmwareWriteObserved ||= reportsFirmwareWrite(trailingLine);
 
                 if (this.isUploadErrorLine(trailingLine)) {
                   fullErrorText += trailingLine + '\n';
@@ -1398,7 +1401,7 @@ export class _UploaderService {
             this._builderService.isUploading = false;
 
             const fullErrorMessage = (error?.error || error?.stack || error?.message || String(error)).toString();
-            const conflict = reportSerialOpenFailure([fullErrorText, fullErrorMessage].filter(Boolean).join('\n'));
+            const conflict = reportSerialOpenFailure([fullErrorText, bufferData, fullErrorMessage].filter(Boolean).join('\n'));
             this.handleUploadError(conflict?.text || error.message || this.uploadT('PROCESS_ERROR'), this.uploadT('FAILED_TITLE'),
               conflict?.detail || fullErrorMessage);
             this.workflowService.finishUpload(false, error.message || 'Upload error');

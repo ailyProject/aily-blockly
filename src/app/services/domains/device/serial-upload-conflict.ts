@@ -62,8 +62,26 @@ export function serialUploadConflict(port: string, ownership: SerialPortOwnershi
   }, text, detail);
 }
 
-export function isSerialPortOpenBusy(message: string): boolean {
-  return /(?:can't|could not|cannot|failed to|unable to) open[^\r\n]*(?:resource busy|device busy|\bEBUSY\b|already in use|used by another|cannot lock port)/i.test(message);
+export function isSerialPortOpenBusy(message: string, port: string): boolean {
+  if (/(?:can't|could not|cannot|failed to|unable to) open[^\r\n]*(?:resource busy|device busy|\bEBUSY\b|already in use|used by another|cannot lock port)/i.test(message)) {
+    return true;
+  }
+
+  const com = /^(?:\\\\\.\\)?(COM[1-9]\d{0,4})$/i.exec(port)?.[1].toUpperCase();
+  if (!com) return false;
+
+  // esptool uses the same headline for busy and missing ports. Correlate it
+  // with pySerial's Win32 error for the selected COM port, across output lines.
+  const openErrors = message.matchAll(
+    /could not open port\s+(['"])(?:\\\\\.\\)?(COM[1-9]\d{0,4})\1:\s*PermissionError\(13,[^\r\n]*?,\s*None,\s*(5|32|33)\)/gi,
+  );
+  for (const [, , failedPort, winError] of openErrors) {
+    if (failedPort.toUpperCase() !== com) continue;
+    if (winError !== '5') return true;
+    const busyOrMissing = new RegExp(`could not open ${com}, the port is busy or doesn['’]t exist\\b`, 'i');
+    if (busyOrMissing.test(message)) return true;
+  }
+  return false;
 }
 
 export function reportsFirmwareWrite(line: string): boolean {
