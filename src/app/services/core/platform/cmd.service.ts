@@ -34,6 +34,8 @@ export interface CmdOptions {
   backgroundPreprocess?: boolean;
   /** Observe the original native process even if its close notification is lost. */
   observeExit?: boolean;
+  /** Keep the stream open until the host confirms its process-tree ownership was released. */
+  requireOwnershipRelease?: boolean;
   /** Experimental full-delivery request; only the host compile entry may attest it. */
   buildDeliveryRequest?: string;
   projectPath?: string;
@@ -72,7 +74,7 @@ export class CmdService {
    * @returns Observable<CmdOutput>
    */
   spawn(command: string, args?: string[], options?: Partial<CmdOptions>, silent: boolean = false): Observable<CmdOutput> {
-    const { signal, onOutput, observeExit, ...processOptions } = options || {};
+    const { signal, onOutput, observeExit, requireOwnershipRelease, ...processOptions } = options || {};
     if (signal?.aborted) return new Observable(observer => observer.error(cancelledCommandError()));
     const requestedStreamId = typeof options?.streamId === 'string' ? options.streamId.trim() : '';
     const streamId = requestedStreamId || `cmd_${Date.now()}_${Math.random()}`;
@@ -113,6 +115,7 @@ export class CmdService {
     const receive = (data: CmdOutput): void => {
       if (settled || signal?.aborted) return;
       if (observeExit && data.streamId !== streamId) return;
+      if (requireOwnershipRelease && data.type === 'close' && data.ownershipReleased !== true) return;
       if (observeExit && processOptions.backgroundPreprocess && data.type === 'close' && data.ownershipReleased === false) return;
       // 累积 stderr/stdout 数据
       if (data.type === 'stderr' && data.data) {
@@ -151,7 +154,7 @@ export class CmdService {
       subject.next(data);
 
       // 如果是关闭或错误事件，完成Observable
-      if (data.type === 'close' || data.type === 'error') {
+      if (data.type === 'close' || (data.type === 'error' && !requireOwnershipRelease)) {
         subject.complete();
       }
     };
@@ -346,7 +349,7 @@ export class CmdService {
    * 终止命令执行
    * @param streamId 流ID
    */
-  async kill(streamId: string, waitMs?: number): Promise<boolean> {
+  async kill(streamId: string, waitMs?: number, requireOwnershipRelease?: boolean): Promise<boolean> {
     const subject = this.subjects.get(streamId);
     // The stream may close before main confirms that its process tree has stopped.
     let timer: number | undefined;
@@ -356,8 +359,9 @@ export class CmdService {
         stop,
         new Promise<undefined>(resolve => { timer = window.setTimeout(() => resolve(undefined), waitMs); }),
       ]);
-      if (result?.success) subject?.complete();
-      return result?.success === true;
+      const stopped = result?.success === true && (!requireOwnershipRelease || result.ownershipReleased === true);
+      if (stopped) subject?.complete();
+      return stopped;
     } finally {
       clearTimeout(timer);
     }

@@ -22,9 +22,14 @@ import { isAilyLibraryPackageName, isAilyScopedPackageName, normalizeProjectMode
 import { boardPublicationRequest } from '../../domains/project/project-board-publication-request';
 import {
   selectSerialPort,
+  assertSerialRetryDevice,
+  serialUploadConflictResult,
   SerialService,
   type FirmwareUploadOptions,
   type PortItem,
+  throwIfUploadCancelled,
+  UPLOAD_CANCELLED,
+  UPLOAD_TIMEOUT,
   UploaderService,
 } from '@domain/device/public-api';
 import { AbsGenerationToolsService } from '../../../integrations/blockly/abs/abs-generation-tools.service';
@@ -123,6 +128,7 @@ export class BlocklyLiveOperationBridgeService {
   private createReceipts?: ProjectCreateReceipts;
   private navigationReceipts?: ProjectNavigationReceipts;
   private readonly pendingOriginalAdmissions = new Set<string>();
+  private readonly pendingUploads = new Map<string, { controller: AbortController; generation?: number }>();
 
   constructor(
     private readonly configService: ConfigService,
@@ -161,6 +167,16 @@ export class BlocklyLiveOperationBridgeService {
       const request = readProjectNavigationRequest(value, path => window['path'].isAbsolute(path));
       if (request?.rendererGeneration === this.electronService.currentRendererGeneration) this.navigationReceipts?.stop(request);
     });
+    ipcRenderer.on('cli-bridge:project-upload-stop', (_event: unknown, stop: {
+      requestId?: string; rendererGeneration?: number; timedOut?: boolean;
+    }) => {
+      if (typeof stop?.requestId === 'string' && stop.rendererGeneration === this.electronService.currentRendererGeneration) {
+        const upload = this.pendingUploads.get(stop.requestId);
+        if (upload?.generation === stop.rendererGeneration) {
+          this.ngZone.run(() => upload?.controller.abort(stop.timedOut ? UPLOAD_TIMEOUT : UPLOAD_CANCELLED));
+        }
+      }
+    });
     this.initialized = true;
   }
 
@@ -179,6 +195,10 @@ export class BlocklyLiveOperationBridgeService {
       return;
     }
 
+    const upload = payload.operation === 'project_upload'
+      ? { controller: new AbortController(), generation: payload.rendererGeneration } : undefined;
+    if (upload && this.pendingUploads.has(requestId)) return;
+    if (upload) this.pendingUploads.set(requestId, upload);
     try {
       const reportsCanvas = payload.operation === 'abs_apply'
         || payload.operation === 'abs_recovery' && payload.params?.['action'] === 'candidate_capture';
@@ -217,7 +237,13 @@ export class BlocklyLiveOperationBridgeService {
           nextAction: { tool: 'project_recover', input: { project, action: 'inspect_dependencies' } },
           recovery: 'Inspect the retained dependency entries before reading ABS; projection did not complete. No version was discarded or candidate applied.' } : {}),
       });
+    } finally {
+      if (upload && this.pendingUploads.get(requestId) === upload) this.pendingUploads.delete(requestId);
     }
+  }
+
+  private uploadSignal(payload: BlocklyLiveOperationPayload): AbortSignal | undefined {
+    return payload.requestId ? this.pendingUploads.get(payload.requestId)?.controller.signal : undefined;
   }
 
   private async execute(payload: BlocklyLiveOperationPayload): Promise<Record<string, any>> {
@@ -1113,7 +1139,7 @@ export class BlocklyLiveOperationBridgeService {
         return { ok: false, ...buildNotStarted, project: coderPath, reason: 'project_operation_busy',
           message: '当前 Coder 工程正在编译或上传；本次编译尚未开始。' };
       }
-      return this.executeCoderProjectOperation(coderPath, payload.operation, payload.params || {});
+      return this.executeCoderProjectOperation(coderPath, payload.operation, payload.params || {}, this.uploadSignal(payload));
     }
 
     // Cleanup is token-scoped and remains available after a failed reload.
@@ -1419,7 +1445,7 @@ export class BlocklyLiveOperationBridgeService {
       case 'serial_ports_list':
         return this.executeSerialPortsList(payload.params || {});
       case 'project_upload':
-        return this.executeProjectUpload(payload.params || {});
+        return this.executeProjectUpload(payload.params || {}, this.uploadSignal(payload));
       case 'blocks_tidy':
         markWriter?.();
         return this.runBlockWritingOperation(() => this.executeBlocksTidy(nativeSaveRequest));
@@ -2155,7 +2181,8 @@ export class BlocklyLiveOperationBridgeService {
     };
   }
 
-  private async executeCoderProjectOperation(path: string, operation: string, params: ProjectBuildParameters): Promise<Record<string, any>> {
+  private async executeCoderProjectOperation(path: string, operation: string, params: ProjectBuildParameters,
+    signal?: AbortSignal): Promise<Record<string, any>> {
     try {
       if (operation === 'serial_ports_list') {
         const { session, ports, selection } = await this.coderRuntime.resolvePort(path, params['port']);
@@ -2170,13 +2197,16 @@ export class BlocklyLiveOperationBridgeService {
         return { ok: result.success, operation, project: path, ...result };
       }
       const result = operation === 'project_upload'
-        ? await this.coderRuntime.upload(path, params['port'])
+        ? await this.coderRuntime.upload(path, params['port'], signal, params['serialRetryDevice'])
         : await this.coderRuntime.build(path, { preprocessOnly: params['preprocess_only'] === true, clearCache: params['clear_cache'] === true,
           requestId: params['buildLogRequestId'], ...(params[buildFallbackControl] ? { localFallback: params[buildFallbackControl] } : {}) });
       return { ok: true, operation, project: path, message: result?.text || '', result, ...(result?.buildLog ? { buildLog: result.buildLog } : {}) };
     } catch (error: any) {
       const dependencyFailure = error?.details?.dependencyFailure ?? error?.buildResult?.details?.dependencyFailure;
       return { ok: false, operation, project: path, buildOutcome: error?.buildOutcome, ...(error?.code ? { code: error.code } : {}),
+        ...serialUploadConflictResult(error),
+        ...(error?.code === 'SERIAL_RETRY_DEVICE_CHANGED' ? uploadNotStarted : {}),
+        ...(typeof error?.uploadStarted === 'boolean' ? { uploadStarted: error.uploadStarted, uploadOutcome: error.uploadOutcome } : {}),
         message: error?.text || error?.message || String(error), result: error?.result || error?.buildResult,
         ...(dependencyFailure ? { details: { dependencyFailure } } : {}),
         ...(error?.buildLog || error?.buildResult?.buildLog ? { buildLog: error.buildLog || error.buildResult.buildLog } : {}) };
@@ -2289,7 +2319,7 @@ export class BlocklyLiveOperationBridgeService {
     }
   }
 
-  private async executeProjectUpload(params: Record<string, any>): Promise<Record<string, any>> {
+  private async executeProjectUpload(params: Record<string, any>, signal?: AbortSignal): Promise<Record<string, any>> {
     const project = this.projectService.currentProjectPath;
     const firmware = Object.hasOwn(params, 'preparedFirmware') ? readPreparedBuildInput(params['preparedFirmware']) : undefined;
     const reuseCloud = Object.hasOwn(params, 'reuseCloudFirmware');
@@ -2313,7 +2343,9 @@ export class BlocklyLiveOperationBridgeService {
     const requestedPort = typeof params['port'] === 'string' ? params['port'].trim() : undefined;
     let uploadDispatched = false;
     try {
+      throwIfUploadCancelled(signal);
       const { ports, selection } = await this.getSerialPortSelection(requestedPort);
+      throwIfUploadCancelled(signal);
       if (options) {
         const changed = await this.blocklyEditor.hasUnsavedBuildChanges();
         if (!current()) {
@@ -2342,13 +2374,16 @@ export class BlocklyLiveOperationBridgeService {
         };
       }
 
+      throwIfUploadCancelled(signal);
       const selectedPort = await this.serialService.selectSerialPort(selection.selected.name);
+      assertSerialRetryDevice(params['serialRetryDevice'], selectedPort);
+      throwIfUploadCancelled(signal);
       if (options && (!current() || selectedPort?.name !== selection.selected.name)) {
         throw Object.assign(new Error('The active Blockly project or selected port changed before upload.'), { code: 'BUILD_ARTIFACT_STALE' });
       }
       uploadDispatched = true;
-      const uploadResult = options ? await this.uploaderService.upload(project, selectedPort.name, options)
-        : await this.uploaderService.upload();
+      const uploadResult = signal ? await this.uploaderService.upload(project, selectedPort.name, options, undefined, signal)
+        : options ? await this.uploaderService.upload(project, selectedPort.name, options) : await this.uploaderService.upload();
       if (options && uploadResult?.state !== 'done') {
         throw Object.assign(new Error('The host did not confirm completion of the prepared firmware upload.'),
           { code: 'PREPARED_FIRMWARE_UPLOAD_UNCONFIRMED' });
@@ -2376,6 +2411,9 @@ export class BlocklyLiveOperationBridgeService {
         project: options ? project : this.projectService.currentProjectPath,
         ...(options && typeof error?.code === 'string' ? { code: error.code } : {}),
         ...(options && (!uploadDispatched || error?.code === 'PROJECT_REUSABLE_FIRMWARE_REQUIRED') ? uploadNotStarted : {}),
+        ...serialUploadConflictResult(error),
+        ...(typeof error?.uploadStarted === 'boolean' ? { code: error.code,
+          uploadStarted: error.uploadStarted, uploadOutcome: error.uploadOutcome } : {}),
         ...(options && error?.requiresSave === true ? { requiresSave: true } : {}),
         selectedPort: this.serialService.currentPort || null,
         message: error?.text || error?.message || String(error),

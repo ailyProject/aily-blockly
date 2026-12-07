@@ -2,6 +2,7 @@
 const { contextBridge, ipcRenderer, shell, webFrame, clipboard } = require("electron");
 const { SerialPort } = require("serialport");
 const { createThrottledSerialPort, createRawSerialPort, listPorts } = require("./serial");
+const { inspectSerialPortOwner } = require("./serial-port-owner");
 const { exec } = require("child_process");
 const { createHash, randomUUID } = require("crypto");
 const { existsSync, statSync, createReadStream, realpathSync } = require("fs");
@@ -293,6 +294,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
   versions: () => process.versions,
   SerialPort: {
     list: async () => await listPorts(),
+    inspectOwner: (port) => inspectSerialPortOwner(port),
     create: (options) => createThrottledSerialPort(options),
     createRaw: (options) => createRawSerialPort(options)
   },
