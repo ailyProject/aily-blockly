@@ -1,18 +1,20 @@
 <app-notification></app-notification>
 <app-sub-window [title]="'SETTINGS.TITLE' | translate" [winBtns]="['close']">
-  <div class="window-inner">
+  <div class="window-inner" [dir]="settingsDirection">
     <div class="window-content">
-      <div class="left">
+      <nav class="left" [attr.aria-label]="'SETTINGS.TITLE' | translate">
         <div class="left-inner">
           @for (item of items; track item.name) {
-          <div class="type-btn btn" (click)="scrollToSection(item)"
-            [ngClass]="{ selected: activeSection === item.name }">
-            <div class="icon ccenter"><i class="{{ item.icon }}"></i></div>
-            {{ item.name | translate}}
-          </div>
+          <button type="button" class="type-btn btn" (click)="scrollToSection(item)"
+            [class.selected]="activeSection === item.name"
+            [attr.aria-controls]="item.name"
+            [attr.aria-current]="activeSection === item.name ? 'location' : null">
+            <span class="icon ccenter" aria-hidden="true"><i [class]="item.icon"></i></span>
+            <span>{{ item.name | translate }}</span>
+          </button>
           }
         </div>
-      </div>
+      </nav>
       <ngx-simplebar class="right" #scrollContainer [options]="options">
         <div class="right-inner-container">
           <!-- 基础设置 -->
@@ -22,7 +24,7 @@
               <div class="item">
                 <div>{{ 'SETTINGS.FIELDS.PROJECT_FOLDER' | translate }}:</div>
                 <nz-input-group [nzAddOnAfter]="projectFolderButton">
-                  <input nz-input [(ngModel)]="configData.project_path" [disabled]="true" />
+                  <input nz-input dir="ltr" [(ngModel)]="configData.project_path" [disabled]="true" />
                 </nz-input-group>
                 <ng-template #projectFolderButton>
                   <div class="btn ccenter ffull" (click)="selectProjectFolder()"
@@ -34,12 +36,13 @@
               </div>
               <div class="item lang-item">
                 <div>{{ 'SETTINGS.FIELDS.LANGUAGE' | translate }}:</div>
-                <div class="langs">
-                  @for(lang of langList; track lang) {
-                  <div class="lang ccenter" [ngClass]="{ selected: currentLang==lang.code }" (click)="selectLang(lang)">
-                    <img src="i18n/{{ lang.code }}/{{ lang.code }}.jpg" alt="" srcset="" />
-                    <span>{{ lang.name }}</span>
-                  </div>
+                <div class="langs" role="group" [attr.aria-label]="'SETTINGS.FIELDS.LANGUAGE' | translate">
+                  @for (lang of langList; track lang.code) {
+                  <button type="button" class="lang" [class.selected]="currentLang === lang.code"
+                    [attr.aria-pressed]="currentLang === lang.code" [disabled]="languageChanging" (click)="selectLang(lang)">
+                    <img src="i18n/{{ lang.code }}/{{ lang.code }}.jpg" alt="" />
+                    <bdi>{{ lang.name }}</bdi>
+                  </button>
                   }
                 </div>
               </div>
@@ -58,7 +61,7 @@
                       <i class="fa-light fa-spinner-third fa-spin"></i>
                       <span>{{ coderDependencyState.percent }}%</span>
                       }
-                      {{ 'PROJECT_NEW.BOARD.MODE_CODER' | translate }}
+                      Coder
                     </button>
                     @if (!coderDependencyState.installed) {
                     <span class="coder-install-dot"
@@ -72,7 +75,7 @@
                     nzSize="small"
                     [nzType]="developmentModePreference === 'blockly' ? 'primary' : 'default'"
                     (click)="onDevelopmentModePreferenceChange('blockly')">
-                    {{ 'PROJECT_NEW.BOARD.MODE_BLOCKLY' | translate }}
+                    Blockly
                   </button>
                   @if (coderEnabled) {
                   <span class="coder-mode-option" nz-tooltip
@@ -87,7 +90,7 @@
                       <i class="fa-light fa-spinner-third fa-spin"></i>
                       <span>{{ coderDependencyState.percent }}%</span>
                       }
-                      {{ 'PROJECT_NEW.BOARD.MODE_CODER' | translate }}
+                      Coder
                     </button>
                     @if (!coderDependencyState.installed) {
                     <span class="coder-install-dot"
@@ -109,8 +112,8 @@
                 <div>{{ 'SETTINGS.FIELDS.UI_THEME' | translate }}:</div>
                 <nz-radio-group [(ngModel)]="configData.theme" [nzSize]="'small'" nzButtonStyle="solid"
                   (ngModelChange)="onThemeChange($event)">
-                  <label nz-radio-button nzValue="default">Dark</label>
-                  <label nz-radio-button nzValue="light">Light</label>
+                  <label nz-radio-button nzValue="default">{{ 'SETTINGS.FIELDS.THEME_DARK' | translate }}</label>
+                  <label nz-radio-button nzValue="light">{{ 'SETTINGS.FIELDS.THEME_LIGHT' | translate }}</label>
                 </nz-radio-group>
               </div>
             </div>
@@ -155,24 +158,26 @@
 
           <!-- 网关地址与签名身份由桌面主进程维护。 -->
           @if (showCloudCompilation) {
+          @let cloudLabel = 'SETTINGS.FIELDS.CLOUD_COMPILATION' | translate;
+          @let cloudLastWordStart = cloudLabel.lastIndexOf(' ') + 1;
           <div id="SETTINGS.SECTIONS.COMPILATION" class="section">
             <h2 class="section-title">{{ 'SETTINGS.SECTIONS.COMPILATION' | translate }}</h2>
             <div class="right-inner">
               <div class="item cloud-build-item">
-                <label for="cloud-compilation-enabled">{{ 'SETTINGS.FIELDS.CLOUD_COMPILATION' | translate }}:<span class="cloud-build-alpha">Alpha</span></label>
+                <label for="cloud-compilation-enabled">
+                  {{ cloudLabel.slice(0, cloudLastWordStart) }}<span class="cloud-build-label-end">
+                    {{ cloudLabel.slice(cloudLastWordStart) }}:<span class="cloud-build-alpha" lang="en">Alpha</span>
+                  </span>
+                </label>
                 <span class="cloud-build-switch" [class.cloud-build-switch-disabled]="!canUseCloudCompilation"
                   nz-tooltip [nzTooltipTitle]="canUseCloudCompilation ? null : ('SETTINGS.FIELDS.CLOUD_LOGIN_REQUIRED' | translate)">
                   <nz-switch nzId="cloud-compilation-enabled" [ngModel]="cloudCompilationEnabled" [nzControl]="true"
                     [nzLoading]="cloudConnectionChecking || cloudConnectionSaving" [nzDisabled]="applying || !canUseCloudCompilation"
                     (click)="onCloudCompilationChange(!cloudCompilationEnabled)"
-                    (keydown.arrowleft)="onCloudCompilationChange(false); $event.preventDefault()"
-                    (keydown.arrowright)="onCloudCompilationChange(true); $event.preventDefault()"></nz-switch>
+                    (keydown.arrowleft)="onCloudCompilationChange(settingsDirection === 'rtl'); $event.preventDefault()"
+                    (keydown.arrowright)="onCloudCompilationChange(settingsDirection === 'ltr'); $event.preventDefault()"></nz-switch>
                 </span>
               </div>
-              <!-- <div class="cloud-build-details">
-                <div class="cloud-build-description">{{ 'SETTINGS.FIELDS.CLOUD_COMPILATION_DESC' | translate }}</div>
-                <div class="cloud-build-status" role="status" aria-live="polite" aria-atomic="true">{{ cloudConnectionStatus }}</div>
-              </div> -->
             </div>
           </div>
           }
@@ -187,7 +192,7 @@
                   <button nz-button nzSize="small" [disabled]="regionSwitching"
                     [nzType]="selectedRegion === region.key ? 'primary' : 'default'"
                     (click)="onRegionChange(region.key)">
-                    {{ region.name }}
+                    {{ getRegionLabel(region) }}
                   </button>
                   }
                 </div>
@@ -214,20 +219,22 @@
           <!-- 全局依赖管理 -->
           <div id="SETTINGS.SECTIONS.DEPENDENCIES" class="section">
             <h2 class="section-title">
-              <div style="position:relative;">
+              <span class="section-title-main">
                 {{ 'SETTINGS.SECTIONS.DEPENDENCIES' | translate }}
-                <div class="btn ccenter link folder-open-btn" style="position: absolute;right: -30px; top:6px"
+                <button type="button" class="btn link section-action folder-open-btn"
                   (click)="openResources()" nz-tooltip
+                  [attr.aria-label]="'SETTINGS.FIELDS.OPEN_RESOURCE_FOLDER' | translate"
                   [nzTooltipTitle]="'SETTINGS.FIELDS.OPEN_RESOURCE_FOLDER' | translate">
-                  <i class="fa-light fa-folder folder-icon folder-icon-close"></i>
-                  <i class="fa-light fa-folder-open folder-icon folder-icon-open"></i>
-                </div>
-              </div>
-              <div class="search-box">
-                <input nz-input placeholder="{{'SEARCH'}}" [(ngModel)]="boardSearchKeyword"
+                  <i class="fa-light fa-folder folder-icon-close" aria-hidden="true"></i>
+                  <i class="fa-light fa-folder-open folder-icon-open" aria-hidden="true"></i>
+                </button>
+              </span>
+              <span class="settings-search">
+                <input nz-input [placeholder]="'SETTINGS.FIELDS.DEPENDENCY_SEARCH' | translate"
+                  [attr.aria-label]="'SETTINGS.FIELDS.DEPENDENCY_SEARCH' | translate" [(ngModel)]="boardSearchKeyword"
                   (ngModelChange)="onBoardSearchChange()" />
-                <i class="fa-light fa-search"></i>
-              </div>
+                <i class="fa-light fa-search" aria-hidden="true"></i>
+              </span>
             </h2>
             <div class="right-inner">
               <div class="item">
@@ -248,19 +255,18 @@
               </div>
               <div class="board-list sscroll bborder">
                 @if(filteredBoardList.length == 0 && boardSearchKeyword) {
-                <div class="board-item">{{ 'NO RESULTS'}}</div>
+                <div class="board-item">{{ 'SETTINGS.FIELDS.DEPENDENCY_NO_RESULTS' | translate }}</div>
                 }@else if(boardList.length == 0) {
-                <div class="board-item">Loading...</div>
+                <div class="board-item">{{ 'SETTINGS.FIELDS.DEPENDENCY_LOADING' | translate }}</div>
                 }@else{
                 @for (board of filteredBoardList; track $index) {
                 <div class="board-item">
-                  <div>{{ board.name }}</div>
-                  <div class="version">&#64;{{ board.version }}</div>
+                  <bdi class="board-identity" dir="ltr">{{ board.name }} <span class="version">&#64;{{ board.version }}</span></bdi>
                   <div class="btns">
                     @if (board.installed) {
-                    <div class="btn link" (click)="uninstall(board)">{{ 'SETTINGS.FIELDS.UNINSTALL' | translate }}</div>
+                    <button type="button" class="btn link board-action" (click)="uninstall(board)">{{ 'SETTINGS.FIELDS.UNINSTALL' | translate }}</button>
                     } @else {
-                    <div class="btn link" (click)="install(board)">{{ 'SETTINGS.FIELDS.INSTALL' | translate }}</div>
+                    <button type="button" class="btn link board-action" (click)="install(board)">{{ 'SETTINGS.FIELDS.INSTALL' | translate }}</button>
                     }
                   </div>
                 </div>
@@ -272,20 +278,21 @@
           <!-- tools and subapp 设置 -->
           <div id="SETTINGS.SECTIONS.TOOLS_AND_SUBAPP" class="section">
             <h2 class="section-title">
-              <div style="position:relative;">
+              <span class="section-title-main">
                 {{ 'SETTINGS.SECTIONS.TOOLS_AND_SUBAPP' | translate }}
-                <div class="btn ccenter link tool-update-btn" style="position: absolute;right: -30px; top:6px"
-                  [class.disabled]="!canCheckAilyToolsUpdates()" (click)="checkAilyToolsUpdates()" nz-tooltip
+                <button type="button" class="btn link section-action tool-update-btn"
+                  [disabled]="!canCheckAilyToolsUpdates()" (click)="checkAilyToolsUpdates()" nz-tooltip
+                  [attr.aria-label]="'MENU.UPDATE' | translate"
                   [nzTooltipTitle]="'MENU.UPDATE' | translate">
-                  <i class="fa-light fa-arrows-rotate" [class.fa-spin]="isAilyToolsUpdateLoading()"></i>
-                </div>
-              </div>
+                  <i class="fa-light fa-arrows-rotate" [class.fa-spin]="isAilyToolsUpdateLoading()" aria-hidden="true"></i>
+                </button>
+              </span>
             </h2>
             <div class="right-inner">
               <div class="item tool-item">
-                <div>aily-builder</div>
+                <bdi>aily-builder</bdi>
                 <div class="tool-setting-inline">
-                  <div class="tool-version">
+                  <div class="tool-version" dir="ltr">
                     <strong>&#64; {{ getAilyToolVersion(ailyBuilderStatus) }}</strong>
                   </div>
                   @if (getAilyToolStatusText(ailyBuilderStatus)) {
@@ -297,9 +304,9 @@
                 </div>
               </div>
               <div class="item tool-item">
-                <div>aily-linter</div>
+                <bdi>aily-linter</bdi>
                 <div class="tool-setting-inline">
-                  <div class="tool-version">
+                  <div class="tool-version" dir="ltr">
                     <strong>&#64; {{ getAilyToolVersion(ailyLinterStatus) }}</strong>
                   </div>
                   @if (getAilyToolStatusText(ailyLinterStatus)) {
@@ -311,9 +318,9 @@
                 </div>
               </div>
               <div class="item tool-item">
-                <div>aily-connector</div>
+                <bdi>aily-connector</bdi>
                 <div class="tool-setting-inline">
-                  <div class="tool-version">
+                  <div class="tool-version" dir="ltr">
                     <strong>&#64; {{ getAilyToolVersion(ailyConnectorStatus) }}</strong>
                   </div>
                   @if (getAilyToolStatusText(ailyConnectorStatus)) {
@@ -329,21 +336,25 @@
           <!-- 缓存管理 -->
           <div id="SETTINGS.SECTIONS.CACHE" class="section">
             <h2 class="section-title">
-              <div style="position:relative;">
+              <span class="section-title-main">
                 {{ 'SETTINGS.SECTIONS.CACHE' | translate }}
-                <div class="btn ccenter link folder-open-btn" style="position: absolute;right: -30px; top:6px"
+                <button type="button" class="btn link section-action folder-open-btn"
                   (click)="openCacheFolder()" nz-tooltip
+                  [attr.aria-label]="'SETTINGS.FIELDS.OPEN_CACHE_FOLDER' | translate"
                   [nzTooltipTitle]="'SETTINGS.FIELDS.OPEN_CACHE_FOLDER' | translate">
-                  <i class="fa-light fa-folder folder-icon folder-icon-close"></i>
-                  <i class="fa-light fa-folder-open folder-icon folder-icon-open"></i>
-                </div>
-              </div>
+                  <i class="fa-light fa-folder folder-icon-close" aria-hidden="true"></i>
+                  <i class="fa-light fa-folder-open folder-icon-open" aria-hidden="true"></i>
+                </button>
+              </span>
             </h2>
             <div class="right-inner">
               <div class="item">
                 <div>{{ 'SETTINGS.FIELDS.CACHE_SIZE' | translate }}:</div>
-                <span>{{ cacheSizeLoading ? ('SETTINGS.FIELDS.CACHE_LOADING' | translate) :
-                  (cacheStats.totalSizeFormatted + ' (' + cacheStats.totalFiles + ' files)') }}</span>
+                @if (cacheSizeLoading) {
+                <span>{{ 'SETTINGS.FIELDS.CACHE_LOADING' | translate }}</span>
+                } @else {
+                <span><bdi>{{ cacheStats.totalSizeFormatted }}</bdi> ({{ 'SETTINGS.FIELDS.CACHE_TOTAL_FILES' | translate: { count: cacheStats.totalFiles } }})</span>
+                }
               </div>
               <div class="item">
                 <div>{{ 'SETTINGS.FIELDS.CLEAR_CACHE' | translate }}:</div>
