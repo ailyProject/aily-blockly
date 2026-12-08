@@ -9,7 +9,9 @@ const ts = require('typescript');
 const rxjs = require('rxjs');
 const root = path.resolve(__dirname, '..');
 const angular = { Component: () => value => value, Injectable: () => value => value,
-  Input: () => () => {}, Output: () => () => {}, EventEmitter: rxjs.Subject };
+  Input: () => () => {}, Output: () => () => {}, ViewChild: () => () => {}, Optional: () => () => {},
+  signal: value => Object.assign(() => value, { set: next => { value = next; }, asReadonly: () => () => value }),
+  EventEmitter: rxjs.Subject };
 const zh = require('../public/i18n/zh_cn/zh_cn.json').NOTIFICATION;
 const en = require('../public/i18n/en/en.json').NOTIFICATION;
 const translate = labels => key => labels[key.split('.').pop()] ?? key;
@@ -21,7 +23,8 @@ function compile(relative, imports = {}) {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, experimentalDecorators: true },
   });
   assert.equal(result.diagnostics.length, 0);
-  vm.runInNewContext(result.outputText, { module, exports: module.exports, console, crypto: globalThis.crypto, setTimeout, clearTimeout,
+  vm.runInNewContext(result.outputText, { module, exports: module.exports, console, crypto: globalThis.crypto,
+    setTimeout: (...args) => setTimeout(...args), clearTimeout: (...args) => clearTimeout(...args),
     require(name) { return name === '@angular/core' ? angular : name === 'rxjs' ? rxjs : imports[name] || {}; },
   }, { filename: file });
   return module.exports;
@@ -368,6 +371,64 @@ test('a reconnect keeps known work synchronizing without Stop until its new-scop
   assert.equal(f.notification.data, null);
   assert.equal(f.host.aiOperationRegistry.readActive().length, 0);
 });
+
+test('repeated reconnects retire the stale sync notice without releasing the run', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture(t);
+  f.host.initialized = true;
+  f.host.closeNativeWebviewSurface = async () => ({ ok: true });
+  f.report(snapshot(1));
+
+  f.host.destroyPenpalConnection();
+  t.mock.timers.tick(6000);
+  f.host.destroyPenpalConnection();
+  t.mock.timers.tick(3999);
+  assert.equal(f.notification.data.title, '正在同步 AI 状态');
+
+  t.mock.timers.tick(1);
+  assert.equal(f.notification.data, null, 'the second connection does not extend the notice lifetime');
+  assert.equal(f.host.aiOperationProtocol.awaitingSnapshot, true);
+  assert.equal(f.host.aiOperationRegistry.readActive().length > 0, true);
+  f.host.refreshAiOperationNotice(true);
+  assert.equal(f.notification.data, null, 'normal host updates cannot replay the expired notice');
+
+  const scope = f.host.aiOperationStateScope;
+  assert.equal(f.report(snapshot(1, [run()], { scope, bridgeInstanceId: 'fresh-bridge' })).applied, true);
+  assert.equal(f.notification.data.title, 'AI正在操作');
+  assert.equal(f.report(snapshot(2, [], { scope, bridgeInstanceId: 'fresh-bridge' })).applied, true);
+  assert.equal(f.notification.data, null);
+});
+
+for (const coveredByCompilation of [false, true]) {
+  test(`closing Chat retires its ${coveredByCompilation ? 'queued' : 'visible'} sync notice before view teardown`, async t => {
+    const f = fixture(t);
+    const compilation = { title: 'Compiling project', state: 'doing' };
+    f.host.currentUrl = '/main';
+    f.host.initialized = true;
+    f.host.closeNativeWebviewSurface = async () => ({ ok: true });
+    f.host.notifyChildBeforeClose = async () => true;
+    f.host.cdr = { markForCheck() {}, detectChanges() {} };
+    f.host.uiService = { completeToolClose(toolId) { assert.equal(toolId, 'aily-chat'); } };
+
+    f.report(snapshot(1));
+    f.host.destroyPenpalConnection();
+    assert.equal(f.notification.data.title, '正在同步 AI 状态');
+    const scope = f.host.aiOperationStateScope;
+    if (coveredByCompilation) f.notices.update(compilation);
+
+    assert.equal((await f.host.close()).ok, true);
+    if (coveredByCompilation) {
+      assert.equal(f.notices.data, compilation);
+      f.notices.clear();
+    }
+    assert.equal(f.notification.data, null, 'the closed panel cannot leave or queue a sync notice');
+
+    const lateReport = f.host.reportAiOperationState(snapshot(1, [run()], { scope, bridgeInstanceId: 'late-bridge' }), scope);
+    assert.equal(lateReport.code, 'AI_OPERATION_SCOPE_CHANGED');
+    assert.equal(rebuildNotification(t, f).data ?? null, null, 'a late snapshot cannot restore the closed panel notice');
+    assert.equal(f.calls.length, 0, 'closing the view does not send a stop request to the Agent');
+  });
+}
 
 test('legacy session idle retains its own scope and cannot mutate another active owner registry', t => {
   const f = fixture(t);

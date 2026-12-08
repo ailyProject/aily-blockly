@@ -96,6 +96,8 @@ interface ChatResourcePickerRequest {
   kind?: 'file' | 'folder';
 }
 
+const AI_OPERATION_SYNC_NOTICE_TIMEOUT_MS = 10_000;
+
 @Component({
   selector: 'app-child-tool-host',
   imports: [
@@ -194,6 +196,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
   private aiLegacyRunSessionId = '';
   private aiLegacyStopping = false;
   private aiOperationNotice?: ChildAiOperationNotice;
+  private aiOperationSyncNoticeTimer?: ReturnType<typeof setTimeout> | 'expired';
   private readonly pendingExternalInputSignals: Array<Record<string, unknown>> = [];
   ailyChatSessionId = '';
 
@@ -505,7 +508,14 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
     const canClose = await this.notifyChildBeforeClose('close');
     if (!canClose) {
       this.closing = false;
+      this.refreshAiOperationNotice();
       return { ok: false, message: '子应用拒绝关闭，可能存在未完成操作。' };
+    }
+
+    if (this.isAilyChatTool()) {
+      // Retire the connection and its notice before Angular removes the panel.
+      this.destroyPenpalConnection(false);
+      this.clearAiOperationNotice();
     }
 
     if (this.isStandalone) {
@@ -2305,16 +2315,27 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
   }
 
   private refreshAiOperationNotice(refreshText = false): void {
-    if (!this.isAilyChatTool()) return;
+    if (!this.isAilyChatTool() || this.closing) return;
     this.aiOperationNotice ??= new ChildAiOperationNotice(this.noticeService, `child-ai-notice:${this.hostContextId}`,
       key => this.translate.instant(key));
+    const synchronizing = this.aiOperationVersion2 && this.aiOperationProtocol?.awaitingSnapshot;
+    if (synchronizing) {
+      this.aiOperationSyncNoticeTimer ??= setTimeout(() => {
+        // Keep tracking the run. Only the waiting notice has a deadline.
+        this.aiOperationSyncNoticeTimer = 'expired';
+        this.refreshAiOperationNotice();
+      }, AI_OPERATION_SYNC_NOTICE_TIMEOUT_MS);
+    } else {
+      this.clearAiOperationSyncNoticeTimer();
+    }
     const selected = this.aiOperationVersion2 ? this.aiOperationProtocol?.selected : undefined;
     const legacySession = this.aiLegacyRunSessionId || this.ailyChatOperationSessionId;
-    const running = this.aiOperationVersion2 ? !!selected : this.aiLegacyRunning || this.ailyChatOperationActive;
+    const running = this.aiOperationSyncNoticeTimer !== 'expired'
+      && (this.aiOperationVersion2 ? !!selected : this.aiLegacyRunning || this.ailyChatOperationActive);
     this.aiOperationNotice.update({
       running,
       stopping: selected?.stopping ?? this.aiLegacyStopping,
-      synchronizing: this.aiOperationVersion2 && this.aiOperationProtocol?.awaitingSnapshot,
+      synchronizing,
       automationWriting: this.blocklyService.aiOperationWriting,
       recoveryRequired: this.blocklyService.isWorkspaceRecoveryRequired(),
       projectPath: this.projectService.currentProjectPath || '',
@@ -2353,7 +2374,14 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
   }
 
   private clearAiOperationNotice(): void {
+    this.clearAiOperationSyncNoticeTimer();
     this.aiOperationNotice?.clear();
+  }
+
+  private clearAiOperationSyncNoticeTimer(): void {
+    const timer = this.aiOperationSyncNoticeTimer;
+    if (timer !== undefined && timer !== 'expired') clearTimeout(timer);
+    this.aiOperationSyncNoticeTimer = undefined;
   }
 
   private createSelectedBlockResources(): Record<string, unknown>[] {
