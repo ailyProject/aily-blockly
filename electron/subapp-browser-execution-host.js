@@ -536,7 +536,11 @@ class SubappBrowserExecutionHost {
             ? this.protectDocument(state, this.createViewDocument({ parent, bounds, visible, webPreferences: this.documentPreferences(state) }))
             : this.createDocument(state, {
                 ...(managedClose ? this.windowBounds?.(parent) : undefined),
-                ...(customTitleBar ? { frame: false, titleBarStyle: 'hiddenInset' } : {}),
+                ...(customTitleBar ? {
+                    frame: false,
+                    titleBarStyle: 'hiddenInset',
+                    trafficLightPosition: { x: 12, y: 8 },
+                } : {}),
             });
 
         (state.views ||= new Set()).add(win);
