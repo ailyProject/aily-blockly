@@ -113,12 +113,13 @@ for (const renderer of ['thrasos', 'zelos']) {
         }
       }
       // Keep native editors and interactive comment icons working.
+      const blockCanvas = win.locator('blockly-main .blocklyBlockCanvas');
       await win.evaluate(() => {
         const ws = (window as any).blocklyWorkspace;
         ws.centerOnBlock('icon-gesture-probe', false);
         ws.getBlockById('icon-gesture-number').getField('NUM').getClickTarget_().setAttribute('data-icon-test-field', 'number');
       });
-      await win.locator('[data-icon-test-field="number"]').click();
+      await blockCanvas.locator('[data-icon-test-field="number"]').click();
       await win.locator('.blocklyHtmlInput').fill('123');
       await win.locator('.blocklyHtmlInput').press('Enter');
       expect(await win.evaluate(() => (window as any).blocklyWorkspace.getBlockById('icon-gesture-number').getFieldValue('NUM'))).toBe(123);
@@ -128,12 +129,12 @@ for (const renderer of ['thrasos', 'zelos']) {
         await B.renderManagement.finishQueuedRenders();
         block.getIcon(B.icons.CommentIcon.TYPE).getFocusableElement().setAttribute('data-icon-test-comment', 'true');
       });
-      await win.locator('[data-icon-test-comment="true"]').click();
+      await blockCanvas.locator('[data-icon-test-comment="true"]').click();
       await expect(win.locator('textarea.blocklyTextarea').last()).toBeVisible();
       await win.locator('textarea.blocklyTextarea').last().fill('interactive comment still works');
       await win.locator('textarea.blocklyTextarea').last().blur();
       expect(await win.evaluate(() => (window as any).blocklyWorkspace.getBlockById('icon-gesture-probe').getCommentText())).toBe('interactive comment still works');
-      await win.locator('[data-icon-test-comment="true"]').click();
+      await blockCanvas.locator('[data-icon-test-comment="true"]').click();
       await expect(win.locator('textarea.blocklyTextarea').last()).toBeHidden();
 
       // Drag from the same decorative area in the actual toolbox flyout.
@@ -158,6 +159,9 @@ for (const renderer of ['thrasos', 'zelos']) {
       evidence.push({ fieldEditor: true, commentOpenEditClose: true, flyoutIconDrag: true, undoRedo: true });
       await win.screenshot({ path: testInfo.outputPath('icon-interactions.png') });
       expect(errors).toEqual([]);
+    } catch (error) {
+      await win.screenshot({ path: testInfo.outputPath('icon-interactions-failure.png') }).catch(() => {});
+      throw error;
     } finally {
       const evidencePath = testInfo.outputPath('icon-interaction-evidence.json');
       await writeFile(evidencePath, JSON.stringify({ evidence, errors }, null, 2));

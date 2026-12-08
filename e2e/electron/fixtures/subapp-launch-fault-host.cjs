@@ -414,11 +414,17 @@ async function runMatrix(first, other) {
   await record('uninstall protects an unregistered running process and succeeds after it stops', async () => {
     const reservation = await prepare(first);
     await started(first, reservation, 'uninstall-during-start');
-    await assert.rejects(invoke(other, 'subapps', 'uninstall', { id: ID }), /EBUSY|占用|in use|busy/i);
-    assert.ok(fs.existsSync(path.join(reservation.config.packagePath, reservation.config.entry)));
+    const entry = path.join(reservation.config.packagePath, reservation.config.entry);
+    const blocked = await invoke(other, 'subapps', 'uninstall', { id: ID });
+    assert.equal(blocked.ok, false, JSON.stringify(blocked));
+    assert.equal(blocked.code, 'EBUSY', JSON.stringify(blocked));
+    assert.equal(blocked.requiresForceClose, true, JSON.stringify(blocked));
+    assert.ok(fs.existsSync(entry), 'Busy uninstall must leave the selected package intact');
     await finish(first, reservation);
     await gone('uninstall-during-start');
-    await invoke(other, 'subapps', 'uninstall', { id: ID });
+    const uninstalled = await invoke(other, 'subapps', 'uninstall', { id: ID });
+    assert.equal(uninstalled.apps?.find(app => app.id === ID)?.installed, false, JSON.stringify(uninstalled));
+    assert.equal(fs.existsSync(entry), false);
     await assert.rejects(prepare(other), /not installed/);
   });
 }
