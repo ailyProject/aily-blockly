@@ -8,6 +8,31 @@ const { createPackagedRendererServer } = require('./packaged-renderer-server');
 const { createEmbeddedViewDocument } = require('./subapp-browser-view-document');
 const { emitInternalCleanupDiagnostic } = require('./internal-cleanup-diagnostic');
 const CSP = "default-src 'self'; script-src 'self' blob: 'wasm-unsafe-eval'; worker-src 'self' blob:; connect-src 'self' blob:; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'";
+
+const SIMULATOR_TITLE_BAR_CSS = `
+    body:has(> #aily-simulator-window-title) {
+        box-sizing: border-box;
+        padding-top: 32px;
+    }
+
+    #aily-simulator-window-title {
+        position: absolute;
+        inset: 0 0 auto;
+        box-sizing: border-box;
+        height: 32px;
+        padding-inline: 80px;
+        overflow: hidden;
+        background: var(--aily-bg-secondary, Canvas);
+        color: var(--aily-text-secondary, CanvasText);
+        font: 600 12px/32px system-ui, sans-serif;
+        text-align: center;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        user-select: none;
+        app-region: drag;
+    }
+`;
+
 const fault = message => new Error(message);
 
 /** Location metadata is supplied by a Main-only resource provider after its
@@ -174,8 +199,8 @@ class SubappBrowserExecutionHost {
         };
     }
 
-    createDocument(state, bounds) {
-        const win = new this.BrowserWindow({ ...bounds, show: false, webPreferences: this.documentPreferences(state) });
+    createDocument(state, windowOptions) {
+        const win = new this.BrowserWindow({ ...windowOptions, show: false, webPreferences: this.documentPreferences(state) });
 
         return this.protectDocument(state, win);
     }
@@ -505,9 +530,14 @@ class SubappBrowserExecutionHost {
 
         if (!['window', 'embedded'].includes(presentation)) throw fault('Unknown Browser View presentation');
 
+        const customTitleBar = presentation === 'window' && Boolean(projectName) && process.platform === 'darwin';
+
         const win = presentation === 'embedded'
             ? this.protectDocument(state, this.createViewDocument({ parent, bounds, visible, webPreferences: this.documentPreferences(state) }))
-            : this.createDocument(state, managedClose ? this.windowBounds?.(parent) : undefined);
+            : this.createDocument(state, {
+                ...(managedClose ? this.windowBounds?.(parent) : undefined),
+                ...(customTitleBar ? { frame: false, titleBarStyle: 'hiddenInset' } : {}),
+            });
 
         (state.views ||= new Set()).add(win);
 
@@ -517,7 +547,8 @@ class SubappBrowserExecutionHost {
             await this.bounded(win.loadURL(new URL(state.source.surfaces[input.surface], state.resourceBaseUrl).href),
                 'Browser View load', this.viewLoadTimeoutMs);
 
-            if (projectName && presentation === 'window') this.bindProjectWindowTitle(win, parent, projectName);
+            if (customTitleBar) await win.webContents.insertCSS(SIMULATOR_TITLE_BAR_CSS);
+            if (projectName && presentation === 'window') this.bindProjectWindowTitle(win, parent, projectName, customTitleBar);
 
             const connected = await this.connect({ ...input, target: win.webContents, purpose: 'view' });
             const binding = state.connections.get(connected.connectionId); binding.window = win;
@@ -545,13 +576,16 @@ class SubappBrowserExecutionHost {
         } catch (error) { if (!win.isDestroyed()) await this.bounded(Promise.resolve(win.destroy()), 'Browser View close'); throw error; }
     }
 
-    bindProjectWindowTitle(win, parent, projectName) {
+    bindProjectWindowTitle(win, parent, projectName, customTitleBar) {
         let pageTitle = win.webContents.getTitle();
 
         const update = () => {
             const name = projectName();
+            const title = name ? `${pageTitle} - ${name}` : pageTitle;
 
-            win.setTitle(name ? `${pageTitle} - ${name}` : pageTitle);
+            win.setTitle(title);
+
+            if (customTitleBar) win.webContents.send('subapp-browser-window-title', title);
         };
 
         const updateFromNavigation = (_event, _url, isMainFrame) => { if (isMainFrame) update(); };
