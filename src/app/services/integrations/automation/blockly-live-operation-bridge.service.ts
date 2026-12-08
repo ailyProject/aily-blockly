@@ -1058,13 +1058,16 @@ export class BlocklyLiveOperationBridgeService {
         : this.executeProjectClose(payload.path, lifecycleOwner);
     }
     if (payload.operation === 'project_load_status') {
-      const path = payload.path || this.projectService.currentProjectPath;
+      const requested = payload.path || this.projectService.currentProjectPath;
+      const isCoder = this.projectService.getProjectMode(requested) === 'coder';
+      const registered = isCoder ? this.registeredCoderProjectPath(requested) : undefined;
+      const path = registered ?? requested;
       const buildPreparation = {
         dependenciesPreparing: this.projectService.isProjectDependencyPreparationInProgress(path),
         compileBackend: this.projectService.isCloudBuild(path) ? 'cloud' : 'local',
       };
-      if (this.projectService.getProjectMode(path) === 'coder') {
-        const opened = this.projectService.coderProjects.some(project => this.normalizePath(project.path) === this.normalizePath(path));
+      if (isCoder) {
+        const opened = registered !== undefined;
         const ready = opened && this.coderRuntime.getSession(path).editorReady;
         return { ok: opened, operation: payload.operation, project: path, state: ready ? 'loaded' : opened ? 'loading' : 'default', ready, ...buildPreparation };
       }
@@ -1127,17 +1130,18 @@ export class BlocklyLiveOperationBridgeService {
         developmentMode: agentContext['developmentMode'] === 'coder' ? 'coder' : 'blockly',
       });
     }
-    const coderPath = payload.path || this.projectService.currentProjectPath;
-    if (this.projectService.getProjectMode(coderPath) === 'coder'
+    const requestedCoderPath = payload.path || this.projectService.currentProjectPath;
+    if (this.projectService.getProjectMode(requestedCoderPath) === 'coder'
       && ['project_build', 'project_upload', 'serial_ports_list', 'project_save'].includes(payload.operation)) {
       if (payload.operation === 'project_upload'
         && firmwareUploadFields.some(key => Object.hasOwn(payload.params ?? {}, key))) {
-        return { ok: false, operation: 'project_upload', project: coderPath, code: 'PREPARED_FIRMWARE_UNAVAILABLE',
+        return { ok: false, operation: 'project_upload', project: requestedCoderPath, code: 'PREPARED_FIRMWARE_UNAVAILABLE',
           ...uploadNotStarted,
           message: 'Firmware reuse requires an active Blockly project.' };
       }
-      if (!this.projectService.coderProjects.some(project => this.normalizePath(project.path) === this.normalizePath(coderPath))) {
-        return { ok: false, ...buildNotStarted, project: coderPath, message: '请先添加此 Coder 工程' };
+      const coderPath = this.registeredCoderProjectPath(requestedCoderPath);
+      if (!coderPath) {
+        return { ok: false, ...buildNotStarted, project: requestedCoderPath, message: '请先添加此 Coder 工程' };
       }
       if (payload.operation === 'project_build' && this.coderRuntime.getSession(coderPath).busy) {
         return { ok: false, ...buildNotStarted, project: coderPath, reason: 'project_operation_busy',
@@ -1916,9 +1920,42 @@ export class BlocklyLiveOperationBridgeService {
 
   private getProjectRuntimeStatus(project: string): { ready: boolean; state: string; error?: string } {
     if (this.projectService.getProjectMode(project) !== 'coder') return this.projectService.getBlocklyProjectLoadStatus(project);
-    const opened = this.projectService.coderProjects.some(item => this.normalizePath(item.path) === this.normalizePath(project));
-    const ready = opened && this.coderRuntime.getSession(project).editorReady;
+    const registered = this.registeredCoderProjectPath(project);
+    const opened = registered !== undefined;
+    const ready = opened && this.coderRuntime.getSession(registered).editorReady;
     return { ready, state: ready ? 'loaded' : opened ? 'loading' : 'default' };
+  }
+
+  private registeredCoderProjectPath(requested: string): string | undefined {
+    if (!requested) return;
+    const pathApi = window['path'];
+    const windows = window['platform']?.isWindows === true;
+    const normalize = (value: string) => {
+      const path = pathApi?.normalize(value) ?? value;
+      return windows ? path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase() : path.replace(/\/+$/, '');
+    };
+    const projects = this.projectService.coderProjects;
+    const exact = projects.find(project => normalize(project.path) === normalize(requested));
+    if (exact) return exact.path;
+
+    // Runtime and editor state are keyed by the registered workspace path.
+    // An alias can select one of those sessions only with the same physical attachment.
+    const capture = window['fs']?.captureProjectAttachment;
+    if (typeof capture !== 'function' || !pathApi?.isAbsolute(requested)) return;
+    const attachment = (value: string): ProjectStorageAttachment | undefined => {
+      try { return capture(value); } catch { return undefined; }
+    };
+    const target = attachment(requested);
+    if (!target) return;
+    const matches = projects.filter(project => {
+      const original = attachment(project.path);
+      return original && normalize(original.root) === normalize(target.root)
+        && original.identity.dev === target.identity.dev && original.identity.ino === target.identity.ino
+        && original.identity.birthtimeNs === target.identity.birthtimeNs;
+    });
+    const active = normalize(this.projectService.currentProjectPath);
+    return matches.find(project => normalize(project.path) === active)?.path
+      ?? (matches.length === 1 ? matches[0].path : undefined);
   }
 
   private async waitForCoderEditor(project: string): Promise<boolean> {

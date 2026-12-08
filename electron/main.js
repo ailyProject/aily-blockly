@@ -869,7 +869,7 @@ function retainDispatchedNavigation(payload, generation) {
     return { ok: false, code: 'PROJECT_NAVIGATION_REQUEST_REUSED', commandDispatched: false };
   let sourceAttachment;
   if (source) {
-    try { sourceAttachment = require('./project-file-lock-owner').rootAttachment(source); }
+    try { sourceAttachment = projectLock.captureHeldView(source)?.attachment; }
     catch { return { ok: false, code: 'PROJECT_NAVIGATION_SOURCE_CHANGED', commandDispatched: false }; }
     if (!sourceAttachment)
       return { ok: false, code: 'PROJECT_NAVIGATION_SOURCE_CHANGED', commandDispatched: false };
@@ -3905,13 +3905,14 @@ ipcMain.handle('project-navigation-startup-check', (event, projectPath, ticket) 
 ipcMain.handle('project-navigation-active', (event, projectPath, startupTicket) => {
   if (!mainWindow || event.sender !== mainWindow.webContents || !ownsProjectNavigation(projectPath))
     return { ok: false, reason: 'project-not-owned' };
+  const selectedAttachment = projectLock.captureHeldView(projectPath)?.attachment;
   let restore;
   if (startupTicket !== undefined) {
     if (event.senderFrame !== mainWindow.webContents.mainFrame
       || !(restore = startupProjectOpen.consume(startupTicket, projectPath, rendererGeneration)))
       return { ok: false, reason: 'startup-superseded' };
   } else startupProjectOpen.invalidate();
-  const result = projectCrashResumeController()?.record(projectPath, { restore, explicit: startupTicket === undefined });
+  const result = projectCrashResumeController()?.record(projectPath, { selectedAttachment, restore, explicit: startupTicket === undefined });
   return result ?? { ok: false, reason: 'navigation-storage-unavailable' };
 });
 ipcMain.handle('project-navigation-created-active', (event, { projectPath, request, recoverySessionId, attachment } = {}) => {
