@@ -7,7 +7,7 @@ import { BehaviorSubject } from 'rxjs';
 describe('AilyChatDemandSessionService', () => {
   const channel = 'aily-chat-demand-session-v1';
 
-  function createHarness(options: { autoRespond?: boolean } = {}) {
+  function createHarness(options: { autoRespond?: boolean; repairSupported?: boolean } = {}) {
     const processMessageListeners = new Set<(message: Record<string, unknown>) => void>();
     const sentMessages: Record<string, unknown>[] = [];
     const openedSessions: string[] = [];
@@ -16,10 +16,15 @@ describe('AilyChatDemandSessionService', () => {
     const projectService = {
       currentProjectPath: projectPath.value,
       currentProjectPath$: projectPath.asObservable(),
+      captureCurrentProjectGuard: () => {
+        const original = projectPath.value;
+        return () => projectPath.value === original;
+      },
+      getProjectMode: () => 'blockly',
     };
     projectPath.subscribe(path => projectService.currentProjectPath = path);
     const childToolProcess = {
-      acquire: async () => undefined,
+      acquire: async () => options.repairSupported === false ? {} : { projectRepairVersion: 1, operationRepairVersion: 1 },
       release: async () => undefined,
       onMessage: (
         _toolId: string,
@@ -115,6 +120,63 @@ describe('AilyChatDemandSessionService', () => {
       prompt: '解释这个积木块',
       resources,
     }));
+  });
+
+  it('starts a dedicated repair with original project and save evidence', async () => {
+    const harness = createHarness();
+    await harness.service.repairProject({ projectPath: '/tmp/project', operation: 'save', title: '工程保存异常',
+      detail: 'Duplicate block identity', code: 'BLOCKLY_DUPLICATE_ID', blockIds: ['block-1'],
+      saveReceipt: { version: 2, requestId: 'pub2-original', state: 'unknown' } });
+    expect(harness.sentMessages).toEqual([jasmine.objectContaining({ kind: 'project-repair', mode: 'agent',
+      cwd: '/tmp/project', developmentMode: 'blockly', revealSession: true,
+      prompt: jasmine.stringContaining('"requestId":"pub2-original"') })]);
+    expect(harness.sentMessages[0]['prompt']).toContain('"blockIds":["block-1"]');
+    expect(harness.openedSessions).toEqual(['session-1']);
+  });
+
+  it('does not send a repair after the original project was switched while opening Chat', async () => {
+    const harness = createHarness();
+    const repair = harness.service.repairProject({ projectPath: '/tmp/project', operation: 'save',
+      title: '工程保存异常', detail: 'Original failure' });
+    harness.projectPath.next('/tmp/other-project');
+    await expectAsync(repair).toBeRejectedWithError(/项目已切换/);
+    expect(harness.sentMessages).toEqual([]);
+  });
+
+  it('reports that an older Chat requires an update without sending the privileged request', async () => {
+    const harness = createHarness({ repairSupported: false });
+    await expectAsync(harness.service.repairProject({ projectPath: '/tmp/project', operation: 'save',
+      title: '工程保存异常', detail: 'Original failure' })).toBeRejectedWithError(/请更新/);
+    expect(harness.sentMessages).toEqual([]);
+  });
+
+  it('passes a project-free failure and invokes only the exact attached repair once', async () => {
+    const harness = createHarness({ autoRespond: false });
+    const retry = jasmine.createSpy('resume only original operation').and.resolveTo({ ok: true });
+    const repaired = harness.service.repairOperation({
+      operation: 'builder_update', stage: 'download', title: 'Builder update failed', message: 'download failed',
+      code: 'ETIMEDOUT', detail: '[ETIMEDOUT] Download the originally selected Builder version.',
+    }, retry);
+    await Promise.resolve();
+    const request = harness.sentMessages[0];
+    expect(request['kind']).toBe('operation-repair');
+    expect(request['cwd']).toBeUndefined();
+    expect(request['allowOperationRepair']).toBeTrue();
+    expect(request['prompt']).toContain('ETIMEDOUT');
+
+    const message = { channel, type: 'repair-request', requestId: request['requestId'], callId: 'exact-host-repair' };
+    harness.emitProcessMessage({ ...message, requestId: 'another-repair' });
+    expect(retry).not.toHaveBeenCalled();
+    harness.emitProcessMessage(message);
+    harness.emitProcessMessage(message);
+    await Promise.resolve();
+    expect(retry).toHaveBeenCalledOnceWith();
+    expect(harness.sentMessages[1]).toEqual(jasmine.objectContaining({
+      type: 'repair-response', callId: 'exact-host-repair', result: { ok: true },
+    }));
+    harness.emitProcessMessage({ channel, type: 'response', requestId: request['requestId'],
+      result: { accepted: true, state: 'settled' } });
+    await repaired;
   });
 
   it('uses only the canonical SchematicAgent marker', async () => {

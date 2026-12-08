@@ -1,4 +1,4 @@
-import { Injectable } from '@angular/core';
+import { Injectable, Optional } from '@angular/core';
 import { BehaviorSubject } from 'rxjs';
 import { ElectronService } from '@core/platform/public-api';
 // import { NzMessageService } from 'ng-zorro-antd/message';
@@ -7,6 +7,7 @@ import { UpdateDialogComponent } from '../../../main-window/components/update-di
 import { ConfigService } from '@core/preferences/public-api';
 import { ProjectService } from '@domain/project/public-api';
 import { UiService } from './ui.service';
+import { OperationFailureNoticeService } from './operation-failure-notice.service';
 import { ChildAppHostRegistryService, ChildAppSafetyService } from '@integration/subapps/public-api';
 import { NzMessageService } from 'ng-zorro-antd/message';
 import { TranslateService } from '@ngx-translate/core';
@@ -82,6 +83,7 @@ export class UpdateService {
     private message: NzMessageService,
     private translate: TranslateService,
     private childAppSafety: ChildAppSafetyService,
+    @Optional() private operationFailures?: OperationFailureNoticeService,
   ) { }
 
   init() {
@@ -338,7 +340,7 @@ export class UpdateService {
   }
 
   private async checkPackageUpdates(showOptional: boolean) {
-    if (!window['builder']?.status || !window['builder']?.update) {
+    if (!window['builder']?.status || !window['builder']?.checkForUpdate) {
       return;
     }
 
@@ -362,7 +364,19 @@ export class UpdateService {
         nzMaskClosable: false,
         nzBodyStyle: { background: 'var(--aily-bg-primary)' },
         nzOnOk: async () => {
-          await window['builder'].update();
+          try {
+            const result = await window['builder'].checkForUpdate();
+            if (result?.ok === false) throw result;
+          } catch (error) {
+            const failed = error as { stage?: string; retryToken?: string; targetVersion?: string } | null;
+            const retryToken = failed?.retryToken;
+            this.operationFailures?.report({ operation: 'toolchain.install', stage: failed?.stage || 'install',
+              title: this.translate.instant('SETTINGS.FIELDS.AILY_TOOLS_UPDATE_FAILED', { tools: builderLabel }),
+              error, target: { packageName: builderLabel, ...(failed?.targetVersion ? { targetVersion: failed.targetVersion } : {}) },
+              ...(retryToken && typeof window['builder'].retryFailedUpdate === 'function'
+                ? { retry: () => window['builder'].retryFailedUpdate(retryToken) } : {}),
+            });
+          }
         }
       });
       modalRef.afterClose.subscribe(() => {
@@ -370,6 +384,10 @@ export class UpdateService {
       });
     } catch (error) {
       console.error('检查 aily-builder 更新失败:', error);
+      if (showOptional) this.operationFailures?.report({ operation: 'toolchain.install', stage: 'read-status', error,
+        title: this.translate.instant('SETTINGS.FIELDS.AILY_TOOLS_UPDATE_FAILED', { tools: 'aily-builder' }),
+        target: { packageName: '@aily-project/aily-builder' },
+      });
       this.ailyBuilderUpdateDialogOpen = false;
     }
   }

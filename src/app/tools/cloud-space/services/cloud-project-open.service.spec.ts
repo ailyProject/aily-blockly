@@ -1,16 +1,18 @@
 import { BehaviorSubject, of, Subject } from 'rxjs';
 import { sha256Hex } from '../../../utils/crypto.utils';
-import { CloudProjectOpenService } from './cloud-project-open.service';
+import { CloudProjectOpenError, CloudProjectOpenService } from './cloud-project-open.service';
 
 describe('Cloud project continue editing', () => {
   const uuid = 'b27dffb8-6d46-4c39-864c-d16f8b9d483a';
   const archive = { path: '/temp/extracted', archiveSha256: 'a'.repeat(64) };
   let service: CloudProjectOpenService, cloud: any, auth: any, projects: any, config: any;
   let previous: any, files: Map<string, string>, user: BehaviorSubject<any>, state: BehaviorSubject<any>;
+  let navigationRevision: number;
 
   beforeEach(() => {
     previous = { fs: window['fs'], path: window['path'] };
     files = new Map();
+    navigationRevision = 0;
     const directories = new Set<string>();
     window['path'] = { join: (...parts: string[]) => parts.join('/') };
     window['fs'] = {
@@ -41,7 +43,8 @@ describe('Cloud project continue editing', () => {
       openVerifiedProjectArchive: jasmine.createSpy('archive').and.returnValue(of(archive)),
       cleanupExtractedFiles: jasmine.createSpy('cleanup'),
     };
-    projects = { projectRootPath: '/projects', ensureProjectRootPath: jasmine.createSpy('root').and.resolveTo(),
+    projects = { projectRootPath: '/projects', currentProjectPath: '/projects/current', isProjectOpening: false,
+      ensureProjectRootPath: jasmine.createSpy('root').and.resolveTo(),
       importProjectDirectory: jasmine.createSpy('import').and.callFake((_source, target) => {
         const imported = target + '/nested';
         directories.add(imported);
@@ -49,7 +52,18 @@ describe('Cloud project continue editing', () => {
         return imported;
       }),
       getProjectMode: () => config.isCoderProduct() ? 'coder' : 'blockly',
-      projectOpen: jasmine.createSpy('open').and.resolveTo(true) };
+      projectOpen: jasmine.createSpy('open').and.resolveTo(true),
+      openImportedDirectory: async (path: string, assertCurrent: () => void) => {
+        assertCurrent();
+        ++navigationRevision;
+        if (!await projects.projectOpen(path)) throw new Error('open failed');
+      },
+      captureProjectNavigationGuard: (afterNextOpen = false) => {
+        const view = projects.currentProjectPath;
+        const revision = navigationRevision + (afterNextOpen ? 1 : 0);
+        return () => projects.currentProjectPath === view && navigationRevision === revision;
+      },
+    };
     service = new CloudProjectOpenService(cloud, auth, config, projects);
   });
 
@@ -150,6 +164,37 @@ describe('Cloud project continue editing', () => {
     expect(projects.importProjectDirectory).toHaveBeenCalledTimes(1);
     await service.open(uuid, true);
     expect(projects.projectOpen.calls.mostRecent().args[0]).not.toBe(imported);
+  });
+
+  it('retries opening the downloaded directory without downloading again or changing its manifest', async () => {
+    const error = new Error('router unavailable');
+    projects.projectOpen.and.rejectWith(error);
+    const failure = await service.open('42').then(() => { throw new Error('Expected opening to fail'); },
+      (rejected: CloudProjectOpenError) => rejected.failure);
+    const imported = projects.projectOpen.calls.first().args[0];
+    expect(failure).toEqual(jasmine.objectContaining({ projectPath: imported, stage: 'open-downloaded-project',
+      error, retry: jasmine.any(Function) }));
+    const manifest = `${imported}/package.json`;
+    const local = JSON.parse(files.get(manifest)!);
+    files.set(manifest, JSON.stringify({ ...local, nickname: 'local edits' }));
+
+    projects.projectOpen.and.resolveTo(true);
+    await failure.retry!();
+
+    expect(cloud.openVerifiedProjectArchive).toHaveBeenCalledTimes(1);
+    expect(projects.importProjectDirectory).toHaveBeenCalledTimes(1);
+    expect(projects.projectOpen.calls.allArgs()).toEqual([[imported], [imported]]);
+    expect(JSON.parse(files.get(manifest)!).nickname).toBe('local edits');
+  });
+
+  it('rejects the notice retry after the project view changes', async () => {
+    projects.projectOpen.and.resolveTo(false);
+    const failure = await service.open('42').then(() => { throw new Error('Expected opening to fail'); },
+      (error: CloudProjectOpenError) => error.failure);
+    ++navigationRevision;
+
+    await expectAsync(failure.retry!()).toBeRejected();
+    expect(projects.projectOpen).toHaveBeenCalledTimes(1);
   });
 
   it('retains the existing education download path for an authorized teacher', async () => {

@@ -69,6 +69,7 @@ import {
 } from './project-root-path';
 import { detectProjectMode, getProjectApplicationName, type ProjectMode } from './project-mode';
 import { deriveProjectPackageName } from './project-package-name';
+import { canonicalProjectJsonStringify } from './project-document-json';
 import { findReusableBlocklyBoardTemplate } from './blockly-project-template';
 import { projectSaveOutcomeError, type ProjectSaveOutcome, type ProjectSaveAsOutcome, type ProjectRecoveryCopyOptions } from './project-save-outcome';
 import { isProjectConflictChoice, isProjectConflictOffer, isProjectConflictResolution,
@@ -169,6 +170,8 @@ interface ProjectOpenOptions {
   /** One-time Main claim, supplied only by the cold-start file receiver. */
   startupRestore?: string;
   navigation?: { requestId: string; transition: ProjectNavigationTransition };
+  /** In-process constraint for activation of a copy that has already landed. */
+  assertCopyCurrent?: () => void;
 }
 
 interface ProjectCreationOptions {
@@ -673,6 +676,9 @@ export class ProjectService {
   }
 
   private async discardDepartingBlocklyProject(projectPath: string, reconcile = false, recovery?: 'discard' | 'reload'): Promise<boolean> {
+    // Startup can remember a project path on the guide before any editor is mounted.
+    // It has no departing canvas or session changes to discard.
+    if (this.router.url.startsWith('/main/guide') && !this.loadedBlocklyProjectPath && !this.loadingBlocklyProjectPath) return true;
     if (projectPath === this.currentProjectPath && !this.projectDirectoryMatches(projectPath, this.activeProjectDirectory))
       return this.retireBlocklyEditor(projectPath);
     const discard = recovery && await this.application.prepareBlocklyRecoveryDiscard?.(projectPath, recovery);
@@ -1383,6 +1389,16 @@ export class ProjectService {
 
   private get application(): ProjectApplicationPort {
     return this.injector.get(PROJECT_APPLICATION_PORT);
+  }
+
+  private get operationFailures(): ProjectApplicationPort['operationFailures'] {
+    return this.injector?.get(PROJECT_APPLICATION_PORT, null)?.operationFailures;
+  }
+
+  captureProjectNavigationGuard(afterNextOpen = false): () => boolean {
+    const current = this.captureCurrentProjectGuard();
+    const revision = this.projectNavigationIntentRevision + (afterNextOpen ? 1 : 0);
+    return () => current() && revision === this.projectNavigationIntentRevision;
   }
 
   private get dependencyLifecycle(): ProjectDependencyLifecycle {
@@ -2127,52 +2143,101 @@ export class ProjectService {
     } finally { lifecycle.release(); }
   }
 
-  async selectAndOpenProject({ defaultPath, beforeOpen, asCopy = false }: {
-    defaultPath?: string; beforeOpen?: () => Promise<boolean>; asCopy?: boolean;
+  async selectAndOpenProject({ defaultPath, beforeOpen }: {
+    defaultPath?: string; beforeOpen?: () => Promise<boolean>;
   } = {}): Promise<boolean> {
     const current = this.captureCurrentProjectGuard();
     const revision = this.projectNavigationIntentRevision;
     const stillCurrent = () => current() && revision === this.projectNavigationIntentRevision;
+    let selected: string | undefined;
     try {
       const selection = await window['ipcRenderer'].invoke('dialog-select-files', {
         defaultPath,
-        title: this.translate.instant(asCopy ? 'PROJECT.LOCK_OPEN_COPY' : 'MENU.PROJECT_OPEN'),
+        title: this.translate.instant('MENU.PROJECT_OPEN'),
         properties: ['openDirectory'],
       });
-      const selected = selection?.filePaths?.[0];
+      selected = selection?.filePaths?.[0];
       if (selection?.canceled || !selected || !stillCurrent()) return false;
       if ((beforeOpen && !await beforeOpen()) || !stillCurrent()) return false;
-      return asCopy ? await this.openProjectCopy(selected, stillCurrent) : await this.projectOpen(selected);
+      return await this.projectOpen(selected);
     } catch (error) {
-      this.message.error(this.translate.instant('PROJECT.CANNOT_OPEN_PROJECT') + (error instanceof Error ? error.message : String(error)));
+      const title = this.translate.instant('PROJECT.CANNOT_OPEN_PROJECT').trim();
+      const failures = this.operationFailures;
+      if (failures?.report) failures.report({ operation: 'project_open', title, error,
+        projectPath: selected, stage: selected ? 'open-directory' : 'select-directory' });
+      else this.message.error(`${title} ${error instanceof Error ? error.message : String(error)}`);
       return false;
     }
   }
 
+  async openImportedDirectory(path: string, assertCurrent: () => void): Promise<void> {
+    assertCurrent();
+    if (await this.projectOpen(path, { reason: 'open', interactive: false, assertCopyCurrent: assertCurrent })) return;
+    const status = this.getBlocklyProjectLoadStatus(path);
+    const failure = this.blocklyProjectLoadFailure;
+    throw Object.assign(new Error(status.error || '宿主未能激活已经落盘的项目目录。'),
+      { code: (failure && this.isSameProjectPath(failure.path, path) ? failure.code : undefined)
+        || 'PROJECT_COPIED_DIRECTORY_OPEN_INCOMPLETE' });
+  }
+
   private async openProjectCopy(source: string, stillCurrent: () => boolean): Promise<boolean> {
     let imported: string | undefined;
+    let destination: string | undefined;
+    let stage = 'choose-destination';
+    let retry: (() => Promise<void>) | undefined;
     try {
       const parent = await this.getDefaultProjectParentPath();
       if (!stillCurrent()) return false;
       const path = window['path'];
       const name = path.basename(source)
         .replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').replace(/^[.\s]+|[.\s]+$/g, '').slice(0, 60) || 'project';
-      const destination = path.join(parent, `${name}_${crypto.randomUUID().slice(0, 8)}`);
+      destination = path.join(parent, `${name}_${crypto.randomUUID().slice(0, 8)}`);
       const independentCoder = this.getProjectMode(source) === 'coder';
+      stage = 'copy-directory';
       imported = this.importProjectDirectory(source, destination, false, independentCoder);
       if (!imported) throw new Error('Project import did not produce a directory.');
+      stage = 'prepare-copied-directory';
       if (independentCoder) this.clearPriorCoderWorkspaceMembership(imported);
-      const opened = stillCurrent() && await this.projectOpen(imported);
-      if (!opened) this.message.info(this.translate.instant('PROJECT.IMPORT_PROJECT_CREATED', { path: imported }));
-      return opened;
+      const created = imported;
+      const attachment: ProjectStorageAttachment | undefined = window['fs']?.captureProjectAttachment?.(created);
+      const assertCopy = () => {
+        if (attachment) this.assertProjectDirectory(created, attachment);
+      };
+      if (!stillCurrent()) {
+        this.message.info(this.translate.instant('PROJECT.IMPORT_PROJECT_CREATED', { path: created }));
+        return false;
+      }
+      stage = 'open-copied-directory';
+      const originalView = this.captureCurrentProjectGuard();
+      const ownNavigation = this.projectNavigationIntentRevision + 1;
+      try { await this.openImportedDirectory(created, assertCopy); }
+      catch (error) {
+        if (attachment && this.projectNavigationIntentRevision === ownNavigation
+          && (originalView() || this.isSameProjectPath(this.currentProjectPath, created))) {
+          const current = this.captureProjectNavigationGuard();
+          retry = async () => {
+            if (!current() || this.isProjectOpening) throw new Error('原导入操作的工程视图已切换。');
+            return this.openImportedDirectory(created, assertCopy);
+          };
+        }
+        throw error;
+      }
+      return true;
     } catch (error) {
-      if (imported) this.message.info(this.translate.instant('PROJECT.IMPORT_PROJECT_CREATED', { path: imported }));
-      this.message.error(this.translate.instant('PROJECT.IMPORT_PROJECT_FAILED', { error: error instanceof Error ? error.message : String(error) }));
+      const failures = this.operationFailures;
+      if (failures?.report) failures.report({ operation: 'project_import',
+        title: imported ? '项目副本已创建，打开未完成' : '项目导入失败', error,
+        projectPath: imported, stage, target: { source, ...(destination ? { destination } : {}), copyCreated: !!imported }, retry });
+      else {
+        if (imported) this.message.info(this.translate.instant('PROJECT.IMPORT_PROJECT_CREATED', { path: imported }));
+        this.message.error(this.translate.instant('PROJECT.IMPORT_PROJECT_FAILED', { error: error instanceof Error ? error.message : String(error) }));
+      }
       return false;
     }
   }
 
   async projectOpen(projectPath = this.currentProjectPath, options: ProjectOpenOptions = {}) {
+    options.assertCopyCurrent?.();
     options.createActivation?.assertCurrent();
     options.recoveryReopen?.assertCurrent();
     options.navigation?.transition.assertCurrent();
@@ -2220,7 +2285,11 @@ export class ProjectService {
       if (navigationRevision !== this.projectNavigationIntentRevision) return false;
       lease = this.acquireProjectLifecycle(paths, options.lifecycleOwner, !coderActivation);
     }
-    catch (error) { this.message.warning((error as Error).message); return false; }
+    catch (error) {
+      if (options.assertCopyCurrent) throw error;
+      this.message.warning((error as Error).message);
+      return false;
+    }
     let session: ProjectDependencySession | undefined;
     const startupPreparation = startupRestore ? new AbortController() : undefined;
     const switchingBlocklyView = targetMode === 'blockly' && this.currentProjectPath
@@ -2231,7 +2300,7 @@ export class ProjectService {
     let duplicateRequested = false;
     const requestCopy = options.interactive === false || startupRestore || options.createActivation || options.recoveryReopen
       ? undefined : () => { duplicateRequested = true; };
-    const promise = this.projectOpenInternal(projectPath, options, current => { session = current; }, startupPreparation?.signal, requestCopy).catch(error => {
+    const promise = this.projectOpenInternal(projectPath, options, current => { session = current; }, startupPreparation?.signal).catch(error => {
       if (startupRestore && (error as { code?: string })?.code === 'PROJECT_STARTUP_OPEN_SUPERSEDED') return false;
       if (startupPreparation?.signal.aborted && error === startupPreparation.signal.reason) return false;
       throw error;
@@ -2313,6 +2382,57 @@ export class ProjectService {
         this.blocklyLibraryRuntimeRebuildTask = null;
       }
     }
+  }
+
+  /** Confines repair to rebuilding the already-selected environment in the same activation. */
+  captureBlocklyLibraryRuntimeRetry(projectPath: string, current = this.captureCurrentProjectGuard()): (() => Promise<void>) | undefined {
+    const host = window['libraryDependencies'];
+    if (!host?.pendingEnvironment || !projectPath || projectPath !== this.currentProjectPath || !current()) return;
+    let manifest: string;
+    let signature: string;
+    try {
+      manifest = this.getEffectivePackageText(projectPath);
+      signature = this.getBlocklyLibraryRuntimeSignature(projectPath, manifest);
+    } catch {
+      return;
+    }
+
+    const stale = () => Object.assign(new Error('项目或积木库环境已变化，请按当前项目重新核对。'), { code: 'LIBRARY_RUNTIME_RETRY_STALE' });
+    const assertCurrent = () => {
+      if (!current() || this.getEffectivePackageText(projectPath) !== manifest) throw stale();
+    };
+    const assertEnvironment = () => {
+      assertCurrent();
+      if (this.getBlocklyLibraryRuntimeSignature(projectPath, manifest) !== signature) {
+        throw stale();
+      }
+    };
+    return async () => {
+      assertEnvironment();
+      const assertIdle = () => {
+        if (this.isProjectOpening || this.isLibraryMutationInProgress(projectPath)
+          || this.hasBlocklyRuntimeRecovery(projectPath) || this.application.hasActiveBlocklyBuildOrUpload(projectPath)) {
+          throw Object.assign(new Error('项目有其他操作或待处理的工作区恢复。'), { code: 'LIBRARY_RUNTIME_RETRY_BLOCKED' });
+        }
+      };
+      assertIdle();
+      const lease = this.acquireProjectLifecycle([projectPath]);
+      try {
+        const pending = await host.pendingEnvironment(projectPath);
+        const status = await host.status(projectPath);
+        assertEnvironment();
+        assertIdle();
+        if (!Array.isArray(pending) || pending.length || status.busy || status.dependencyConflict || status.treeNeedsReconcile) {
+          throw Object.assign(new Error('请先处理当前项目待完成的环境或依赖操作。'), { code: 'LIBRARY_RUNTIME_RETRY_BLOCKED' });
+        }
+        await this.ensureBlocklyLibraryRuntimeReady(projectPath, assertCurrent);
+        const fingerprint = await this.getBlocklyLibraryRuntimeFingerprint(projectPath);
+        assertEnvironment();
+        if (!fingerprint) throw Object.assign(new Error('积木库工作区尚未确认就绪。'), { code: 'LIBRARY_RUNTIME_NOT_READY' });
+      } finally {
+        lease.release();
+      }
+    };
   }
 
   /** Record the installed library files represented by the loaded Blockly runtime. */
@@ -2537,13 +2657,9 @@ export class ProjectService {
   }
 
   private async projectOpenInternal(projectPath = this.currentProjectPath, options: ProjectOpenOptions = {},
-    onPreparation?: (session: ProjectDependencySession) => void, startupSignal?: AbortSignal, requestCopy?: () => void): Promise<boolean> {
+    onPreparation?: (session: ProjectDependencySession) => void, startupSignal?: AbortSignal): Promise<boolean> {
     const previousProjectPath = this.currentProjectPath;
     const previousReservation = this.activeProjectViewReservation;
-    const intentRevision = this.projectNavigationIntentRevision;
-    const initialViewRevision = this.projectViewRevision;
-    const canRetryOriginal = () => this.projectNavigationIntentRevision === intentRevision
-      && this.projectViewRevision === initialViewRevision && this.currentProjectPath === previousProjectPath;
     const activationReason = options.reason || (this.isSameProjectPath(previousProjectPath, projectPath) ? 'reload' : 'open');
     const isSwitchingProject = !!previousProjectPath
       && !this.isSameProjectPath(previousProjectPath, projectPath);
@@ -2574,6 +2690,7 @@ export class ProjectService {
 
     // Reject before acquiring locks, closing windows, changing routes or publishing activation.
     if (!(await this.ensureProjectModeAllowed(projectPath))) return false;
+    options.assertCopyCurrent?.();
     creation?.assertCurrent();
     assertStartup();
 
@@ -2593,22 +2710,22 @@ export class ProjectService {
           const saved = await this.application.dispatchProjectSave(projectPath, 15_000);
           if (!saved.success) throw new Error(saved.error || '重新加载前保存工程失败');
         }
+        options.assertCopyCurrent?.();
         await this.stopProjectCommands(projectPath);
       }
       const view = window['projectLock'];
       const leavingBlockly = isSwitchingProject && this.getProjectMode(previousProjectPath) === 'blockly';
-      let pending = view ? await view.tryAcquire(projectPath, { provisional: true }) : undefined;
+      const pending = view ? await view.tryAcquire(projectPath, { provisional: true }) : undefined;
       if (pending && !pending.ok) {
         if (options.interactive === false) throw projectViewOpenError(projectPath, pending);
-        const recoveryToken = await this.resolveProjectLockConflict(projectPath, pending, requestCopy);
-        if (!recoveryToken || !canRetryOriginal()) return false;
-        pending = await view.tryAcquire(projectPath, { provisional: true, recoveryToken });
-        if (!this.confirmProjectLockRecovery(pending)) return false;
+        await this.reportProjectLockConflict(projectPath, pending);
+        return false;
       }
       let selected = false;
       let attachment: ProjectStorageAttachment | undefined;
       try {
         creation?.assertCurrent();
+        options.assertCopyCurrent?.();
         if (!retained) {
           if (findArduinoSketchEntry(projectPath)) prepareArduinoSketchProject(projectPath);
           try {
@@ -2622,8 +2739,10 @@ export class ProjectService {
         if (leavingBlockly) {
           await this.stopProjectCommands(previousProjectPath);
           creation?.assertCurrent();
+          options.assertCopyCurrent?.();
           if (!(await this.discardDepartingBlocklyProject(previousProjectPath, false, options.retainRecovery ? undefined : 'discard'))) return false;
         }
+        options.assertCopyCurrent?.();
         const activeView = view ? await view.tryAcquire(projectPath) : undefined;
         if (activeView && !activeView.ok) throw projectViewOpenError(projectPath, activeView);
         attachment = activeView?.attachment;
@@ -2635,10 +2754,12 @@ export class ProjectService {
           catch (error) { console.warn('project-lock release after Coder activation failed:', error); }
         }
       }
+      options.assertCopyCurrent?.();
       if (!retained) {
         this.registerCoderProject(projectPath);
         await this.restoreCoderWorkspaceTabs(projectPath);
       }
+      options.assertCopyCurrent?.();
       const session = !retained || reload
         ? this.rememberDependencyBackend(this.dependencyLifecycle.beginPreparation(projectPath))
         : this.dependencyLifecycle.get(projectPath);
@@ -2678,6 +2799,7 @@ export class ProjectService {
     let targetDirectory: ProjectStorageAttachment | undefined;
     const sourceView = this.projectViewRevision;
     const assertSourceView = () => {
+      options.assertCopyCurrent?.();
       navigation?.assertCurrent();
       if (prepareBeforeHandoff && (this.currentProjectPath !== previousProjectPath || this.projectViewRevision !== sourceView))
         throw Object.assign(new Error('The original view changed during target preparation.'), { code: 'PROJECT_DEPENDENCY_CANCELLED' });
@@ -2711,30 +2833,23 @@ export class ProjectService {
     try {
       if (this.electronService.isElectron && window['projectLock']) {
         const provisional = prepareBeforeHandoff ? { provisional: true } : undefined;
-        const acquire = (recoveryToken?: string) => {
-          assertSourceView();
-          const work = reservation
-            ? recoveryToken
-              ? window['projectLock'].navigate('reserve', reservation, { recoveryToken })
-              : window['projectLock'].navigate('reserve', reservation)
-            : window['projectLock'].tryAcquire(projectPath, recoveryToken ? { ...provisional, recoveryToken } : provisional);
-          return reservation ? navigation!.wait(work) : work;
-        };
-        let r = await acquire();
+        assertSourceView();
+        const work = reservation
+          ? window['projectLock'].navigate('reserve', reservation)
+          : window['projectLock'].tryAcquire(projectPath, provisional);
+        const r = await (reservation ? navigation!.wait(work) : work);
         if (!r.ok && startup) return false;
         if (!r.ok && recovery) throw new Error('Recovered project ownership changed; no project lock was forced.');
         if (!r.ok && options.interactive === false) throw projectViewOpenError(projectPath, r);
         if (!r.ok) {
-          const recoveryToken = await this.resolveProjectLockConflict(projectPath, r, requestCopy);
-          if (!recoveryToken || !canRetryOriginal()) return false;
-          r = await acquire(recoveryToken);
-          if (!this.confirmProjectLockRecovery(r)) return false;
+          await this.reportProjectLockConflict(projectPath, r);
+          return false;
         }
         targetDirectory = r.attachment;
-        if (creation || startup || prepareBeforeHandoff) {
+        if (creation || startup || prepareBeforeHandoff || options.assertCopyCurrent) {
           ownsNewTargetLock = !r.alreadyHeld;
           targetViewToken = r.viewToken;
-          try { creation?.assertCurrent(); assertStartup(); }
+          try { creation?.assertCurrent(); options.assertCopyCurrent?.(); assertStartup(); }
           catch (error) { if (!prepareBeforeHandoff) await releasePreparedTargetLock(); throw error; }
         }
       }
@@ -2869,6 +2984,7 @@ export class ProjectService {
     };
     try {
       const guard = () => {
+        options.assertCopyCurrent?.();
         this.assertProjectDirectory(projectPath, targetDirectory);
         this.assertProjectDependencySession(session);
         assertStartup();
@@ -2901,6 +3017,7 @@ export class ProjectService {
         }
         await releasePreparedTargetLock();
       }
+      else if (options.assertCopyCurrent && !promoted) await releasePreparedTargetLock();
       throw error;
     }
 
@@ -3098,25 +3215,36 @@ export class ProjectService {
 
   private async saveWithPresentation(path: string, publicationRequest: ProjectSaveRequest | undefined, background: boolean): ReturnType<ProjectService['save']> {
     if (!path) return { success: false, error: '没有可保存的项目', path };
+    const coder = this.getProjectMode(path) === 'coder';
     try { this.assertActiveProjectDirectory(path); }
-    catch (error) { return { success: false, path, code: (error as { code?: string }).code,
-      error: error instanceof Error ? error.message : String(error) }; }
-    if (this.getProjectMode(path) !== 'coder') {
+    catch (error) {
+      if (coder) this.operationFailures?.report?.({ operation: 'project_save', title: 'Coder 工程保存失败',
+        error, projectPath: path, stage: 'project-attachment' });
+      return { success: false, path, code: (error as { code?: string }).code,
+        error: error instanceof Error ? error.message : String(error) };
+    }
+    if (!coder) {
       try { requireProjectProgramPublication(); }
       catch (error) { return { success: false, path, code: (error as any)?.code,
         error: error instanceof Error ? error.message : String(error) }; }
     }
     const context = this.saveContext(path);
     this.saveRequestSequence = (this.saveRequestSequence ?? 0) + 1;
-    const durable = window['fs']?.nativeSaveReceiptVersion === 2 && this.getProjectMode(path) !== 'coder';
+    const durable = window['fs']?.nativeSaveReceiptVersion === 2 && !coder;
     const request: ProjectSaveRequest = publicationRequest ?? { version: durable ? 2 : 1, operation: 'project_save',
       requestId: durable ? `pub2-${crypto.randomUUID()}` : `ui-save-${Date.now().toString(36)}-${this.saveRequestSequence}` };
     const response = await this.projectSaveReceipts.execute(path, request, context,
       this.guardSaveContext(path, context, () => this.saveProjectActual(path, durable ? request : undefined, background)));
     const result = response.result;
-    if (!result) return { success: false, path, saveReceipt: response.saveReceipt,
-      code: response.code ?? 'PROJECT_SAVE_PUBLICATION_PENDING',
-      error: 'The original save has not produced a durable terminal result. It was not started again.' };
+    if (!result) {
+      const failure = { success: false, path, saveReceipt: response.saveReceipt,
+        code: response.code ?? 'PROJECT_SAVE_PUBLICATION_PENDING',
+        ...(response.diagnostic ? { diagnostic: response.diagnostic } : {}),
+        error: 'The original save has not produced a durable terminal result. It was not started again.' };
+      if (coder) this.operationFailures?.report?.({ operation: 'project_save', title: 'Coder 工程保存结果待确认', error: failure,
+        projectPath: path, stage: 'observe-save', target: { requestId: request.requestId, state: response.saveReceipt.state } });
+      return failure;
+    }
     const success = result['success'] === true || request.version === 2 && result['ok'] === true
       && result['projectSaved'] === true && result['partial'] !== true;
     return { ...result, success, path, saveReceipt: response.saveReceipt };
@@ -3150,19 +3278,24 @@ export class ProjectService {
     const current = () => this.currentProjectPath === path && this.dependencyLifecycle.get(path) === session && !session?.signal.aborted;
     if (current() && !background) this.stateSubject.next('saving');
     let outcome: Partial<ProjectSaveOutcome> = {};
+    let stage = 'prepare-save';
+    let coderSave: ProjectSaveDispatchResult['coderSave'];
     try {
       this.assertActiveProjectDirectory(path);
       if (await this.prepareResolvedLibraryChangesForSave(path) && this.getProjectMode(path) !== 'coder') await this.ensureBlocklyLibraryRuntimeReady(path);
       this.assertActiveProjectDirectory(path);
+      stage = 'editor-dispatch';
       const result = background ? await this.application.dispatchProjectSave(path, 0, request, true)
         : request ? await this.application.dispatchProjectSave(path, 0, request)
         : await this.application.dispatchProjectSave(path, 0);
+      coderSave = result?.coderSave;
       if (result?.projectSaved !== undefined) outcome = { ...result };
       if (result?.success !== true) throw Object.assign(new Error(result?.error || '编辑器未确认保存成功'),
         typeof result?.code === 'string' ? { code: result.code } : {});
       // Saving an inactive Coder tab is valid. Its acknowledgement must not
       // change a replacement project's status or read that project's manifest.
       if (current() && this.projectDirectoryMatches(path, this.activeProjectDirectory)) {
+        stage = 'read-saved-manifest';
         const manifest = await this.getPackageJson();
         if (current()) {
           this.currentPackageData = manifest;
@@ -3173,8 +3306,13 @@ export class ProjectService {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.warn('项目保存失败:', message);
+      if (this.getProjectMode(path) === 'coder' && !coderSave?.failureReported) {
+        this.operationFailures?.report?.({ operation: 'project_save', title: 'Coder 工程保存失败', error, projectPath: path,
+          stage: coderSave?.stage ?? stage, target: { editorSaved: coderSave?.editorSaved ?? stage === 'read-saved-manifest' } });
+      }
       if (current() && !background) this.stateSubject.next(outcome.projectSaved ? 'saved' : 'error');
       return { ...outcome, success: false, error: message, path,
+        ...(coderSave ? { coderSave } : {}),
         ...(typeof (error as { code?: unknown })?.code === 'string' ? { code: (error as { code: string }).code } : {}) };
     }
   }
@@ -4024,35 +4162,29 @@ export class ProjectService {
     return this.finishProjectCreation(projectPath, options);
   }
 
-  private confirmProjectLockRecovery(result: { ok: boolean }): boolean {
-    if (!result.ok) this.message.warning(this.translate.instant('PROJECT.LOCK_RECOVERY_FAILED'));
-    return result.ok;
-  }
-
-  private async resolveProjectLockConflict(projectPath: string, result: ProjectViewLockFailure, requestCopy?: () => void): Promise<string | undefined> {
+  private async reportProjectLockConflict(projectPath: string, result: ProjectViewLockFailure) {
     if (!isProjectViewConflict(result)) {
       this.message.error(this.translate.instant('PROJECT.LOCK_ACQUIRE_FAILED'));
       return;
     }
-    const unknown = result.ownership?.state !== 'active' && result.code !== 'PROJECT_VIEW_OCCUPIED';
-    const canCopy = unknown && !!requestCopy;
-    const focus = unknown ? undefined : result.focus?.viewToken;
-    const recoveryToken = canCopy ? result.recoveryToken : undefined;
-    const action = await this.promptProjectLockConflict(unknown, canCopy, !!focus, !!recoveryToken);
-    if (action === 'recover') return recoveryToken;
-    if (action === 'copy' && canCopy) requestCopy();
+    if (result.ownership?.state !== 'active' && result.code !== 'PROJECT_VIEW_OCCUPIED') {
+      this.message.warning(this.translate.instant('PROJECT.LOCK_UNKNOWN_CONTENT'));
+      return;
+    }
+    const focus = result.focus?.viewToken;
+    const action = await this.promptProjectLockConflict(false, false, !!focus);
     if (action === 'focus' && focus) {
       const focused = await window['projectLock'].focusProcess(projectPath, focus);
       if (!focused?.ok) this.message.info(this.translate.instant('PROJECT.LOCK_FOCUS_UNAVAILABLE'));
     }
   }
 
-  private promptProjectLockConflict(unknown: boolean, canCopy: boolean, canFocus: boolean, canRecover = false):
-    Promise<'cancel' | 'focus' | 'copy' | 'recover'> {
+  private promptProjectLockConflict(unknown: boolean, canCopy: boolean, canFocus: boolean):
+    Promise<'cancel' | 'focus' | 'copy'> {
     let modalRef: NzModalRef;
     modalRef = this.modal.create({
       nzTitle: this.translate.instant(unknown ? 'PROJECT.LOCK_UNKNOWN_TITLE' : 'PROJECT.LOCK_CONFLICT_TITLE'),
-      nzContent: this.translate.instant(canRecover ? 'PROJECT.LOCK_RECOVERY_CONTENT' : unknown
+      nzContent: this.translate.instant(unknown
         ? canCopy ? 'PROJECT.LOCK_UNKNOWN_COPY_CONTENT' : 'PROJECT.LOCK_UNKNOWN_CONTENT'
         : 'PROJECT.LOCK_CONFLICT_MESSAGE'),
       nzMaskClosable: false,
@@ -4072,10 +4204,6 @@ export class ProjectService {
           type: 'primary' as const,
           onClick: () => modalRef.close('focus'),
         }] : []),
-        ...(canRecover ? [{
-          label: this.translate.instant('PROJECT.LOCK_RECOVER_ORIGINAL'),
-          onClick: () => modalRef.close('recover'),
-        }] : []),
         ...(canCopy ? [{
           label: this.translate.instant('PROJECT.LOCK_OPEN_COPY'),
           type: 'primary' as const,
@@ -4085,7 +4213,7 @@ export class ProjectService {
     });
     return new Promise((resolve) => {
       modalRef.afterClose.subscribe((result) => {
-        resolve((result as 'cancel' | 'focus' | 'copy' | 'recover') || 'cancel');
+        resolve((result as 'cancel' | 'focus' | 'copy') || 'cancel');
       });
     });
   }
@@ -5978,26 +6106,50 @@ export class ProjectService {
     selectedFramework?: string;
   }, saveRequest?: ProjectSaveRequest) {
     const projectPath = this.currentProjectPath;
+    let coderAttachment: ProjectStorageAttachment | undefined;
+    const reportFailure = (error: unknown, stage: string, retry?: () => Promise<void>) => {
+      if (!projectPath || this.currentProjectPath !== projectPath) return;
+      this.operationFailures?.report({
+        operation: 'board-switch',
+        title: this.translate.instant('PROJECT.BOARD_SWITCH_FAILED').replace(/[:：]\s*$/, ''),
+        error, projectPath, stage,
+        target: { boardName: boardInfo.name, boardVersion: boardInfo.version },
+        ...(retry && { retry }),
+      });
+    };
     const assertCurrentProject = () => {
       if (!projectPath || this.currentProjectPath !== projectPath) throw new Error('切换开发板期间项目已改变，已停止后续写入');
+      if (coderAttachment) this.assertProjectDirectory(projectPath, coderAttachment);
     };
     if (this.isBoardSwitchInProgress || this.boardSwitchReloadWaiter) throw new Error('开发板切换正在进行中');
-    const lifecycle = this.acquireProjectLifecycle([projectPath]);
+    let lifecycle: ReturnType<ProjectService['acquireProjectLifecycle']>;
+    try {
+      lifecycle = this.acquireProjectLifecycle([projectPath]);
+    } catch (error) {
+      reportFailure(error, 'admission');
+      throw error;
+    }
     this.boardSwitchLifecycle = { projectPath, token: lifecycle.token };
     this.isBoardSwitchInProgress = true;
     this.clearBoardSwitchMessage();
     const notice = this.boardSwitchNotice = { projectPath, messageId: '' };
     let reloadPromise: Promise<void> | null = null;
     let nativePublication: Record<string, unknown> | undefined;
+    let reloadTarget: { projectPath: string; attachment: ProjectStorageAttachment; manifest: string } | undefined;
+    let stage = 'validation';
     try {
       if (!this.currentProjectPath) {
         throw new Error('当前项目路径未设置');
       }
       notice.messageId = this.message.loading(this.translate.instant('PROJECT.SWITCHING_BOARD'), { nzDuration: 0 }).messageId;
+      const isAilyCode = this.isAilyCodeProject();
+      if (isAilyCode) {
+        try { coderAttachment = window['fs']?.captureProjectAttachment?.(projectPath); }
+        catch { /* An unverified directory cannot authorize a later reload. */ }
+      }
       const currentPackageJson = await this.getPackageJson();
       assertCurrentProject();
       const currentProjectMode = normalizeProjectMode(currentPackageJson) || 'arduino';
-      const isAilyCode = this.isAilyCodeProject();
       const requestedBoardInfo = {
         ...boardInfo,
         name: this.normalizeAilyBoardPackageName(boardInfo.name),
@@ -6017,10 +6169,12 @@ export class ProjectService {
       }
       // The board-switch notice also covers Coder's required pre-save.
       if (isAilyCode) {
+        stage = 'pre-save';
         const saved = await this.saveInBackground(projectPath);
-        if (!saved.success) throw new Error(`切换开发板前保存项目失败：${saved.error || '未确认保存完成'}`);
+        if (!saved.success) throw Object.assign(new Error(`切换开发板前保存项目失败：${saved.error || '未确认保存完成'}`), saved);
       }
       assertCurrentProject();
+      stage = 'board-preparation';
 
       // 记录开发板使用次数
       this.configService.recordBoardUsage(normalizedBoardInfo.name);
@@ -6029,6 +6183,7 @@ export class ProjectService {
       // The native publisher admits full Working S1 and the original request
       // before any target preparation. Re-observing an ID never reruns this factory.
       const prepareTarget = async (): Promise<Record<string, unknown>> => {
+      stage = 'board-install';
       // 1. npm install 安装boardInfo.name@boardInfo.version 到 appDataPath（与 projectNew 一致）
       const appDataPath = window['path'].getAppDataPath();
       const newBoardPackage = this.buildNpmPackageSpec(normalizedBoardInfo.name, normalizedBoardInfo.version);
@@ -6049,6 +6204,7 @@ export class ProjectService {
       assertCurrentProject();
 
       // 3. 获取新开发板的模板并更新package.json
+      stage = 'board-template';
       console.log('更新项目配置文件...');
       this.application.updateFooterState({ state: 'doing', text: this.translate.instant('PROJECT.UPDATING_PROJECT_CONFIG') });
 
@@ -6106,6 +6262,7 @@ export class ProjectService {
           };
         }
 
+        stage = 'environment-publication';
         return newPackageJson;
       } else {
         throw new Error(isAilyCode
@@ -6115,6 +6272,7 @@ export class ProjectService {
       };
 
       if (!isAilyCode) {
+        stage = 'environment-publication';
         const request = boardPublicationRequest({ kind: 'board-switch', boardName: normalizedBoardInfo.name }, saveRequest);
         nativePublication = await this.publishManifestEnvironment(prepareTarget, 'board-switch', request);
         assertCurrentProject();
@@ -6125,11 +6283,16 @@ export class ProjectService {
         reloadPromise = shouldUsePackageJsonWatcher ? this.waitForBoardSwitchReload() : null;
         this.isBoardSwitchInProgress = !shouldUsePackageJsonWatcher;
         assertCurrentProject();
-        window['fs'].writeFileSync(`${projectPath}/package.json`, JSON.stringify(newPackageJson, null, 2));
+        const manifest = JSON.stringify(newPackageJson, null, 2);
+        window['fs'].writeFileSync(`${projectPath}/package.json`, manifest);
         console.log('package.json 更新完成');
 
+        stage = shouldUsePackageJsonWatcher ? 'watcher-reload' : 'dependency-reinstall';
         if (!shouldUsePackageJsonWatcher) {
-          await this.finishBoardSwitchWithoutPackageWatcher(currentBoardModule, normalizedBoardInfo.name, projectPath);
+          await this.finishBoardSwitchWithoutPackageWatcher(currentBoardModule, normalizedBoardInfo.name, projectPath, () => {
+            stage = 'runtime-reload';
+            if (coderAttachment) reloadTarget = { projectPath, attachment: coderAttachment, manifest };
+          });
         }
       }
 
@@ -6150,9 +6313,7 @@ export class ProjectService {
       console.error('切换开发板失败:', error);
       if (this.boardSwitchNotice === notice) {
         this.clearBoardSwitchMessage();
-        if (this.currentProjectPath === projectPath) {
-          notice.messageId = this.message.error(this.translate.instant('PROJECT.BOARD_SWITCH_FAILED') + error.message).messageId;
-        }
+        reportFailure(error, stage, reloadTarget && this.captureCoderBoardReloadRetry(reloadTarget));
       }
       throw error;
     } finally {
@@ -6160,6 +6321,46 @@ export class ProjectService {
       this.boardSwitchLifecycle = null;
       lifecycle.release();
     }
+  }
+
+  private captureCoderBoardReloadRetry({ projectPath, attachment, manifest }: {
+    projectPath: string; attachment: ProjectStorageAttachment; manifest: string;
+  }): (() => Promise<void>) | undefined {
+    const current = this.captureCurrentProjectGuard();
+    const viewRevision = this.projectViewRevision;
+    const navigation = this.projectNavigationIntentRevision;
+    const readManifest = () => window['fs'].readFileSync(`${projectPath}/package.json`, 'utf8');
+    let publishedManifest: string;
+    const assertTarget = () => {
+      if (this.currentProjectPath !== projectPath || this.getProjectMode(projectPath) !== 'coder'
+        || !this.coderProjects.some(project => this.isSameProjectPath(project.path, projectPath))
+        || !this.projectDirectoryMatches(projectPath, attachment)
+        || readManifest() !== publishedManifest) {
+        throw Object.assign(new Error('换板后的工程目录或配置已变化，请核对当前项目。'), { code: 'BOARD_RELOAD_TARGET_STALE' });
+      }
+    };
+    try {
+      publishedManifest = readManifest();
+      if (canonicalProjectJsonStringify(JSON.parse(publishedManifest)) !== canonicalProjectJsonStringify(JSON.parse(manifest))) return;
+      assertTarget();
+    } catch { return; }
+    return async () => {
+      assertTarget();
+      if (!current() || this.projectViewRevision !== viewRevision || navigation !== this.projectNavigationIntentRevision) {
+        throw Object.assign(new Error('发生换板错误的项目视图已变化，请重新核对。'), { code: 'BOARD_RELOAD_TARGET_STALE' });
+      }
+      if (this.isProjectOpening || this.isProjectTransitionInProgress(projectPath)
+        || this.isLibraryMutationInProgress(projectPath) || this.getCoderOperation(projectPath)) {
+        throw new ProjectLifecycleError('PROJECT_OPERATION_BUSY', '当前项目有其他操作，请完成后再重新加载。');
+      }
+      const opened = await this.projectOpen(projectPath, {
+        reason: 'reload', interactive: false, assertCopyCurrent: assertTarget,
+      });
+      assertTarget();
+      if (!opened) throw new ProjectLifecycleError('PROJECT_RELOAD_REJECTED', '宿主未确认重新加载该 Coder 工程。');
+      this.boardChangeSubject.next();
+      this.application.updateFooterState({ state: 'done', text: this.translate.instant('PROJECT.BOARD_SWITCH_COMPLETE') });
+    };
   }
 
   /** 等待 Blockly 编辑器的 package.json watcher 完成开发板切换后的项目重载。 */
@@ -6210,15 +6411,16 @@ export class ProjectService {
   }
 
   /** 通知等待中的 changeBoard：watcher 驱动的项目重载失败或被新的切换请求取代。 */
-  rejectBoardSwitchReload(error: any): void {
+  rejectBoardSwitchReload(error: any): boolean {
     const waiter = this.boardSwitchReloadWaiter;
     if (!waiter) {
-      return;
+      return false;
     }
 
     clearTimeout(waiter.timer);
     this.boardSwitchReloadWaiter = null;
     waiter.reject(error);
+    return true;
   }
 
   /**
@@ -6236,7 +6438,8 @@ export class ProjectService {
   }
 
   /** package.json watcher 不活跃时，使用原流程完成旧开发板卸载和项目重载。 */
-  private async finishBoardSwitchWithoutPackageWatcher(currentBoardModule: string | undefined, nextBoardModule: string, projectPath = this.currentProjectPath): Promise<void> {
+  private async finishBoardSwitchWithoutPackageWatcher(currentBoardModule: string | undefined, nextBoardModule: string,
+    projectPath = this.currentProjectPath, beforeReload?: () => void): Promise<void> {
     if (currentBoardModule && currentBoardModule !== nextBoardModule) {
       console.log('卸载当前开发板模块:', currentBoardModule);
       this.application.updateFooterState({ state: 'doing', text: this.translate.instant('PROJECT.UNINSTALLING_CURRENT_BOARD') });
@@ -6250,6 +6453,7 @@ export class ProjectService {
     if (this.currentProjectPath !== projectPath) throw new Error('切换开发板期间项目已改变');
 
     console.log('重新加载项目...');
+    beforeReload?.();
     await this.reloadAfterBoardSwitch(projectPath);
     this.boardChangeSubject.next();
   }

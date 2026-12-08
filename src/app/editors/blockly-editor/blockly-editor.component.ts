@@ -7,10 +7,9 @@ import { AbsOperationJournal } from '../../integrations/blockly/abs/abs-operatio
 import { sameAbsSavedState } from '../../integrations/blockly/abs/abs-save-semantics';
 import { prepareAbsLoadNormalization, bindAbsLoadNormalizationReadback, deferredAbsLoadNormalization,
   type AbsLoadNormalizationInput, type AbsLoadNormalizationDeferred } from '../../integrations/blockly/abs/abs-load-normalization';
-import { ChangeDetectorRef, Component, NgZone, OnDestroy, OnInit } from '@angular/core';
+import { ChangeDetectorRef, Component, inject, NgZone, OnDestroy, OnInit } from '@angular/core';
 import { LibManagerComponent } from './components/lib-manager/lib-manager.component';
-import { NotificationComponent } from '../../components/notification/notification.component';
-import { UiService, OnboardingService, NoticeService } from '@core/app-shell/public-api';
+import { UiService, OnboardingService, NoticeService, OperationFailureNoticeService } from '@core/app-shell/public-api';
 import { TranslateModule, TranslateService } from '@ngx-translate/core';
 import { ActivatedRoute } from '@angular/router';
 import { ElectronService, CmdService, CrossPlatformCmdService } from '@core/platform/public-api';
@@ -56,7 +55,6 @@ type ProjectDependencySession = ReturnType<ProjectService['getProjectDependencyS
   imports: [
     BlocklyComponent,
     LibManagerComponent,
-    NotificationComponent,
     TranslateModule,
     DevToolComponent,
   ],
@@ -1162,6 +1160,8 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
     }, this.removedLibrarySettleMs);
   }
 
+  private readonly operationFailures = inject(OperationFailureNoticeService);
+
   private async flushRemovedLibraryDependencies(projectPath: string): Promise<void> {
     if (this.watchedPackageJsonProjectPath !== projectPath) {
       this.pendingRemovedLibraryDependencies.clear();
@@ -1208,10 +1208,13 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
     }
 
     if (shouldRebuildRuntime && this.watchedPackageJsonProjectPath === projectPath) {
+      const current = this.projectService.captureCurrentProjectGuard();
+      const retry = this.projectService.captureBlocklyLibraryRuntimeRetry(projectPath, current);
       try {
         await this.projectService.rebuildBlocklyRuntimeAfterLibraryChange(projectPath);
         candidateNames.forEach((name) => this.pendingLibraryLoadAttempts.delete(name));
       } catch (error) {
+        if (!current()) return;
         const errorMessage = (error as Error)?.message || String(error);
         if (errorMessage.startsWith('[BlocklyLibraryRuntime] retained dependencies are not ready:')) {
           let shouldRetry = false;
@@ -1233,7 +1236,11 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
         }
 
         console.error('[PackageJsonWatch] Blockly runtime rebuild after library removal failed:', error);
-        this.message.error(`卸载积木库后刷新工作区失败: ${errorMessage}`);
+        this.operationFailures.report({
+          operation: 'blockly-library-runtime-refresh', title: this.translate.instant('LIB_MANAGER.RUNTIME_REFRESH_FAILED'),
+          error, projectPath, stage: 'runtime-rebuild', target: { removedPackages: stillRemovedLibraryNames.join(', ') },
+          retry: retry && !this.projectService.hasBlocklyRuntimeRecovery(projectPath) ? retry : undefined,
+        });
       }
     }
   }
@@ -1365,6 +1372,7 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
 
     const previousBoardNames = [...pending.previousBoardNames];
     const addedBoardNames = [...pending.addedBoardNames];
+    const current = this.projectService.captureCurrentProjectGuard();
     this.stopPackageJsonDependencyWatch();
     this.boardDependencyReloadInProgress = true;
 
@@ -1375,9 +1383,13 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
       this.startPackageJsonDependencyWatch(projectPath);
     } catch (error) {
       this.boardDependencyReloadInProgress = false;
-      this.projectService.rejectBoardSwitchReload(error);
+      const waitingSwitch = this.projectService.rejectBoardSwitchReload(error);
       console.error('[PackageJsonWatch] reload after board dependency change failed:', error);
-      this.message.error(`切换开发板后重新加载项目失败: ${(error as Error)?.message || String(error)}`);
+      if (!waitingSwitch && current()) this.operationFailures.report({
+        operation: 'blockly-board-reconcile', title: this.translate.instant('PROJECT.BOARD_RUNTIME_RELOAD_FAILED'),
+        error, projectPath, stage: 'environment-reconcile',
+        target: { previousBoards: previousBoardNames.join(', '), selectedBoards: addedBoardNames.join(', ') },
+      });
       this.startPackageJsonDependencyWatch(projectPath);
     }
   }

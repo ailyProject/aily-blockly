@@ -7,7 +7,8 @@ import { NzInputModule } from 'ng-zorro-antd/input';
 import { NzMessageService } from 'ng-zorro-antd/message';
 import { BaseDialogComponent, DialogButton } from '../base-dialog/base-dialog.component';
 import { TranslateModule, TranslateService } from '@ngx-translate/core';
-import { publishProjectText } from '@core/platform/public-api';
+import { ProjectFilePublicationError, publishProjectText } from '@core/platform/public-api';
+import { OperationFailureNoticeService } from '@core/app-shell/public-api';
 import {
   AILY_CLOUD_IGNORE_FILE,
   isValidProjectPackageName,
@@ -81,7 +82,8 @@ export class ProjectSettingDialogComponent {
   constructor(
     private message: NzMessageService,
     private projectService: ProjectService,
-    private translate: TranslateService
+    private translate: TranslateService,
+    private operationFailures?: OperationFailureNoticeService,
   ) { }
 
   async ngOnInit(): Promise<void> {
@@ -203,55 +205,71 @@ export class ProjectSettingDialogComponent {
       }
     }
 
-    this.isSubmitting = true;
+    const settings = structuredClone(this.projectSettings);
+    const draft = this.syncRules;
+    const originalRules = this.originalSyncRules;
+    const progress: { stage: 'read-settings' | 'sync-rules' | 'project-config' | 'recent-project' } = { stage: 'read-settings' };
     let rulesSaved = false;
-
-    try {
+    let manifest: string | undefined;
+    const finish = () => {
       project.assertCurrent();
-      const packageJson = await this.projectService.getPackageJson(project.path);
-      project.assertCurrent();
-      const draft = this.syncRules;
-      if (this.syncRulesReady && draft !== (this.originalSyncRules ?? '')) {
-        try {
-          await publishProjectText(project.path, AILY_CLOUD_IGNORE_FILE, draft, this.originalSyncRules, project.assertCurrent);
+      const pkgName = settings.name.trim();
+      this.projectService.addRecentlyProject({ name: pkgName, path: project.path, nickname: settings.nickname || pkgName });
+      this.message.success(this.translate.instant('PROJECT_SETTING_DIALOG.SUCCESS_SAVE'));
+      this.modal.close({ result: 'success', data: settings });
+    };
+    const persist = async () => {
+      this.isSubmitting = true;
+      try {
+        progress.stage = 'read-settings';
+        project.assertCurrent();
+        const packageJson = await this.projectService.getPackageJson(project.path);
+        project.assertCurrent();
+        if (manifest !== undefined && JSON.stringify(packageJson) !== manifest) {
+          throw new Error('原项目设置已变化，请重新核对表单。');
+        }
+        manifest = JSON.stringify(packageJson);
+        if (this.syncRulesReady && draft !== (this.originalSyncRules ?? '')) {
+          progress.stage = 'sync-rules';
+          await publishProjectText(project.path, AILY_CLOUD_IGNORE_FILE, draft, originalRules, project.assertCurrent);
           this.originalSyncRules = draft;
           rulesSaved = true;
-        } catch (error) {
-          console.error('保存同步规则失败:', error);
-          if (!this.destroyed) this.message.error(this.translate.instant('PROJECT_SETTING_DIALOG.ERROR_SYNC_RULES_SAVE'));
-          return;
         }
+        progress.stage = 'project-config';
+        project.assertCurrent();
+        await this.projectService.setPackageJson({ ...packageJson, ...settings });
+        progress.stage = 'recent-project';
+        finish();
+      } finally {
+        this.isSubmitting = false;
       }
-      project.assertCurrent();
-      
-      // 用 projectSettings 中的值覆盖相同的字段
-      const updatedPackageJson = {
-        ...packageJson,
-        ...this.projectSettings
-      };
-      
-      // 保存更新后的完整配置
-      await this.projectService.setPackageJson(updatedPackageJson);
-      project.assertCurrent();
+    };
 
-      // 同步「最近打开」列表中的项目名称 / 昵称（关闭项目后主界面立即显示）
-      const pkgName = this.projectSettings.name.trim();
-      this.projectService.addRecentlyProject({
-        name: pkgName,
-        path: project.path,
-        nickname: this.projectSettings.nickname || pkgName,
-      });
-      
-      this.message.success(this.translate.instant('PROJECT_SETTING_DIALOG.SUCCESS_SAVE'));
-      this.modal.close({ result: 'success', data: this.projectSettings });
+    try {
+      await persist();
     } catch (error) {
-      console.error('保存项目设置失败:', error);
-      if (!this.destroyed) {
-        this.message.error(rulesSaved ? this.translate.instant('PROJECT_SETTING_DIALOG.ERROR_SETTINGS_AFTER_RULES')
-          : this.translate.instant('PROJECT_SETTING_DIALOG.ERROR_SAVE_FAILED'));
-      }
-    } finally {
-      this.isSubmitting = false;
+      const failedStage = progress.stage;
+      const title = this.translate.instant(failedStage === 'sync-rules' ? 'PROJECT_SETTING_DIALOG.ERROR_SYNC_RULES_SAVE'
+        : rulesSaved && failedStage === 'project-config' ? 'PROJECT_SETTING_DIALOG.ERROR_SETTINGS_AFTER_RULES'
+        : 'PROJECT_SETTING_DIALOG.ERROR_SAVE_FAILED');
+      const mayResume = !this.destroyed && (failedStage === 'recent-project' || failedStage === 'sync-rules'
+        && error instanceof ProjectFilePublicationError && !error.uncertain && error.code !== 'PROJECT_FILE_CONFLICT');
+      const environment = (error as { environment?: { requestId?: unknown; status?: unknown } })?.environment;
+      if (this.operationFailures) this.operationFailures.report({ operation: 'project_settings_save', title, error,
+        projectPath: project.path, stage: failedStage, target: { rulesSaved,
+          ...(typeof environment?.requestId === 'string' ? { requestId: environment.requestId } : {}),
+          ...(typeof environment?.status === 'string' ? { environmentStatus: environment.status } : {}) },
+        ...(mayResume ? { retry: async () => {
+          project.assertCurrent();
+          if (this.isSubmitting || draft !== this.syncRules || JSON.stringify(settings) !== JSON.stringify(this.projectSettings)) {
+            throw new Error('原项目设置表单已变化，请重新核对当前修改。');
+          }
+          if (failedStage === 'recent-project') finish();
+          else await persist();
+          return { ok: true };
+        } } : {}),
+      });
+      else if (!this.destroyed) this.message.error(title);
     }
   }
 

@@ -44,4 +44,18 @@ describe('通知日志关联', () => {
     expect(first?.timestamp).toBe(notices.data.logTarget?.timestamp);
     expect(first?.mergeKey).not.toBe(notices.data.logTarget?.mergeKey);
   });
+
+  it('当前显示 Coder 工程时，宿主通知仍关联写入它自己的日志流', async () => {
+    const coder = new LogService();
+    coder.setStreamId('coder-a');
+    const coderEntry = coder.update({ detail: 'Coder project log' });
+    logs.setDisplaySource(coder);
+    notices.update({ title: '保存失败', detail: 'Original host error EACCES', state: 'error' });
+
+    const target = notices.data.logTarget;
+    expect(target?.streamId).toBe('main');
+    expect((await logs.readPage()).entries).toEqual([coderEntry!]);
+    expect((await logs.readPage({}, target?.streamId)).entries).toEqual([target!]);
+    expect(logs.list).toEqual([coderEntry!]);
+  });
 });

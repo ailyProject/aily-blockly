@@ -4,10 +4,11 @@ import { ProjectAutoSave } from '../src/app/main-window/components/header/projec
 describe('project idle autosave (#495)', () => {
   function setup() {
     const state = jasmine.createSpy('state'), save = jasmine.createSpy('save').and.resolveTo({ success: true });
+    const failed = jasmine.createSpy('failed');
     const value = { path: '/a', enabled: true, ready: true };
     const auto = new ProjectAutoSave({ project: () => value.path, enabled: () => value.enabled,
-      ready: () => value.ready, dirty: async () => true, save, state });
-    return { auto, state, save, value };
+      ready: () => value.ready, dirty: async () => true, save, state, failed });
+    return { auto, state, save, value, failed };
   }
   it('waits for two seconds after the last edit and shows saved only after persistence resolves', fakeAsync(() => {
     const h = setup(); let finish!: (result: any) => void;
@@ -36,8 +37,10 @@ describe('project idle autosave (#495)', () => {
     h.value.ready = true; h.auto.edited(); h.value.enabled = false; tick(2000); expect(h.save).not.toHaveBeenCalled(); h.auto.dispose();
   }));
   it('reports a failed write without a saved acknowledgement or an automatic retry loop', fakeAsync(() => {
-    const h = setup(); h.save.and.resolveTo({ success: false, error: 'disk full' });
+    const h = setup(), failure = { success: false, error: 'disk full', code: 'ENOSPC' };
+    h.save.and.resolveTo(failure);
     h.auto.edited(); tick(2000); flushMicrotasks(); expect(h.state).toHaveBeenCalledWith('error', 'disk full');
+    expect(h.failed).toHaveBeenCalledOnceWith('/a', failure);
     tick(10000); expect(h.save).toHaveBeenCalledTimes(1); h.auto.dispose();
   }));
   it('acknowledges a persisted project while derived code waits for the active build', fakeAsync(() => {

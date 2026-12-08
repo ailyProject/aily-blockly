@@ -345,7 +345,7 @@ describe('CodeEditorFrameComponent ready timeout lifecycle', () => {
     } finally { window['path'] = previousPath; }
   });
 
-  it('projects Coder library operations into the matching project log and host messages', async () => {
+  it('reports Coder mutation and removal-preflight failures from the owning iframe', async () => {
     const frameWindow = {};
     const log = { update: jasmine.createSpy('log.update') };
     component.projectPath = '/projects/coder-demo';
@@ -354,6 +354,7 @@ describe('CodeEditorFrameComponent ready timeout lifecycle', () => {
     component.coderRuntime = {
       getSession: jasmine.createSpy('getSession').and.returnValue({ log }),
     };
+    component.operationFailures = { report: jasmine.createSpy('report') };
     component.message = {
       loading: jasmine.createSpy('loading'),
       success: jasmine.createSpy('success'),
@@ -387,11 +388,14 @@ describe('CodeEditorFrameComponent ready timeout lifecycle', () => {
             ? 'npm install @aily-project-coder/lib-sensor@1.2.3 --save --save-exact --ignore-scripts --no-audit --no-fund'
             : 'npm uninstall @aily-project-coder/lib-sensor --ignore-scripts --no-audit --no-fund',
           error,
+          ...(action === 'uninstall' && state === 'error' ? { stage: 'resolve-removal', code: 'CODER_LIBRARY_PROVENANCE_REQUIRED',
+            libraryRef: 'coder:@aily-project-coder/lib-sensor' } : {}),
         },
       });
 
-    await emit({}, 'success', 'install');
+    await emit({}, 'error', 'install', 'stale editor failure');
     expect(log.update).not.toHaveBeenCalled();
+    expect(component.operationFailures.report).not.toHaveBeenCalled();
 
     await emit(frameWindow, 'loading', 'install');
     await emit(frameWindow, 'success', 'install');
@@ -407,19 +411,9 @@ describe('CodeEditorFrameComponent ready timeout lifecycle', () => {
         state: 'info',
       }],
       [{
-        title: '命令执行失败',
-        detail: 'npm install @aily-project-coder/lib-sensor@1.2.3 --save --save-exact --ignore-scripts --no-audit --no-fund\nnpm exited with code 1',
-        state: 'error',
-      }],
-      [{
         title: '执行命令',
         detail: 'npm uninstall @aily-project-coder/lib-sensor --ignore-scripts --no-audit --no-fund',
         state: 'info',
-      }],
-      [{
-        title: '命令执行失败',
-        detail: 'npm uninstall @aily-project-coder/lib-sensor --ignore-scripts --no-audit --no-fund\npackage is in use',
-        state: 'error',
       }],
     ]);
     expect(component.message.loading.calls.allArgs()).toEqual([
@@ -430,9 +424,13 @@ describe('CodeEditorFrameComponent ready timeout lifecycle', () => {
       ['Sensor 已安装'],
       ['Sensor 已卸载'],
     ]);
-    expect(component.message.error.calls.allArgs()).toEqual([
-      ['Sensor 安装失败: npm exited with code 1'],
-      ['Sensor 卸载失败: package is in use'],
+    expect(component.message.error).not.toHaveBeenCalled();
+    expect(component.operationFailures.report.calls.allArgs()).toEqual([
+      [jasmine.objectContaining({ operation: 'library_install', projectPath: '/projects/coder-demo', stage: 'library-mutation',
+        error: jasmine.objectContaining({ message: 'npm exited with code 1' }) })],
+      [jasmine.objectContaining({ operation: 'library_remove', projectPath: '/projects/coder-demo', stage: 'resolve-removal',
+        error: jasmine.objectContaining({ message: 'package is in use', code: 'CODER_LIBRARY_PROVENANCE_REQUIRED' }),
+        target: { libraryName: 'Sensor', libraryRef: 'coder:@aily-project-coder/lib-sensor' } })],
     ]);
   });
 });

@@ -38,6 +38,7 @@ import { isAilyLibraryPackageName } from '@shared/public-api';
 import { settleLinkedProjectEnvironment } from '../../../integrations/blockly/environment-settlement';
 import { describeRuntimeRecovery, runtimeRecoveryInput, runtimeRecoveryLibraries, type RuntimeRecoveryDescription,
   type RuntimeRecoveryRecord } from './blockly-library-runtime-recovery';
+import { BlocklyProjectModelError } from './blockly-project-model';
 
 export type OwnedBlocklyDocumentMutation = (lease: BlocklyWorkspaceEditLease,
   assertCurrent: () => void, publication: NativeSaveOperationRef) => Promise<void>;
@@ -47,9 +48,13 @@ export interface BlocklyEnvironmentRuntimeReadback {
 }
 export type BlocklyRuntimeMutationObservation = RuntimePublicationObservation;
 
-const actionFailure = (error: unknown): { error: string; code?: string } => {
+const actionFailure = (error: unknown): { error: string; code?: string; diagnostic?: ProjectSaveOutcome['diagnostic'] } => {
   const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined;
-  return { error: error instanceof Error ? error.message : String(error), ...(typeof code === 'string' ? { code } : {}) };
+  const message = error instanceof Error ? error.message : String(error);
+  return { error: message, ...(typeof code === 'string' ? { code } : {}),
+    ...(error instanceof BlocklyProjectModelError ? { diagnostic: { code: error.code, message,
+      ...(error.blockIds.length ? { blockIds: error.blockIds.slice(0, 12).map(id => id.slice(0, 256)) } : {}),
+    } } : {}) };
 };
 
 @Injectable({

@@ -1,4 +1,5 @@
-import { Component, ChangeDetectorRef, OnDestroy, ViewChild } from '@angular/core';
+import { NotificationComponent } from '../components/notification/notification.component';
+import { Component, ChangeDetectorRef, Injector, OnDestroy, ViewChild, inject } from '@angular/core';
 import { FooterComponent } from './components/footer/footer.component';
 import { HeaderComponent } from './components/header/header.component';
 import { CommonModule } from '@angular/common';
@@ -7,7 +8,7 @@ import { NzResizableModule, NzResizeEvent } from 'ng-zorro-antd/resizable';
 import { NzTabsModule } from 'ng-zorro-antd/tabs';
 import { TerminalComponent } from '../tools/terminal/terminal.component';
 import { LogComponent } from '../tools/log/log.component';
-import { UiService, UpdateService, OnboardingService, ProjectSaveMessageService, type ProjectSaveMessage } from '@core/app-shell/public-api';
+import { UiService, UpdateService, OnboardingService, OperationFailureNoticeService, ProjectSaveMessageService, type ProjectSaveMessage } from '@core/app-shell/public-api';
 import { ChildToolHostComponent } from '../tools/child-tool-host/child-tool-host.component';
 import { CodeViewerComponent } from '../editors/blockly-editor/tools/code-viewer/code-viewer.component';
 import { ProjectService } from '@domain/project/public-api';
@@ -61,6 +62,7 @@ const RIGHT_SIDER_MAX_WIDTH = 800;
 @Component({
   selector: 'app-main-window',
   imports: [
+    NotificationComponent,
     CommonModule,
     HeaderComponent,
     FooterComponent,
@@ -173,7 +175,24 @@ export class MainWindowComponent implements OnDestroy {
     private projectSaveMessages: ProjectSaveMessageService,
   ) { }
 
+  private readonly injector = inject(Injector);
+  private readonly operationFailures = inject(OperationFailureNoticeService);
+  private detachOperationRepair?: () => void;
+
   async ngOnInit(): Promise<void> {
+    this.detachOperationRepair = this.operationFailures.connectRepairHandler(async (evidence, retry) => {
+      if (!await this.uiService.ensureNotificationAiLogin()) return { ok: true };
+      const account = this.authService.currentUser?.id;
+      const authorizedRetry = retry && (() => {
+        if (!this.authService.isLoggedIn || this.authService.isSessionInvalidating || this.authService.currentUser?.id !== account) {
+          return Promise.resolve({ ok: false, code: 'OPERATION_REPAIR_AUTH_CHANGED', error: '登录状态已变化，请重新核对原操作。' });
+        }
+        return retry();
+      });
+      const { AilyChatDemandSessionService } = await import('../services/integrations/simulator/public-api');
+      await this.injector.get(AilyChatDemandSessionService).repairOperation(evidence, authorizedRetry);
+      return { ok: true };
+    });
     void this.electronService.currentRegion().then(region => {
       this.requestStatsScope = region.toLowerCase() === 'eu' ? 'eu' : 'default';
     });
@@ -482,6 +501,7 @@ export class MainWindowComponent implements OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.detachOperationRepair?.();
     this.destroyed = true;
     this.ailyChatAutoOpenSubscription?.unsubscribe();
     this.ailyChatAutoOpenSubscription = null;

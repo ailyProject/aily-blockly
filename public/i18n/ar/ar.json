@@ -30,15 +30,6 @@
         "WORKSPACE_PROJECT_LOCAL_DEPENDENCY_PATH_INVALID": "مسارات التبعيات المحلية لا تستوفي متطلبات النشر",
         "WORKSPACE_PROJECT_BUILD_REQUIRED": "قم ببناء المشروع ومزامنته أولاً"
     },
-    "ABS_REPLACEMENT": {
-        "HINT": "سيتم استبدال مساحة العمل الحالية. ستُزال الكتل القابلة للحذف غير الواردة في المصدر الجديد.",
-        "LOADING": "جارٍ قراءة مساحة العمل الحالية…",
-        "SOURCE": "مصدر ABS الكامل",
-        "APPLY": "استبدال وحفظ",
-        "SAVED": "تم استبدال ABS وحفظ المشروع.",
-        "NOT_APPLIED": "لم يُطبّق الاستبدال. لا يزال المصدر في المحرر.",
-        "CHECK_RESULT": "نتيجة الاستبدال غير مؤكدة. تحقّق من المشروع قبل الإرسال مرة أخرى."
-    },
     "MENU": {
         "SHOW_CODER_SIDEBAR": "إظهار الشريط الجانبي للمحرر",
         "HIDE_CODER_SIDEBAR": "إخفاء الشريط الجانبي للمحرر",
@@ -49,7 +40,6 @@
         "RECENT_PROJECTS_EMPTY": "لا توجد مشاريع مفتوحة مؤخرًا",
         "PROJECT_SAVE": "حفظ المشروع",
         "PROJECT_SAVE_AS": "حفظ باسم",
-        "PROJECT_REPLACE_ABS": "استبدال ABS بالكامل",
         "PROJECT_CLOSE": "إغلاق المشروع",
         "OPEN_IN_EXPLORER": "فتح في المستكشف",
         "BUILD": "بناء",
@@ -508,6 +498,8 @@
         "REMOVE": "إزالة",
         "INSTALLING": "جاري التثبيت",
         "INSTALL_FAILED": "فشل التثبيت",
+        "LIST_REFRESH_FAILED": "تعذر تحديث قائمة المكتبات",
+        "RUNTIME_REFRESH_FAILED": "تعذر تحديث مساحة عمل Blockly بعد تغيير المكتبة",
         "UNINSTALLING": "جاري إلغاء التثبيت",
         "UNINSTALLED": "تم إلغاء التثبيت",
         "IMPORTING": "جاري الاستيراد",
@@ -1147,6 +1139,8 @@
         "INSTALLING_NEW_BOARD": "جاري تثبيت اللوحة الجديدة...",
         "APPLYING_BOARD_SETTINGS": "جارٍ تطبيق إعدادات اللوحة",
         "BOARD_SETTINGS_APPLIED": "تم تطبيق إعدادات اللوحة",
+        "BOARD_SETTINGS_APPLY_FAILED": "تعذر تطبيق إعدادات اللوحة",
+        "BOARD_RUNTIME_RELOAD_FAILED": "تعذر إعادة تحميل المشروع بعد تغيير اللوحة",
         "UPDATING_PROJECT_CONFIG": "جاري تحديث إعدادات المشروع...",
         "BOARD_SWITCH_FAILED": "فشل تغيير اللوحة: ",
         "LOCK_CONFLICT_TITLE": "Project already open",

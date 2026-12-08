@@ -2,11 +2,11 @@ import { Component } from '@angular/core';
 import { ToolContainerComponent } from '../../components/tool-container/tool-container.component';
 import { FormsModule } from '@angular/forms';
 import { CommonModule } from '@angular/common';
-import { UiService } from '@core/app-shell/public-api';
+import { OperationFailureNoticeService, UiService } from '@core/app-shell/public-api';
 import { NzButtonModule } from 'ng-zorro-antd/button';
 import { EditorComponent } from './editor/editor.component';
 import { CloudService } from './services/cloud.service';
-import { CloudProjectOpenService } from './services/cloud-project-open.service';
+import { CloudProjectOpenError, CloudProjectOpenService } from './services/cloud-project-open.service';
 import {
   ProjectService,
   projectDataRuntime,
@@ -14,7 +14,7 @@ import {
   extractStructuredAbsValues,
   detectProjectMode,
 } from '@domain/project/public-api';
-import { CmdService, ElectronService, PlatformService } from '@core/platform/public-api';
+import { CmdService, ElectronService, PlatformService, publishProjectText } from '@core/platform/public-api';
 import { NzMessageService } from 'ng-zorro-antd/message';
 import { AuthService } from '@core/auth/public-api';
 import { HubNavigationService } from '@integration/hub/public-api';
@@ -27,14 +27,12 @@ import { AILY_LOCAL_LIBRARY_SOURCES_KEY } from '@domain/dependencies/public-api'
 import { TranslateService } from '@ngx-translate/core';
 import { ConfigService } from '@core/preferences/public-api';
 import { readSavedProjectProgram, type SavedProjectProgram } from '../../integrations/blockly/abs/abs-program-reader';
-import { publishProjectText } from '../../services/core/platform/project-file-publication';
 import { chooseCloudSyncConflictAction, confirmCloudSyncOverwrite } from './services/cloud-sync-conflict';
 import { listCloudProjectEntries } from './services/cloud-project-entries';
 import {
   cloudSourceStamp, projectCloudIdentity, readLocalCloudArchive,
   readCloudSyncConflict, readCloudSyncState, writeCloudSyncState, type CloudSyncState,
 } from './services/cloud-sync-state';
-
 
 @Component({
   selector: 'app-cloud-space',
@@ -97,6 +95,7 @@ export class CloudSpaceComponent {
     private translate: TranslateService,
     private configService: ConfigService,
     private hubNavigation: HubNavigationService,
+    private operationFailures?: OperationFailureNoticeService,
   ) { }
 
   // 分页参数
@@ -256,13 +255,20 @@ export class CloudSpaceComponent {
     if (!item?.id || this.openingProjectIds.has(item.id)) return;
     const intent = ++this.openIntent;
     const scope = this.cloudScope(), view = this.projectService.projectViewRevision;
-    const isCurrent = () => this.openIntent === intent && this.cloudScope() === scope
-      && this.projectService.projectViewRevision === view;
+    const sourceView = this.projectService.captureProjectNavigationGuard?.();
+    const isCurrent = () => this.openIntent === intent && this.cloudScope() === scope;
     this.openingProjectIds.add(item.id);
     try {
       await this.cloudProjectOpen.open(String(item.id), false, undefined, isCurrent);
     } catch (error) {
-      if (isCurrent()) this.message.error(error.message || '打开云工程失败');
+      const failure = error instanceof CloudProjectOpenError ? error.failure : undefined;
+      if (!isCurrent() || (failure?.stage !== 'open-downloaded-project'
+        && (this.projectService.projectViewRevision !== view || sourceView?.() === false))) return;
+      if (this.operationFailures) this.operationFailures.report(failure ?? {
+        operation: 'cloud_project_open', title: '云项目下载失败', error,
+        stage: 'download-archive', target: { cloudProjectId: String(item.id) },
+      });
+      else this.message.error(error instanceof Error ? error.message : '打开云工程失败');
     } finally {
       this.openingProjectIds.delete(item.id);
     }

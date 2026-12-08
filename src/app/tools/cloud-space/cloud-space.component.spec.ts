@@ -4,6 +4,7 @@ import { detectProjectMode, projectDataRuntime } from '@domain/project/public-ap
 import { CloudSpaceComponent } from './cloud-space.component';
 import { AbsBaselineStore, absBaselineKey } from '../../integrations/blockly/abs/abs-baseline-store';
 import { absJson, createAbsProjection, hashAbsText } from '../../integrations/blockly/abs/abs-identity-map';
+import { CloudProjectOpenError } from './services/cloud-project-open.service';
 import { projectCloudIdentity, writeCloudSyncState } from './services/cloud-sync-state';
 
 describe('CloudSpace opening state', () => {
@@ -37,6 +38,21 @@ describe('CloudSpace opening state', () => {
       else expect(message.error).not.toHaveBeenCalled();
     });
   }
+
+  it('forwards a downloaded project activation failure to the operation notice', async () => {
+    const report = jasmine.createSpy('report');
+    component['operationFailures'] = { report } as any;
+    const failure = {
+      operation: 'cloud_project_open', title: '云项目已下载，打开未完成', error: new Error('router unavailable'),
+      projectPath: '/projects/copied', stage: 'open-downloaded-project', retry: jasmine.createSpy('retry').and.resolveTo(),
+    };
+    open.and.rejectWith(new CloudProjectOpenError(failure));
+
+    await component.openInNewTab({ id: '42' });
+
+    expect(report).toHaveBeenCalledOnceWith(failure);
+    expect(message.error).not.toHaveBeenCalled();
+  });
 
   it('invalidates the previous open when a new project is selected or the view is destroyed', async () => {
     let settle: () => void;

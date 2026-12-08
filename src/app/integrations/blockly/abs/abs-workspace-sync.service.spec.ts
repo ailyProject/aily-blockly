@@ -4990,6 +4990,87 @@ describe('v2 actual workspace generation coordinator', () => {
       expect(roots()).toBe(root); expect(root.isDeletable()).toBeFalse(); expect(root.data).toBe('opaque');
       expect(gate.busy).toBeFalse();
     });
+    it('binds block identity recovery to the current unchecked snapshot and refuses pending writers', async () => {
+      const tools = new AbsGenerationToolsService(service);
+      const apply = jasmine.createSpy('identity repair').and.callFake(() => {
+        expect(held).toBeTrue();
+        expect(gate.busy).toBeTrue();
+        return 1;
+      });
+      const issue = { kind: 'duplicate', blockId: 'dormant', locations: [] };
+      let snapshot = 'original';
+      editor.inspectBlockIdentityRecovery = owner => {
+        gate.assertAvailable(owner);
+        return { snapshot, issues: [issue], apply };
+      };
+      const inspect = async () => await tools.blockIdentityRecovery(scope.projectKey, { action: 'inspect' }) as any;
+      const repair = async (token: string) => tools.blockIdentityRecovery(scope.projectKey, { action: 'repair', token });
+      const original = await inspect();
+      expect(original.status).toBe('repairable');
+      expect(original.token).toMatch(/^[a-f0-9]{64}$/);
+      expect(original.issues).toEqual([issue]);
+      snapshot = 'newer';
+      const stale = jasmine.objectContaining({ ok: false, code: 'BLOCKLY_IDENTITY_REPAIR_STALE' });
+      expect(await repair(original.token)).toEqual(stale);
+      const current = await inspect();
+      disk.set('prepared.json', 'existing writer');
+      expect(await repair(current.token)).toEqual(stale);
+      expect(apply).not.toHaveBeenCalled();
+      expect(disk.get('prepared.json')).toBe('existing writer');
+      disk.delete('prepared.json');
+      expect(await repair(current.token)).toEqual(stale);
+      const fresh = await inspect();
+      expect(await repair(fresh.token)).toEqual(jasmine.objectContaining({ ok: true, status: 'repaired', changed: 1 }));
+      expect(await repair(fresh.token)).toEqual(stale);
+      expect(apply).toHaveBeenCalledTimes(1);
+      expect(disk.size).toBe(0);
+      expect(gate.blocked).toBeFalse();
+    });
+    it('refreshes only clean companions when the saved canvas advances before overlay migration', async () => {
+      savedCanvas();
+      const first: any = await service.prepareWorkspaceModeMigration();
+      const oldMap = disk.get('project.abs.map.json');
+      roots().setFieldValue('new saved text', 'TEXT');
+      savedCanvas();
+      const saved = disk.get('project.abi');
+      roots().setFieldValue('unsaved edit', 'TEXT');
+      const deferred: any = await service.prepareWorkspaceModeMigration();
+      expect(deferred.migrationDeferred.reason).toBe('saved-working-differs');
+      expect(disk.get('project.abs.map.json')).toBe(oldMap);
+      roots().setFieldValue('new saved text', 'TEXT');
+      const refreshed: any = await service.prepareWorkspaceModeMigration();
+      expect(refreshed.migration.accepted.accepted.generation).not.toBe(first.migration.accepted.accepted.generation);
+      expect(disk.get('project.abi')).toBe(saved);
+      expect(disk.get('project.abs')).toContain('new saved text');
+    });
+    it('edits and saves from the live canvas while overlay migration is deferred', async () => {
+      roots().setFieldValue('old baseline', 'TEXT');
+      savedCanvas(); await service.prepareWorkspaceModeMigration();
+      roots().setFieldValue('disk version', 'TEXT');
+      savedCanvas();
+      disk.set('project.abi', disk.get('project.abi')! + '  \n');
+      rememberSavedCanvas();
+      const clean: any = await service.prepareWorkspaceModeMigration();
+      expect(clean.migrationDeferred.reason).toBe('source-projection-present');
+      expect(disk.get('project.abi')!.endsWith('  \n')).toBeTrue();
+      roots().setFieldValue('before', 'TEXT');
+      const prepared: any = await service.prepareWorkspaceModeMigration();
+      expect(prepared.migrationDeferred.reason).toBe('saved-working-differs');
+      const capture = await service.captureWorkingCandidate([], true);
+      expect(capture.abs).toContain('TEXT="before"');
+      expect(disk.get('project.abi')).toContain('disk version');
+      const source = capture.abs.replace('TEXT="before"', 'TEXT="candidate A"');
+      const workingCandidate = await retainWorkingCandidate(capture, source);
+      disk.set('project.abs', source);
+      const request = await service.bindWorkingCandidate(source, { version: 2, requestId: crypto.randomUUID(),
+        workingCandidate, candidate: { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength } } as any);
+      const validation = await service.validateGeneration(source, request);
+      const result = await service.applyGeneration(source, validation.base.generation, {}, validation);
+      expect(result.publication.status).toBe('COMMITTED');
+      expect(roots().getFieldValue('TEXT')).toBe('candidate A');
+      expect(disk.get('project.abi')).toContain('candidate A');
+    });
+
     it('regenerates a stale public map before the first verified workspace migration', async () => {
       savedCanvas();
       const original: any = await service.prepareWorkspaceModeMigration();

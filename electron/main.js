@@ -1397,6 +1397,10 @@ async function handleCliBridgeCommand(action, payload, commandSignal) {
     }
     case 'blockly-live-operation': {
       const operation = payload && payload.operation;
+      if (operation === 'block_identity_recovery' && !path.isAbsolute(requestedPath)) {
+        return { ok: false, operation, commandDispatched: false, code: 'ABS_REQUEST_INVALID',
+          message: 'Block identity recovery requires the absolute path of the currently opened Blockly project.' };
+      }
       if (operation === 'project_upload_status') {
         projectUploadReceipts ??= createProjectUploadReceipts(process.env.AILY_APPDATA_PATH);
         return projectUploadReceipts.status(requestedPath, payload?.params);
@@ -1810,6 +1814,7 @@ function startCliBridgeIfPossible() {
     cliBridge = startCliBridge({
       handleCommand: handleCliBridgeCommand,
       getStatus: getCliBridgeStatus,
+      quitApplication: () => app.quit(),
     });
   } catch (e) {
     console.error('启动 CLI bridge 失败:', e);

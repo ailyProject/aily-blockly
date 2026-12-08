@@ -26,6 +26,7 @@ describe('Header board configuration in Coder and Blockly', () => {
     header.cachedDebuggerItems = [];
     header.coderBoardConfig = { select: jasmine.createSpy('coder config').and.resolveTo(true) };
     header.builderService = { triggerPreprocess: jasmine.createSpy('blockly preprocess') };
+    header.operationFailures = { report: jasmine.createSpy('operation failure notice') };
     let messageCount = 0;
     header.message = { error: jasmine.createSpy('error'), remove: jasmine.createSpy('remove'),
       success: jasmine.createSpy('success').and.returnValue({ messageId: 'board-complete' }),
@@ -245,11 +246,17 @@ describe('Header board configuration in Coder and Blockly', () => {
     header.projectService.currentProjectPath = '/b';
     tick(500); flushMicrotasks();
     expect(header.coderBoardConfig.select).not.toHaveBeenCalled();
-    header.coderBoardConfig.select.and.rejectWith(new Error('save failed'));
+    const error = Object.assign(new Error('save failed'), { code: 'SAVE_FAILED' });
+    header.coderBoardConfig.select.and.rejectWith(error);
     void header.getDevicePortList(); flushMicrotasks();
     header.selectSubItem(header.portMenuContent.boardOptions[0].children[0]);
     tick(500); flushMicrotasks();
-    expect(header.message.error).toHaveBeenCalledOnceWith('save failed');
+    expect(header.operationFailures.report).toHaveBeenCalledOnceWith({
+      operation: 'board-config', title: 'PROJECT.BOARD_SETTINGS_APPLY_FAILED', error, projectPath: '/b',
+      stage: 'configuration-publication',
+      target: { boardName: '@aily-project/board-test', configKey: 'CDCOnBoot', configValue: 'cdc' },
+    });
+    expect(header.message.error).not.toHaveBeenCalled();
   }));
   function boardRow(key: string, value: string, disabled?: string) {
     return { key, name: key, children: ['off', 'on'].map(data => ({ key, name: data, data,
@@ -270,10 +277,14 @@ describe('Header board configuration in Coder and Blockly', () => {
     expect(h.message.remove.calls.allArgs()).toEqual([['board-1'], ['board-complete']]);
     expect(h.message.success).toHaveBeenCalledOnceWith('PROJECT.BOARD_SETTINGS_APPLIED', { nzDuration: 4000, nzAnimate: false });
     expect(h.message.loading).toHaveBeenCalledTimes(2);
-    second.reject(new Error('flash setting failed')); flushMicrotasks();
+    const error = new Error('flash setting failed');
+    second.reject(error); flushMicrotasks();
     expect(h.message.remove.calls.allArgs()).toEqual([['board-1'], ['board-complete'], ['board-2']]);
     expect(h.message.success).toHaveBeenCalledTimes(1);
-    expect(h.message.error).toHaveBeenCalledOnceWith('flash setting failed');
+    expect(h.operationFailures.report).toHaveBeenCalledOnceWith(jasmine.objectContaining({
+      stage: 'configuration-publication', error, target: { boardName: '@aily-project/board-test', configKey: 'Flash', configValue: 'on' },
+    }));
+    expect(h.message.error).not.toHaveBeenCalled();
   }));
 
   it('dismisses the previous confirmation on a new choice and leaves an unchanged setting unconfirmed', fakeAsync(() => {
@@ -386,7 +397,11 @@ describe('Header board configuration in Coder and Blockly', () => {
     expect(flash.children[1].disabled).toBeTrue();
     tick(500);
     expect(header.projectService.applyBoardConfiguration).toHaveBeenCalledTimes(1);
-    expect(header.message.error).toHaveBeenCalledOnceWith('save failed');
+    expect(header.operationFailures.report).toHaveBeenCalledOnceWith(jasmine.objectContaining({
+      operation: 'board-config', stage: 'configuration-publication', projectPath: '/a',
+      target: { boardName: '@aily-project/board-test', configKey: 'USB', configValue: 'on' },
+    }));
+    expect(header.message.error).not.toHaveBeenCalled();
   }));
 
   it('cannot adopt a different board package, even if a save is in progress and its FQBN matches', fakeAsync(() => {

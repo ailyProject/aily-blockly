@@ -1,4 +1,4 @@
-import { canonicalProjectJsonStringify, cloneBlocklyJson } from '@domain/project/project-document-json';
+import { canonicalProjectJsonStringify, cloneBlocklyJson } from '@domain/project/project-document/public-api';
 
 export interface BlocklyWorkspaceViewState {
   scale: number;
@@ -70,6 +70,14 @@ export function normalizeBlocklyOwnership(
   source: BlocklyProjectDocument, role: BlocklyRootClassifier = () => undefined,
   explicitOwners: Readonly<Record<string, string>> = {},
 ): BlocklyProjectDocument {
+  const document = normalizeBlocklyOwnershipBeforeIdentityCheck(source, role, explicitOwners);
+  assertBlocklyDocumentIdentities(document);
+  return document;
+}
+
+function normalizeBlocklyOwnershipBeforeIdentityCheck(
+  source: BlocklyProjectDocument, role: BlocklyRootClassifier, explicitOwners: Readonly<Record<string, string>> = {},
+): BlocklyProjectDocument {
   const document = copy(source);
   if (!Array.isArray(document.pages) || !document.pages.length) fail('BLOCKLY_PAGE_INVALID', 'Project needs at least one page.');
   const pageIds = new Set(document.pages.map(page => page.id));
@@ -129,7 +137,6 @@ export function normalizeBlocklyOwnership(
   document.sharedModel.procedureBlocks = [...shared.values()];
   if (hasVariables) document.sharedModel.variables = [...variables.values()];
   else delete document.sharedModel.variables;
-  assertBlocklyDocumentIdentities(document);
   return document;
 }
 
@@ -148,7 +155,23 @@ export function replaceBlocklyPageWorkspace(
   source: BlocklyProjectDocument, pageId: string, value: any, role: BlocklyRootClassifier,
   viewState?: BlocklyWorkspaceViewState,
 ): BlocklyProjectDocument {
-  const document = normalizeBlocklyOwnership(source, role);
+  const document = replacePageInNormalizedDocument(normalizeBlocklyOwnership(source, role), pageId, value, role, viewState);
+  assertBlocklyDocumentIdentities(document);
+  return document;
+}
+
+/** Detached latest canvas for identity inspection only. Never use this for a publisher or loader. */
+export function captureBlocklyIdentityRecoveryDocument(
+  source: BlocklyProjectDocument, value: any, role: BlocklyRootClassifier, viewState: BlocklyWorkspaceViewState,
+): BlocklyProjectDocument {
+  return replacePageInNormalizedDocument(normalizeBlocklyOwnershipBeforeIdentityCheck(source, role),
+    source.activePageId, value, role, viewState);
+}
+
+function replacePageInNormalizedDocument(
+  document: BlocklyProjectDocument, pageId: string, value: any, role: BlocklyRootClassifier,
+  viewState?: BlocklyWorkspaceViewState,
+): BlocklyProjectDocument {
   const page = document.pages.find(item => item.id === pageId);
   if (!page) fail('BLOCKLY_PAGE_INVALID', 'Target page does not exist.');
   const workspace = normalizeBlocklyWorkspace(value);
@@ -160,7 +183,6 @@ export function replaceBlocklyPageWorkspace(
   else delete document.sharedModel.variables;
   delete page.content.variables;
   if (viewState) page.viewState = copy(viewState);
-  assertBlocklyDocumentIdentities(document);
   return document;
 }
 
@@ -173,7 +195,8 @@ export function assertBlocklyDocumentIdentities(document: BlocklyProjectDocument
     if (!block || typeof block !== 'object' || ++count > 100000) fail('BLOCKLY_MODEL_INVALID', 'Invalid or excessive block graph.');
     // Legacy unsaved local blocks can acquire IDs on first native load; shared identities cannot.
     if (block.id !== undefined) {
-      if (typeof block.id !== 'string' || !block.id || seen.has(block.id)) fail('BLOCKLY_DUPLICATE_ID', 'Duplicate or invalid block identity across pages/shared state.', [block.id]);
+      if (typeof block.id !== 'string' || !block.id || seen.has(block.id)) fail('BLOCKLY_DUPLICATE_ID',
+        'Duplicate or invalid block identity across pages/shared state.', typeof block.id === 'string' && block.id ? [block.id] : []);
       seen.add(block.id);
     }
     for (const input of Object.values(block.inputs ?? {}) as any[]) {
@@ -181,5 +204,6 @@ export function assertBlocklyDocumentIdentities(document: BlocklyProjectDocument
       if (input.shadow) pending.push(input.shadow);
     }
     if (block.next?.block) pending.push(block.next.block);
+    if (block.next?.shadow) pending.push(block.next.shadow);
   }
 }

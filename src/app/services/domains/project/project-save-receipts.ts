@@ -1,5 +1,6 @@
 import type { ProjectStorageAttachment, ProjectStorageExecutor, ProjectStorageExecutorObservation } from '../../shared/project-sync-storage-bridge';
 import { readProjectSaveInput, type ProjectSaveInput } from '../../shared/project-save-input';
+import type { ProjectSaveDiagnostic } from './project-save-outcome';
 export { readProjectSaveInput, type ProjectSaveInput } from '../../shared/project-save-input';
 
 export type ProjectSaveOperation = 'project_save' | 'blocks_tidy';
@@ -128,15 +129,28 @@ export class ProjectSaveReceipts {
   }
 
   /** UI/exit keep this original Promise, independent of any feedback timer. */
-  async execute(project: string, input: ProjectSaveRequest, context: readonly unknown[], run: () => Promise<Record<string, any>>): Promise<ProjectSaveReceiptResponse> {
+  async execute(project: string, input: ProjectSaveRequest, context: readonly unknown[], run: () => Promise<Record<string, any>>):
+    Promise<ProjectSaveReceiptResponse & { diagnostic?: ProjectSaveDiagnostic }> {
     const request = readProjectSaveRequest(input);
     this.assertAdmissionProtocol(project, request);
     const original = await this.priorResult(project, request);
     if (original) return original;
     const entry = this.admit(project, request, context, run);
     await entry.completion;
-    if (request.version === 2) return await (entry.nativeSettlement ?? this.durable(project, request))
-      ?? this.response(request.operation, project, request, entry);
+    if (request.version === 2) {
+      const response = await (entry.nativeSettlement ?? this.durable(project, request))
+        ?? this.response(request.operation, project, request, entry);
+      // The original local caller can explain what the editor reported. Only a
+      // verified native result settles publication or supplies writer authority.
+      if (!response.result && (entry.result?.['success'] === false || entry.result?.['ok'] === false)) {
+        const message = entry.result['error'] ?? entry.result['message'];
+        const code = entry.result['code'] ?? 'PROJECT_SAVE_ATTEMPT_FAILED';
+        if (typeof message === 'string' && typeof code === 'string') return {
+          ...response, diagnostic: entry.result['diagnostic'] ? clone(entry.result['diagnostic']) : { code, message },
+        };
+      }
+      return response;
+    }
     return this.response(request.operation, project, request, entry);
   }
 

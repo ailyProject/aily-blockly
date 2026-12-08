@@ -1,5 +1,5 @@
 import { CommonModule } from '@angular/common';
-import { AfterViewInit, ChangeDetectionStrategy, ChangeDetectorRef, Component, ElementRef, EventEmitter, HostBinding, NgZone, OnDestroy, OnInit, Output, TemplateRef, ViewChild } from '@angular/core';
+import { AfterViewInit, ChangeDetectionStrategy, ChangeDetectorRef, Component, ElementRef, EventEmitter, HostBinding, inject, NgZone, OnDestroy, OnInit, Output, TemplateRef, ViewChild } from '@angular/core';
 import { Subject, combineLatest, firstValueFrom } from 'rxjs';
 import { takeUntil } from 'rxjs/operators';
 import {
@@ -18,7 +18,7 @@ import { MenuComponent } from '../../../../../../components/menu/menu.component'
 import { IMenuItem } from '../../../../../../configs/menu.config';
 import { ElectronService } from '@core/platform/public-api';
 import { ProjectService } from '@domain/project/public-api';
-import { WorkflowService, UiService } from '@core/app-shell/public-api';
+import { OperationFailureNoticeService, WorkflowService, UiService } from '@core/app-shell/public-api';
 import { AuthService } from '@core/auth/public-api';
 import { NzMessageService } from 'ng-zorro-antd/message';
 import { NzModalService } from 'ng-zorro-antd/modal';
@@ -891,6 +891,8 @@ export class BlocklyToolboxPaneComponent implements OnInit, AfterViewInit, OnDes
     });
   }
 
+  private readonly operationFailures = inject(OperationFailureNoticeService);
+
   private async removeLibrary(item: BlocklyToolboxFacadeItem) {
     const libraryName = item.libraryName;
     const libraryPath = item.libraryPath;
@@ -905,12 +907,17 @@ export class BlocklyToolboxPaneComponent implements OnInit, AfterViewInit, OnDes
 
     this.removingLibraryNames.add(libraryName);
     const workflowStarted = this.workflowService.startInstall();
+    const projectPath = this.projectService.currentProjectPath;
+    const current = this.projectService.captureCurrentProjectGuard();
+    let stage = 'dependency-change';
+    let retry: (() => Promise<void>) | undefined;
 
     try {
       this.message.loading(`${this.getLibraryDisplayName(item)} ${this.translate.instant('LIB_MANAGER.UNINSTALLING')}...`);
-      const projectPath = this.projectService.currentProjectPath;
       await this.projectService.changeLibraries('remove', [libraryName]);
-      if (this.projectService.currentProjectPath === projectPath) {
+      if (current()) {
+        stage = 'runtime-rebuild';
+        retry = this.projectService.captureBlocklyLibraryRuntimeRetry(projectPath, current);
         await this.projectService.rebuildBlocklyRuntimeAfterLibraryChange(projectPath);
       }
 
@@ -920,7 +927,13 @@ export class BlocklyToolboxPaneComponent implements OnInit, AfterViewInit, OnDes
       }
     } catch (error) {
       const errorMessage = this.getErrorMessage(error, 'Uninstall failed');
-      this.message.error(`${this.getLibraryDisplayName(item)} ${this.translate.instant('NPM.UNINSTALL_FAILED_TITLE')}: ${errorMessage}`);
+      const title = stage === 'runtime-rebuild' ? 'LIB_MANAGER.RUNTIME_REFRESH_FAILED' : 'NPM.UNINSTALL_FAILED_TITLE';
+      if (current()) this.operationFailures.report({
+        operation: 'blockly-library-uninstall',
+        title: `${this.getLibraryDisplayName(item)} ${this.translate.instant(title)}`, error, projectPath,
+        stage, target: { packageSpec: libraryName },
+        retry: retry && !this.projectService.hasBlocklyRuntimeRecovery(projectPath) ? retry : undefined,
+      });
       if (workflowStarted) {
         this.workflowService.finishInstall(false, errorMessage);
       }

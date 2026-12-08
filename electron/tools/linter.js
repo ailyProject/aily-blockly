@@ -104,7 +104,8 @@ function registerHandlers(mainWindowProvider) {
   handlersRegistered = true;
 
   ipcMain.handle('aily-linter-status', async () => lifecycle.getStatus());
-  ipcMain.handle('aily-linter-check-update', async () => lifecycle.checkForUpdate());
+  ipcMain.handle('aily-linter-check-update', event => lifecycle.checkForUpdateForRenderer(event.sender.id));
+  ipcMain.handle('aily-linter-retry-failed-update', (event, token) => lifecycle.retryFailedUpdate(token, event.sender.id));
   ipcMain.handle('aily-linter-wait-ready', async () => {
     const result = await ensureReady();
     if (!result.ok) {

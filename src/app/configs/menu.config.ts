@@ -83,11 +83,6 @@ export let HEADER_MENU: IMenuItem[] = [
     icon: 'fa-light fa-folder-open',
   },
   {
-    name: 'PROJECT.LOCK_OPEN_COPY',
-    action: 'project-open-as-copy',
-    icon: 'fa-light fa-folder-plus',
-  },
-  {
     name: 'MENU.PROJECT_ADD',
     action: 'project-add',
     icon: 'fa-light fa-folder-plus',
@@ -116,12 +111,6 @@ export let HEADER_MENU: IMenuItem[] = [
     data: { type: 'cmd', data: 'save-as' },
     icon: 'fa-light fa-copy',
     router: ['/main/blockly-editor', '/main/code-editor', '/main/code-editor-pro']
-  },
-  {
-    name: 'MENU.PROJECT_REPLACE_ABS',
-    action: 'project-replace-abs',
-    icon: 'fa-light fa-file-code',
-    router: ['/main/blockly-editor'],
   },
   {
     name: 'PROJECT_SETTING_DIALOG.TITLE',
