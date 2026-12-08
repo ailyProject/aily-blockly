@@ -1,5 +1,6 @@
 const fs = require('fs');
 const http = require('http');
+const { createHash } = require('node:crypto');
 const path = require('path');
 
 const LOOPBACK_HOST = '127.0.0.1';
@@ -41,6 +42,8 @@ function createPackagedRendererServer(options = {}) {
       throw new Error('Packaged renderer index.html is unavailable.');
     }
 
+    const runtimeData = options.runtimeDataAssets ? readRuntimeDataInventory(rootDirectory, fsImplementation) : new Map();
+
     let expectedHost = null;
     let resource;
     const server = createHttpServer((request, response) => {
@@ -56,6 +59,7 @@ function createPackagedRendererServer(options = {}) {
         fsImplementation,
         indexFile,
         securityOptions: options,
+        runtimeData,
         resource,
       }).catch(() => {
         if (response.destroyed) return;
@@ -153,6 +157,7 @@ async function handleRequest(options) {
     fsImplementation,
     indexFile,
     securityOptions,
+    runtimeData,
     resource,
   } = options;
   applySecurityHeaders(response, securityOptions);
@@ -179,8 +184,23 @@ async function handleRequest(options) {
     writeEmpty(response, 404);
     return;
   }
-  if (securityOptions?.strictPublicFiles === true && !isStrictPublicFile(rootDirectory, relativePath || indexFile, fsImplementation)) {
+  const dataPin = runtimeData.get(relativePath);
+  if (securityOptions?.strictPublicFiles === true && !isStrictPublicFile(rootDirectory, relativePath || indexFile, fsImplementation, Boolean(dataPin))) {
     writeEmpty(response, 404);
+    return;
+  }
+  if (dataPin) {
+    if (fsImplementation.statSync(filePath).size !== dataPin.bytes) {
+      writeEmpty(response, 409);
+      return;
+    }
+    const bytes = await fsImplementation.promises.readFile(filePath);
+    if (bytes.length !== dataPin.bytes || createHash('sha256').update(bytes).digest('hex') !== dataPin.sha256) {
+      writeEmpty(response, 409);
+      return;
+    }
+    response.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': bytes.length });
+    response.end(request.method === 'HEAD' ? undefined : bytes);
     return;
   }
   const stat = fsImplementation.statSync(filePath);
@@ -320,10 +340,27 @@ function applySecurityHeaders(response, options = {}) {
   if (options.contentSecurityPolicy) response.setHeader('Content-Security-Policy', options.contentSecurityPolicy);
 }
 
-function isStrictPublicFile(rootDirectory, relativePath, fsImplementation) {
+// Optional data files are public only in an installed, versioned runtime asset group.
+function readRuntimeDataInventory(rootDirectory, fsImplementation) {
+  const file = 'runtime/resource-manifest.json';
+  const pins = new Map();
+  if (!isStrictPublicFile(rootDirectory, file, fsImplementation)) return pins;
+
+  const manifest = JSON.parse(fsImplementation.readFileSync(path.join(rootDirectory, file), 'utf8'));
+  if (manifest.kind !== 'aily-wasm-resource-manifest' || manifest.schemaVersion !== 1 || !Array.isArray(manifest.assets)) return pins;
+  for (const asset of manifest.assets) {
+    if (/^releases\/[a-f0-9]{64}\/assets\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*\/[A-Za-z0-9][A-Za-z0-9_.-]*\.(?:zip|whl|py)$/.test(asset.path)
+      && Number.isSafeInteger(asset.bytes) && asset.bytes > 0 && asset.bytes <= 32 * 1024 * 1024 && /^[a-f0-9]{64}$/.test(asset.sha256)) {
+      pins.set(asset.path, asset);
+    }
+  }
+  return pins;
+}
+
+function isStrictPublicFile(rootDirectory, relativePath, fsImplementation, pinnedData = false) {
   const extensions = new Set(['.html', '.js', '.mjs', '.css', '.json', '.map', '.svg', '.png', '.jpg', '.jpeg',
     '.gif', '.webp', '.ico', '.glb', '.woff', '.woff2', '.ttf', '.otf', '.eot', '.wasm', '.txt', '.bin', '.hex', '.elf', '.data', '.rom', '.dat']);
-  if (!extensions.has(path.extname(relativePath).toLowerCase())) return false;
+  if (!pinnedData && !extensions.has(path.extname(relativePath).toLowerCase())) return false;
   let candidate = rootDirectory;
   for (const part of relativePath.split('/')) {
     if (!part || part.startsWith('.')) return false;

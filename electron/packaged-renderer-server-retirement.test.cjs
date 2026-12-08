@@ -104,7 +104,11 @@ async function preconnectCheck(strictPublicFiles) {
       strictPublicFiles ? 404 : 200);
     const socket = trackSocket(net.connect(ready.port, '127.0.0.1'));
     await bounded(once(socket, 'connect'), 'preconnect');
-    const socketClosed = once(socket, 'close');
+    const socketClosed = new Promise((resolve, reject) => {
+      // Retiring an accepted idle TCP connection can deliver a reset before close.
+      socket.once('error', error => { if (error.code !== 'ECONNRESET') reject(error); });
+      socket.once('close', resolve);
+    });
     const closing = server.close();
     assert.equal(server.close(), closing, 'concurrent closes share the same cleanup');
     await bounded(closing, 'owned preconnect retirement');

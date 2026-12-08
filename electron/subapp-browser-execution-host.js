@@ -93,7 +93,7 @@ class SubappBrowserExecutionHost {
         this.timeoutMs = timeoutMs;
         this.viewLoadTimeoutMs = viewLoadTimeoutMs;
         this.createServer = createServer || (entry => createPackagedRendererServer({ indexFile: entry,
-            crossOriginIsolated: true, strictPublicFiles: true, contentSecurityPolicy: CSP }));
+            crossOriginIsolated: true, strictPublicFiles: true, runtimeDataAssets: true, contentSecurityPolicy: CSP }));
 
         this.runtimes = new Map(); this.closed = false;
     }
