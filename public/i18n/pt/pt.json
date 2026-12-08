@@ -1346,6 +1346,7 @@
         "STOP": "Parar",
         "RETRY": "Tentar novamente",
         "VIEW_DETAIL": "Ver detalhes",
+        "REOPEN_WARNING": "Mostrar aviso pendente do projeto",
         "AI_PROCESS": "Processamento AI"
     },
     "AILYCODE_NEW_DIALOG": {

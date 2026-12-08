@@ -62,6 +62,7 @@ import { GlobalServiceManager } from '../../services/bitmap-upload-bridge';
 import {
   projectDataRuntime,
   ProjectService,
+  hasBlocklyProjectLoadNotice,
   createEmptyProjectDebugConfigurationState,
   getProjectBreakpointMarkerState,
   ProjectBlockBreakpointIntent,
@@ -835,6 +836,10 @@ export class BlocklyComponent implements OnInit, AfterViewInit, OnDestroy {
       let isHandlingError = false;
       console.error = ((originalError) => {
         return (message, ...args) => {
+          if ([message, ...args].some(hasBlocklyProjectLoadNotice)) {
+            originalError.apply(console, [message, ...args]);
+            return;
+          }
           // 防止递归调用
           if (isHandlingError) {
             originalError.apply(console, [message, ...args]);

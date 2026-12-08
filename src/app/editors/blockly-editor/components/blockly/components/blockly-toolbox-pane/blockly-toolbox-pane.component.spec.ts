@@ -242,6 +242,7 @@ describe('toolbox library removal persistence', () => {
     component.projectService = {
       currentProjectPath: '/project',
       changeLibraries: jasmine.createSpy('changeLibraries').and.resolveTo(),
+      tryRepairBlocklyLibraries: jasmine.createSpy('repair isolated dependencies').and.resolveTo(false),
       rebuildBlocklyRuntimeAfterLibraryChange: jasmine.createSpy('rebuild').and.resolveTo(),
       captureCurrentProjectGuard: () => {
         const path = component.projectService.currentProjectPath;
@@ -265,10 +266,33 @@ describe('toolbox library removal persistence', () => {
     const pending = component.removeLibrary(item);
     await Promise.resolve();
     expect(component.projectService.changeLibraries).toHaveBeenCalledOnceWith('remove', [item.libraryName]);
+    expect(component.projectService.tryRepairBlocklyLibraries).not.toHaveBeenCalled();
     expect(component.workflowService.finishInstall).not.toHaveBeenCalled();
     finish(); await pending;
     expect(component.workflowService.finishInstall).toHaveBeenCalledOnceWith(true);
     expect(component.removingLibraryNames.size).toBe(0);
+  });
+
+  it('uses the original-document recovery boundary to uninstall an isolated failed library', async () => {
+    const component = fixture();
+    component.projectService.tryRepairBlocklyLibraries.and.resolveTo(true);
+    component.blocklyService.isLibraryUsedByCurrentProject = jasmine.createSpy('native check');
+    await component.removeLibrary({ ...item, libraryLoadFailed: true });
+    expect(component.projectService.tryRepairBlocklyLibraries).toHaveBeenCalledOnceWith('remove', [item.libraryName]);
+    expect(component.blocklyService.isLibraryUsedByCurrentProject).not.toHaveBeenCalled();
+    expect(component.projectService.changeLibraries).not.toHaveBeenCalled();
+    expect(component.projectService.rebuildBlocklyRuntimeAfterLibraryChange).not.toHaveBeenCalled();
+    expect(component.workflowService.finishInstall).toHaveBeenCalledOnceWith(true);
+  });
+
+  it('does not fall back to ordinary removal when the complete recovery document still uses the library', async () => {
+    const component = fixture();
+    const error = Object.assign(new Error('The missing library is still used'), { code: 'LIBRARY_IN_USE' });
+    component.projectService.tryRepairBlocklyLibraries.and.rejectWith(error);
+    await component.removeLibrary({ ...item, libraryLoadFailed: true });
+    expect(component.projectService.changeLibraries).not.toHaveBeenCalled();
+    expect(component.workflowService.finishInstall).toHaveBeenCalledOnceWith(false, error.message);
+    expect(component.operationFailures.report).toHaveBeenCalledOnceWith(jasmine.objectContaining({ error }));
   });
 
   it('reports a failed removal and permits retry without rebuilding', async () => {

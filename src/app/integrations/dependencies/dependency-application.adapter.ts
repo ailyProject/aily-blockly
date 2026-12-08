@@ -25,8 +25,9 @@ export class DependencyApplicationAdapter implements DependencyApplicationPort {
     this.workflowService.finishInstall(success, errorMessage);
   }
 
-  updateNotice(options: NoticeOptions): void {
+  updateNotice(options: NoticeOptions): () => void {
     this.noticeService.update(options);
+    return () => { if (this.noticeService.data === options) this.noticeService.clear(); };
   }
 
   async materializeCoderProjectLibraries(projectPath: string): Promise<void> {

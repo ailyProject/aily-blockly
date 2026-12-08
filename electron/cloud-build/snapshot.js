@@ -6,6 +6,7 @@ const { performance } = require('node:perf_hooks');
 const protocol = require('./protocol');
 const childRoot = process.env.AILY_CHILD_PATH || path.resolve(__dirname, '..', '..', 'child');
 const project = require(path.join(childRoot, 'scripts/aily-code-project'));
+const { projectBlocklyLibraryDependencies } = require(path.join(childRoot, 'scripts/library-packages'));
 const { sourceManifest, isGeneratedBuildHeader, isolatedCloudGeneratorInputs, mergeGeneratorInputs } =
   require(path.join(childRoot, 'scripts/build-source-capture'));
 
@@ -85,7 +86,7 @@ function collectCloudLibraries(manifest, root, coder, read = readPhysical) {
   }
   return libraries;
 }
-function captureSnapshot(config, profile, { identityOnly = false, onEncode, limits = {} } = {}) {
+function captureSnapshot(config, profile, { identityOnly = false, onEncode, limits = {}, getBlocklyLibraryInstallFailures } = {}) {
   const budget = protocol.inputLimits(limits);
   // 单次捕获内相同物理文件只读取、哈希一次；保留各逻辑路径，维持相对 include 与 __FILE__ 语义。
   // 缓存不跨捕获保存，后续源码修改必须重新参与内容身份计算。
@@ -122,6 +123,11 @@ function captureSnapshot(config, profile, { identityOnly = false, onEncode, limi
   if (profile.boardModule !== config.boardModule || profile.boardVersion !== boardPackage.version || profile.boardDigest !== boardIdentity
       || profile.runner !== 'aily-builder') throw fault('The cloud target does not match this installed board package.', 'TARGET_UNSUPPORTED');
   const coder = project.isAilyCodeProjectRoot(root);
+  if (!coder) {
+    // The host only attests isolated failures in this project's current package
+    // tree. A request from the renderer cannot omit arbitrary dependencies.
+    manifest.dependencies = projectBlocklyLibraryDependencies(manifest.dependencies, root, getBlocklyLibraryInstallFailures?.(root));
+  }
   const generator = !coder && config.isolatedCloudBuild === true ? isolatedCloudGeneratorInputs(config) : undefined;
   if (generator?.projectMacros && (generator.projectMacros.length || manifest.ailyGeneratorMacros)) {
     mergeGeneratorInputs(manifest, generator);
@@ -244,5 +250,5 @@ function captureSnapshot(config, profile, { identityOnly = false, onEncode, limi
   if (sourceManifest(finalPackageBytes) !== sourceManifest(packageBytes)) throw fault('Project configuration changed while capturing.');
   return snapshot;
 }
-const captureIdentity = (config, profile) => captureSnapshot(config, profile, { identityOnly: true });
+const captureIdentity = (config, profile, options) => captureSnapshot(config, profile, { ...options, identityOnly: true });
 module.exports = { captureSnapshot, captureIdentity };

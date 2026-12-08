@@ -90,7 +90,7 @@ export class CompileService {
   private activeExecutionConfig?: any;
   private buildAttempt = 0;
   private cancelled = false;
-  private cloudDependencyWait?: AbortController;
+  private dependencyWait?: AbortController;
   private activeSub: Subscription | null = null;
   private activeStreamId: string | null = null;
   private activeCommandCancel: (() => void) | null = null;
@@ -123,7 +123,7 @@ export class CompileService {
       this.activeBuildLog?.markIncomplete('Build was cancelled while output was streaming; the process tail may not have been captured.');
     }
     this.cancelled = true;
-    this.cloudDependencyWait?.abort();
+    this.dependencyWait?.abort(Object.assign(new Error(this.t('CANCELLED_TITLE')), { code: 'BUILD_CANCELLED' }));
     if (this.activeExecutionConfig?.execution) {
       try { window['builder'].cancelBuildExecution(this.activeExecutionConfig); }
       catch (error) { console.warn('Could not persist build cancellation; stopping the registered process tree:', error); }
@@ -146,8 +146,8 @@ export class CompileService {
     }
   }
 
-  isWaitingForCloudDependencies(): boolean {
-    return !!this.cloudDependencyWait && !this.cloudDependencyWait.signal.aborted;
+  isWaitingForDependencies(): boolean {
+    return !!this.dependencyWait && !this.dependencyWait.signal.aborted;
   }
 
   async runCompileFromDisk(options: DiskCompileOptions = {}): Promise<DiskCompileResult> {
@@ -180,14 +180,38 @@ export class CompileService {
       return { success: false, result: { state: 'warn', text: CODER_BOARD_REQUIRED_MESSAGE, buildOutcome: 'not-started' } };
     }
 
-    // Ordinary local builds retain the existing readiness-before-admission flow.
-    if (!context.cloud && !retryLocally) {
-      const blocked = await this.checkCompileDependencies(root, false);
-      if (blocked) return blocked;
-    }
-
     const dependencySession = this.projectService.getProjectDependencySession(root);
     const { projectPath, projectSessionId } = dependencySession;
+    const projectCurrent = this.projectService.captureCurrentProjectGuard();
+    const explicitCoderBuild = coder && !options.preprocessOnly && !options.graphSemanticRevision && !options.recordProjectDelivery;
+    const dependencyContextCurrent = () => projectCurrent() && context.settingsKey === this.configService.getCompileSettingsKey();
+    if (!context.cloud && !retryLocally) {
+      const status = explicitCoderBuild ? this.projectService.getProjectDependencyStatus(root) : undefined;
+      if (status === 'idle' || status === 'installing') {
+        // Local dependencies may acquire the installation workflow, so wait before starting the compiler.
+        try {
+          const blocked = await this.waitForDependencies(dependencyContextCurrent, async signal => {
+            this.application.updateNotice({ title: this.t('PREPARING_TITLE'),
+              text: this.translate.instant('CLOUD_BUILD.PREPARING_LOCAL'), state: 'doing',
+              showProgress: false, setTimeout: 0, stop: () => this.cancel() });
+            await this.npmService.prepareCoderBuildDependencies(root, dependencySession, signal);
+            signal.throwIfAborted();
+            return this.checkCompileDependencies(root, false);
+          });
+          if (blocked) return blocked;
+        } catch (error) {
+          const { code, message } = error as { code?: string; message?: string };
+          const text = message || String(error);
+          if (code === 'BUILD_CANCELLED') return { success: false, result: buildCancelledResult(text) };
+          this.message.warning(text);
+          return { success: false, result: { state: 'warn', text, code, buildOutcome: 'not-started' } };
+        }
+      } else {
+        const blocked = await this.checkCompileDependencies(root, false);
+        if (blocked) return blocked;
+      }
+    }
+
     if (!this.application.startBuild()) {
       const state = this.application.currentProcessState;
       let msg = 'System is busy';
@@ -204,7 +228,6 @@ export class CompileService {
 
     const attempt = this.buildAttempt = (this.buildAttempt || 0) + 1;
     const attemptStartedAt = Date.now();
-    const projectCurrent = this.projectService.captureCurrentProjectGuard();
     let settled!: () => void;
     const cleanup = new Promise<void>(resolve => { settled = resolve; });
     context.retryLocally = createCloudBuildLocalRetry({
@@ -233,7 +256,9 @@ export class CompileService {
     const execution = await capture.run(async () => {
     try {
       if (this.cancelled) throw new Error(this.t('CANCELLED_TITLE'));
-      if (!projectCurrent()) throw Object.assign(new Error('BUILD_SOURCE_STALE: Build project changed.'), { buildOutcome: 'not-started' });
+      if (!projectCurrent() || (explicitCoderBuild && !dependencyContextCurrent())) {
+        throw Object.assign(buildSourceStale('project', 'Build project or settings changed before compilation.'), { buildOutcome: 'not-started' });
+      }
       context.backendOperation = this.projectService.beginBuildBackendOperation(root);
       const fallback = options.localFallback?.local;
       if (fallback) {
@@ -270,18 +295,8 @@ export class CompileService {
       }
       if (!fallback && !retryLocally && this.configService.getCompileBackend() === 'cloud') {
         let recheckFailedPreparation = !!context.assertCloudFailureSource;
-        if (coder && context.cloud && !options.preprocessOnly && !options.graphSemanticRevision && !options.recordProjectDelivery) {
-          const wait = new AbortController();
-          this.cloudDependencyWait = wait;
-          const abortIfSuperseded = () => {
-            if (!projectCurrent() || context.settingsKey !== this.configService.getCompileSettingsKey()) {
-              wait.abort(Object.assign(buildSourceStale('project', 'Build project or settings changed during cloud dependency preparation.'),
-                { buildOutcome: 'not-started' }));
-            }
-          };
-          const settings = this.configService.configReloaded$?.subscribe(abortIfSuperseded);
-          try {
-            abortIfSuperseded();
+        if (context.cloud && explicitCoderBuild) {
+          await this.waitForDependencies(dependencyContextCurrent, async signal => {
             const status = this.projectService.getProjectDependencyStatus(root);
             capture.append(`Coder cloud dependency session: ${projectSessionId}, status before preparation: ${status}.\n`);
             if (status === 'idle' || status === 'installing') {
@@ -291,22 +306,9 @@ export class CompileService {
                 text: this.translate.instant('CLOUD_BUILD.STAGES.PREPARING'),
                 state: 'doing', progress: 0, setTimeout: 0, stop: () => this.cancel() });
             }
-            await this.npmService.prepareCoderCloudBuildDependencies(root, dependencySession, wait.signal);
-            abortIfSuperseded();
-            if (wait.signal.aborted && !this.cancelled) throw wait.signal.reason;
+            await this.npmService.prepareCoderBuildDependencies(root, dependencySession, signal);
             capture.append(`Coder cloud dependency status after preparation: ${this.projectService.getProjectDependencyStatus(root)}.\n`);
-          } catch (error) {
-            if ((error as { code?: string })?.code === 'PROJECT_DEPENDENCY_CANCELLED') {
-              throw Object.assign(new Error((error as Error).message), {
-                code: 'PROJECT_DEPENDENCY_CANCELLED', buildOutcome: 'not-started',
-              });
-            }
-            throw error;
-          } finally {
-            settings?.unsubscribe();
-            if (this.cloudDependencyWait === wait) this.cloudDependencyWait = undefined;
-          }
-          if (this.cancelled) throw new Error(this.t('CANCELLED_TITLE'));
+          });
         }
         await this.npmService.prepareCompileBackend(root, () => this.cancelled, recheckFailedPreparation);
         if (this.cancelled) throw new Error(this.t('CANCELLED_TITLE'));
@@ -363,6 +365,33 @@ export class CompileService {
     return { ...execution, ...(buildInput ? { buildInput } : {}),
       result: { ...execution.result, buildLog: execution.buildLog, ...(buildInput ? { buildInput } : {}) } };
     } finally { if (this.activeBuildLog === capture) this.activeBuildLog = undefined; }
+  }
+
+  private async waitForDependencies<T>(isCurrent: () => boolean, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    if (this.dependencyWait) throw new Error('A build is already waiting for dependency preparation.');
+    const wait = new AbortController();
+    this.dependencyWait = wait;
+    const abortIfSuperseded = () => {
+      if (!isCurrent()) wait.abort(Object.assign(buildSourceStale('project', 'Build project or settings changed during dependency preparation.'),
+        { buildOutcome: 'not-started' }));
+    };
+    const settings = this.configService.configReloaded$?.subscribe(abortIfSuperseded);
+    try {
+      abortIfSuperseded();
+      wait.signal.throwIfAborted();
+      const result = await work(wait.signal);
+      abortIfSuperseded();
+      wait.signal.throwIfAborted();
+      return result;
+    } catch (error) {
+      if ((error as { code?: string })?.code === 'PROJECT_DEPENDENCY_CANCELLED') {
+        throw Object.assign(new Error((error as Error).message), { code: 'PROJECT_DEPENDENCY_CANCELLED', buildOutcome: 'not-started' });
+      }
+      throw error;
+    } finally {
+      settings?.unsubscribe();
+      this.dependencyWait = undefined;
+    }
   }
 
   private async switchCloudCompileToLocal(root: string, context: DiskCompileContext): Promise<void> {
@@ -1045,6 +1074,7 @@ export class CompileService {
       this.logService.update({ title, detail: text || '(no logs)', state: 'error' });
     }
     this.application.updateNotice({
+      projectPath,
       title,
       text,
       state: 'error',

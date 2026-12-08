@@ -18,7 +18,7 @@ describe('Header compile readiness', () => {
     header.message = { info: jasmine.createSpy('info') };
     header.connectorState = { running: false };
     header.configService = { isCoderProduct: jasmine.createSpy('isCoderProduct').and.returnValue(false) };
-    header.coderRuntime = { canJoinCloudDependencyPreparation: jasmine.createSpy('canJoin').and.returnValue(false) };
+    header.coderRuntime = { canJoinDependencyPreparation: jasmine.createSpy('canJoin').and.returnValue(false) };
     header.uploaderService = { requiresLocalPort: jasmine.createSpy('requiresPort').and.returnValue(true),
       upload: jasmine.createSpy('upload').and.resolveTo({ state: 'done' }) };
     header.serialService = { currentPort: null };
@@ -78,7 +78,7 @@ describe('Header compile readiness', () => {
     header.configService.isCoderProduct.and.returnValue(true);
     header.projectService.getProjectMode.and.returnValue('coder');
     header.projectService.getProjectDependencyBlockMessage.and.returnValue('installing');
-    header.coderRuntime.canJoinCloudDependencyPreparation.and.returnValue(true);
+    header.coderRuntime.canJoinDependencyPreparation.and.returnValue(true);
 
     const compile = { action: 'compile', state: 'default' };
     expect(header.dependencyBlockMessage(compile)).toBeUndefined();

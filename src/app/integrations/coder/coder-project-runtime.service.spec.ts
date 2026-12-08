@@ -59,7 +59,7 @@ describe('Coder concurrent process integration', () => {
       isProjectTransitionInProgress: jasmine.createSpy('transition').and.returnValue(false),
       getProjectDependencyBlockMessage: jasmine.createSpy('dependencyBlock').and.returnValue(undefined),
       getProjectPlatformDependencyFailure: jasmine.createSpy('platformFailure').and.returnValue(undefined),
-      getProjectDependencyStatus: jasmine.createSpy('dependencyStatus').and.returnValue('idle'),
+      getProjectDependencyStatus: jasmine.createSpy('dependencyStatus').and.returnValue('ready'),
       hasCoderCloudPreflightFailure: jasmine.createSpy('cloudPreflightFailure').and.returnValue(false),
       beginCoderOperation: () => () => {},
       ensureCoderBoardSelected: jasmine.createSpy('selectBoard').and.resolveTo(true),
@@ -74,6 +74,8 @@ describe('Coder concurrent process integration', () => {
           syncCurrentBoardConfig: async () => true,
           ensureCustomPartitionFile: async (_path: string, assertCurrent: () => void) => { assertCurrent(); return null; },
           getProjectDependencyBlockMessage: (path: string) => project.getProjectDependencyBlockMessage(path),
+          getProjectDependencyStatus: (path: string) => project.getProjectDependencyStatus(path),
+          isCloudBuild: () => false,
         });
         return contexts.get(path);
       },
@@ -203,16 +205,17 @@ describe('Coder concurrent process integration', () => {
   });
 
   it('admits only an explicit build to join the active Coder cloud dependency preparation', async () => {
-    const { injector } = runtime.getSession('/a');
-    const pending = spyOn(injector.get(NpmService), 'hasPendingCloudDependencyPreparation').and.returnValue(false);
+    const { injector, project: context } = runtime.getSession('/a');
+    spyOn(context, 'isCloudBuild').and.returnValue(true);
+    const pending = spyOn(injector.get(NpmService), 'hasPendingCoderDependencyPreparation').and.returnValue(false);
     const builder = spyOn(injector.get(BuilderService), 'build').and.resolveTo({ state: 'done' });
     project.getProjectDependencyStatus.and.returnValue('installing');
     project.getProjectDependencyBlockMessage.and.returnValue('installing dependencies');
 
     await expectAsync(runtime.build('/a')).toBeRejectedWithError('installing dependencies');
     pending.and.returnValue(true);
-    expect(runtime.canJoinCloudDependencyPreparation()).toBeTrue();
-    expect(runtime.canJoinCloudDependencyPreparation('/b')).toBeFalse();
+    expect(runtime.canJoinDependencyPreparation()).toBeTrue();
+    expect(runtime.canJoinDependencyPreparation('/b')).toBeFalse();
     await expectAsync(runtime.build('/a', { preprocessOnly: true })).toBeRejectedWithError('installing dependencies');
     await expectAsync(runtime.build('/a', { clearCache: true })).toBeRejectedWithError('installing dependencies');
     await expectAsync(runtime.build('/a', { localFallback: { local: {
@@ -240,9 +243,23 @@ describe('Coder concurrent process integration', () => {
     expect(builder).toHaveBeenCalledTimes(1);
   });
 
+  it('lets an explicit local compile join the active project preparation without granting cloud fallback', async () => {
+    const { injector } = runtime.getSession('/a');
+    const builder = spyOn(injector.get(BuilderService), 'build').and.resolveTo({ state: 'done' });
+    spyOn(injector.get(NpmService), 'hasPendingCoderDependencyPreparation').and.returnValue(true);
+    project.getProjectDependencyStatus.and.returnValue('installing');
+    project.getProjectDependencyBlockMessage.and.returnValue('installing dependencies');
+    const options = { requestId: 'local-first', localFallback: { recordCloudFailure: jasmine.createSpy('recordCloudFailure') } };
+
+    await expectAsync(runtime.build('/a', options)).toBeResolvedTo({ state: 'done' });
+    expect(builder.calls.mostRecent().args[1]).toBe(options);
+    await expectAsync(runtime.upload('/a', '/dev/A')).toBeRejectedWithError('installing dependencies');
+  });
+
   it('binds an idle cloud build fallback to the current project after obtaining its dependency session', async () => {
     const session = runtime.getSession('/a');
     session.project.isCloudBuild = () => true;
+    project.getProjectDependencyStatus.and.returnValue('idle');
     const dependencySession = spyOn(session.project, 'getProjectDependencySession').and.callThrough();
     const capture = spyOn(project, 'captureCurrentProjectGuard').and.callThrough();
     const builder = spyOn(session.injector.get(BuilderService), 'build').and.resolveTo({ state: 'done' });
@@ -275,7 +292,7 @@ describe('Coder concurrent process integration', () => {
   it('keeps the active build stoppable when cloud dependency progress replaces its notice', async () => {
     const session = runtime.getSession('/a');
     const compiler = session.injector.get(CompileService);
-    const waiting = spyOn(compiler, 'isWaitingForCloudDependencies').and.returnValue(false);
+    const waiting = spyOn(compiler, 'isWaitingForDependencies').and.returnValue(false);
     const cancel = spyOn(compiler, 'cancel');
     let started!: () => void;
     let finish!: (value: { state: string }) => void;

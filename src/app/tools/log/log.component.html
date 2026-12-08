@@ -34,21 +34,21 @@
 <div #scrollElement class="log-box" [class.with-source]="inspectingHostLog" (scroll)="onLogScroll()">
   <div class="log-inner" [style.height.px]="virtualizer.getTotalSize()">
     @for (row of virtualizer.getVirtualItems(); track row.key) {
-      @if (logList[row.index]) {
+      @if (logList()[row.index]; as entry) {
         <div
           #virtualRow
           [attr.data-index]="row.index"
           class="item"
-          [class.focused]="isFocusedLog(logList[row.index])"
-          [ngClass]="{'error': logList[row.index].state === 'error', 'warn': logList[row.index].state === 'warn', 'info': logList[row.index].state === 'info'}"
-          (click)="handleClick(logList[row.index], $event)"
-          (dblclick)="handleDoubleClick(logList[row.index], $event)"
+          [class.focused]="isFocusedLog(entry)"
+          [ngClass]="{'error': entry.state === 'error', 'warn': entry.state === 'warn', 'info': entry.state === 'info'}"
+          (click)="handleClick(entry, $event)"
+          (dblclick)="handleDoubleClick(entry, $event)"
           [title]="'LOG.TOOLTIP' | translate"
           [style.transform]="'translateY(' + row.start + 'px)'"
         >
-          <div class="date">{{ logList[row.index].timestamp | date:'HH:mm:ss' }}</div>
-          <div class="title">{{ logList[row.index].title }}</div>
-          <div class="text" [innerHTML]="logList[row.index].detail | ansi"></div>
+          <div class="date">{{ entry.timestamp | date:'HH:mm:ss' }}</div>
+          <div class="title">{{ entry.title }}</div>
+          <div class="text" [innerHTML]="entry.detail | ansi"></div>
         </div>
       }
     }

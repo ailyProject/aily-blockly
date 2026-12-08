@@ -6,7 +6,7 @@ export interface DependencyApplicationPort {
   readonly currentProcessState: string;
   startInstall(): boolean;
   finishInstall(success: boolean, errorMessage?: string): void;
-  updateNotice(options: NoticeOptions): void;
+  updateNotice(options: NoticeOptions): () => void;
   materializeCoderProjectLibraries(projectPath: string): Promise<void>;
 }
 

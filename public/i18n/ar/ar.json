@@ -1346,6 +1346,7 @@
         "STOP": "إيقاف",
         "RETRY": "إعادة المحاولة",
         "VIEW_DETAIL": "عرض التفاصيل",
+        "REOPEN_WARNING": "عرض تحذير المشروع المعلّق",
         "AI_PROCESS": "معالجة AI"
     },
     "AILYCODE_NEW_DIALOG": {

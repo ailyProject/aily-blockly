@@ -12,6 +12,11 @@ describe('project progress messages', () => {
     const component: any = Object.create(MainWindowComponent.prototype);
     const state = new BehaviorSubject<ProjectState>('default');
     const path = new BehaviorSubject('/a');
+    const saveCompleted = new Subject<string>();
+    const notices = {
+      acknowledgeProjectSave: jasmine.createSpy('acknowledge save'),
+      changeWorkspaceProject: jasmine.createSpy('change workspace project'),
+    };
     let sequence = 0;
     const message = {
       loading: jasmine.createSpy('loading').and.callFake(() => ({ messageId: `progress-${++sequence}` })),
@@ -20,16 +25,29 @@ describe('project progress messages', () => {
     };
     Object.assign(component, {
       uiService: { actionSubject: new Subject() },
-      projectService: { stateSubject: state, currentProjectPath$: path.asObservable(), get currentProjectPath() { return path.value; } },
+      projectService: { stateSubject: state, currentProjectPath$: path.asObservable(), projectSaveCompleted$: saveCompleted,
+        get currentProjectPath() { return path.value; } },
+      notices,
       message: nativeMessage || message,
       projectSaveMessages: new ProjectSaveMessageService(nativeMessage || message as any, { instant: (key: string) => key } as any),
       translate: { instant: (key: string) => key },
-      cd: { detectChanges() {} },
+      cd: { detectChanges() {}, markForCheck() {} },
       reloadTerminalAfterProjectOpen: jasmine.createSpy('reload terminal').and.resolveTo(),
     });
     component.ngAfterViewInit();
-    return { component, state, path, message };
+    return { component, state, path, message, notices, saveCompleted };
   }
+
+  it('acknowledges only confirmed saves by their original project path', () => {
+    const { component, state, path, notices, saveCompleted } = fixture();
+    state.next('saved');
+    expect(notices.acknowledgeProjectSave).not.toHaveBeenCalled();
+    path.next('/b');
+    expect(notices.changeWorkspaceProject).toHaveBeenCalledOnceWith('/b');
+    saveCompleted.next('/a');
+    expect(notices.acknowledgeProjectSave).toHaveBeenCalledOnceWith('/a');
+    component.ngOnDestroy();
+  });
 
   for (const finished of ['loaded', 'closing', 'default', 'error', 'saved'] as const) {
     it(`cancels a pending load message when the project becomes ${finished}`, fakeAsync(() => {

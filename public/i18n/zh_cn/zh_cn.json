@@ -1519,6 +1519,7 @@
         "STOP": "终止",
         "RETRY": "重试",
         "VIEW_DETAIL": "查看详情",
+        "REOPEN_WARNING": "查看待处理的项目异常",
         "AI_PROCESS": "AI处理"
     },
     "AILYCODE_NEW_DIALOG": {

@@ -1186,10 +1186,10 @@ export class _BuilderService {
         const sourceCapture = captureBuildSource(config, prepared.sourceWorkspace);
         reusable = await window['cloudBuild'].reusable({ config: { ...config, sourceCapture }, forUpload: true });
       } else if (captureExecution) {
-        execution = window['builder'].resolveBuildExecution(projectPath, config);
+        execution = await window['builder'].resolveBuildExecution(projectPath, config);
         reusable = !!execution;
       } else {
-        reusable = (isolatedLocal || prepared.code === this.lastCode) && verifyLocal(config);
+        reusable = (isolatedLocal || prepared.code === this.lastCode) && await verifyLocal(config);
       }
       assertCurrent();
       if (settingsKey !== this.compileSettingsKey() || (!backend && cloud !== this.isCloudBuild())) {
@@ -1369,6 +1369,7 @@ export class _BuilderService {
     const cleanDetailMessage = (details || errorMessage).trim();
 
     this.noticeService.update({
+      projectPath: this.projectService?.currentProjectPath,
       title: this.t('FAILED_TITLE'),
       text: this.messageWithDuration(cleanErrorMessage, buildDuration),
       state: 'error',
@@ -1445,10 +1446,10 @@ export class _BuilderService {
 
     this.activeExecutionConfig = undefined;
     checkpoint.startedAt = Date.now();
-    const projectCurrent = this.projectService.captureCurrentProjectGuard();
 
     if (pythonRoute) {
       const project = requestedProjectPath;
+      const projectCurrent = this.projectService.captureCurrentProjectGuard();
       const log = await createProjectBuildLog(project, requestId);
       return log.run(async () => {
       try {
@@ -1487,6 +1488,8 @@ export class _BuilderService {
 
     const requestedSettingsKey = this.compileSettingsKey();
     const backendOperation = this.projectService.beginBuildBackendOperation(requestedProjectPath);
+    // Selecting the backend may replace the dependency session after a settings change.
+    const projectCurrent = this.projectService.captureCurrentProjectGuard();
     const attempt = this.buildAttempt = (this.buildAttempt || 0) + 1;
     let settled!: () => void;
     const cleanup = new Promise<void>(resolve => { settled = resolve; });

@@ -1346,6 +1346,7 @@
         "STOP": "Stoppen",
         "RETRY": "Erneut versuchen",
         "VIEW_DETAIL": "Details anzeigen",
+        "REOPEN_WARNING": "Offene Projektwarnung anzeigen",
         "AI_PROCESS": "AI-Verarbeitung"
     },
     "AILYCODE_NEW_DIALOG": {

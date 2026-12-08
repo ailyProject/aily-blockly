@@ -3053,6 +3053,10 @@ function createWindow() {
         const publisher = reader?.hostPid === process.pid && reader.storagePid === event.senderFrame.osProcessId ? reader : undefined;
         return librarySessions.readStatus(projectPath, publisher);
       }
+      if (operation === 'getBlocklyLibraryInstallFailures') {
+        try { return { ok: true, failures: await librarySessions.run(operation, projectPath, request) }; }
+        catch (error) { return { ok: false, code: error.code, message: error.message }; }
+      }
       return runProjectLibraryOperation(operation, projectPath, request);
     });
   }
@@ -3079,6 +3083,7 @@ function createWindow() {
       canReadGateway: sender => isCurrentMainRenderer(sender) || windowController?.isSettingsWindowSender(sender) === true,
       getAuth: queryCloudBuildAuth,
       querySource: queryBuildSource,
+      getBlocklyLibraryInstallFailures: projectPath => projectLibraries.getBlocklyLibraryInstallFailures(projectPath),
       getRuntimeRoot: () => process.env.AILY_TOOLS_PATH || path.join(process.env.AILY_APPDATA_PATH, 'tools'),
     });
   }

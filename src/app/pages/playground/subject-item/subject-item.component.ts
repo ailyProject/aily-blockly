@@ -4,7 +4,7 @@ import { NzButtonModule } from 'ng-zorro-antd/button';
 import { ActivatedRoute } from '@angular/router';
 import { TranslateModule, TranslateService } from '@ngx-translate/core';
 import { NzMessageService } from 'ng-zorro-antd/message';
-import { ProjectService } from '@domain/project/public-api';
+import { hasBlocklyProjectLoadNotice, ProjectService } from '@domain/project/public-api';
 import { ConfigService } from '@core/preferences/public-api';
 import {
   ElectronService,
@@ -134,6 +134,7 @@ export class SubjectItemComponent {
       }
       this.uiService.updateFooterState({ state: 'done', text: this.translate.instant('PLAYGROUND.EXAMPLE_LOAD_SUCCESS') });
     } catch (error) {
+      if (hasBlocklyProjectLoadNotice(error)) return;
       const title = imported ? '例程已导入，打开未完成' : this.translate.instant('PLAYGROUND.EXAMPLE_LOAD_FAILED');
       if (this.operationFailures) this.operationFailures.report({ operation: 'project_example_import', title, error,
         projectPath: imported, stage, target: { example: String(path) }, retry });

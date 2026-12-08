@@ -14,7 +14,7 @@ const identifiedWrite = operation => operation === 'mutate' || operation === 're
 /** Keep persistence behind the entire validation/npm/source transaction.
  * Editor content is saved separately; successful library edits are durable. */
 class LibraryDependencySessions {
-  capabilities() { return { dependencyEnvironmentVersion: 2 }; }
+  capabilities() { return { dependencyEnvironmentVersion: 2, blocklyLibraryIsolation: true }; }
 
   constructor(libraries, { timeoutMs = 300_000, cancellationWaitMs = 5_000 } = {}) {
     this.libraries = libraries;
@@ -43,6 +43,10 @@ class LibraryDependencySessions {
   async run(operation, project, request, token, control) {
     if (operation === 'capabilities') return this.capabilities();
     if (operation === 'status') return this.readStatus(project);
+    if (operation === 'getBlocklyLibraryInstallFailures') {
+      if (token) throw new Error('Invalid transaction operation');
+      return this.libraries.getBlocklyLibraryInstallFailures(project);
+    }
     const root = this.libraries.root(project);
     if (operation === 'cancelEnvironment') return this.cancelEnvironment(root, request);
     if (operation === 'recover') {
@@ -136,7 +140,7 @@ class LibraryDependencySessions {
       } finally { this.finish(root, session); }
       return { ...this.libraries.status(root), ...(dependencyEnvironment ? { dependencyEnvironment } : {}) };
     }
-    if (!['mutate', 'patch', 'configure', 'reconcile', 'pendingEnvironment', 'settleLinkedEnvironment', 'removeLocal', 'prepare', 'save', 'discard', 'historyBegin', 'historyCommit', 'historyPreview', 'historyRestore'].includes(operation)) throw new Error('Invalid library operation');
+    if (!['mutate', 'patch', 'configure', 'reconcile', 'reconcileBlocklyLibraries', 'pendingEnvironment', 'settleLinkedEnvironment', 'removeLocal', 'prepare', 'save', 'discard', 'historyBegin', 'historyCommit', 'historyPreview', 'historyRestore'].includes(operation)) throw new Error('Invalid library operation');
     if (token && !['mutate', 'patch', 'removeLocal'].includes(operation)) throw new Error('Invalid transaction operation');
     if (session && !token) {
       await session.done;

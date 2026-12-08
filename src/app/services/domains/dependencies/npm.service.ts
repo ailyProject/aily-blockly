@@ -24,14 +24,17 @@ import { BlocklyLibraryPackageService } from './blockly-library-package.service'
 import { ConfigService } from '@core/preferences/public-api';
 import { canRetryCloudBuildLocally, confirmCoderCloudPreflightFailure, isCoderCloudPreflightFailure, isUnsupportedCloudBuild } from '../../../utils/cloud-build-progress.utils';
 import { getCloudEditorDependencies, type CloudBoardProfile } from '../../../utils/cloud-build-settings.utils';
-import { scanCloudDependencyInventory, type CloudDependencyInventory, type CloudDependencyPackage } from './cloud-dependency-inventory';
+import { scanCloudDependencyInventory, type CloudDependencyInventory, type CloudDependencyPackage,
+  type IsolatedBlocklyLibraryFailure } from './cloud-dependency-inventory';
 import { findCompilerIntegrityProblem } from '../../../utils/compiler-integrity.utils';
 import { readyVersionedPlatformResource, versionedPlatformResource } from '../../../utils/versioned-platform-resource.utils';
+import { projectDependencyInstallDiagnostic } from '../../../utils/project-dependency-diagnostic.utils';
 
 import {
   appendScopedNpmRegistry,
   isAilyBoardPackageName,
   isAilyLibraryPackageName,
+  type NoticeOptions,
 } from '@shared/public-api';
 
 import {
@@ -52,6 +55,7 @@ type ProjectDependencySession = ReturnType<ProjectService['getProjectDependencyS
 
 interface ProjectDependencyInstallOptions {
   onRetryInstall?: () => void;
+  onProjectInstallFailure?: (detail: string, stage: 'install' | 'sources') => void;
   /** The complete project workflow prepares sources after the SDK and tools. */
   deferCoderSources?: boolean;
   deferSuccessNotice?: boolean;
@@ -110,32 +114,55 @@ export class NpmService {
     return generation;
   }
 
-  private invalidateCloudDependencyInventory(session: ProjectDependencySession): void {
+  invalidateCloudDependencyInventory(session: ProjectDependencySession): void {
     // npm 修复可能替换依赖目录，旧扫描及解压结果必须失效。
     this.cloudDependencyWork?.delete(session);
   }
 
-  private async getCloudDependencyInventory(projectPath: string, session: ProjectDependencySession): Promise<CloudDependencyInventory> {
+  async getBlocklyLibraryInstallFailures(projectPath: string, session = this.prjService.getProjectDependencySession(projectPath)):
+    Promise<readonly IsolatedBlocklyLibraryFailure[]> {
+    this.assertDependencySession(session);
+    const host = window['libraryDependencies'];
+    if (typeof host?.getBlocklyLibraryInstallFailures !== 'function' || this.isAilyCodeProjectRoot(projectPath)) return [];
+    const failures = await host.getBlocklyLibraryInstallFailures(projectPath);
+    this.assertDependencySession(session);
+    return failures;
+  }
+
+  private async getCloudDependencyInventory(projectPath: string, session: ProjectDependencySession,
+    forSourcePreparation = false): Promise<CloudDependencyInventory> {
     this.assertDependencySession(session);
     const generation = this.getCloudDependencyWork(session);
     const root = window['path'].resolve(projectPath);
-    const existing = generation.inventories.get(root);
+    const host = window['libraryDependencies'];
+    const readIsolatedFailures = forSourcePreparation && typeof host?.getBlocklyLibraryInstallFailures === 'function'
+      && !this.isAilyCodeProjectRoot(projectPath);
+    // Installation verification remains strict even when a concurrent compile
+    // is preparing the available sources of an already opened project.
+    const scanKey = readIsolatedFailures ? `sources:${root}` : root;
+    const existing = generation.inventories.get(scanKey);
     if (existing) return existing;
-    const promise = scanCloudDependencyInventory(projectPath, {
-      path: window['path'], fs: window['fs'], assertCurrent: () => {
-        this.assertDependencySession(session);
-        if (this.getCloudDependencyWork(session) !== generation) {
-          throw Object.assign(new Error('Cloud dependency installation changed.'), { code: 'PROJECT_DEPENDENCY_CANCELLED' });
-        }
-      },
-    });
-    generation.inventories.set(root, promise);
+    const assertCurrent = () => {
+      this.assertDependencySession(session);
+      if (this.getCloudDependencyWork(session) !== generation) {
+        throw Object.assign(new Error('Cloud dependency installation changed.'), { code: 'PROJECT_DEPENDENCY_CANCELLED' });
+      }
+    };
+    const promise = (async () => {
+      const isolatedBlocklyLibraryFailures = readIsolatedFailures
+        ? await this.getBlocklyLibraryInstallFailures(projectPath, session)
+        : undefined;
+      assertCurrent();
+      return scanCloudDependencyInventory(projectPath, { path: window['path'], fs: window['fs'], assertCurrent,
+        isolatedBlocklyLibraryFailures });
+    })();
+    generation.inventories.set(scanKey, promise);
     try {
       const inventory = await promise;
       (this.cloudInventoryGenerations ??= new WeakMap()).set(inventory, generation);
       return inventory;
     }
-    finally { if (generation.inventories.get(root) === promise) generation.inventories.delete(root); }
+    finally { if (generation.inventories.get(scanKey) === promise) generation.inventories.delete(scanKey); }
   }
 
   private isDependencySessionCurrent(session?: ProjectDependencySession): boolean {
@@ -205,13 +232,15 @@ export class NpmService {
 
     progress.lastProgress = nextProgress;
 
-    this.application.updateNotice({
+    const notice: NoticeOptions = {
       title: this.translate.instant('NPM.DEPENDENCY_INSTALLING_TITLE'),
       text: this.translate.instant('NPM.INSTALLING_DEPENDENCY', { name: progress.name }),
       state: 'doing',
       progress: nextProgress,
       ...(preparation ? { stop: preparation.stop, setTimeout: 0 } : {}),
-    });
+    };
+    if (progress.publish) progress.publish(notice);
+    else this.application.updateNotice(notice);
   }
 
   private parseDependencyProgressLog(log: LogOptions): { phase: 'download' | 'extract', percent: number } | null {
@@ -241,9 +270,10 @@ export class NpmService {
     };
   }
 
-  private startBoardDependencyProgress(session: ProjectDependencySession | undefined, total: number, index: number, name: string, version?: string) {
+  private startBoardDependencyProgress(session: ProjectDependencySession | undefined, total: number, index: number, name: string,
+    version?: string, publish?: (notice: NoticeOptions) => void) {
     const progress: BoardDependencyInstallProgress = {
-      session, total, index, name, version, downloadProgress: 0, extractProgress: 0,
+      session, total, index, name, version, publish, downloadProgress: 0, extractProgress: 0,
       lastProgress: Math.max(1, this.clampProgress((index / total) * 100)),
     };
     this.boardDependencyInstallProgress = progress;
@@ -568,6 +598,7 @@ export class NpmService {
           this.assertDependencySession(session);
           this.prjService.setProjectDependencyResult(session, false);
           this.application.updateNotice({
+            projectPath,
             title: this.translate.instant('NPM.INSTALL_FAILED_TITLE'),
             text: this.translate.instant('NPM.BOARD_DEPS_INSTALL_FAILED'),
             detail: this.getNpmErrorMessage(error), state: 'error', sendToLog: true,
@@ -699,21 +730,21 @@ export class NpmService {
     return this.configService?.getCompileBackend?.() === 'cloud' && this.prjService.isCloudBuild(projectPath);
   }
 
-  hasPendingCloudDependencyPreparation(projectPath: string): boolean {
-    if (!this.projectDepsInstallPromises || !this.isCloudBuild(projectPath)) return false;
+  hasPendingCoderDependencyPreparation(projectPath: string): boolean {
+    if (!this.projectDepsInstallPromises) return false;
     for (const session of this.projectDepsInstallPromises.keys()) {
       if (session.projectPath === projectPath && this.isDependencySessionCurrent(session)) return true;
     }
     return false;
   }
 
-  /** A Coder cloud build can wait for the editor's existing, session-owned preparation. */
-  async prepareCoderCloudBuildDependencies(projectPath: string, session: ProjectDependencySession, signal: AbortSignal): Promise<void> {
+  /** Join the editor's preparation or start it for the current Coder build session. */
+  async prepareCoderBuildDependencies(projectPath: string, session: ProjectDependencySession, signal: AbortSignal): Promise<void> {
     const assertBuildCurrent = () => {
       if (signal.aborted) {
         const reason = signal.reason;
         if (typeof reason?.code === 'string') throw reason;
-        throw Object.assign(new Error('Build cancelled while preparing cloud dependencies.'), { code: 'CANCELLED' });
+        throw Object.assign(new Error('Build cancelled while preparing dependencies.'), { code: 'CANCELLED' });
       }
       this.assertDependencySession(session);
     };
@@ -859,16 +890,15 @@ export class NpmService {
     const reject = (message: string) => Object.assign(new Error(message), { state: 'warn' });
     const initialBlock = blocked();
     if (initialBlock) throw reject(initialBlock);
+    // A newly selected backend starts idle. A readiness probe must not mark it failed.
+    const status = this.prjService.getProjectDependencyStatus(projectPath);
+    if (purpose !== 'firmware-upload' && status !== 'ready') {
+      throw Object.assign(reject(this.translate.instant('BLOCKLY_EDITOR.INSTALLING_DEPS')), {
+        code: 'CODER_DEPENDENCY_NOT_READY', fullStdErr: `Coder dependency preparation status: ${status}.`,
+      });
+    }
 
     try {
-      // Changing compile settings creates an idle session. Upload may verify a prior
-      // firmware against disk; a new compile still requires full dependency preparation.
-      const status = this.prjService.getProjectDependencyStatus(projectPath);
-      if (purpose !== 'firmware-upload' && status !== 'ready') {
-        throw Object.assign(new Error(`Coder dependency preparation status: ${status}.`), {
-          code: 'CODER_DEPENDENCY_NOT_READY',
-        });
-      }
       const inventory: { value?: CloudDependencyInventory; error?: unknown } = {};
       if (!await this.installedOk(projectPath, session, inventory)) {
         throw inventory.error ?? Object.assign(new Error('Installed project dependencies failed validation.'), {
@@ -912,6 +942,7 @@ export class NpmService {
       const message = this.translate.instant('NPM.DEPS_RETRY_REQUIRED');
       const detail = this.getNpmErrorMessage(error);
       this.application.updateNotice({
+        projectPath,
         title: this.translate.instant('NPM.DEPENDENCY_INSTALL_FAILED_TITLE'),
         text: message,
         detail,
@@ -1021,6 +1052,7 @@ export class NpmService {
         const detail = (platformFailure ? `${platformFailure.packageName}@${platformFailure.version}\n` : '')
           + this.getNpmErrorMessage(error);
         this.application.updateNotice({
+          projectPath,
           title: this.translate.instant(offerLocal || unsupported ? 'BLOCKLY_EDITOR.BUILD.FAILED_TITLE' : 'NPM.DEPENDENCY_INSTALL_FAILED_TITLE'),
           text: unsupported ? this.translate.instant('PROJECT.CLOUD_TARGET_UNAVAILABLE')
             : offerLocal ? detail : this.translate.instant('NPM.BOARD_DEPS_INSTALL_FAILED'),
@@ -1674,6 +1706,13 @@ export class NpmService {
     this.assertDependencySession(session);
 
     let platformTarget: Pick<PlatformDependencyFailure, 'packageName' | 'version'> | undefined;
+    let withdrawProgress: (() => void) | undefined;
+    const publishProgress = (notice: NoticeOptions) => { withdrawProgress = this.application.updateNotice(notice); };
+    const clearProgress = () => {
+      withdrawProgress?.();
+      withdrawProgress = undefined;
+    };
+    session?.signal.addEventListener('abort', clearProgress, { once: true });
     try {
       if (manageInstallState) {
         this.isInstalling = true;
@@ -1720,7 +1759,7 @@ export class NpmService {
             this.traceToAppLog('DEP_SKIP', { name: key, declaredVersion: versionStr, directory });
             continue;
           }
-          const progress = this.startBoardDependencyProgress(session, dependencies.length, index, key, versionStr);
+          const progress = this.startBoardDependencyProgress(session, dependencies.length, index, key, versionStr, publishProgress);
           const script = window['path'].join(window['path'].getAilyChildPath(), 'scripts', 'install-versioned-platform-resource.js');
           const npmRegistry = registry ? new URL(registry).href : '';
           const registryArgument = npmRegistry ? ` "${btoa(npmRegistry)}"` : '';
@@ -1766,7 +1805,7 @@ export class NpmService {
             console.log(`依赖 ${key} npm 已满足但平台目录缺失，尝试 postinstall: ${platformPath}`);
 
 
-            this.application.updateNotice({
+            publishProgress({
               title: this.translate.instant('NPM.INSTALLING_TITLE'),
               text: this.translate.instant('NPM.INSTALLING_DEPENDENCY', { name: key }),
               state: 'doing',
@@ -1790,7 +1829,7 @@ export class NpmService {
           }
         }
 
-        const progress = this.startBoardDependencyProgress(session, dependencies.length, index, key);
+        const progress = this.startBoardDependencyProgress(session, dependencies.length, index, key, undefined, publishProgress);
 
         // --save-exact：与开发板声明版本一致写入 prefix 下 package.json，避免 ^ 导致再次解析到更高版
         const npmCmd = appendScopedNpmRegistry(
@@ -1858,6 +1897,8 @@ export class NpmService {
 
       throw platformTarget ? this.platformDependencyInstallError(error, platformTarget) : error;
     } finally {
+      session?.signal.removeEventListener('abort', clearProgress);
+      clearProgress();
       if (this.boardDependencyInstallProgress?.session === session) {
         this.boardDependencyInstallProgress = undefined;
       }
@@ -2371,30 +2412,41 @@ export class NpmService {
 
     // 修复项目依赖时仍按当前项目 devmode 选择仓库，避免混装两类板包。
     this.invalidateCloudDependencyInventory(session);
-    let npmResult: { stderr?: string };
-    if (!this.isAilyCodeProjectRoot(projectPath)) {
-      const host = window['libraryDependencies'];
-      if (host?.environmentVersion !== 2 || typeof host.reconcile !== 'function') throw new Error('The matching dependency environment publisher is unavailable.');
-      const registry = this.configService.getNpmRegistryForProject(projectPackageJson);
-      try { await host.reconcile(projectPath, { options: registry ? { '@aily-project:registry': registry } : {} }); npmResult = {}; }
-      catch (error) { npmResult = { stderr: error instanceof Error ? error.message : String(error) }; }
-    } else {
-      npmResult = await this.cmdService.runAsync(this.configService.withProjectNpmRegistry('npm install', projectPackageJson),
-        projectPath, true, false, session);
+    let installFailure: unknown;
+    try {
+      if (!this.isAilyCodeProjectRoot(projectPath)) {
+        const host = window['libraryDependencies'];
+        if (host?.environmentVersion !== 2 || typeof host.reconcile !== 'function') throw new Error('The matching dependency environment publisher is unavailable.');
+        const registry = this.configService.getNpmRegistryForProject(projectPackageJson);
+        await host.reconcile(projectPath, { options: registry ? { '@aily-project:registry': registry } : {} });
+      } else {
+        const result = await this.cmdService.runAsync(this.configService.withProjectNpmRegistry('npm install', projectPackageJson),
+          projectPath, true, true, session);
+        installFailure = result.stderr || result.error;
+      }
+    } catch (error) {
+      installFailure = error;
     }
     this.assertDependencySession(session);
 
     const installedAfterAttempt = await this.installedOk(projectPath, session, inventory);
     this.assertDependencySession(session);
     if (!installedAfterAttempt) {
+      const detail = projectDependencyInstallDiagnostic(installFailure) || 'npm install 执行完成但依赖检查未通过';
+      if (options?.onProjectInstallFailure) {
+        options.onProjectInstallFailure(detail, 'install');
+        return false;
+      }
       setTimeout(() => {
         if (!this.isDependencySessionCurrent(session)) return;
         this.application.updateNotice({
           title: this.translate.instant('NPM.INSTALL_FAILED_TITLE'),
           text: this.translate.instant('NPM.BOARD_DEPS_INSTALL_FAILED'),
-          detail: npmResult?.stderr || 'npm install 执行完成但依赖检查未通过',
+          detail,
           state: 'error',
-          sendToLog: false,
+          // The managed dependency worker has no bottom-log stream; CLI output
+          // is kept silent so only this diagnostic becomes a log entry.
+          sendToLog: true,
           ...(options?.onRetryInstall ? { onRetry: options.onRetryInstall } : {}),
         });
       }, 1000);
@@ -2494,7 +2546,7 @@ export class NpmService {
 
   private async ensureCoderDependencyLibrarySources(
     projectPath: string,
-    options?: { onRetryInstall?: () => void },
+    options?: Pick<ProjectDependencyInstallOptions, 'onRetryInstall' | 'onProjectInstallFailure'>,
     session?: ProjectDependencySession,
     inventory?: CloudDependencyInventory,
   ): Promise<boolean> {
@@ -2517,6 +2569,10 @@ export class NpmService {
       return true;
     } catch (error) {
       this.assertDependencySession(session);
+      if (options?.onProjectInstallFailure) {
+        options.onProjectInstallFailure(projectDependencyInstallDiagnostic(error) || this.getNpmErrorMessage(error), 'sources');
+        return false;
+      }
       this.application.updateNotice({
         title: this.translate.instant('NPM.INSTALL_FAILED_TITLE'),
         text: this.translate.instant('NPM.BOARD_DEPS_INSTALL_FAILED'),
@@ -2559,7 +2615,7 @@ export class NpmService {
       }
     };
     const packages = inventory && this.cloudInventoryGenerations?.get(inventory) === generation
-      ? inventory : await this.getCloudDependencyInventory(projectPath, session);
+      ? inventory : await this.getCloudDependencyInventory(projectPath, session, true);
     assertCurrent();
     if (packages.root !== window['path'].resolve(projectPath)) throw new Error('Cloud source inventory belongs to another project.');
     for (const item of packages.libraries) {
@@ -2714,6 +2770,7 @@ interface BoardDependencyInstallProgress {
   index: number;
   name: string;
   version?: string;
+  publish?: (notice: NoticeOptions) => void;
   commandOutput?: boolean;
   downloadProgress: number;
   extractProgress: number;
