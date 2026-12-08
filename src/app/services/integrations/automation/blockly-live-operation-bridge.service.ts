@@ -1,4 +1,6 @@
 import { CoderProjectRuntimeService } from '../../../integrations/coder/coder-project-runtime.service';
+import { CodeEditorProProjectService } from '../../../editors/code-editor-pro/services/code-editor-pro-project.service';
+import { coderSourceFailure, readCoderSourceInput } from '../../../editors/code-editor-pro/services/code-editor-pro-source';
 import type { ProjectSaveRequest } from '@domain/project/public-api';
 import { Inject, Injectable, NgZone, Optional } from '@angular/core';
 import * as Blockly from 'blockly';
@@ -147,6 +149,7 @@ export class BlocklyLiveOperationBridgeService {
     private readonly ngZone: NgZone,
     private readonly coderRuntime: CoderProjectRuntimeService,
     @Optional() private readonly projectFailureNotice?: BlocklyProjectFailureNoticeService,
+    @Optional() private readonly coderEditor?: CodeEditorProProjectService,
   ) {}
 
   ensureInitialized(): void {
@@ -247,6 +250,7 @@ export class BlocklyLiveOperationBridgeService {
   }
 
   private async execute(payload: BlocklyLiveOperationPayload): Promise<Record<string, any>> {
+    if (payload.operation === 'coder_source') return this.executeCoderSource(payload);
     // Deny legacy copy requests before allocating a receipt or destination.
     // File permission approval cannot authorize an internal recovery clone.
     if (payload.operation === 'project_fork') return forkProject(this.projectService, payload.path, payload.params || {});
@@ -1544,6 +1548,8 @@ export class BlocklyLiveOperationBridgeService {
       operation: 'app_info',
       capabilities: { projectBuildReceipts: 1, projectForkReceipts: 1, projectRecoveryOpen: 1,
         projectProgramPublication: 1, projectLifecycle: 1, projectCreateSettlement: 1,
+        ...(this.coderEditor && typeof window['fs']?.withCoderSourceWrite === 'function'
+          && this.configService.getPreferredChatAgentRuntimeMode() === 'coder' ? { coderSource: 1 } : {}),
         ...(typeof window['fs']?.captureProjectAttachment === 'function' && this.configService.getPreferredChatAgentRuntimeMode() === 'blockly'
           ? { projectNavigationSettlement: 1, ...(window['projectLock']?.recordNavigation ? { projectNavigationRecovery: 1 } : {}) } : {}),
         ...(window['projectLock']?.recordCreatedActive && this.configService.getPreferredChatAgentRuntimeMode() === 'blockly'
@@ -2179,6 +2185,31 @@ export class BlocklyLiveOperationBridgeService {
         ? { coderWorkspace: this.projectService.coderWorkspace }
         : {}),
     };
+  }
+
+  private async executeCoderSource(payload: BlocklyLiveOperationPayload): Promise<Record<string, any>> {
+    const project = this.projectService.currentProjectPath, params = payload.params;
+    const input = readCoderSourceInput(params);
+    const targetUnconfirmed = () => coderSourceFailure('CODER_SOURCE_TARGET_UNCONFIRMED', 'The requested Coder editor is no longer active.');
+    if (!input || Object.keys(params ?? {}).some(key => !['file', 'attachment', 'viewRevision', 'edit'].includes(key)))
+      return coderSourceFailure('CODER_SOURCE_REQUEST_INVALID', 'The source request is not valid.');
+    if (!this.coderEditor || !project || payload.path !== project || this.projectService.getProjectMode(project) !== 'coder'
+      || !this.coderRuntime.getSession(project).editorReady) return targetUnconfirmed();
+    const revision = this.projectService.projectViewRevision;
+    const matchLifecycle = createProjectLifecycleAssertion(payload.lifecycle, () => this.projectService.currentProjectPath || null,
+      () => this.electronService.currentRendererGeneration, payload.rendererGeneration);
+    const assertCurrent = () => {
+      matchLifecycle();
+      const attachment = window['fs']?.captureProjectAttachment?.(project);
+      if (params?.['viewRevision'] !== revision || this.projectService.projectViewRevision !== revision
+        || attachment?.version !== 1 || absJson(attachment) !== absJson(params?.['attachment']))
+        throw Object.assign(new Error('The Coder project directory or editor view changed.'), { code: 'CODER_SOURCE_TARGET_UNCONFIRMED', commandDispatched: false });
+    };
+    if (input.edit && this.projectService.getCoderOperation(project))
+      return coderSourceFailure('CODER_SOURCE_EDITOR_BUSY', 'Wait for the current Coder build or upload before editing.');
+    const edit = () => this.coderEditor!.source(project, input, assertCurrent);
+    const result = input.edit ? await this.projectService.withProjectLifecycleAdmission(assertCurrent, edit) : await edit();
+    return { ...result, operation: 'coder_source', project, file: input.file };
   }
 
   private async executeCoderProjectOperation(path: string, operation: string, params: ProjectBuildParameters,

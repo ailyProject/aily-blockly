@@ -772,6 +772,9 @@ contextBridge.exposeInMainWorld("electronAPI", {
     nativeSaveReceiptVersion: 2,
     projectProgramPublicationVersion: 1,
     captureProjectAttachment: (projectPath) => rootAttachment(realpathSync.native(projectPath)),
+    captureCoderSourceVersion: (projectPath, file) => require('./coder-source-access').captureCoderSourceVersion(projectPath, file),
+    withCoderSourceWrite: (projectPath, file, version, assertCurrent, send) => require('./coder-source-access')
+      .withCoderSourceWrite(projectPath, file, version, assertCurrent, send),
     openProjectSyncStorage: (projectPath, assertCurrent) => openProjectSyncStorageBridge(projectPath, assertCurrent),
     selectProjectWorkspaceMode: (projectPath, input, assertCurrent) => selectProjectWorkspaceModeBridge(projectPath, input, assertCurrent),
     projectCopySourceVersion: 1,
