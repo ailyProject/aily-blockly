@@ -1,6 +1,10 @@
+:host {
+  overflow: auto;
+}
+
 .guide-box {
   min-height: 100%;
-  min-width: 1197px;
+  min-width: 760px;
   background: var(--aily-bg-primary);
   display: flex;
   justify-content: flex-start;
@@ -19,8 +23,8 @@
     flex-grow: 0;
     flex-shrink: 0;
     padding: 10px 0 10px 0;
-    width: 680px;
-    height: 560px;
+    width: clamp(410px, calc(100% - 400px), 680px);
+    min-height: 560px;
     position: relative;
     display: flex;
     justify-content: flex-end;
@@ -210,6 +214,31 @@
 
     .arrow {
       color: var(--aily-color-success);
+    }
+  }
+}
+
+.item.project-hub {
+  height: auto;
+  min-height: 50px;
+  justify-content: center;
+  padding-right: 32px;
+  color: var(--aily-text-primary);
+  line-height: 20px;
+  text-decoration: none;
+
+  &:focus-visible {
+    outline: 2px solid var(--aily-color-primary-alt);
+    outline-offset: 2px;
+  }
+
+  .project-hub-logo {
+    height: 16px;
+    margin-top: -5px;
+    filter: brightness(0) invert(1) opacity(0.78);
+
+    :host-context([data-theme="light"]) & {
+      filter: grayscale(1) brightness(0.75);
     }
   }
 }

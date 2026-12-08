@@ -186,6 +186,25 @@ describe('ConfigService Hub navigation', () => {
     service = new ConfigService({} as any, {} as any, { isLoggedIn$: EMPTY, authSnapshot$: EMPTY, canUseCloudCompilation: false } as any);
   });
 
+  it('uses the software edition for the public Hub homepage after a service region change', () => {
+    service.data = {
+      build_flavor: 'cn',
+      region: 'cn',
+      regions: {
+        cn: { hub_web: 'https://hub.aily.pro' },
+        localhost: { hub_web: 'http://localhost:4300' },
+      },
+    };
+
+    expect(service.getOfficialHubHomeUrl()).toBe('https://hub.yiyu.pro/');
+
+    service.data.region = 'localhost';
+    expect(service.getOfficialHubHomeUrl()).toBe('https://hub.yiyu.pro/');
+
+    service.data.build_flavor = 'global';
+    expect(service.getOfficialHubHomeUrl()).toBe('https://hub.aily.pro/');
+  });
+
   it('uses the regional Hub and the product identity instead of the development mode', () => {
     service.data = {
       region: 'localhost',

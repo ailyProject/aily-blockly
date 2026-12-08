@@ -1129,6 +1129,12 @@ export class ConfigService {
     return url.endsWith('/') ? url.slice(0, -1) : url;
   }
 
+  getOfficialHubHomeUrl(): string {
+    return this.normalizeBuildFlavor(this.data?.build_flavor) === 'global'
+      ? 'https://hub.aily.pro/'
+      : 'https://hub.yiyu.pro/';
+  }
+
   getHubWebUrl(path = ''): string {
     const url = this.getCurrentRegionConfig()?.hub_web || 'https://hub.aily.pro';
     const baseUrl = url.endsWith('/') ? url.slice(0, -1) : url;

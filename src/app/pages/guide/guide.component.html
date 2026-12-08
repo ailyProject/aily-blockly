@@ -53,13 +53,20 @@
     </div>
   </div>
   <div class="right-box ccenter">
+    @if (hubHomeUrl) {
+    <a class="item project-hub" [href]="hubHomeUrl" (click)="openHubHome($event)">
+      <div><img class="project-hub-logo" src="brands/aily-project-mark.svg" alt=""> Project Hub</div>
+      <div>{{'GUIDE.PROJECT_HUB_DESC' | translate}}</div>
+      <div class="arrow" aria-hidden="true"><i class="fa-regular fa-angle-right"></i></div>
+    </a>
+    }
     <div class="item" style="height: 50px;" (click)="openUrl('https://sensecraft.seeed.cc/ai/application')">
       <div><img style="height: 16px;margin-top: -5px;" [src]="sensecraftImg" alt=""> {{'GUIDE.AI_APP_CENTER' |
         translate}}</div>
       <div class="desc-scroll"><span>{{'GUIDE.AI_APP_CENTER_DESC' | translate}}</span></div>
       <div class="arrow"><i class=" fa-regular fa-angle-right"></i></div>
     </div>
-    <div class="item" style="height: 120px;flex-grow: 1;padding: 0;overflow: hidden;">
+    <div class="item" style="height: 120px;min-height: 120px;flex-grow: 1;padding: 0;overflow: hidden;">
       <div style="padding: 5px 10px;">{{'GUIDE.NEWS' | translate}}</div>
       <iframe [src]="guidePageIframeSrc" frameborder="0" style="height: 100%;background: transparent;"></iframe>
     </div>

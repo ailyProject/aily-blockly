@@ -22,6 +22,7 @@ import { HubNavigationService } from '@integration/hub/public-api';
 export class GuideComponent implements OnInit, OnDestroy {
   guideMenu = GUIDE_MENU;
   showMenu = true;
+  hubHomeUrl = '';
   private readonly guidePageDefaultUrl: SafeResourceUrl;
   private readonly guidePageCnUrl: SafeResourceUrl;
   private destroyed = false;
@@ -146,6 +147,7 @@ export class GuideComponent implements OnInit, OnDestroy {
   async ngOnInit() {
     await this.configService.init();
     if (this.destroyed) return;
+    this.hubHomeUrl = this.configService.getOfficialHubHomeUrl();
     this.electronService.setTitle(this.applicationName);
     this.loadSponsors();
     // Angular reuses Guide when a deep link is rejected while already on the home page.
@@ -322,6 +324,11 @@ export class GuideComponent implements OnInit, OnDestroy {
 
   openUrl(url: string) {
     this.electronService.openUrl(url);
+  }
+
+  openHubHome(event: MouseEvent) {
+    event.preventDefault();
+    this.openUrl(this.hubHomeUrl);
   }
 
   gotoPlayground() {
