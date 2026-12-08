@@ -1,18 +1,36 @@
 import { HeaderComponent } from './header.component';
 import { GuideComponent } from '../../../pages/guide/guide.component';
 
-describe('Hub project-square entry wiring', () => {
-  it('routes both desktop menus and the guide button through Hub account navigation', async () => {
-    const hub = { open: jasmine.createSpy('open').and.resolveTo() };
-    const header = Object.create(HeaderComponent.prototype);
+describe('Built-in project-square entry wiring', () => {
+  let header: any;
+
+  beforeEach(() => {
+    header = Object.create(HeaderComponent.prototype);
     header.configService = { isCoderProduct: () => false };
-    header.hubNavigation = hub;
+    header.router = { navigate: jasmine.createSpy('navigate').and.resolveTo(true) };
+    header.electronService = { openNewInStance: jasmine.createSpy('openNewInStance') };
+  });
+
+  it('opens the built-in project square in the current window from the guide and an empty main window', async () => {
+    spyOn(header, 'isLoaded').and.returnValue(false);
     await header.process({ action: 'example-open' });
     const guide = Object.create(GuideComponent.prototype);
-    guide.hubNavigation = hub;
+    guide.router = header.router;
     guide.process({ action: 'playground-open' });
     guide.gotoPlayground();
-    expect(hub.open.calls.allArgs()).toEqual([['/projects'], ['/projects'], ['/projects']]);
+
+    expect(header.router.navigate.calls.allArgs()).toEqual([
+      [['/main/playground']], [['/main/playground']], [['/main/playground']],
+    ]);
+    expect(header.electronService.openNewInStance).not.toHaveBeenCalled();
+  });
+
+  it('opens the built-in project square in a new instance when a project is already loaded', async () => {
+    spyOn(header, 'isLoaded').and.returnValue(true);
+    await header.process({ action: 'example-open' });
+
+    expect(header.electronService.openNewInStance).toHaveBeenCalledOnceWith('/main/playground');
+    expect(header.router.navigate).not.toHaveBeenCalled();
   });
 });
 
