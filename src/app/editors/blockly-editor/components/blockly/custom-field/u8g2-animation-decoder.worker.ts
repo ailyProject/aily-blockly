@@ -1,40 +1,13 @@
 import { createFile, DataStream } from 'mp4box';
-
-interface DecodeRequest {
-    type: 'decode';
-    requestId: number;
-    fileName: string;
-    mimeType: string;
-    buffer: ArrayBuffer;
-    width: number;
-    height: number;
-    fps: number;
-    maxFrames: number;
-    dither: boolean;
-    threshold: number;
-}
-
-interface DecodeResult {
-    schemaVersion: 1;
-    encoding: 'xbm-lsb-row-v1';
-    width: number;
-    height: number;
-    fps: number;
-    maxFrames: number;
-    dither: boolean;
-    threshold: number;
-    frames: Uint8Array[];
-    sourceName: string;
-    sourceType: string;
-}
+import { fitMediaRect } from '@domain/project/project-data/media/public-api';
+import type { MediaFit } from '@domain/project/project-data/media/public-api';
+import { normalizeU8g2AnimationOptions } from '@domain/project/project-data/media/u8g2-animation';
+import type { U8g2AnimationDecodeRequest as DecodeRequest, U8g2AnimationDecodeResult as DecodeResult } from '@domain/project/project-data/media/u8g2-animation';
 
 type WorkerMessageParams = Record<string, string | number>;
 
 const DEFAULT_THRESHOLD = 127;
 const MICROSECONDS_PER_SECOND = 1000000;
-const DEFAULT_ANIMATION_SECONDS = 60;
-const MAX_FPS = 30;
-const MAX_FRAMES = 1800;
 
 class LocalizedWorkerError extends Error {
     constructor(
@@ -69,33 +42,6 @@ function postError(requestId: number, error: unknown) {
         messageKey: localizedError?.messageKey,
         messageParams: localizedError?.messageParams,
     });
-}
-
-function normalizeDimension(value: number, fallback: number, min: number, max: number) {
-    if (!Number.isFinite(value)) return fallback;
-    return Math.min(max, Math.max(min, Math.floor(value)));
-}
-
-function getMaxFramesLimit() {
-    return MAX_FRAMES;
-}
-
-function getDefaultMaxFrames(fps: number) {
-    return Math.min(getMaxFramesLimit(), Math.max(1, Math.floor(fps) * DEFAULT_ANIMATION_SECONDS));
-}
-
-function normalizeDecodeOptions(request: DecodeRequest) {
-    const fps = normalizeDimension(request.fps, 10, 1, MAX_FPS);
-    const maxFramesLimit = getMaxFramesLimit();
-
-    return {
-        width: normalizeDimension(request.width, 128, 1, 256),
-        height: normalizeDimension(request.height, 64, 1, 128),
-        fps,
-        maxFrames: normalizeDimension(request.maxFrames, getDefaultMaxFrames(fps), 1, maxFramesLimit),
-        dither: !!request.dither,
-        threshold: normalizeDimension(request.threshold, DEFAULT_THRESHOLD, 0, 255),
-    };
 }
 
 function imageDataToXbm(imageData: ImageData, width: number, height: number, dither: boolean, threshold: number): Uint8Array {
@@ -204,7 +150,7 @@ function imageDataToDitheredBitmap(imageData: ImageData, width: number, height: 
     return bitmap;
 }
 
-function frameToXbm(frame: VideoFrame, width: number, height: number, dither: boolean, threshold: number): Uint8Array {
+function frameToXbm(frame: VideoFrame, width: number, height: number, dither: boolean, threshold: number, fit: MediaFit = 'stretch'): Uint8Array {
     const canvas = new OffscreenCanvas(width, height);
     const context = canvas.getContext('2d', { willReadFrequently: true });
     if (!context) {
@@ -212,7 +158,8 @@ function frameToXbm(frame: VideoFrame, width: number, height: number, dither: bo
     }
 
     context.clearRect(0, 0, width, height);
-    context.drawImage(frame, 0, 0, width, height);
+    const content = fitMediaRect({ width: frame.displayWidth, height: frame.displayHeight }, { width, height }, fit);
+    context.drawImage(frame, content.x, content.y, content.width, content.height);
 
     const imageData = context.getImageData(0, 0, width, height);
     return imageDataToXbm(imageData, width, height, dither, threshold);
@@ -297,7 +244,7 @@ async function decodeMp4(request: DecodeRequest): Promise<DecodeResult> {
         throw createWorkerError('WORKER_ERROR_WEB_CODECS_UNSUPPORTED');
     }
 
-    const options = normalizeDecodeOptions(request);
+    const options = normalizeU8g2AnimationOptions(request);
     postProgress(request.requestId, 'WORKER_STATUS_PARSE_MP4', {}, 0.08);
     const { track, samples } = await getMp4VideoSamples(request.buffer);
     const firstSample = samples[0];
@@ -334,7 +281,7 @@ async function decodeMp4(request: DecodeRequest): Promise<DecodeResult> {
                 }
 
                 if (frames.length < options.maxFrames && timestamp + 1 >= nextCaptureAt) {
-                    frames.push(frameToXbm(frame, options.width, options.height, options.dither, options.threshold));
+                    frames.push(frameToXbm(frame, options.width, options.height, options.dither, options.threshold, request.fit));
                     nextCaptureAt += intervalUs;
                     postProgress(
                         request.requestId,
@@ -405,7 +352,7 @@ async function decodeImageAnimation(request: DecodeRequest): Promise<DecodeResul
         throw createWorkerError('WORKER_ERROR_IMAGE_DECODER_UNSUPPORTED');
     }
 
-    const options = normalizeDecodeOptions(request);
+    const options = normalizeU8g2AnimationOptions(request);
     const imageType = getImageDecoderType(request);
     const imageLabel = getImageFormatLabel(imageType);
     const imageData = new Uint8Array(request.buffer);
@@ -441,7 +388,7 @@ async function decodeImageAnimation(request: DecodeRequest): Promise<DecodeResul
         const image = result.image as VideoFrame;
 
         if (frames.length === 0 || currentTimestamp + 1 >= nextCaptureAt) {
-            frames.push(frameToXbm(image, options.width, options.height, options.dither, options.threshold));
+            frames.push(frameToXbm(image, options.width, options.height, options.dither, options.threshold, request.fit));
             nextCaptureAt += intervalUs;
             postProgress(
                 request.requestId,

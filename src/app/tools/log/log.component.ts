@@ -59,7 +59,7 @@ export class LogComponent implements OnInit, AfterViewInit, OnDestroy {
   virtualRows = viewChildren<ElementRef<HTMLDivElement>>('virtualRow');
 
   // 日志列表
-  logList: LogOptions[] = [];
+  readonly logList = signal<LogOptions[]>([]);
 
   // 只显示 error 类型日志
   showOnlyErrors = false;
@@ -67,20 +67,21 @@ export class LogComponent implements OnInit, AfterViewInit, OnDestroy {
   logSearchKeyword = '';
   showSearchToolbar = false;
 
-  // 日志数量 signal，用于驱动 virtualizer 响应式更新
-  logCount = signal(0);
-
   // TanStack 虚拟化器
-  virtualizer = injectVirtualizer(() => ({
-    scrollElement: this.scrollElement(),
-    count: this.logCount(),
-    getItemKey: index => {
-      const row = this.logList[index];
-      return `${row?.streamId ?? ''}:${row?.seq ?? row?.mergeKey ?? row?.offset ?? index}`;
-    },
-    estimateSize: () => 30,
-    overscan: 5,
-  }));
+  virtualizer = injectVirtualizer(() => {
+    // 相同条数的日志窗口也可能换流。更新行键，同时复用仍在列表中的行高。
+    const entries = this.logList();
+    return {
+      scrollElement: this.scrollElement(),
+      count: entries.length,
+      getItemKey: index => {
+        const row = entries[index];
+        return `${row?.streamId ?? ''}:${row?.seq ?? row?.mergeKey ?? row?.offset ?? index}`;
+      },
+      estimateSize: () => 30,
+      overscan: 5,
+    };
+  });
 
   constructor(
     private logService: LogService,
@@ -137,7 +138,7 @@ export class LogComponent implements OnInit, AfterViewInit, OnDestroy {
       clearTimeout(this.scrollTimeoutId);
     }
     this.scrollTimeoutId = setTimeout(() => {
-      const count = this.logCount();
+      const count = this.logList().length;
       if (count > 0) {
         this.virtualizer.scrollToIndex(count - 1, { align: 'end' });
       }
@@ -191,9 +192,7 @@ export class LogComponent implements OnInit, AfterViewInit, OnDestroy {
       this.beforeOffset = page.beforeOffset;
       this.nextOffset = nextOffset;
       this.hasMoreHistory = page.hasMore;
-      this.logList = entries;
-      this.logCount.set(entries.length);
-      this.virtualizer.measure();
+      this.logList.set(entries);
       this.readErrorShown = false;
       this.cdr.detectChanges();
       if (index < 0) this.scrollToBottom();
@@ -253,17 +252,15 @@ export class LogComponent implements OnInit, AfterViewInit, OnDestroy {
       this.beforeOffset = page.beforeOffset;
       this.nextOffset = page.nextOffset;
       this.hasMoreHistory = page.hasMore;
-      this.logList = page.entries;
+      this.logList.set(page.entries);
       this.readErrorShown = false;
-      this.logCount.set(this.logList.length);
       this.cdr.detectChanges();
       if (this.normalizeSearchText(this.logSearchKeyword)) this.scrollToTop();
       else this.scrollToBottom();
     } catch (error) {
       if (version === this.readVersion) {
         this.reportReadError(error);
-        this.logList = [];
-        this.logCount.set(0);
+        this.logList.set([]);
         this.cdr.detectChanges();
       }
     }
@@ -300,8 +297,7 @@ export class LogComponent implements OnInit, AfterViewInit, OnDestroy {
         if (page.entries.length) {
           const element = this.scrollElement()?.nativeElement;
           const shouldFollow = !!element && element.scrollHeight - element.scrollTop - element.clientHeight < 48;
-          this.logList = [...this.logList, ...page.entries].slice(-this.maxVisible);
-          this.logCount.set(this.logList.length);
+          this.logList.update(entries => [...entries, ...page.entries].slice(-this.maxVisible));
           this.cdr.detectChanges();
           if (shouldFollow && !this.focusedLog && !this.normalizeSearchText(this.logSearchKeyword)) this.scrollToBottom();
         }
@@ -321,19 +317,19 @@ export class LogComponent implements OnInit, AfterViewInit, OnDestroy {
 
   onLogScroll(): void {
     const element = this.scrollElement()?.nativeElement;
-    if (element && element.scrollTop < 48 && this.hasMoreHistory && !this.revealing && !this.readingOlder && this.logList.length < this.maxVisible) {
+    if (element && element.scrollTop < 48 && this.hasMoreHistory && !this.revealing && !this.readingOlder && this.logList().length < this.maxVisible) {
       void this.readOlder();
     }
   }
 
   private async readOlder(): Promise<void> {
-    if (this.logList.length >= this.maxVisible) return;
+    if (this.logList().length >= this.maxVisible) return;
     this.readingOlder = true;
     const version = this.readVersion;
     try {
       const page = await this.logService.readPage({
         mode: 'before', beforeOffset: this.beforeOffset, generation: this.generation,
-        ...this.readOptions(), limit: Math.min(500, this.maxVisible - this.logList.length),
+        ...this.readOptions(), limit: Math.min(500, this.maxVisible - this.logList().length),
       }, this.visibleStreamId);
       if (version !== this.readVersion) return;
       if (page.reset) { await this.reloadTail(); return; }
@@ -341,8 +337,7 @@ export class LogComponent implements OnInit, AfterViewInit, OnDestroy {
       this.readErrorShown = false;
       this.hasMoreHistory = page.hasMore && page.entries.length > 0;
       if (page.entries.length) {
-        this.logList = [...page.entries, ...this.logList];
-        this.logCount.set(this.logList.length);
+        this.logList.update(entries => [...page.entries, ...entries]);
         this.cdr.detectChanges();
         this.virtualizer.scrollToIndex(page.entries.length, { align: 'start' });
       }
@@ -387,7 +382,7 @@ export class LogComponent implements OnInit, AfterViewInit, OnDestroy {
       clearTimeout(this.scrollTimeoutId);
     }
     this.scrollTimeoutId = setTimeout(() => {
-      if (this.logCount() > 0) {
+      if (this.logList().length > 0) {
         this.virtualizer.scrollToIndex(0, { align: 'start' });
       }
     }, 30);
@@ -399,8 +394,7 @@ export class LogComponent implements OnInit, AfterViewInit, OnDestroy {
     try {
       await this.logService.clear(streamId);
       if (this.destroyed || streamId !== this.visibleStreamId) return;
-      this.logList = [];
-      this.logCount.set(0);
+      this.logList.set([]);
       this.cdr.detectChanges();
       await this.reloadTail();
     } catch (error) {

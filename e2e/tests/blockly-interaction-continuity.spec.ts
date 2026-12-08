@@ -7,8 +7,7 @@ const PROJECT_PATH = process.env['AILY_E2E_PROJECT'];
 
 test('Blockly 13 background refresh preserves consecutive drags, editors, menus and comments', async ({electronApp}, testInfo) => {
   test.skip(!PROJECT_PATH, 'Set AILY_E2E_PROJECT to an installed Blockly project.');
-  const blocklyVersion = JSON.parse(await readFile(path.join(__dirname, '../../node_modules/blockly/package.json'), 'utf8')).version;
-  expect(blocklyVersion).toBe('13.3.0');
+  const blocklyPackage = JSON.parse(await readFile(path.join(__dirname, '../../node_modules/blockly/package.json'), 'utf8')).version;
   const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'aily-interaction-'));
   const projectPath = path.join(tempRoot, 'project');
   await cp(PROJECT_PATH!, projectPath, {recursive: true,
@@ -30,6 +29,11 @@ test('Blockly 13 background refresh preserves consecutive drags, editors, menus 
         && iframe.getAttribute('data-runtime-ready') === 'true'),
         hash: location.hash, notices: document.body.innerText.slice(-2000)};
     }), {timeout: 60_000}).toMatchObject({ready: true});
+    const blocklyRuntime = await win.evaluate(() => {
+      const iframe = document.querySelector<HTMLIFrameElement>('iframe[data-blockly-generator-runtime]');
+      return (iframe?.contentWindow as any)?.Blockly?.VERSION;
+    });
+    expect(blocklyRuntime).toMatch(/^13\./);
 
     // Use the real editor/renderer and project generator. Only the tiny program
     // is a fixture, isolated from the user's project and settings.
@@ -37,7 +41,7 @@ test('Blockly 13 background refresh preserves consecutive drags, editors, menus 
       const B = (window as any).Blockly, ws = (window as any).blocklyWorkspace;
       const realm = (document.querySelector('iframe[data-blockly-generator-runtime]') as HTMLIFrameElement).contentWindow as any;
       const probe = (window as any).__interactionProbe = {
-        generations: 0, generationsDuringInteraction: [], interruptedDrags: 0, cancellations: [],
+        generations: 0, generationsDuringInteraction: [], interruptedDrags: 0, cancellations: [], lastCode: '',
       };
       const originalGenerate = realm.Arduino.workspaceToCode.bind(realm.Arduino);
       realm.Arduino.workspaceToCode = (...args: any[]) => {
@@ -169,7 +173,7 @@ test('Blockly 13 background refresh preserves consecutive drags, editors, menus 
     expect(saved).toContain('editing中文');
     expect(errors).toEqual([]);
     await testInfo.attach('interaction-evidence', {contentType: 'application/json', body: JSON.stringify({
-      blocklyPackage: blocklyVersion, dragHoldsMs: [1300, 1300, 700], textInput: true,
+      blocklyPackage, blocklyRuntime, dragHoldsMs: [1300, 1300, 700], textInput: true,
       compositionEvents: true, numberInput: true, dropdown: true, commentFocus: true,
       backgroundRefreshResumed: true, savedLiveComment: true, interruptedDrags,
     }, null, 2)});

@@ -130,10 +130,11 @@ function createProjectCrashResume(options) {
     if (!stored) return null;
     const data = stored.record;
     const executor = data.executor, attachment = data.attachment;
-    const physical = data.closed === true ? data.navigation?.navigationRequest?.sourceProject : data.project;
+    const physical = data.closed === true ? attachment?.root : data.project;
     const closedOperation = data.closedRecovery === true ? 'project_open' : 'project_close';
     if (!absolute(physical) || !validAttachment(attachment, physical)
-      || (data.closed === true ? data.project !== null || data.navigation?.navigationRequest?.operation !== closedOperation
+      || (data.closed === true ? data.project !== null || !absolute(data.navigation?.navigationRequest?.sourceProject)
+        || data.navigation.navigationRequest.operation !== closedOperation
         : data.navigation && data.navigation.navigationRequest?.operation !== 'project_open')
       || data.closedRecovery !== undefined && (data.closedRecovery !== true || data.closed !== true)
       || !identifiedExecutor(executor)
@@ -145,8 +146,7 @@ function createProjectCrashResume(options) {
       || data.pendingNavigation !== undefined && (data.closed
         || data.pendingNavigation?.navigationRequest?.operation !== 'project_open'
         || !same(readProjectNavigationRecovery(data.pendingNavigation), data.pendingNavigation)
-        || data.pendingNavigation.originalTargetPid !== executor.hostPid
-        || !sameProject(data.pendingNavigation.navigationRequest.sourceProject, data.project))
+        || data.pendingNavigation.originalTargetPid !== executor.hostPid)
       || data.viewId !== undefined && !uuid4.test(data.viewId)) {
       throw fault('PROJECT_CRASH_RESUME_RECORD_INVALID', 'Navigation metadata has invalid identity or checksum.');
     }
@@ -211,6 +211,12 @@ function createProjectCrashResume(options) {
   };
   const ownsCursor = (cursor, executor) => !cursor || same(cursor.executor, executor) || ownerState(cursor.executor) === 'exited';
   const sameProject = (left, right) => absolute(left) && absolute(right) && key(left) === key(right);
+  const physicalProject = project => (files.realpathSync.native || files.realpathSync)(project);
+  const matchesAttachment = (project, attachment) => {
+    if (!absolute(project) || !attachment) return false;
+    try { return same(rootAttachment(physicalProject(project), files), attachment); }
+    catch { return false; }
+  };
   const getNavigation = (store, reference) => {
     if (!reference) return null;
     const file = navigationFile(store, reference.navigationRequest.requestId), stored = readFile(file);
@@ -245,22 +251,27 @@ function createProjectCrashResume(options) {
     stored.record.executorExited = true;
   };
   const activeOpen = (cursor, navigation) => navigation?.activation?.state === 'open'
-    && !navigation.activationSuperseded && sameProject(navigation.activation.project, cursor?.project)
+    && !navigation.activationSuperseded && sameProject(navigation.activation.attachment?.root, cursor?.project)
     && sameProject(navigation.activation.project, navigation.reference.navigationRequest.targetProject)
+    && matchesAttachment(navigation.activation.project, navigation.activation.attachment)
     && same(navigation.activation.attachment, cursor.attachment);
   const pendingOpen = (store, cursor) => {
     const stored = getNavigation(store, cursor?.pendingNavigation);
+    // The cursor stores the physical directory, while the pending request
+    // keeps its original path. Compare against the retained attachment here.
     return stored && !stored.record.activation && !stored.record.result && same(stored.record.executor, cursor.executor)
+      && same(stored.record.sourceAttachment, cursor.attachment)
+      && matchesAttachment(stored.record.reference.navigationRequest.sourceProject, cursor.attachment)
       ? stored : null;
   };
   const interruptedSource = (stored, awaitingExit = false) => {
     if (!stored) return;
     const { reference, sourceAttachment, activation, activationSuperseded, executorExited, result } = stored.record;
     const { operation, sourceProject, targetProject } = reference.navigationRequest;
-    if (operation !== 'project_open' || !sameProject(sourceAttachment?.root, sourceProject) || !testAttachment(sourceAttachment)) return;
+    if (operation !== 'project_open' || !matchesAttachment(sourceProject, sourceAttachment)) return;
     if (!activation) return !result && (executorExited || awaitingExit) ? sourceAttachment : undefined;
     if (!activationSuperseded || activation.state !== 'open' || !sameProject(activation.project, targetProject)
-      || !sameProject(activation.attachment?.root, targetProject) || !testAttachment(activation.attachment)) return;
+      || !matchesAttachment(targetProject, activation.attachment)) return;
     return sourceAttachment;
   };
   const parkInterruptedSource = (store, previous, reference, awaitingExit = false) => {
@@ -275,12 +286,12 @@ function createProjectCrashResume(options) {
     if (!cursor || !same(cursor.navigation, reference) || !same(cursor.attachment, attachment)) return false;
     const executor = currentExecutor();
     if (cursor.closed) return project === null && ownsCursor(cursor, executor);
-    return same(cursor.executor, executor) && sameProject(cursor.project, project);
+    return same(cursor.executor, executor) && (sameProject(cursor.project, project) || matchesAttachment(project, attachment));
   };
   const retainedClosedSource = (cursor, reference, stored) => {
     if (!cursor?.closedRecovery || !same(cursor.navigation, reference) || !ownsCursor(cursor, currentExecutor())) return;
     const attachment = interruptedSource(stored);
-    if (attachment && same(cursor.attachment, attachment)) return { project: attachment.root };
+    if (attachment && same(cursor.attachment, attachment)) return { project: reference.navigationRequest.sourceProject };
   };
   const inspectNavigation = (store, cursor, project, reference) => {
     const stored = getNavigation(store, reference);
@@ -292,11 +303,13 @@ function createProjectCrashResume(options) {
     if (attachment && !testAttachment(attachment)) return { ok: true, activationCurrent: false, reason: 'attachment-mismatch' };
     retireExecutor(store, stored);
     const { activationSuperseded, executorExited } = stored.record;
-    const activationCurrent = !!activation && !activationSuperseded && !cursor?.closedRecovery && matchesView(cursor, project, reference, attachment);
+    const originalProject = activation?.state === 'open' ? reference.navigationRequest.targetProject : reference.navigationRequest.sourceProject;
+    const activationCurrent = !!activation && !activationSuperseded && !cursor?.closedRecovery
+      && matchesAttachment(originalProject, attachment) && matchesView(cursor, project, reference, attachment);
     const resumeSource = project === null ? retainedClosedSource(cursor, reference, stored) : undefined;
     const replaced = !!activation && !same(cursor?.navigation, reference) && !!cursor?.viewId
       && testAttachment(cursor.attachment) && (project === null && cursor.closed && ownsCursor(cursor, currentExecutor())
-        || sameProject(cursor.project, project) && same(cursor.executor, currentExecutor()));
+        || (sameProject(cursor.project, project) || matchesAttachment(project, cursor.attachment)) && same(cursor.executor, currentExecutor()));
     const activationDisposition = activationCurrent ? 'current' : activationSuperseded || replaced || (resumeSource && activation)
       ? 'superseded' : 'unconfirmed';
     const retiredReason = activationSuperseded ? 'activation-superseded' : executorExited ? 'executor-exited' : undefined;
@@ -331,13 +344,16 @@ function createProjectCrashResume(options) {
   };
 
   return {
-    record(project, { creation, createdAttachment, restore, explicit = false } = {}) {
+    record(project, { creation, createdAttachment, selectedAttachment, restore, explicit = false } = {}) {
       return run(true, (store, previous) => {
         if (typeof project !== 'string' || !path.isAbsolute(project)) throw fault('PROJECT_CRASH_RESUME_PROJECT_INVALID', 'Expected an exact absolute project.');
-        const physical = files.realpathSync(project);
-        if (key(physical) !== key(project)) throw fault('PROJECT_CRASH_RESUME_PROJECT_INVALID', 'Linked project aliases do not grant a physical attachment.');
+        const physical = physicalProject(project);
         const attachment = rootAttachment(physical, files), executor = currentExecutor();
         if (!attachment || attachment.identity.ino === '0') throw fault('PROJECT_CRASH_RESUME_PROJECT_INVALID', 'Project physical identity is unavailable.');
+        // Only the main process's selected view can authorize a linked path.
+        // Keep the durable cursor on the verified physical directory.
+        if (key(physical) !== key(project) && !same(selectedAttachment, attachment))
+          throw fault('PROJECT_CRASH_RESUME_PROJECT_INVALID', 'Linked project aliases do not grant a physical attachment.');
         const prior = previous?.record, sameOwner = prior && same(prior.executor, executor);
         if (prior && !sameOwner && ownerState(prior.executor) !== 'exited')
           throw fault('PROJECT_CRASH_RESUME_OWNER_ACTIVE', 'The existing navigation owner is live or unverified.');
@@ -391,7 +407,7 @@ function createProjectCrashResume(options) {
         if (!reference || reference.originalTargetPid !== executor.hostPid || !ownsCursor(cursor?.record, executor))
           throw fault('PROJECT_NAVIGATION_RECEIPT_SCOPE_INVALID', 'Navigation proof does not belong to this original owner.');
         const request = reference.navigationRequest;
-        if (sourceAttachment && (!sameProject(sourceAttachment.root, request.sourceProject) || !testAttachment(sourceAttachment)))
+        if (sourceAttachment && !matchesAttachment(request.sourceProject, sourceAttachment))
           throw fault('PROJECT_NAVIGATION_SOURCE_CHANGED', 'The original navigation source was replaced.');
         const file = navigationFile(store, request.requestId), old = readFile(file), previous = old?.record;
         if (old && (!same(previous.reference, reference) || !same(previous.sourceAttachment, sourceAttachment)))
@@ -405,18 +421,19 @@ function createProjectCrashResume(options) {
           if (!previous) writeFile(store, old, data, file);
           const active = cursor?.record;
           if (request.operation === 'project_open' && active && !active.closed && same(active.executor, executor)
-            && sameProject(active.project, request.sourceProject) && same(active.attachment, sourceAttachment)
+            && sameProject(active.project, sourceAttachment?.root) && same(active.attachment, sourceAttachment)
             && !same(active.pendingNavigation, reference))
             write(store, cursor, { ...active, pendingNavigation: reference });
           return { ok: true };
         }
         const open = request.operation === 'project_open' && activation.state === 'open';
         const attachment = open ? activation.attachment : sourceAttachment;
-        const project = open ? activation.project : null;
+        const project = open ? attachment?.root : null;
         const active = cursor?.record;
-        if (open ? !sameProject(project, request.targetProject) || !same(active?.attachment, attachment) || active?.closed
+        if (open ? !sameProject(activation.project, request.targetProject) || !matchesAttachment(request.targetProject, attachment)
+          || !same(active?.attachment, attachment) || active?.closed
           : request.operation !== 'project_close' || activation.state !== 'closed' || activation.project !== null
-            || !sameProject(attachment?.root, request.sourceProject) || active && (!active.closed || !same(active.navigation, reference))) {
+            || !matchesAttachment(request.sourceProject, attachment) || active && (!active.closed || !same(active.navigation, reference))) {
           throw fault('PROJECT_NAVIGATION_CONTEXT_CHANGED', 'The persisted cursor does not match the original activation.');
         }
         assertPhysical(attachment);
@@ -493,7 +510,7 @@ function createProjectCrashResume(options) {
         if (!cursor?.closed || !cursor.navigation) return { ok: true, hint: null };
         const observed = inspectNavigation(store, cursor, null, cursor.navigation);
         const project = observed.resumeSource?.project ?? (observed.activationCurrent && observed.navigationReceipt?.state === 'completed'
-          ? cursor.attachment.root : null);
+          ? cursor.navigation.navigationRequest.sourceProject : null);
         return { ok: true, hint: project ? { project, sessionId: cursor.navigation.sessionId } : null };
       }).hint ?? null;
     },
@@ -516,7 +533,8 @@ function createProjectCrashResume(options) {
       return run(false, (_store, previous) => {
         const record = previous?.record;
         if (record && same(record.executor, currentExecutor()) && testAttachment(record.attachment)
-          && (record.closed ? project === null : sameProject(record.project, project))) return { activationViewId: record.viewId };
+          && (record.closed ? project === null : sameProject(record.project, project) || matchesAttachment(project, record.attachment)))
+          return { activationViewId: record.viewId };
         return {};
       }).activationViewId;
     },
@@ -543,7 +561,7 @@ function createProjectCrashResume(options) {
         if (!previous) return { ok: true, cleared: false, reason: 'no-record' };
         const { record } = previous, executor = currentExecutor();
         if (!same(record.executor, executor)) return { ok: true, cleared: false, reason: 'different-owner' };
-        if (project !== undefined && !sameProject(project, record.project))
+        if (project !== undefined && !sameProject(project, record.project) && (record.closed || !matchesAttachment(project, record.attachment)))
           return { ok: true, cleared: false, reason: 'different-project' };
         rememberCreation(store, record);
         retireActivation(store, record);

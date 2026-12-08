@@ -674,6 +674,26 @@ describe('Blockly compile and upload handoff', () => {
     return { service, files, command, start };
   }
 
+  it('captures the Blockly build guard after the selected backend replaces the old dependency session', async () => {
+    const fixture = compileFixture();
+    const project = fixture.service.projectService;
+    let session = 'previous-backend-session';
+    project.captureCurrentProjectGuard = () => {
+      const captured = session;
+      return () => captured === session;
+    };
+    project.beginBuildBackendOperation = () => {
+      session = 'selected-backend-session';
+      return { release() {} };
+    };
+
+    const { result } = await fixture.start('first-build-after-backend-change');
+    expect(fixture.service.cmdService.spawn).toHaveBeenCalledTimes(1);
+    fixture.command.next({ type: 'close', code: 0 });
+    fixture.command.complete();
+    expect((await result).state).toBe('done');
+  });
+
   it('publishes a cancellable preparation notice on admission, before writing the request log', async () => {
     const f = compileFixture();
     const notices: any[] = [];

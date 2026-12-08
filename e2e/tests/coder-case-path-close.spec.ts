@@ -1,5 +1,5 @@
 import { mkdir, mkdtemp, readFile, writeFile, realpath, cp } from 'node:fs/promises';
-import { constants, existsSync } from 'node:fs';
+import { constants, existsSync, realpathSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
 import os from 'node:os';
@@ -14,6 +14,7 @@ test('Coder project under an upper-case path closes, saves and quits without an 
   test.skip(!platform, 'Supply the installed platform root.');
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'aily-coder-case-')));
   const project = path.join(root, 'Aily-Case', 'Coder-Project');
+  const otherProject = path.join(root, 'Other-Project');
   expect(project.toLowerCase()).not.toBe(project);
   const write = async (file: string, text: string) => { await mkdir(path.dirname(file), { recursive: true }); await writeFile(file, text); };
   const tar = require(path.join(ROOT, 'child/node/lib/node_modules/npm/node_modules/tar'));
@@ -42,6 +43,8 @@ test('Coder project under an upper-case path closes, saves and quits without an 
   await write(path.join(project, 'package.json'), JSON.stringify({ name: 'coder-case-path', version: '1.0.0', type: 'coder', framework: 'arduino',
     entry: 'src/main.cpp', dependencies: { [board]: 'file:local-board', [name('a')]: '1.0.0' } }, null, 2));
   await write(path.join(project, 'sketch/src/main.cpp'), '#include <Arduino.h>\nvoid setup() {}\nvoid loop() {}\n');
+  const otherManifest = JSON.stringify({ name: 'other-case-project', version: '1.0.0', type: 'coder', dependencies: {} });
+  await write(path.join(otherProject, 'package.json'), otherManifest);
   await runDependencyWorker(project, { save: true, options: { '@aily-project-coder:registry': registry } });
 
   const launch = await launchAilyElectron({
@@ -65,6 +68,7 @@ test('Coder project under an upper-case path closes, saves and quits without an 
   const frame = () => win.frames().find(frame => frame.url().includes('nativeFsBridge=true'))!;
   const editor = () => frame().locator('.monaco-editor').first();
   const manifest = async () => JSON.parse(await readFile(path.join(project, 'package.json'), 'utf8'));
+  const readStatus = (directory: string) => win.evaluate(directory => (window as any).libraryDependencies.status(directory), directory);
   const api = (action: string, id: string) => frame().evaluate(async ({ action, id, project }) => {
     const response = await fetch(`/api/component-libraries/${action}`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ workspaceRoot: project, source: 'registry', libraryId: `coder:@aily-project-coder/lib-case-${id}`, version: '1.0.0', query: 'Case' }) });
@@ -90,11 +94,19 @@ test('Coder project under an upper-case path closes, saves and quits without an 
     await ready(); await dirty(false);
 
     // 1. Saved project: the close check must resolve without any dialog.
-    evidence['status'] = await win.evaluate(project => (window as any).libraryDependencies.status(project), project);
-    // Control: the host still rejects the lower-cased spelling the old service passed.
-    evidence['lowerCaseStatus'] = await win.evaluate(project => (window as any).libraryDependencies.status(project.toLowerCase())
-      .then(() => 'accepted', (error: Error) => error.message), project);
-    expect(evidence['lowerCaseStatus']).toContain('Project root identity changed during publication');
+    const status = await readStatus(project);
+    const lowerCase = project.toLowerCase();
+    // Use the casing variant when the filesystem permits it. On a case-sensitive
+    // volume the dot segment is still a distinct spelling of the same directory.
+    const alias = existsSync(lowerCase) ? lowerCase : `${project}${path.sep}.`;
+    expect(realpathSync.native(alias)).toBe(realpathSync.native(project));
+    expect(realpathSync.native(otherProject)).not.toBe(realpathSync.native(project));
+    const aliasStatus = await readStatus(alias);
+    expect(aliasStatus).toEqual(status);
+    expect(aliasStatus).toMatchObject({ dirty: false, manifest: { name: 'coder-case-path' } });
+    const otherStatus = await readStatus(otherProject);
+    expect(otherStatus).toMatchObject({ dirty: false, manifest: JSON.parse(otherManifest) });
+    Object.assign(evidence, { status, alias, aliasStatus, otherProject, otherStatus });
     await expectCleanClose('saved project close');
 
     // 2. Library install/remove publish immediately; closing stays silent.
@@ -103,6 +115,9 @@ test('Coder project under an upper-case path closes, saves and quits without an 
     await dirty(false);
     const dependencies = (await manifest()).dependencies;
     expect(dependencies[name('b')]).toBe('1.0.0'); expect(dependencies[name('a')]).toBeUndefined();
+    expect(await readStatus(alias)).toEqual(await readStatus(project));
+    expect(await readStatus(otherProject)).toEqual(otherStatus);
+    expect(await readFile(path.join(otherProject, 'package.json'), 'utf8')).toBe(otherManifest);
     await expectCleanClose('close after library changes');
 
     // 3. Unsaved code shows the normal dialog; "save and continue" writes it.
@@ -132,17 +147,19 @@ test('Coder project under an upper-case path closes, saves and quits without an 
 
     // 5. Native quit exits directly.
     await win.screenshot({ path: info.outputPath('before-quit.png') });
-    await launch.app.evaluate(({ app }) => { app.quit(); });
+    await launch.app.evaluate(runtime => {
+      const { app } = runtime as unknown as { app: { quit(): void } };
+      app.quit();
+    });
     await expect.poll(() => electronProcess.exitCode, { timeout: 30_000 }).toBe(0);
     expect(pageErrors).toEqual([]);
     expect(messages).toEqual([]);
   } finally {
-    const logs = path.join(project, '.log');
-    evidence['identityErrors'] = existsSync(logs) ? require('node:child_process')
-      .spawnSync('rg', ['-c', '-uu', '--no-filename', "Error occurred in handler for 'library-dependencies'", logs], { encoding: 'utf8' }).stdout
-      .split('\n').filter(Boolean).reduce((sum: number, count: string) => sum + Number(count), 0) : 'no-log';
+    Object.assign(evidence, { pageErrors, messages });
+    if (info.status !== info.expectedStatus && !win.isClosed()) {
+      await win.screenshot({ path: info.outputPath('case-path-failure.png'), timeout: 3000 }).catch(() => {});
+    }
     await writeFile(info.outputPath('evidence.json'), JSON.stringify(evidence, null, 2));
     await launch.close(); await new Promise<void>(resolve => server.close(() => resolve()));
   }
-  expect(evidence['identityErrors'], 'only the lower-case control may fail').toBe(1);
 });

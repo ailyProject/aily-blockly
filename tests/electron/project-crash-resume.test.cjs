@@ -145,6 +145,62 @@ test('copying old project bytes back to the same path does not preserve physical
   assert.deepEqual(fs.readFileSync(path.join(archived, 'project.abi')), fs.readFileSync(path.join(f.project, 'project.abi')));
 });
 
+test('ordinary open settles an aliased project only for the selected physical view', () => {
+  const f = fixture('navigation-alias'), original = owner(), first = f.make(original);
+  const aliasRoot = path.join(f.folder, 'runtime-root'), alias = path.join(aliasRoot, path.basename(f.project));
+  fs.symlinkSync(f.folder, aliasRoot, 'junction');
+  const attachment = rootAttachment(f.project);
+  const other = path.join(root, 'alias-other'), otherProject = path.join(other, path.basename(f.project));
+  fs.mkdirSync(otherProject, { recursive: true });
+  const reference = { version: 1, originalTargetPid: original.hostPid, originalInstanceId: original.instanceId,
+    sessionId: randomUUID(), navigationRequest: { version: 1, requestId: randomUUID(), rendererGeneration: 7,
+      deadlineAt: Date.now() + 300_000, operation: 'project_open', sourceProject: null, targetProject: alias } };
+
+  assert.equal(first.recordNavigation(reference, null).ok, true);
+  assert.equal(first.record(alias).code, 'PROJECT_CRASH_RESUME_PROJECT_INVALID');
+  assert.equal(first.record(alias, { selectedAttachment: rootAttachment(otherProject) }).code, 'PROJECT_CRASH_RESUME_PROJECT_INVALID');
+  assert.equal(first.record(alias, { selectedAttachment: attachment }).project, f.project);
+  const activated = first.recordNavigation(reference, { state: 'open', project: alias, attachment });
+  assert.equal(activated.ok, true);
+  assert.equal(first.finishNavigation(reference, { ok: true, project: alias }).ok, true);
+  const observed = first.observeNavigation(alias, reference);
+  assert.equal(observed.activationCurrent, true);
+  assert.equal(observed.navigationReceipt.activation.project, alias);
+  assert.deepEqual(observed.navigationReceipt.activation.attachment, attachment);
+  assert.equal(first.viewIdentity(alias), activated.activationViewId);
+  assert.equal(f.make(owner(41002)).interruptedProject().project, f.project);
+
+  fs.unlinkSync(aliasRoot);
+  fs.symlinkSync(other, aliasRoot, 'junction');
+  assert.equal(first.observeNavigation(alias, reference).activationCurrent, false);
+  assert.equal(first.observeNavigation(f.project, reference).activationCurrent, false);
+  assert.equal(first.observeNavigation(f.project, reference).navigationReceipt.state, 'completed');
+  assert.equal(first.viewIdentity(alias), undefined);
+});
+
+test('closing a selected aliased project retains the original close scope without trusting a retargeted alias', () => {
+  const f = fixture('navigation-close-alias'), original = owner(), first = f.make(original);
+  const alias = path.join(f.folder, 'runtime-project');
+  fs.symlinkSync(f.project, alias, 'junction');
+  const attachment = rootAttachment(f.project);
+  const reference = { version: 1, originalTargetPid: original.hostPid, originalInstanceId: original.instanceId,
+    sessionId: randomUUID(), navigationRequest: { version: 1, requestId: randomUUID(), rendererGeneration: 7,
+      deadlineAt: Date.now() + 300_000, operation: 'project_close', sourceProject: alias, targetProject: null } };
+  assert.equal(first.record(alias, { selectedAttachment: attachment }).ok, true);
+  assert.equal(first.recordNavigation(reference, null, attachment).ok, true);
+  assert.equal(first.clear(alias).cleared, true);
+  assert.equal(first.recordNavigation(reference, { state: 'closed', project: null }, attachment).ok, true);
+  assert.equal(first.finishNavigation(reference, { ok: true, project: null }).ok, true);
+  assert.equal(first.canReopenFrom(reference, alias), true);
+  assert.deepEqual(first.closedSessionHint(), { project: alias, sessionId: reference.sessionId });
+
+  const other = path.join(f.folder, 'other'); fs.mkdirSync(other);
+  fs.unlinkSync(alias);
+  fs.symlinkSync(other, alias, 'junction');
+  assert.equal(first.canReopenFrom(reference, alias), false);
+  assert.equal(first.closedSessionHint(), null);
+});
+
 test('restarted navigation reads the original terminal separately from the active view', () => {
   const f = fixture('navigation-durable'), original = owner(), first = f.make(original);
   const destination = path.join(f.folder, 'destination'); fs.mkdirSync(destination);

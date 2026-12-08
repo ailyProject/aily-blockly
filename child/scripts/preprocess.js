@@ -1,4 +1,4 @@
-const { isCompilableLibraryPackage, collectLibraryPackages } = require('./library-packages');
+const { isCompilableLibraryPackage, collectLibraryPackages, projectBlocklyLibraryDependencies } = require('./library-packages');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -194,8 +194,9 @@ async function preprocessProject(config, workspace) {
     const projectPackageJson = JSON.parse(fs.readFileSync(projectPackageJsonPath, 'utf8'));
 
     if (config.execution?.layout === 'shared') mergeGeneratorInputs(projectPackageJson, config);
+    const dependencies = projectBlocklyLibraryDependencies(projectPackageJson.dependencies || {}, currentProjectPath,
+        !isAilyCode ? config.isolatedBlocklyLibraryFailures : undefined);
 
-    const dependencies = projectPackageJson.dependencies || {};
     const macros = projectPackageJson.macros || projectPackageJson.MACROS || (projectPackageJson.projectConfig && projectPackageJson.projectConfig.macros) || [];
     const projectConfig = { ...projectPackageJson.projectConfig };
     if (config.simulationOverrides) {

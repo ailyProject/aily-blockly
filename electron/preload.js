@@ -42,6 +42,26 @@ async function invokeDependencyEnvironmentMutation(operation, projectPath, reque
   return ipcRenderer.invoke('library-dependencies', { operation, projectPath, request });
 }
 
+async function readBlocklyLibraryInstallFailures(projectPath) {
+  const capability = await readDependencyEnvironmentCapability().catch(() => undefined);
+  if (!capability?.blocklyLibraryIsolation) return [];
+  const result = await ipcRenderer.invoke('library-dependencies', { operation: 'getBlocklyLibraryInstallFailures', projectPath });
+  if (!result?.ok || !Array.isArray(result.failures)) {
+    throw Object.assign(new Error(result?.message || 'Failed to verify the current Blockly dependencies.'), { code: result?.code });
+  }
+  return result.failures;
+}
+
+async function withInstalledBlocklyBuildInputs(config) {
+  // Never let build requests from the renderer choose which declared packages
+  // to omit. Only the managed dependency operation owns that state.
+  const { isolatedBlocklyLibraryFailures: _untrusted, ...input } = config;
+  const failures = await readBlocklyLibraryInstallFailures(input.currentProjectPath);
+  if (failures.length > 0) input.isolatedBlocklyLibraryFailures = failures.map(({ name, spec, installedManifestSha256 }) =>
+    ({ name, spec, installedManifestSha256 }));
+  return input;
+}
+
 // 单双杠虽不影响实用性，为了路径规范好看，还是单独使用
 const pt = process.platform === "win32" ? "\\" : "/"
 const ailyBuilderEnv = {
@@ -638,9 +658,9 @@ contextBridge.exposeInMainWorld("electronAPI", {
     publishArduinoGeneratedCode,
     patchBuildMetadata,
     captureBuildSource,
-    canReuseBlocklyUpload,
+    canReuseBlocklyUpload: async config => canReuseBlocklyUpload(await withInstalledBlocklyBuildInputs(config)),
     canReuseCoderUpload,
-    inspectBlocklyCompileProof,
+    inspectBlocklyCompileProof: async config => inspectBlocklyCompileProof(await withInstalledBlocklyBuildInputs(config)),
     isolatedBuildExecutionVersion: ISOLATED_BUILD_EXECUTION_VERSION,
     ...(sharedBuildExecutionVersion === 1 ? {
       sharedBuildExecutionVersion,
@@ -648,10 +668,13 @@ contextBridge.exposeInMainWorld("electronAPI", {
       readSharedBuildFirmware: (execution, filename) => new Uint8Array(
         require(require('./child-script-path').childScriptPath('shared-build-firmware.js')).readSharedBuildFirmware(execution, filename)),
     } : {}),
-    prepareBuildExecution,
+    prepareBuildExecution: async (config, workspace, operation) =>
+      prepareBuildExecution(await withInstalledBlocklyBuildInputs(config), workspace, operation),
     requiresIsolatedBuildRecovery,
     abandonPreparedPreprocess,
-    resolveBuildExecution,
+    resolveBuildExecution: (projectPath, liveConfig) => liveConfig
+      ? withInstalledBlocklyBuildInputs({ ...liveConfig, currentProjectPath: projectPath }).then(config => resolveBuildExecution(projectPath, config))
+      : resolveBuildExecution(projectPath),
     resolveBuildExecutionInWorker,
     resolveBuildProjectPath,
     inspectBuildExecution,
@@ -922,6 +945,13 @@ contextBridge.exposeInMainWorld("electronAPI", {
     patch: (projectPath, request) => invokeDependencyEnvironmentMutation('patch', projectPath, request),
     configure: (projectPath, request) => invokeDependencyEnvironmentMutation('configure', projectPath, request),
     reconcile: (projectPath, request) => invokeDependencyEnvironmentMutation('reconcile', projectPath, request),
+    reconcileBlocklyLibraries: async (projectPath, request) => {
+      if (!(await readDependencyEnvironmentCapability()).blocklyLibraryIsolation) {
+        throw new Error('The running application does not support isolating Blockly library installation failures.');
+      }
+      return ipcRenderer.invoke('library-dependencies', { operation: 'reconcileBlocklyLibraries', projectPath, request });
+    },
+    getBlocklyLibraryInstallFailures: readBlocklyLibraryInstallFailures,
     observeEnvironment: (projectPath, request) => ipcRenderer.invoke('library-dependencies', { operation: 'observeEnvironment', projectPath, request }),
     pendingEnvironment: projectPath => ipcRenderer.invoke('library-dependencies', { operation: 'pendingEnvironment', projectPath }),
     settleLinkedEnvironment: (projectPath, request) => invokeDependencyEnvironmentMutation('settleLinkedEnvironment', projectPath, request),

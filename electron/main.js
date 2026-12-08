@@ -1000,7 +1000,7 @@ function retainDispatchedNavigation(payload, generation) {
   let sourceAttachment;
 
   if (source) {
-    try { sourceAttachment = require('./project-file-lock-owner').rootAttachment(source); }
+    try { sourceAttachment = projectLock.captureHeldView(source)?.attachment; }
     catch { return { ok: false, code: 'PROJECT_NAVIGATION_SOURCE_CHANGED', commandDispatched: false }; }
 
     if (!sourceAttachment)
@@ -3605,7 +3605,10 @@ function createWindow() {
 
         return librarySessions.readStatus(projectPath, publisher);
       }
-
+      if (operation === 'getBlocklyLibraryInstallFailures') {
+        try { return { ok: true, failures: await librarySessions.run(operation, projectPath, request) }; }
+        catch (error) { return { ok: false, code: error.code, message: error.message }; }
+      }
       return runProjectLibraryOperation(operation, projectPath, request);
     });
   }
@@ -3638,6 +3641,7 @@ function createWindow() {
       canReadGateway: sender => isCurrentMainRenderer(sender) || windowController?.isSettingsWindowSender(sender) === true,
       getAuth: queryCloudBuildAuth,
       querySource: queryBuildSource,
+      getBlocklyLibraryInstallFailures: projectPath => projectLibraries.getBlocklyLibraryInstallFailures(projectPath),
       getRuntimeRoot: () => process.env.AILY_TOOLS_PATH || path.join(process.env.AILY_APPDATA_PATH, 'tools'),
     });
   }
@@ -4586,7 +4590,7 @@ ipcMain.handle('project-navigation-startup-check', (event, projectPath, ticket) 
 ipcMain.handle('project-navigation-active', (event, projectPath, startupTicket) => {
   if (!mainWindow || event.sender !== mainWindow.webContents || !ownsProjectNavigation(projectPath))
     return { ok: false, reason: 'project-not-owned' };
-
+  const selectedAttachment = projectLock.captureHeldView(projectPath)?.attachment;
   let restore;
 
   if (startupTicket !== undefined) {
@@ -4595,9 +4599,7 @@ ipcMain.handle('project-navigation-active', (event, projectPath, startupTicket) 
 
       return { ok: false, reason: 'startup-superseded' };
   } else startupProjectOpen.invalidate();
-
-  const result = projectCrashResumeController()?.record(projectPath, { restore, explicit: startupTicket === undefined });
-
+  const result = projectCrashResumeController()?.record(projectPath, { selectedAttachment, restore, explicit: startupTicket === undefined });
   return result ?? { ok: false, reason: 'navigation-storage-unavailable' };
 });
 

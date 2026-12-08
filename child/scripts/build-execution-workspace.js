@@ -7,8 +7,7 @@ const { isWindowsSharingError, retryDeferredWindowsFile } = require('./atomic-re
 
 const { directory, json, write, locked, readOptional, storage, requestPath, findRequest, updateRequest,
     storeForExecution, retainOutcome } = require('./build-execution-storage');
-
-const { collectLibraryPackages } = require('./library-packages');
+const { collectLibraryPackages, projectBlocklyLibraryDependencies } = require('./library-packages');
 const { generatorInputDigest } = require('./blockly-upload-state');
 const { captureBuildSource, isGeneratedBuildHeader, mergeGeneratorInputs } = require('./build-source-capture');
 const { buildSnapshotReceipt } = require('./build-snapshot-receipt');
@@ -256,7 +255,7 @@ function snapshot(config, target, copy, { compilerInputsOnly = false, retainedAb
     const root = fs.realpathSync(config.currentProjectPath), manifest = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
 
     delete manifest.codeHash; delete manifest.buildInfo;
-
+    manifest.dependencies = projectBlocklyLibraryDependencies(manifest.dependencies, root, config.isolatedBlocklyLibraryFailures);
     if (compilerInputsOnly) mergeGeneratorInputs(manifest, config);
 
     const inputs = [], active = new Set();
@@ -487,6 +486,8 @@ function prepareBuildExecution(config, workspace, operation = 'compile', { share
     }
 
     const record = { ...execution, ...(config.simulationOverrides ? { simulationOverrides: config.simulationOverrides } : {}), status: 'prepared', sourceCapture: prepared.sourceCapture,
+        ...(shared && config.isolatedBlocklyLibraryFailures?.length
+            ? { isolatedBlocklyLibraryFailures: config.isolatedBlocklyLibraryFailures } : {}),
         ...(shared ? { boardModule: config.boardModule, generator, generatedHeaders: config.generatedArtifacts !== undefined, compilerInputDigest, configDigest: hash(JSON.stringify(prepared)),
             ...(savedDocumentHash ? { savedDocumentHash } : {}) } : {}) };
 
@@ -1116,7 +1117,8 @@ function completedExecution(projectPath) {
     // A directory or exit code alone is never a firmware receipt.
     const upload = require('./blockly-upload-state');
 
-    const config = store.cache ? { currentProjectPath: root, execution: record, boardModule: record.boardModule, simulationOverrides: record.simulationOverrides }
+    const config = store.cache ? { currentProjectPath: root, execution: record, boardModule: record.boardModule, simulationOverrides: record.simulationOverrides,
+        ...(record.isolatedBlocklyLibraryFailures ? { isolatedBlocklyLibraryFailures: record.isolatedBlocklyLibraryFailures } : {}) }
         : json(path.join(folder, 'config.json'), configurationLimit);
 
     if (store.cache ? !SHA256.test(record.generator) || record.storage !== 'cache'

@@ -29,7 +29,7 @@ import { _ProjectService } from './services/project.service';
 import { _UploaderService } from './services/uploader.service';
 import { _BuilderService } from './services/builder.service';
 import { BitmapUploadService } from './services/bitmap-upload.service';
-import { BoardAuthPromptService, ProjectService, projectDataRuntime, ProjectDataError, type AilyDataRef, type DeferredProjectDataNormalization } from '@domain/project/public-api';
+import { BoardAuthPromptService, hasBlocklyProjectLoadNotice, ProjectService, projectDataRuntime, ProjectDataError, type AilyDataRef, type DeferredProjectDataNormalization } from '@domain/project/public-api';
 import type { BlocklyWorkspaceEditLease } from './services/blockly-workspace-edit-lease';
 import { DevToolComponent } from './components/dev-tool/dev-tool.component';
 import { BLOCKLY_ONBOARDING_CONFIG } from '../../configs/onboarding.config';
@@ -42,13 +42,22 @@ import { isBuildWorkspaceBusyError } from './services/generated-code-artifacts';
 import { canTransferProjectAbi } from './utils/project-abi-transfer';
 import { assertKnownMissingLibraryRecoverySources, installMissingLibrariesManaged, type MissingLibraryInstall } from './services/missing-project-libraries';
 import { readManagedLibraryEnvironment } from '../../services/domains/project/project-managed-library-environment';
+import { projectDependencyInstallDiagnostic } from '../../utils/project-dependency-diagnostic.utils';
+import { sha256Hex } from '../../utils/crypto.utils';
 import {
   normalizeProjectMode,
 } from '@shared/public-api';
 
 /** The libraries and toolbox are valid; the saved workspace must stay unopened. */
-class ProjectToolboxOnlyLoadError extends Error {}
+class ProjectToolboxOnlyLoadError extends Error {
+  constructor(message: string, readonly blocklyProjectLoadNotice = false) { super(message); }
+}
+class ReportedProjectDependencyError extends Error {
+  readonly blocklyProjectLoadNotice = true;
+}
 type ProjectDependencySession = ReturnType<ProjectService['getProjectDependencySession']>;
+type BlocklyLibraryInstallFailure = { name: string; spec: string; message: string };
+type IsolatedLibraryChange = { action: 'install' | 'remove'; package: string; expectedAbiSha256?: string };
 
 @Component({
   selector: 'app-blockly-editor',
@@ -101,6 +110,10 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
   private loadedProjectPath: string | null = null;
   private toolboxOnlyProjectPath: string | null = null;
   private toolboxReadyProjectPath: string | null = null;
+  private isolatedLibraryInstallFailures = new Map<string, BlocklyLibraryInstallFailure>();
+  private isolatedPreviewDocument?: BlocklyProjectDocument;
+  private isolatedPreviewAbi?: string;
+  private releaseIsolatedLibraryRepair?: () => void;
   private projectLoadSequence = 0;
   private projectRouteSubscription: Subscription | null = null;
 
@@ -185,24 +198,15 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
           const cancellation = error as { code?: string; reason?: string };
           if (cancellation?.code === 'PROJECT_DEPENDENCY_CANCELLED'
             && cancellation.reason !== 'compile-settings-changed') return;
-          console.error('加载项目失败', error);
-          const detail = this.formatProjectLoadError(error);
           if (error instanceof ProjectToolboxOnlyLoadError || this.toolboxReadyProjectPath === requestedProjectPath) {
             this.toolboxOnlyProjectPath = requestedProjectPath;
             this.clearProjectLoadedCodeRefreshTimer();
             this.stopPackageJsonDependencyWatch();
             this.localLibrarySyncService.stop();
-            this.uiService.updateFooterState({ state: 'error', text: detail });
           } else {
             this.abortFailedProjectLoad();
-            this.uiService.updateFooterState({ state: 'error', text: detail });
           }
-          if (cancellation?.code === 'ABS_OPERATION_LOCATION_UNPROVEN') {
-            this.projectService.markBlocklyProjectLoadFailed(requestedProjectPath, detail, cancellation.code);
-          } else {
-            this.projectService.markBlocklyProjectLoadFailed(requestedProjectPath, detail);
-          }
-          this.message.error(detail);
+          this.reportProjectLoadFailure(requestedProjectPath, error);
         }
       } else {
         this.message.error('没有找到项目路径');
@@ -268,7 +272,28 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
     return `加载项目失败：${error instanceof Error ? error.message : String(error)}`;
   }
 
+  private reportProjectLoadFailure(projectPath: string, error: unknown): void {
+    const detail = this.formatProjectLoadError(error);
+    if (!hasBlocklyProjectLoadNotice(error)) {
+      this.noticeService.update({
+        projectPath,
+        title: this.translate.instant('PROJECT.CANNOT_OPEN_PROJECT').trim().replace(/[:：]$/, ''),
+        text: error instanceof Error ? error.message : detail,
+        detail,
+        state: 'error',
+      });
+    }
+    // Blockly mirrors console.error into another actionable notice. Keep the
+    // original diagnostics in the console without replacing the right-side card.
+    console.warn('加载项目失败', error);
+    this.uiService.updateFooterState({ owner: 'blockly-project-load', text: '' });
+    const code = (error as { code?: string } | null)?.code;
+    this.projectService.markBlocklyProjectLoadFailed(projectPath, detail,
+      code === 'ABS_OPERATION_LOCATION_UNPROVEN' ? code : undefined, true);
+  }
+
   ngOnDestroy(): void {
+    this.releaseIsolatedLibraryRepair?.();
     this.releasePreprocessSaveGuard?.();
     this.releasePreprocessSaveGuard = undefined;
     ++this.projectLoadSequence;
@@ -301,17 +326,46 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
       assertCurrent();
       this.projectService.assertProjectDependencySession(session);
     };
+    const onRetryInstall = this.createDependencyLoadRetry(projectPath, session);
     try {
-      await this.projectService.runProjectDependencyTask(session, () => this.prepareProject(projectPath, session, assertSession));
+      await this.projectService.runProjectDependencyTask(session, () => this.prepareProject(projectPath, session, assertSession, onRetryInstall));
     } finally {
       this.projectService.finishProjectDependencyPreparation(session);
     }
   }
 
-  private async prepareProject(projectPath: string, session: ProjectDependencySession, assertCurrent: () => void) {
+  private createDependencyLoadRetry(projectPath: string, session: ProjectDependencySession): () => void {
+    const sequence = this.projectLoadSequence;
+    const view = this.projectService.projectViewRevision;
+    const ownsProjectView = () => sequence === this.projectLoadSequence && view === this.projectService.projectViewRevision
+      && this.projectService.currentProjectPath === projectPath;
+    let pending = false;
+    return () => {
+      if (pending || !ownsProjectView() || this.projectService.isProjectOpening
+        || this.projectService.isProjectTransitionInProgress(projectPath)
+        || !this.projectService.getBlocklyProjectLoadStatus(projectPath).error) return;
+      try {
+        this.projectService.assertProjectDependencySession(session);
+        this.projectService.assertActiveProjectDirectory(projectPath);
+      } catch { return; }
+      pending = true;
+      void this.projectService.projectOpen(projectPath, { reason: 'reload', saveBeforeReload: false }).catch(error => {
+        // A new editor reports a repeated install failure and owns its own retry.
+        if (ownsProjectView() && !hasBlocklyProjectLoadNotice(error)) {
+          this.message.error(projectDependencyInstallDiagnostic(error) || this.translate.instant('NPM.INSTALL_FAILED_TITLE'));
+        }
+      }).finally(() => { pending = false; });
+    };
+  }
+
+  private async prepareProject(projectPath: string, session: ProjectDependencySession, assertCurrent: () => void,
+    onRetryInstall?: () => void,
+  ) {
     assertCurrent();
     this.stopPackageJsonDependencyWatch();
     this.clearProjectLoadedCodeRefreshTimer();
+    this.releaseIsolatedLibraryRepair?.();
+    this.releaseIsolatedLibraryRepair = undefined;
     // 打开时按已保存的根清单恢复未保存的库安装状态。
     const libraryWritesDeferred = await this.restoreSavedLibrariesForOpen(projectPath, assertCurrent);
     assertCurrent();
@@ -338,19 +392,55 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
     const hasMissingLocalLibrary = [...this.getDeclaredBlocklyLibraryDependencies(packageJson)]
       .some(([name, version]) => version.startsWith('file:')
         && !this.isBlocklyLibraryPackageReady(projectPath, name));
+    const host = window['libraryDependencies'];
+    let npmFailure: { detail: string; stage: 'install' | 'sources' } | undefined;
     const dependenciesInstalled = hasMissingLocalLibrary ? false : libraryWritesDeferred
       ? await this.npmService.installedOk(projectPath, session)
-      : await this.npmService.ensureProjectDependenciesInstalled(projectPath, { deferSuccessNotice: true }, session);
+      : await this.npmService.ensureProjectDependenciesInstalled(projectPath, {
+        deferSuccessNotice: true,
+        onRetryInstall,
+        onProjectInstallFailure: (detail, stage) => { npmFailure = { detail, stage }; },
+      }, session);
     assertCurrent();
+    const isolatedLibraries = new Map<string, BlocklyLibraryInstallFailure>();
+    this.isolatedLibraryInstallFailures = isolatedLibraries;
+    this.isolatedPreviewDocument = undefined;
+    this.isolatedPreviewAbi = undefined;
     if (!dependenciesInstalled && !hasMissingLocalLibrary) {
-      throw new Error('项目依赖安装未完成，无法继续加载 Blockly 项目。');
+      let failureDetail = npmFailure?.detail;
+      if (!libraryWritesDeferred && npmFailure?.stage === 'install' && typeof host?.reconcileBlocklyLibraries === 'function') {
+        try {
+          for (const [name, failure] of await this.reconcileBlocklyLibraries(projectPath, packageJson, session, assertCurrent)) {
+            isolatedLibraries.set(name, failure);
+          }
+          failureDetail = undefined;
+        } catch (error) {
+          assertCurrent();
+          const detail = projectDependencyInstallDiagnostic(error);
+          failureDetail = [...new Set([npmFailure.detail, detail].filter(Boolean))].join('\n');
+        }
+      }
+      if (failureDetail) {
+        this.noticeService.update({
+          projectPath,
+          title: this.translate.instant('NPM.INSTALL_FAILED_TITLE'),
+          text: this.translate.instant('NPM.BOARD_DEPS_INSTALL_FAILED'),
+          detail: failureDetail,
+          state: 'error',
+          ...(onRetryInstall ? { onRetry: onRetryInstall } : {}),
+        });
+        throw new ReportedProjectDependencyError('项目依赖安装未完成，无法继续加载 Blockly 项目。');
+      }
+      if (libraryWritesDeferred || !npmFailure) {
+        throw new Error('项目依赖安装未完成，无法继续加载 Blockly 项目。');
+      }
     }
 
     const missingDeclaredLibraries: string[] = [];
     let dependencyInstallError = '';
     // The normal preparation has already verified every declared dependency.
     // Only the missing-local-library path bypasses it and needs a separate check.
-    const needsDependencyRepair = !dependenciesInstalled && !await this.npmService.installedOk(projectPath, session);
+    const needsDependencyRepair = hasMissingLocalLibrary && !await this.npmService.installedOk(projectPath, session);
     assertCurrent();
     if (needsDependencyRepair) {
       const preparation = this.noticeService.beginPreparation({
@@ -368,8 +458,7 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
         await host.reconcile(projectPath, { options: registry ? { '@aily-project:registry': registry } : {} });
       } catch (error) {
         assertCurrent();
-        dependencyInstallError = (error as Error)?.message || String(error);
-        console.warn('[ProjectLoad] npm install failed:', error);
+        dependencyInstallError = projectDependencyInstallDiagnostic(error);
       } finally {
         preparation?.close();
       }
@@ -385,22 +474,24 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
         const blockingDependencies = missingDependencies.filter((name) => !this.isBlocklyLibraryPackageName(name));
 
         if (missingLibraries.length === 0 || blockingDependencies.length > 0) {
+          const declared = { ...packageJson.dependencies, ...packageJson.devDependencies };
+          const missingSpecs = missingDependencies.map(name => {
+            const version = declared[name];
+            return typeof version === 'string' && /^[\d^~.*<>=vV|xX -]+$/.test(version) ? `${name}@${version}` : name;
+          });
           const missingDependencyDetail = missingDependencies.length > 0
-            ? `缺失依赖：${missingDependencies.join(', ')}`
+            ? `缺失依赖：${missingSpecs.join(', ')}`
             : 'npm install 执行完成但依赖检查未通过';
-          setTimeout(() => {
-            try { assertCurrent(); } catch { return; }
-            this.noticeService.update({
-              title: this.translate.instant('NPM.INSTALL_FAILED_TITLE'),
-              text: this.translate.instant('NPM.BOARD_DEPS_INSTALL_FAILED'),
-              detail: dependencyInstallError
-                ? `${missingDependencyDetail}\n${dependencyInstallError}`
-                : missingDependencyDetail,
-              state: 'error',
-              sendToLog: false,
-            });
-          }, 1000);
-          throw new Error(`项目依赖不完整，无法继续加载：${missingDependencyDetail}`);
+          this.noticeService.update({
+            projectPath,
+            title: this.translate.instant('NPM.INSTALL_FAILED_TITLE'),
+            text: this.translate.instant('NPM.BOARD_DEPS_INSTALL_FAILED'),
+            detail: dependencyInstallError ? `${dependencyInstallError}\n${missingDependencyDetail}` : missingDependencyDetail,
+            state: 'error',
+            sendToLog: true,
+            ...(onRetryInstall ? { onRetry: onRetryInstall } : {}),
+          });
+          throw new ReportedProjectDependencyError(`项目依赖不完整，无法继续加载：${missingDependencyDetail}`);
         }
 
         missingDeclaredLibraries.push(...missingLibraries);
@@ -409,6 +500,7 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
     }
     // 3. 加载开发板module中的board.json
     this.uiService.updateFooterState({
+      owner: 'blockly-project-load',
       state: 'doing',
       text: this.translate.instant('BLOCKLY_EDITOR.LOADING_BOARD_CONFIG'),
     });
@@ -423,13 +515,14 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
     this.runtimeCdcEnabled = !!boardJson?._cdcEnabled;
     // 4. 加载blockly library
     this.uiService.updateFooterState({
+      owner: 'blockly-project-load',
       state: 'doing',
       text: this.translate.instant('BLOCKLY_EDITOR.LOADING_BLOCKLY_LIB'),
     });
     // 获取项目目录下的所有blockly库
     let libraryModuleList = (
       await this.npmService.getAllInstalledLibraries(projectPath)
-    ).map((item) => item.name);
+    ).map((item) => item.name).filter(name => !isolatedLibraries.has(name));
     assertCurrent();
 
     await this.blocklyService.waitForWorkspace(session.signal);
@@ -445,6 +538,7 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
       for (let index = 0; index < libraryModuleList.length; index++) {
         const libPackageName = libraryModuleList[index];
         this.uiService.updateFooterState({
+          owner: 'blockly-project-load',
           state: 'doing',
           text: this.translate.instant('BLOCKLY_EDITOR.LOADING_LIB', {
             name: libPackageName,
@@ -455,8 +549,22 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
       }
     });
     this.toolboxReadyProjectPath = projectPath;
+    const loadPrepared = (currentSession: ProjectDependencySession, check: () => void) => this.loadPreparedProject(
+      projectPath, this.readProjectPackageJson(projectPath) || packageJson, boardJson, currentSession, check,
+      isolatedLibraries, missingDeclaredLibraries, dependencyInstallError,
+    );
+    if (isolatedLibraries.size) this.showIsolatedLibraries(projectPath, isolatedLibraries, loadPrepared);
+    await loadPrepared(session, assertCurrent);
+  }
+
+  private async loadPreparedProject(projectPath: string, packageJson: any,
+    boardJson: Awaited<ReturnType<ProjectService['resolveBoardConfigForRuntime']>>, session: ProjectDependencySession,
+    assertCurrent: () => void, isolatedLibraries: ReadonlyMap<string, BlocklyLibraryInstallFailure>,
+    missingDeclaredLibraries: readonly string[], dependencyInstallError: string,
+  ): Promise<void> {
     // 5. 加载project.abi数据
     this.uiService.updateFooterState({
+      owner: 'blockly-project-load',
       state: 'doing',
       text: this.translate.instant('BLOCKLY_EDITOR.LOADING_BLOCKLY_PROGRAM'),
     });
@@ -467,13 +575,14 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
     } = await this.loadProjectAbiDocument(projectPath, assertCurrent, session.signal);
     assertCurrent();
 
-    const missingProjectLibraries = this.getMissingProjectLibraries(projectPath, packageJson, projectDocument);
+    const missingProjectLibraries = this.getMissingProjectLibraries(projectPath, packageJson, projectDocument)
+      .filter(lib => !isolatedLibraries.has(lib.name));
     if (missingProjectLibraries.length > 0) {
       const restored = await this.restoreMissingProjectLibraries(projectPath, missingProjectLibraries, session);
       assertCurrent();
       if (!restored) {
         this.handleMissingProjectLibrariesCancelled(missingProjectLibraries);
-        throw new ProjectToolboxOnlyLoadError(`项目缺少仍在使用的积木库：${missingProjectLibraries.map((lib) => lib.name).join(', ')}`);
+        throw new ProjectToolboxOnlyLoadError(`项目缺少仍在使用的积木库：${missingProjectLibraries.map((lib) => lib.name).join(', ')}`, true);
       }
 
       packageJson = this.readProjectPackageJson(projectPath) || packageJson;
@@ -486,6 +595,15 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
     assertCurrent();
     const missingBlockDefinitions = this.blocklyService.getMissingBlockDefinitions(projectDocument);
     if (missingBlockDefinitions.length > 0) {
+      if (isolatedLibraries.size) {
+        this.isolatedPreviewDocument = projectDocument;
+        this.isolatedPreviewAbi = diskText;
+        this.showIsolatedLibraryNotice(isolatedLibraries, false);
+        this.blocklyService.showMissingLibraryProjectPreview(projectDocument);
+        throw new ProjectToolboxOnlyLoadError(
+          `积木定义缺失：${missingBlockDefinitions.join(', ')}。请在工具箱重试异常库以恢复完整画布。`, true,
+        );
+      }
       throw new ProjectToolboxOnlyLoadError(
         `积木定义缺失：${missingBlockDefinitions.join(', ')}。已加载可用工具箱；请恢复对应积木库后重新打开项目。`,
       );
@@ -542,6 +660,9 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
     }
 
     // 6. 加载项目目录中project.abi（这是blockly格式的json文本必须要先安装库才能加载这个json，因为其中可能会用到一些库）
+    if (this.isolatedPreviewDocument) this.blocklyService.clearMissingLibraryProjectPreview();
+    this.isolatedPreviewDocument = undefined;
+    this.isolatedPreviewAbi = undefined;
     this.uiService.updateFooterState({
       state: 'done',
       text: this.translate.instant('BLOCKLY_EDITOR.PROJECT_LOAD_SUCCESS'),
@@ -553,8 +674,10 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
     void this.promptLoginForAuthRequiredBoard(projectPath, session);
 
     const stillMissingLibraries = missingDeclaredLibraries.filter(name => !this.isBlocklyLibraryPackageReady(projectPath, name));
+    if (isolatedLibraries.size) this.showIsolatedLibraryNotice(isolatedLibraries, true);
     if (stillMissingLibraries.length > 0) {
       this.noticeService.update({
+        projectPath,
         title: '项目已加载，部分积木库缺失',
         text: `缺失积木库：${stillMissingLibraries.join(', ')}`,
         detail: dependencyInstallError || '请检查 package.json 中的库版本或本地 file: 路径。',
@@ -573,13 +696,259 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
       void this.projectService.hydrateCloudBoardAfterOpen(boardJson, assertCurrent,
         publish => this.blocklyService.runProjectOperation(async () => publish())).then(profile => {
         if (profile && !session.signal.aborted) return this.finishOpenedBoardDependencies(
-          session, assertCurrent, stillMissingLibraries.length, profile);
+          session, assertCurrent, stillMissingLibraries.length + isolatedLibraries.size, profile);
       }).catch(error => {
         if (!session.signal.aborted) console.warn('[ProjectLoad] Background board resources:', error);
       });
     } else {
-      await this.finishOpenedBoardDependencies(session, assertCurrent, stillMissingLibraries.length);
+      const boardPreparation = this.finishOpenedBoardDependencies(session, assertCurrent, stillMissingLibraries.length + isolatedLibraries.size);
+      if (this.toolboxOnlyProjectPath === projectPath) {
+        // The repaired canvas is usable as soon as it loads. A local SDK
+        // download must release the repair operation so other libraries can be handled.
+        void boardPreparation.catch(error => {
+          if (!session.signal.aborted) console.warn('[ProjectLoad] Background board resources:', error);
+        });
+      } else {
+        await boardPreparation;
+      }
     }
+  }
+
+  private async reconcileBlocklyLibraries(projectPath: string, packageJson: unknown, session: ProjectDependencySession, assertCurrent: () => void,
+    intent: { retry?: string; change?: IsolatedLibraryChange } = {},
+  ): Promise<Map<string, BlocklyLibraryInstallFailure>> {
+    const host = window['libraryDependencies'];
+    const registry = this.configService.getNpmRegistryForProject(packageJson);
+    const { failures } = await host.reconcileBlocklyLibraries(projectPath, {
+      ...(registry ? { options: { '@aily-project:registry': registry } } : {}),
+      ...intent,
+    });
+    assertCurrent();
+    this.npmService.invalidateCloudDependencyInventory(session);
+    return new Map((failures as BlocklyLibraryInstallFailure[]).map(failure => [failure.name, {
+      ...failure, message: projectDependencyInstallDiagnostic(failure.message) || '无法安装积木库。',
+    }]));
+  }
+
+  private showIsolatedLibraries(projectPath: string, failures: Map<string, BlocklyLibraryInstallFailure>,
+    loadPrepared: (session: ProjectDependencySession, check: () => void) => Promise<void>,
+  ): void {
+    const sequence = this.projectLoadSequence;
+    const view = this.projectService.projectViewRevision;
+    const ownsView = () => sequence === this.projectLoadSequence && view === this.projectService.projectViewRevision
+      && this.projectService.currentProjectPath === projectPath;
+    const assertCurrent = () => {
+      if (!ownsView()) throw new Error('工程已切换。');
+      this.projectService.assertActiveProjectDirectory(projectPath);
+    };
+    // Serialize different retry buttons as they share one project dependency tree.
+    let queue = Promise.resolve();
+    const enqueue = (work: () => Promise<boolean>) => {
+      const operation = queue.then(work);
+      queue = operation.then(() => undefined, () => undefined);
+      return operation;
+    };
+    const register = (failure: BlocklyLibraryInstallFailure) => {
+      this.blocklyService.setMissingLibraryInstallFailure(failure.name, projectPath, failure.message,
+        () => enqueue(() => retry(failure.name)));
+    };
+    const retry = async (name: string): Promise<boolean> => {
+      const failure = failures.get(name);
+      if (!failure || !ownsView() || this.projectService.isProjectOpening
+        || this.projectService.isProjectTransitionInProgress(projectPath)) return false;
+      try {
+        assertCurrent();
+        const packageJson = this.readProjectPackageJson(projectPath);
+        const declarations = { ...packageJson?.dependencies, ...packageJson?.devDependencies,
+          ...packageJson?.optionalDependencies, ...packageJson?.peerDependencies };
+        if (declarations[name] !== failure.spec) {
+          throw new Error('库依赖声明已变更，请重新打开工程。');
+        }
+        const session = this.projectService.getProjectDependencySession(projectPath);
+        const remaining = await this.projectService.runProjectDependencyTask(session,
+          () => this.reconcileBlocklyLibraries(projectPath, packageJson, session, assertCurrent, { retry: name }));
+        assertCurrent();
+        const failedAgain = remaining.get(name);
+        if (failedAgain || !this.isBlocklyLibraryPackageReady(projectPath, name)) {
+          throw new Error(failedAgain?.message || '安装后未找到积木库文件。');
+        }
+        await this.blocklyService.loadLibrary(name, projectPath);
+        assertCurrent();
+        if (!this.isBlocklyLibraryLoaded(projectPath, name)) {
+          throw new Error(`已安装 ${name}，但积木定义或生成器未能加载。`);
+        }
+        this.blocklyService.clearMissingLibraryInstallFailure(name, projectPath);
+        failures.delete(name);
+        if (!failures.size && !this.isolatedPreviewDocument && !this.projectService.getBlocklyProjectLoadStatus(projectPath).ready) {
+          return !!await this.projectService.projectOpen(projectPath, { reason: 'reload', saveBeforeReload: false });
+        }
+        return await finishChange(session, name);
+      } catch (error) {
+        if (ownsView()) {
+          const current = { ...failure, message: projectDependencyInstallDiagnostic(error) || failure.message };
+          failures.set(name, current);
+          register(current);
+        }
+        return false;
+      }
+    };
+    const finishChange = async (session: ProjectDependencySession, name: string): Promise<boolean> => {
+      const ready = this.projectService.getBlocklyProjectLoadStatus(projectPath).ready;
+      const deferred = this.isolatedPreviewDocument;
+      if (!ready && deferred) {
+        const missing = this.blocklyService.getMissingBlockDefinitions(deferred);
+        if (!missing.length) {
+          const loaded = await this.resumeIsolatedProjectLoad(projectPath, session, assertCurrent, loadPrepared);
+          if (loaded && !failures.size) this.releaseIsolatedLibraryRepair?.();
+          return loaded;
+        }
+        this.blocklyService.showMissingLibraryProjectPreview(deferred);
+        if (!failures.size) {
+          this.reportProjectLoadFailure(projectPath,
+            new ProjectToolboxOnlyLoadError(`已更新库依赖，保存的画布仍缺少积木定义：${missing.join(', ')}。`));
+          return false;
+        }
+      }
+      if (ready) this.projectService.markBlocklyLibraryRuntimeReady(projectPath);
+      if (failures.size) this.showIsolatedLibraryNotice(failures, ready, false);
+      else if (ready) {
+        this.releaseIsolatedLibraryRepair?.();
+        this.noticeService.update({ projectPath, title: '积木库已更新', text: name, state: 'done', setTimeout: 3000 });
+      }
+      return true;
+    };
+
+    this.releaseIsolatedLibraryRepair = this.projectService.bindBlocklyLibraryRepair(projectPath,
+      (action, packageSpec) => enqueue(async () => {
+        assertCurrent();
+        if (!failures.size) return false;
+        const versionSeparator = packageSpec.indexOf('@', 1);
+        const name = versionSeparator === -1 ? packageSpec : packageSpec.slice(0, versionSeparator);
+        if (!this.isBlocklyLibraryPackageName(name)) throw new Error('请提供有效的积木库包名。');
+        if (action === 'remove' && !failures.has(name)) return false;
+        const packageJson = this.readProjectPackageJson(projectPath);
+        if (!packageJson) throw new Error('积木库清单无法读取。');
+
+        const session = this.projectService.getProjectDependencySession(projectPath);
+        const check = () => { assertCurrent(); this.projectService.assertProjectDependencySession(session); };
+        const change: IsolatedLibraryChange = { action, package: packageSpec };
+        const wasLoaded = this.isBlocklyLibraryLoaded(projectPath, name);
+        if (action === 'install' && wasLoaded && this.isolatedPreviewDocument) {
+          throw new Error('请先恢复画布，再更新已加载的积木库。');
+        }
+        const lease = this.blocklyService.acquireWorkspaceEditLease();
+        try {
+          if (action === 'remove') {
+            const abiPath = this.electronService.pathJoin(projectPath, 'project.abi');
+            let savedDocument: BlocklyProjectDocument | undefined;
+            if (this.electronService.exists(abiPath)) {
+              const abi = this.electronService.readFile(abiPath);
+              if (this.isolatedPreviewAbi !== undefined && abi !== this.isolatedPreviewAbi) {
+                throw new Error('保存的工程已变化，请重新打开后核对积木使用情况。');
+              }
+              savedDocument = this.blocklyService.normalizeProjectAbi(await this.parseProjectAbiContent(abi, session.signal));
+              change.expectedAbiSha256 = await sha256Hex(abi);
+            }
+            this.assertUnusedIsolatedLibrary(name, packageJson, lease, savedDocument);
+          }
+          check();
+          lease.assertCurrent();
+          const remaining = await this.projectService.runProjectDependencyTask(session,
+            () => this.reconcileBlocklyLibraries(projectPath, packageJson, session, check, { change }));
+          check();
+          lease.assertCurrent();
+          const currentPackage = this.readProjectPackageJson(projectPath);
+          if (!currentPackage) throw new Error('积木库变更已写入，无法读取新的积木库清单。');
+          this.applyProjectPackageJson(currentPackage);
+          this.generatorRuntime.updateContext({ packageJson: currentPackage });
+          for (const previous of failures.keys()) {
+            if (!remaining.has(previous)) this.blocklyService.clearMissingLibraryInstallFailure(previous, projectPath);
+          }
+          failures.clear();
+          for (const [key, failure] of remaining) { failures.set(key, failure); register(failure); }
+          if (action === 'install' && !wasLoaded) {
+            await this.blocklyService.loadLibrary(name, projectPath, lease);
+            check();
+            if (!this.isBlocklyLibraryLoaded(projectPath, name)) {
+              throw new Error(`已安装 ${name}，但积木定义或生成器未能加载。请查看此库的错误详情。`);
+            }
+          }
+        } finally {
+          lease.release();
+        }
+        if (action === 'install' && wasLoaded) await this.projectService.rebuildBlocklyRuntimeAfterLibraryChange(projectPath, check);
+        check();
+        await finishChange(session, name);
+        return true;
+      }));
+    for (const failure of failures.values()) register(failure);
+  }
+
+  private assertUnusedIsolatedLibrary(name: string, packageJson: any, lease: BlocklyWorkspaceEditLease,
+    savedDocument?: BlocklyProjectDocument): void {
+    const current = this.isolatedPreviewDocument ?? this.blocklyService.getProjectDocument(lease);
+    const documents = savedDocument ? [current, savedDocument] : [current];
+    const savedUsage = this.normalizeUsedLibraryManifest(packageJson?.[AILY_BLOCKLY_USED_LIBRARIES_FIELD]);
+    const knownMissingTypes = new Set(Object.values(savedUsage).flatMap(entry => entry.blockTypes));
+    for (const document of documents) {
+      const blockTypes = new Set(this.blocklyService.collectBlockTypesFromProjectDocument(document));
+      if (savedUsage[name]?.blockTypes.some(type => blockTypes.has(type))
+        || this.blocklyService.getProjectUsedLibraryManifest(packageJson, document)[name]) {
+        throw Object.assign(new Error('工程仍在使用此库的积木。请恢复该库并删除或替换这些积木后再卸载。'),
+          { code: 'LIBRARY_IN_USE' });
+      }
+      if (this.blocklyService.getMissingBlockDefinitions(document).some(type => !knownMissingTypes.has(type))) {
+        throw Object.assign(new Error('无法确认缺失积木属于哪个库。请先恢复依赖，再卸载此库。'),
+          { code: 'LIBRARY_USAGE_UNKNOWN' });
+      }
+    }
+  }
+
+  private async resumeIsolatedProjectLoad(projectPath: string, session: ProjectDependencySession,
+    assertCurrent: () => void, loadPrepared: (session: ProjectDependencySession, check: () => void) => Promise<void>,
+  ): Promise<boolean> {
+    const check = () => { assertCurrent(); this.projectService.assertProjectDependencySession(session); };
+    check();
+    this.projectService.beginBlocklyProjectLoad(projectPath);
+    try {
+      await this.projectService.runProjectDependencyTask(session, () => loadPrepared(session, check));
+      check();
+      this.loadedProjectPath = projectPath;
+      this.toolboxOnlyProjectPath = null;
+      return this.projectService.getBlocklyProjectLoadStatus(projectPath).ready;
+    } catch (error) {
+      // A backend setting can retire the dependency session while this view
+      // still owns the visible load. Settle that load so repair stays available.
+      assertCurrent();
+      this.reportProjectLoadFailure(projectPath, error);
+      return false;
+    } finally {
+      this.projectService.finishProjectDependencyPreparation(session);
+    }
+  }
+
+  private showIsolatedLibraryNotice(failures: ReadonlyMap<string, BlocklyLibraryInstallFailure>, ready: boolean,
+    sendToLog = true,
+  ): void {
+    if (!failures.size) return;
+    const names = [...failures.keys()];
+    const projectPath = this.projectService.currentProjectPath;
+    const sequence = this.projectLoadSequence;
+    const view = this.projectService.projectViewRevision;
+    this.noticeService.update({
+      projectPath,
+      title: ready ? '项目已加载，部分积木库安装失败' : '部分积木库安装失败',
+      text: `在工具箱重试，或到库管理安装可用版本：${names.join(', ')}`,
+      detail: [...failures.values()].map(({ name, spec, message }) => `${name}@${spec}\n${message}`).join('\n\n'),
+      state: 'error',
+      sendToLog,
+      ...(names.length === 1 ? { onRetry: () => {
+        if (sequence === this.projectLoadSequence && view === this.projectService.projectViewRevision
+          && projectPath === this.projectService.currentProjectPath && failures.has(names[0])) {
+          void this.blocklyService.retryLibrary(names[0], projectPath);
+        }
+      } } : {}),
+    });
   }
 
   private async finishOpenedBoardDependencies(session: ProjectDependencySession, assertCurrent: () => void,
@@ -1067,6 +1436,14 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
 
     const nextBoardDependencies = this.getDeclaredBoardDependencies(nextPackageJson);
     const nextLibraryDependencies = this.getDeclaredBlocklyLibraryDependencies(nextPackageJson);
+    const nextDeclarations = { ...nextPackageJson?.dependencies, ...nextPackageJson?.devDependencies,
+      ...nextPackageJson?.optionalDependencies, ...nextPackageJson?.peerDependencies };
+    for (const name of this.isolatedLibraryInstallFailures?.keys() ?? []) {
+      if (!Object.hasOwn(nextDeclarations, name)) {
+        this.isolatedLibraryInstallFailures.delete(name);
+        this.blocklyService.clearMissingLibraryInstallFailure(name, projectPath);
+      }
+    }
 
     if (this.projectService.isBoardSwitchInProgress) {
       this.watchedBoardDependencies = nextBoardDependencies;
@@ -1429,7 +1806,8 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
           continue;
         }
 
-        if (this.isBlocklyLibraryPackageReady(projectPath, libPackageName)) {
+        if (!this.isolatedLibraryInstallFailures?.has(libPackageName)
+          && this.isBlocklyLibraryPackageReady(projectPath, libPackageName)) {
           await this.blocklyService.loadLibrary(libPackageName, projectPath);
           if (this.isBlocklyLibraryLoaded(projectPath, libPackageName)) {
             shouldLoadInstalledLibraries = true;
@@ -1464,7 +1842,7 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
       const installedLibraries = await this.npmService.getAllInstalledLibraries(projectPath);
       for (const lib of installedLibraries) {
         const libPackageName = lib?.name;
-        if (typeof libPackageName !== 'string') {
+        if (typeof libPackageName !== 'string' || this.isolatedLibraryInstallFailures?.has(libPackageName)) {
           continue;
         }
         if (this.isBlocklyLibraryLoaded(projectPath, libPackageName)) {
@@ -1748,13 +2126,13 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
   private handleMissingProjectLibrariesCancelled(missingLibraries: MissingLibInfo[]): void {
     const libraryNames = missingLibraries.map((lib) => lib.name).join(', ');
     const text = `项目缺少仍在使用的积木库：${libraryNames}`;
-    this.uiService.updateFooterState({ state: 'error', text });
+    this.uiService.updateFooterState({ owner: 'blockly-project-load', text: '' });
     this.noticeService.update({
+      projectPath: this.projectService.currentProjectPath,
       title: '项目加载已暂停',
       text,
-      detail: '请恢复缺失库后重新打开项目，避免未知积木在加载后被丢失。',
+      detail: `${text}\n请恢复缺失库后重新打开项目，避免未知积木在加载后被丢失。`,
       state: 'error',
-      sendToLog: false,
     });
   }
 

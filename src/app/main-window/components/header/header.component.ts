@@ -1759,7 +1759,7 @@ export class HeaderComponent implements OnInit, OnDestroy {
     // A running program must remain stoppable while dependencies are repaired.
     if (['play', 'upload'].includes(item.action) && (this.connectorState.running || item.state === 'running')) return undefined;
     const dependencyBlock = this.projectService.getProjectDependencyBlockMessage();
-    if (dependencyBlock && item.action === 'compile' && this.coderRuntime.canJoinCloudDependencyPreparation()) return undefined;
+    if (dependencyBlock && item.action === 'compile' && this.coderRuntime.canJoinDependencyPreparation()) return undefined;
     return dependencyBlock;
   }
 

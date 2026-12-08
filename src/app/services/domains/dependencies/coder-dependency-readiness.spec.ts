@@ -70,46 +70,46 @@ describe('Coder dependency installation and recovery', () => {
     switchToCloud();
     expect(localSession.signal.aborted).toBeTrue();
     expect(project.getProjectDependencyStatus('/project')).toBe('idle');
-    expect(npm.hasPendingCloudDependencyPreparation('/project')).toBeFalse();
+    expect(npm.hasPendingCoderDependencyPreparation('/project')).toBeFalse();
 
     const signal = new AbortController().signal;
-    await npm.prepareCoderCloudBuildDependencies('/project', session, signal);
-    await npm.prepareCoderCloudBuildDependencies('/project', session, signal);
+    await npm.prepareCoderBuildDependencies('/project', session, signal);
+    await npm.prepareCoderBuildDependencies('/project', session, signal);
 
     expect(npm.installedOk).toHaveBeenCalledOnceWith('/project', session, jasmine.any(Object));
     expect(npm.ensureCloudLibrarySources).toHaveBeenCalledOnceWith('/project', session, undefined);
     expect(npm.installBoardDeps).toHaveBeenCalledOnceWith(session, { showSuccessNotice: false, prepareCloudSources: false });
     expect(npm.application.materializeCoderProjectLibraries).not.toHaveBeenCalled();
     expect(project.getProjectDependencyStatus('/project')).toBe('ready');
-    expect(npm.hasPendingCloudDependencyPreparation('/project')).toBeFalse();
+    expect(npm.hasPendingCoderDependencyPreparation('/project')).toBeFalse();
   });
 
-  it('joins an existing cloud installation and cancels only the waiting build', async () => {
-    switchToCloud();
+  for (const backend of ['cloud', 'local']) it(`joins existing ${backend} installation and cancels only the waiting build`, async () => {
+    if (backend === 'cloud') switchToCloud();
     let enterPlatform!: () => void;
     let finishPlatform!: () => void;
     const platformStarted = new Promise<void>(resolve => { enterPlatform = resolve; });
     const platform = new Promise<void>(resolve => { finishPlatform = resolve; });
     npm.installBoardDeps.and.callFake(() => { enterPlatform(); return platform; });
     const installation = npm.ensureProjectAndBoardDeps('/project', undefined, session);
-    expect(npm.hasPendingCloudDependencyPreparation('/project')).toBeTrue();
+    expect(npm.hasPendingCoderDependencyPreparation('/project')).toBeTrue();
     const stop = new AbortController();
-    const waiting = npm.prepareCoderCloudBuildDependencies('/project', session, stop.signal);
-    const otherBuild = npm.prepareCoderCloudBuildDependencies('/project', session, new AbortController().signal);
+    const waiting = npm.prepareCoderBuildDependencies('/project', session, stop.signal);
+    const otherBuild = npm.prepareCoderBuildDependencies('/project', session, new AbortController().signal);
     const cancelled = expectAsync(waiting).toBeRejectedWith(jasmine.objectContaining({ code: 'CANCELLED' }));
 
     await platformStarted;
     stop.abort();
     await cancelled;
     expect(session.signal.aborted).toBeFalse();
-    expect(npm.hasPendingCloudDependencyPreparation('/project')).toBeTrue();
+    expect(npm.hasPendingCoderDependencyPreparation('/project')).toBeTrue();
     finishPlatform();
     await expectAsync(installation).toBeResolvedTo(true);
     await expectAsync(otherBuild).toBeResolved();
 
     expect(npm.installBoardDeps).toHaveBeenCalledTimes(1);
     expect(project.getProjectDependencyStatus('/project')).toBe('ready');
-    expect(npm.hasPendingCloudDependencyPreparation('/project')).toBeFalse();
+    expect(npm.hasPendingCoderDependencyPreparation('/project')).toBeFalse();
   });
 
   it('cannot use preparation from the previous backend generation after settings change again', async () => {
@@ -120,7 +120,7 @@ describe('Coder dependency installation and recovery', () => {
     const platform = new Promise<void>(resolve => { finishPlatform = resolve; });
     npm.installBoardDeps.and.callFake(() => { enterPlatform(); return platform; });
     const cloudSession = session;
-    const waiting = npm.prepareCoderCloudBuildDependencies('/project', cloudSession, new AbortController().signal);
+    const waiting = npm.prepareCoderBuildDependencies('/project', cloudSession, new AbortController().signal);
     const obsolete = expectAsync(waiting).toBeRejectedWith(jasmine.objectContaining({ code: 'PROJECT_DEPENDENCY_CANCELLED' }));
 
     await platformStarted;
@@ -132,7 +132,7 @@ describe('Coder dependency installation and recovery', () => {
 
     expect(localSession).not.toBe(cloudSession);
     expect(cloudSession.signal.aborted).toBeTrue();
-    expect(npm.hasPendingCloudDependencyPreparation('/project')).toBeFalse();
+    expect(npm.hasPendingCoderDependencyPreparation('/project')).toBeFalse();
     expect(project.getProjectDependencyStatus('/project')).toBe('idle');
   });
 
@@ -182,7 +182,7 @@ describe('Coder dependency installation and recovery', () => {
     expect(project.hasCoderCloudPreflightFailure('/project')).toBeTrue();
     expect(canOfferLocalBuildFallback(unsupported)).toBeFalse();
 
-    await npm.prepareCoderCloudBuildDependencies('/project', session, new AbortController().signal);
+    await npm.prepareCoderBuildDependencies('/project', session, new AbortController().signal);
     expect(project.hasCoderCloudPreflightFailure('/project')).toBeTrue();
     expect(npm.installBoardDeps).toHaveBeenCalledTimes(1);
     project.getCloudBoardProfile.and.rejectWith(unsupported);
@@ -378,24 +378,20 @@ describe('Coder dependency installation and recovery', () => {
     expect(npm.application.updateNotice.calls.mostRecent().args[0].state).toBe('error');
   });
 
-  it('rejects unknown readiness and offers a complete retry before admitting execution', fakeAsync(() => {
-    let error: any;
-    npm.assertCoderDependenciesReady('/project').catch((value: any) => { error = value; });
-    flushMicrotasks();
-    expect(error.state).toBe('warn');
-    expect(lifecycle.getStatus('/project')).toBe('error');
-    expect(npm.cmdService.runAsync).not.toHaveBeenCalled();
-    const notice = npm.application.updateNotice.calls.mostRecent().args[0];
-    notice.onRetry(); notice.onRetry();
-    flushMicrotasks();
-    expect(npm.installBoardDeps).toHaveBeenCalledTimes(1);
+  it('leaves an idle session recoverable until the first local build prepares it', async () => {
+    await expectAsync(npm.assertCoderDependenciesReady('/project')).toBeRejectedWith(jasmine.objectContaining({
+      state: 'warn', code: 'CODER_DEPENDENCY_NOT_READY', fullStdErr: 'Coder dependency preparation status: idle.',
+    }));
+    expect(lifecycle.getStatus('/project')).toBe('idle');
+    expect(npm.application.updateNotice).not.toHaveBeenCalled();
+    expect(npm.installedOk).not.toHaveBeenCalled();
+
+    await npm.prepareCoderBuildDependencies('/project', session, new AbortController().signal);
+    expect(npm.installBoardDeps).toHaveBeenCalledOnceWith(session, { showSuccessNotice: false });
     expect(project.syncCurrentBoardConfig).toHaveBeenCalledOnceWith(session);
     expect(lifecycle.getStatus('/project')).toBe('ready');
-    error = undefined;
-    npm.assertCoderDependenciesReady('/project').catch((value: any) => { error = value; });
-    flushMicrotasks();
-    expect(error).toBeUndefined();
-  }));
+    await expectAsync(npm.assertCoderDependenciesReady('/project')).toBeResolved();
+  });
 
   for (const state of ['installing', 'error']) {
     it(`rejects execution during ${state} without overwriting the install notice`, async () => {

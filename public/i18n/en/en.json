@@ -1527,6 +1527,7 @@
         "STOP": "Stop",
         "RETRY": "Retry",
         "VIEW_DETAIL": "View Details",
+        "REOPEN_WARNING": "Show pending project warning",
         "AI_PROCESS": "AI Process"
     },
     "AILYCODE_NEW_DIALOG": {

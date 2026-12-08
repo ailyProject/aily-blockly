@@ -1350,6 +1350,7 @@
         "STOP": "중지",
         "RETRY": "다시 시도",
         "VIEW_DETAIL": "상세 보기",
+        "REOPEN_WARNING": "미처리 프로젝트 경고 보기",
         "AI_PROCESS": "AI 처리"
     },
     "AILYCODE_NEW_DIALOG": {

@@ -1452,6 +1452,7 @@
         "STOP": "終止",
         "RETRY": "重試",
         "VIEW_DETAIL": "查看詳情",
+        "REOPEN_WARNING": "查看待處理的專案異常",
         "AI_PROCESS": "AI處理"
     },
     "AILY_CODE_LOADING": {

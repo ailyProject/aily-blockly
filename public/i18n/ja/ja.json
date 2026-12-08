@@ -1350,6 +1350,7 @@
         "STOP": "停止",
         "RETRY": "再試行",
         "VIEW_DETAIL": "詳細を表示",
+        "REOPEN_WARNING": "未対応のプロジェクト警告を表示",
         "AI_PROCESS": "AI処理"
     },
     "AILYCODE_NEW_DIALOG": {

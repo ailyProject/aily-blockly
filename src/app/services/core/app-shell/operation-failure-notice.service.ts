@@ -132,6 +132,7 @@ export class OperationFailureNoticeService {
 
     const logTarget = sendToMain ? { ...log, streamId: this.log.ownStreamId } : this.log.update(log);
     this.notice.updateOwned(owner, {
+      projectPath: evidence.projectPath,
       title: evidence.title, text: evidence.message, detail: evidence.detail, state: 'error',
       logTarget, sendToLog: false, onAiProcess: handle,
       ...(failure.exposeRetry && record.retry ? { onRetry: () => { void this.retry(id); } } : {}),

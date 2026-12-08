@@ -77,8 +77,11 @@ function bridgeFixture(sourceProject = '', generation = 7, testPorts = {}) {
     'src/app/services/domains/project/project-lifecycle-gate.ts',
   );
   const protocolTree = sourceTree('src/app/integrations/blockly/abs/abs-live-protocol.ts');
+  const generationTree = sourceTree('src/app/integrations/blockly/abs/abs-generation-protocol.ts');
+  const fullReplacementVersion = generationTree.statements.find(item => ts.isVariableStatement(item)
+    && item.declarationList.declarations.some(value => value.name.getText(generationTree) === 'ABS_FULL_REPLACEMENT_VERSION'));
   const protocol = evaluate(
-    protocolTree.statements
+    fullReplacementVersion.getText(generationTree) + '\n' + protocolTree.statements
       .filter(
         (item) =>
           (ts.isVariableStatement(item) &&
@@ -93,11 +96,22 @@ function bridgeFixture(sourceProject = '', generation = 7, testPorts = {}) {
   const recoveryTree = sourceTree('src/app/services/integrations/automation/project-load-recovery.ts');
   const loadGuidance = evaluate(recoveryTree.statements.find(item =>
     ts.isFunctionDeclaration(item) && item.name?.text === 'projectLoadFailureGuidance').getText(recoveryTree));
+  const bridgeSource = 'src/app/services/integrations/automation/blockly-live-operation-bridge.service.ts';
+  const bridgeTree = sourceTree(bridgeSource);
+  const diskObservers = evaluate(bridgeTree.statements.filter(item =>
+    ts.isVariableStatement(item) && item.declarationList.declarations.some(value => value.name.getText(bridgeTree) === 'diskRecoveryObservations')
+    || ts.isFunctionDeclaration(item) && item.name?.text === 'observesAbsDisk')
+    .map(item => item.getText(bridgeTree)).join('\n') + '\nmodule.exports = { observesAbsDisk };');
   const transition = readPureModule('src/app/services/domains/project/project-navigation-transition.ts');
+  const recoveryRequestTree = sourceTree('src/app/services/domains/project/project-recovery-request.ts');
+  const recoveryAttachment = evaluate(recoveryRequestTree.statements.find(item => ts.isVariableStatement(item)
+    && item.declarationList.declarations.some(value => value.name.getText(recoveryRequestTree) === 'sameRecoveryAttachment'))
+    .getText(recoveryRequestTree));
   const globals = {
     window,
     ...protocol,
     ...loadGuidance,
+    ...diskObservers,
     ...readPureModule('src/app/services/integrations/automation/project-lifecycle-admission.ts'),
     ...readPureModule('src/app/services/integrations/automation/project-create-receipts.ts'),
     ...readPureModule('src/app/services/integrations/automation/project-navigation-receipts.ts', {
@@ -107,12 +121,18 @@ function bridgeFixture(sourceProject = '', generation = 7, testPorts = {}) {
   const Domain = sourceClass(
     'src/app/services/domains/project/project.service.ts',
     'ProjectService',
-    { window, crypto: globalThis.crypto, ...transition, normalizeProjectOpenPath: (value) => value },
-    ['withProjectLifecycleAdmission', 'acquireProjectLifecycle', 'projectOpen', 'projectOpenInternal', 'beginExplicitNavigation'],
+    { window, crypto: globalThis.crypto, ...transition, ...recoveryAttachment, normalizeProjectOpenPath: (value) => value },
+    ['withProjectLifecycleAdmission', 'acquireProjectLifecycle', 'projectOpen', 'projectOpenInternal', 'beginExplicitNavigation',
+      'projectDirectoryMatches', 'assertProjectDirectory', 'setActiveProjectPath', 'releaseProjectViewLock'],
   );
   const domain = new Domain();
   domain.projectNavigationIntentRevision = 0;
+  domain.viewRevision = 0;
   domain.currentProjectPath = sourceProject;
+  domain.currentProjectPathSubject = { next: project => { domain.currentProjectPath = project; } };
+  domain.projectOpeningChangedSubject = { next() {} };
+  domain.publishCoderWorkspaceContext = () => {};
+  domain.publishCoderOperations = () => {};
   domain.projectLifecycle = new ProjectLifecycleGate();
   domain.dependencyLifecycle = { isStopping: () => false };
   domain.application = { hasActiveProjectMutation: () => false };
@@ -121,7 +141,7 @@ function bridgeFixture(sourceProject = '', generation = 7, testPorts = {}) {
   domain.coderProjects = [];
   domain.isSameProjectPath = (left, right) => left === right;
   const Bridge = sourceClass(
-    'src/app/services/integrations/automation/blockly-live-operation-bridge.service.ts',
+    bridgeSource,
     'BlocklyLiveOperationBridgeService',
     {
       ...globals,
