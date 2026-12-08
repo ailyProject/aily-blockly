@@ -3,6 +3,9 @@ import { createElectronProjectDataFileSystem, ProjectDataFileSystem } from '@dom
 import type { AilyDataRef, U8g2BitmapValue } from '@domain/project/project-data/public-api';
 import { fitMediaRect } from '@domain/project/project-data/media/public-api';
 import type { MediaFit, MediaRect, MediaSize } from '@domain/project/project-data/media/public-api';
+import { normalizeU8g2AnimationOptions, U8G2_ANIMATION_LIMITS } from '@domain/project/project-data/media/u8g2-animation';
+import type { U8g2AnimationDecodeRequest, U8g2AnimationDecodeResult } from '@domain/project/project-data/media/u8g2-animation';
+import type { U8g2AnimationValue } from '../../editors/blockly-editor/components/blockly/custom-field/field-u8g2-animation';
 import type { BoundMediaImportTarget, MediaImportTarget, MediaKind } from './project-media-target';
 
 type Format = 'rgb565' | 'rgb332';
@@ -30,6 +33,7 @@ export interface MediaDecodeResult {
 interface Dependencies {
   fs: ProjectDataFileSystem;
   decode(request: MediaDecodeRequest): Promise<MediaDecodeResult>;
+  decodeU8g2Animation(request: U8g2AnimationDecodeRequest): Promise<U8g2AnimationDecodeResult>;
   put(request: { codec: string; storage: 'raw-v1'; value: Uint8Array }): Promise<AilyDataRef>;
   assertCurrent(): void;
 }
@@ -49,7 +53,7 @@ export async function importProjectMedia(project: string, params: MediaImportReq
   resolveTarget?: (target: MediaImportTarget) => BoundMediaImportTarget) {
   const session = projectDataRuntime.getSessionToken();
   const base = dependencies || {
-    fs: createElectronProjectDataFileSystem(), decode: decodeProjectMedia,
+    fs: createElectronProjectDataFileSystem(), decode: decodeProjectMedia, decodeU8g2Animation: decodeProjectU8g2Animation,
     put: request => projectDataRuntime.put(request),
     assertCurrent: () => {
       if (!session || session !== projectDataRuntime.getSessionToken()) throw new Error('Project changed during media import.');
@@ -69,7 +73,9 @@ export async function importProjectMedia(project: string, params: MediaImportReq
       target = resolveTarget(params.target);
     }
     const kind = target?.kind ?? params.kind;
-    if (kind !== 'tft_image' && kind !== 'tft_animation' && kind !== 'u8g2_bitmap') throw new Error('Unsupported media kind.');
+    if (kind !== 'tft_image' && kind !== 'tft_animation' && kind !== 'u8g2_bitmap' && kind !== 'u8g2_animation') {
+      throw new Error('Unsupported media kind.');
+    }
     if (target && ((params.kind !== undefined && params.kind !== kind)
       || (params.width !== undefined && params.width !== target.width)
       || (params.height !== undefined && params.height !== target.height))) {
@@ -77,20 +83,27 @@ export async function importProjectMedia(project: string, params: MediaImportReq
     }
     const fit = params.fit ?? (target || kind === 'u8g2_bitmap' ? 'contain' : 'stretch');
     if (fit !== 'contain' && fit !== 'stretch') throw new Error('Unsupported media fit.');
+    const animation = kind === 'u8g2_animation'
+      ? normalizeU8g2AnimationOptions({ fps: params.fps }, target?.u8g2Animation) : undefined;
     const maxDimension = kind === 'u8g2_bitmap' ? MAX_U8G2_BITMAP_DIMENSION : 16384;
-    const width = integer(target?.width ?? params.width, 'width', maxDimension);
-    const height = integer(target?.height ?? params.height, 'height', maxDimension);
+    const width = integer(target?.width ?? params.width, 'width', animation ? U8G2_ANIMATION_LIMITS.width : maxDimension);
+    const height = integer(target?.height ?? params.height, 'height', animation ? U8G2_ANIMATION_LIMITS.height : maxDimension);
     const targetSize = { width, height };
     const format = params.format ?? 'rgb565';
     if (!['rgb565', 'rgb332'].includes(format)) throw new Error('Unsupported pixel format.');
-    const fps = integer(params.fps ?? 10, 'fps', 30);
-    const maxFrames = kind === 'tft_animation' ? integer(params.maxFrames ?? 300, 'maxFrames', 300) : 1;
-    const frameSize = width * height * (format === 'rgb565' ? 2 : 1);
+    if (animation && params.format !== undefined) throw new Error('Pixel format applies to TFT media only.');
+    const fps = integer(params.fps ?? animation?.fps ?? 10, 'fps', 30);
+    const maxFrames = animation ? integer(params.maxFrames ?? animation.maxFrames, 'maxFrames', U8G2_ANIMATION_LIMITS.frames)
+      : kind === 'tft_animation' ? integer(params.maxFrames ?? 300, 'maxFrames', 300) : 1;
+    const frameSize = animation ? Math.ceil(width / 8) * height : width * height * (format === 'rgb565' ? 2 : 1);
     if (frameSize > MAX_OUTPUT_BYTES) throw new Error('One frame exceeds the 8 MiB output budget.');
     const source = await resolveMediaSource(project, params.source, !!target, deps.fs);
     const fileName = source.split(/[\\/]/).pop()!;
     const ext = fileName.split('.').pop()!.toLowerCase();
-    if (!Object.hasOwn(MIME, ext) || (kind !== 'tft_animation' && ext === 'mp4')) throw new Error('Unsupported source format. Use PNG, JPEG, WebP, GIF, or MP4 for TFT animation.');
+    if (animation && !['png', 'gif', 'mp4'].includes(ext)) throw new Error('Use PNG, GIF, or MP4 for U8g2 animation.');
+    if (!Object.hasOwn(MIME, ext) || (!animation && kind !== 'tft_animation' && ext === 'mp4')) {
+      throw new Error('Unsupported source format. Use PNG, JPEG, WebP, GIF, or MP4 for TFT animation.');
+    }
     const stat = await deps.fs.stat(source);
     if (!stat.isFile || stat.isSymbolicLink || stat.size < 1 || stat.size > MAX_SOURCE_BYTES)
       throw new Error('Source must be a regular file no larger than 64 MiB.');
@@ -115,19 +128,35 @@ export async function importProjectMedia(project: string, params: MediaImportReq
       return { ...receipt, kind, fieldType: 'field_bitmap_u8g2', ...field, value, ...mediaAbs(value, target),
         geometry: { source, target: targetSize, content, fit }, decodedBytes: packed.length };
     }
+    if (animation) {
+      const { dither, threshold } = animation;
+      const result = await deps.decodeU8g2Animation({ type: 'decode', requestId: 1, fileName, mimeType: MIME[ext],
+        buffer: bytes.slice().buffer as ArrayBuffer, width, height, fps, maxFrames, dither, threshold, fit });
+      deps.assertCurrent();
+      if (result.schemaVersion !== 1 || result.encoding !== 'xbm-lsb-row-v1'
+        || result.width !== width || result.height !== height || result.fps !== fps
+        || result.maxFrames !== maxFrames || result.dither !== dither || result.threshold !== threshold) {
+        throw new Error('Decoder returned inconsistent U8g2 animation settings.');
+      }
+      const packed = packMediaFrames(result.frames, maxFrames, frameSize);
+      await preserveSource(project, sourcePath, bytes, deps);
+      deps.assertCurrent();
+      const frames = await deps.put({ codec: 'u8g2-xbm-frames-v1', storage: 'raw-v1', value: packed });
+      deps.assertCurrent();
+      const value: U8g2AnimationValue = { schemaVersion: 1, encoding: 'xbm-lsb-row-v1', width, height, fps, maxFrames,
+        dither, threshold, frameCount: result.frames.length, frames, sourceName: fileName, sourceType: MIME[ext], sourcePath };
+      return { ...receipt, kind: 'u8g2_animation' as const, blockType: 'u8g2_animation', fieldName: 'CUSTOM_ANIMATION',
+        fieldType: 'field_u8g2_animation', ...field, value, ...mediaAbs(value, target),
+        geometry: { target: targetSize, fit }, decodedBytes: packed.length };
+    }
     const result = await deps.decode({ type: 'decode', requestId: 1, fileName, mimeType: MIME[ext],
       buffer: bytes.slice().buffer as ArrayBuffer, width, height, fps, maxFrames, format, fit });
     deps.assertCurrent();
-    if (result.width !== width || result.height !== height || result.format !== format || result.fps !== fps
-      || result.frames.length < 1 || result.frames.length > maxFrames
-      || result.frames.length * frameSize > MAX_OUTPUT_BYTES
-      || result.frames.some(frame => !(frame instanceof Uint8Array) || frame.byteLength !== frameSize)) {
+    if (result.width !== width || result.height !== height || result.format !== format || result.fps !== fps)
       throw new Error('Decoder returned inconsistent media dimensions or frame data.');
-    }
+    const packed = packMediaFrames(result.frames, maxFrames, frameSize);
     await preserveSource(project, sourcePath, bytes, deps);
     deps.assertCurrent();
-    const packed = new Uint8Array(frameSize * result.frames.length);
-    result.frames.forEach((frame, i) => packed.set(frame, i * frameSize));
     const frames = await deps.put({ codec: format === 'rgb332' ? 'tft-rgb332-frames-v1' : 'tft-rgb565-be-frames-v1', storage: 'raw-v1', value: packed });
     deps.assertCurrent();
     const value = { schemaVersion: 1, format, encoding: format === 'rgb332' ? 'rgb332' : 'rgb565-be',
@@ -140,6 +169,17 @@ export async function importProjectMedia(project: string, params: MediaImportReq
     return { ok: false as const, operation: 'project_media_import', project, code: 'MEDIA_IMPORT_FAILED',
       message: error instanceof Error ? error.message : String(error) };
   }
+}
+
+function packMediaFrames(frames: Uint8Array[], maxFrames: number, frameSize: number) {
+  if (!Array.isArray(frames) || frames.length < 1 || frames.length > maxFrames
+    || frames.length * frameSize > MAX_OUTPUT_BYTES
+    || frames.some(frame => !(frame instanceof Uint8Array) || frame.byteLength !== frameSize)) {
+    throw new Error('Decoder returned inconsistent media dimensions or frame data.');
+  }
+  const packed = new Uint8Array(frameSize * frames.length);
+  frames.forEach((frame, i) => packed.set(frame, i * frameSize));
+  return packed;
 }
 
 async function resolveMediaSource(project: string, input: string, fieldTarget: boolean, fs: ProjectDataFileSystem) {
@@ -210,10 +250,19 @@ async function decodeProjectBitmap(buffer: ArrayBuffer, mimeType: string, target
   }
 }
 
-export function decodeProjectMedia(request: MediaDecodeRequest): Promise<MediaDecodeResult> {
+export async function decodeProjectMedia(request: MediaDecodeRequest): Promise<MediaDecodeResult> {
+  const worker = new Worker(new URL('../../editors/blockly-editor/components/blockly/custom-field/tftespi-animation-decoder.worker.ts', import.meta.url), { type: 'module' });
+  return decodeMediaWorker(worker, request);
+}
+
+export async function decodeProjectU8g2Animation(request: U8g2AnimationDecodeRequest): Promise<U8g2AnimationDecodeResult> {
+  const worker = new Worker(new URL('../../editors/blockly-editor/components/blockly/custom-field/u8g2-animation-decoder.worker.ts', import.meta.url), { type: 'module' });
+  return decodeMediaWorker(worker, request);
+}
+
+function decodeMediaWorker<Result>(worker: Worker, request: { requestId: number; buffer: ArrayBuffer }): Promise<Result> {
   return new Promise((resolve, reject) => {
-    const worker = new Worker(new URL('../../editors/blockly-editor/components/blockly/custom-field/tftespi-animation-decoder.worker.ts', import.meta.url), { type: 'module' });
-    const finish = (error?: Error, result?: MediaDecodeResult) => {
+    const finish = (error?: Error, result?: Result) => {
       clearTimeout(timer); worker.terminate(); error ? reject(error) : resolve(result!);
     };
     const timer = setTimeout(() => finish(new Error('Media decoding exceeded 60 seconds.')), 60000);
