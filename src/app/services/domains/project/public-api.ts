@@ -32,6 +32,7 @@ export * from './project-mode';
 export * from './project-document-json';
 export * from './legacy-shadow-identities';
 export * from './project.service';
+export type { PlatformDependencyFailure } from './project-dependency-lifecycle';
 export * from './recent-projects';
 export * from './ports/project-application.port';
 

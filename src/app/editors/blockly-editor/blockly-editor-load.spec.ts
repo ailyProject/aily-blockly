@@ -8,6 +8,7 @@ import { BlocklyLibraryPackageService } from '@domain/dependencies/public-api';
 import { hashAbsText } from '../../integrations/blockly/abs/abs-identity-map';
 import { projectResourceGc } from './services/project-resource-gc.service';
 import { ProjectApplicationAdapter } from '../../integrations/project/project-application.adapter';
+import { NoticeService } from '@core/app-shell/public-api';
 
 describe('Blockly startup source and environment settlement', () => {
   it('keeps a host-activated view revision while the editor accepts its route', async () => {
@@ -534,5 +535,55 @@ describe('Blockly dependency preparation cancellation', () => {
       expect(component.installMissingBlocklyLibraries).not.toHaveBeenCalled();
       closed.complete();
     });
+  }
+});
+
+it('closes automatic repair progress before prompting for a local source and settles board progress after recovery', async () => {
+  const component: any = Object.create(BlocklyEditorComponent.prototype);
+  const name = '@aily-project/lib-moved', missing = [{ name, version: 'file:./old-directory' }];
+  const notice = new NoticeService(null);
+  const previousHost = window['libraryDependencies'], previousBoard = window['boardConfig'];
+  let libraryReady = false;
+  const reconcile = jasmine.createSpy('reconcile').and.callFake(async () => {
+    expect(notice.data).toEqual(jasmine.objectContaining({ title: 'NPM.INSTALLING_TITLE', state: 'doing' }));
+    throw new Error('Original local library is unavailable');
+  });
+  window['libraryDependencies'] = { environmentVersion: 2, reconcile };
+  Object.assign(component, {
+    stopPackageJsonDependencyWatch() {}, clearProjectLoadedCodeRefreshTimer() {},
+    configService: { ensureLibraryListForProject: async () => {}, getApplicationName: () => 'isolated', getNpmRegistryForProject() {} },
+    electronService: { readFile: () => '{"name":"isolated"}', setTitle() {}, pathJoin: (...paths: string[]) => paths.join('/'), exists: () => false },
+    projectService: { discardLibraryChanges: async () => {}, addRecentlyProject() {}, loadBoardMenuConfig: async () => {},
+      resolveBoardConfigForRuntime: async () => ({}), isCloudBuild: () => false, markBlocklyProjectLoaded() {}, markBlocklyLibraryRuntimeReady() {} },
+    applyProjectPackageJson() {}, getDeclaredBlocklyLibraryDependencies: () => new Map([[name, missing[0].version]]),
+    isBlocklyLibraryPackageReady: () => libraryReady, getMissingDeclaredDependencies: () => [name],
+    isBlocklyLibraryPackageName: (value: string) => value === name, getMissingProjectLibraries: () => missing,
+    npmService: { installedOk: async () => false, getAllInstalledLibraries: async () => [], installBoardDeps: async () => {
+      notice.update({ title: 'NPM.DEPENDENCY_INSTALLING_TITLE', state: 'doing' });
+    } },
+    restoreMissingProjectLibraries: jasmine.createSpy('recover').and.callFake(async () => {
+      expect(notice.data).toBeNull();
+      libraryReady = true;
+      return true;
+    }),
+    loadInstalledBlocklyLibraries: async () => {},
+    blocklyService: { waitForWorkspace: async () => {}, withToolboxRefreshBatch: async work => work(), getMissingBlockDefinitions: () => [],
+      acquireWorkspaceEditLease: () => ({ assertCurrent() {}, release() {} }), loadProjectDocumentForOpen: async () => {} },
+    generatorRuntime: { updateContext() {}, markReady() {} }, uiService: { updateFooterState() {} },
+    noticeService: notice, translate: { instant: text => text }, waitForNextFrame: async () => {},
+    loadProjectAbiDocument: async () => ({ document: { pages: [] }, usedBoardTemplate: true }),
+    ngZone: { runOutsideAngular: work => work() }, _projectService: { rememberLoadedProject() {} },
+    scheduleProjectLoadedCodeRefresh() {}, promptLoginForAuthRequiredBoard: async () => {},
+    startPackageJsonDependencyWatch() {}, localLibrarySyncService: { start() {} }, checkBlocklyOnboarding() {},
+  });
+  spyOn(console, 'warn');
+  try {
+    await component.prepareProject('/isolated', { signal: new AbortController().signal }, () => {});
+    expect(reconcile).toHaveBeenCalledTimes(1);
+    expect(component.restoreMissingProjectLibraries).toHaveBeenCalledTimes(1);
+    expect(notice.data).toEqual(jasmine.objectContaining({ title: 'NPM.INSTALL_COMPLETE_TITLE', state: 'done', setTimeout: 3000 }));
+  } finally {
+    window['libraryDependencies'] = previousHost;
+    window['boardConfig'] = previousBoard;
   }
 });

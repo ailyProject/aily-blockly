@@ -213,6 +213,34 @@ describe('AilyChatDemandSessionService', () => {
     expect(String(harness.sentMessages[0]['prompt'])).not.toContain('scene-network-v2.json');
   });
 
+  it('requires the Chat serial-release question before spending the original retry', async () => {
+    const harness = createHarness({ autoRespond: false });
+    const retry = jasmine.createSpy('resume original flash').and.resolveTo({ ok: true });
+    const pending = harness.service.repairOperation({
+      operation: 'firmware.upload', stage: 'serial-port-open', title: 'Upload failed', message: 'Busy',
+      code: 'SERIAL_PORT_BUSY', detail: 'Busy before any write',
+      target: { port: 'COM6', ownerName: 'Monitor', ownerPid: 75 },
+    }, retry);
+    await Promise.resolve();
+    const request = harness.sentMessages[0];
+    expect(request['operationRepairConfirmation']).toEqual({
+      kind: 'serial-port-release', port: 'COM6', owner: { name: 'Monitor', pid: 75 },
+    });
+    const message = { channel, type: 'repair-request', requestId: request['requestId'], callId: 'retry-1' };
+    harness.emitProcessMessage(message);
+    expect(retry).not.toHaveBeenCalled();
+    expect(harness.sentMessages[1]).toEqual(jasmine.objectContaining({
+      type: 'repair-response', result: jasmine.objectContaining({ code: 'SERIAL_RELEASE_CONFIRMATION_REQUIRED' }),
+    }));
+    harness.emitProcessMessage({ ...message, serialReleaseConfirmed: true });
+    harness.emitProcessMessage({ ...message, serialReleaseConfirmed: true });
+    await Promise.resolve();
+    expect(retry).toHaveBeenCalledOnceWith();
+    harness.emitProcessMessage({ channel, type: 'response', requestId: request['requestId'],
+      result: { accepted: true, state: 'settled' } });
+    await pending;
+  });
+
   it('publishes architecture generation state until the matching request settles', async () => {
     const harness = createHarness({ autoRespond: false });
     const states: Array<{ architecture: { requestId: string; sessionId?: string } | null }> = [];

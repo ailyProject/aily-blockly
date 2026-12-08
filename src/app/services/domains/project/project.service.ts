@@ -5,7 +5,7 @@ import { Injectable, Injector } from '@angular/core';
 import { ProjectLifecycleError, ProjectLifecycleGate, type ProjectLifecycleLease } from './project-lifecycle-gate';
 import { ProjectNavigationTransition, type ProjectViewReservation } from './project-navigation-transition';
 import { isProjectViewConflict, projectViewOpenError, type ProjectViewLockFailure } from './project-view-ownership';
-import { ProjectDependencyLifecycle, type ProjectDependencySession } from './project-dependency-lifecycle';
+import { ProjectDependencyLifecycle, type PlatformDependencyFailure, type ProjectDependencySession } from './project-dependency-lifecycle';
 import { BehaviorSubject, Subject, firstValueFrom } from 'rxjs';
 import { MetricsService } from '@core/metrics/public-api';
 
@@ -1839,9 +1839,10 @@ export class ProjectService {
     return this.dependencyLifecycle.isBusy(projectPath);
   }
 
-  setProjectDependencyResult(session: ProjectDependencySession, ready: boolean, cloudPreflightFailed = false): void {
+  setProjectDependencyResult(session: ProjectDependencySession, ready: boolean, cloudPreflightFailed = false,
+    platformFailure?: PlatformDependencyFailure): void {
     this.assertProjectDependencySession(session);
-    this.dependencyLifecycle.setResult(session, ready, cloudPreflightFailed);
+    this.dependencyLifecycle.setResult(session, ready, cloudPreflightFailed, platformFailure);
   }
 
   hasCoderCloudPreflightFailure(projectPath: string): boolean {
@@ -1857,6 +1858,11 @@ export class ProjectService {
       && this.dependencyBackendKeys.get(session) !== this.getCompileBackendKey()) return 'idle';
 
     return this.dependencyLifecycle.getStatus(projectPath);
+  }
+
+  getProjectPlatformDependencyFailure(projectPath = this.currentProjectPath): PlatformDependencyFailure | undefined {
+    if (this.getProjectDependencyStatus(projectPath) !== 'error') return undefined;
+    return this.dependencyLifecycle.getPlatformFailure(projectPath);
   }
 
   getProjectDependencyBlockMessage(projectPath = this.currentProjectPath): string | undefined {

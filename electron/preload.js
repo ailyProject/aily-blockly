@@ -3,6 +3,7 @@ const { contextBridge, ipcRenderer, shell, webFrame, clipboard } = require("elec
 require('./subapp-browser-execution-preload');
 const { SerialPort } = require("serialport");
 const { createThrottledSerialPort, createRawSerialPort, listPorts } = require("./serial");
+const { inspectSerialPortOwner } = require("./serial-port-owner");
 const { exec } = require("child_process");
 const { createHash, randomUUID } = require("crypto");
 const { existsSync, statSync, createReadStream, realpathSync } = require("fs");
@@ -294,6 +295,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
   versions: () => process.versions,
   SerialPort: {
     list: async () => await listPorts(),
+    inspectOwner: (port) => inspectSerialPortOwner(port),
     create: (options) => createThrottledSerialPort(options),
     createRaw: (options) => createRawSerialPort(options)
   },
@@ -730,6 +732,9 @@ contextBridge.exposeInMainWorld("electronAPI", {
     nativeSaveReceiptVersion: 2,
     projectProgramPublicationVersion: 1,
     captureProjectAttachment: (projectPath) => rootAttachment(realpathSync.native(projectPath)),
+    captureCoderSourceVersion: (projectPath, file) => require('./coder-source-access').captureCoderSourceVersion(projectPath, file),
+    withCoderSourceWrite: (projectPath, file, version, assertCurrent, send) => require('./coder-source-access')
+      .withCoderSourceWrite(projectPath, file, version, assertCurrent, send),
     openProjectSyncStorage: (projectPath, assertCurrent) => openProjectSyncStorageBridge(projectPath, assertCurrent),
     selectProjectWorkspaceMode: (projectPath, input, assertCurrent) => selectProjectWorkspaceModeBridge(projectPath, input, assertCurrent),
     projectCopySourceVersion: 1,

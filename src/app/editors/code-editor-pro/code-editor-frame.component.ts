@@ -36,7 +36,7 @@ import {
   CoderProjectSaveError,
   type CodeEditorProPersistenceBridge,
 } from './services/code-editor-pro-project.service';
-
+import { coderSourceFailure, type CoderSourceRequest, type CoderSourceResult } from './services/code-editor-pro-source';
 import { CodeSuggestionHostBridgeService } from './services/code-suggestion-host-bridge.service';
 import { NpmService } from '@domain/dependencies/public-api';
 import { resolveActualBuildOutputs, type BuildArtifactV1 } from '../../utils/builder.utils';
@@ -110,6 +110,15 @@ const CODER_NATIVE_SEARCH_MAX_PATTERN_LENGTH = 10000;
 const CODER_NATIVE_SEARCH_MAX_FILE_SIZE = 20 * 1024 * 1024;
 const AILY_CODER_EDITOR_HOST_LIFECYCLE_REQUEST_CHANNEL = 'aily-coder-editor-host-lifecycle-request';
 const AILY_CODER_EDITOR_HOST_LIFECYCLE_RESPONSE_CHANNEL = 'aily-coder-editor-host-lifecycle-response';
+
+type CoderLifecycleResult = {
+  ok: boolean;
+  dirtyBefore: number | null;
+  dirtyAfter: number | null;
+  message?: string;
+  snapshotToken?: string;
+  files?: Array<{ path: string; bytes: Uint8Array }>;
+};
 /** Coder 生成或依赖目录不进入默认搜索、Git 状态与提交。 */
 const CODER_GIT_SYSTEM_DIRECTORIES = [
   '.aily',
@@ -325,6 +334,7 @@ export class CodeEditorFrameComponent implements OnInit, OnDestroy, AfterViewIni
 
       if (!result.ok) throw new Error(result.message || '副本已保存，原编辑器有新修改，已保留这些修改。');
     },
+    source: request => this.requestCoderSource(request),
   };
 
   /** Worker 内扩展通过 BroadcastChannel 请求访达/资源管理器高亮 */
@@ -819,12 +829,40 @@ export class CodeEditorFrameComponent implements OnInit, OnDestroy, AfterViewIni
     }
   }
 
+  private requestCoderSource(source: CoderSourceRequest): Promise<CoderSourceResult> {
+    const target = this.coderEmbedFrame?.nativeElement?.contentWindow, host = this.coderRuntimeHostInfo;
+    const unavailable = () => coderSourceFailure('CODER_SOURCE_EDITOR_UNAVAILABLE', 'The current Coder editor is not connected.');
+    if (!target || !host || !this.coderWorkbenchReady || Date.now() >= source.deadlineAt) return Promise.resolve(unavailable());
+    const origin = new URL(host.url).origin;
+    return new Promise(resolve => {
+      const { port1, port2 } = new MessageChannel();
+      const finish = (result: CoderSourceResult) => {
+        clearTimeout(timer);
+        port1.close();
+        port2.close();
+        resolve(result);
+      };
+      const uncertain: CoderSourceResult = source.edit
+        ? { ok: false, code: 'CODER_SOURCE_RESULT_UNKNOWN', commandDispatched: true, editOutcome: 'unknown',
+            message: 'Read the current editor source to observe the original edit before trying again.' }
+        : coderSourceFailure('CODER_SOURCE_EDITOR_UNAVAILABLE', 'The editor did not return a source result.');
+      const timer = setTimeout(() => finish(uncertain), Math.max(1, source.deadlineAt - Date.now() + 250));
+      port1.onmessage = event => {
+        const result = event.data as CoderSourceResult | undefined;
+        finish(typeof result?.ok === 'boolean' ? result : uncertain);
+      };
+      try {
+        target.postMessage({ channel: AILY_CODER_EDITOR_HOST_LIFECYCLE_REQUEST_CHANNEL,
+          requestId: crypto.randomUUID(), action: 'source', source }, origin, [port2]);
+      } catch { finish(unavailable()); }
+    });
+  }
+
   private requestCoderLifecycle(
     action: 'status' | 'save-all' | 'copy-snapshot' | 'check-copy-snapshot' | 'complete-copy-snapshot',
     timeoutMs = 10_000,
     snapshotToken?: string,
-  ): Promise<{ ok: boolean; dirtyBefore: number | null; dirtyAfter: number | null; message?: string;
-    snapshotToken?: string; files?: Array<{ path: string; bytes: Uint8Array }> }> {
+  ): Promise<CoderLifecycleResult> {
     const target = this.coderEmbedFrame?.nativeElement?.contentWindow;
 
     if (!target || !this.coderWorkbenchReady) {
@@ -840,8 +878,7 @@ export class CodeEditorFrameComponent implements OnInit, OnDestroy, AfterViewIni
 
     return new Promise(resolve => {
       let settled = false;
-      const finish = (result: { ok: boolean; dirtyBefore: number | null; dirtyAfter: number | null; message?: string;
-        snapshotToken?: string; files?: Array<{ path: string; bytes: Uint8Array }> }) => {
+      const finish = (result: CoderLifecycleResult) => {
         if (settled) return;
 
         settled = true;
@@ -853,19 +890,7 @@ export class CodeEditorFrameComponent implements OnInit, OnDestroy, AfterViewIni
 
       const listener = (event: MessageEvent) => {
         if (event.source !== target) return;
-
-        const payload = event.data as {
-          channel?: string;
-          requestId?: string;
-          action?: string;
-          ok?: boolean;
-          dirtyBefore?: number;
-          dirtyAfter?: number;
-          message?: string;
-          snapshotToken?: string;
-          files?: Array<{ path: string; bytes: Uint8Array }>;
-        };
-
+        const payload = event.data as Partial<CoderLifecycleResult> & { channel?: string; requestId?: string; action?: string };
         if (
           payload?.channel !== AILY_CODER_EDITOR_HOST_LIFECYCLE_RESPONSE_CHANNEL ||
           payload.requestId !== requestId || payload.action !== action

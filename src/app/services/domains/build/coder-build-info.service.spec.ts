@@ -72,6 +72,7 @@ describe('Coder build metadata', () => {
       getProjectDependencyStatus: () => 'ready',
       ensureCustomPartitionFile: async (_path: string, assertCurrent: () => void) => { assertCurrent(); return null; },
       getProjectDependencyBlockMessage: () => undefined,
+      getProjectPlatformDependencyFailure: () => undefined,
       ensureCoderBoardSelected: jasmine.createSpy('selectBoard').and.resolveTo(true) };
     metadata = new CoderBuildInfoService(electron);
     window['builder'] = { captureBuildSource: jasmine.createSpy('captureBuildSource').and.returnValue({ digest: 'captured' }),

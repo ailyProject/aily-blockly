@@ -1159,7 +1159,7 @@ function rendererCommandAvailability() {
   return isCurrentRendererGenerationReady() ? 'ready' : '';
 }
 
-function requestMainWindow(channel, responseChannel, payload, timeoutMs = 12000, signal, onDispatchedTimeout, onDispatch) {
+function requestMainWindow(channel, responseChannel, payload, timeoutMs = 12000, signal, onDispatchedTimeout, onDispatch, onDispatchedAbort) {
   const deadline = Date.now() + timeoutMs;
   const startupDeadline = Date.now() + Math.min(Math.max(timeoutMs, 0), RENDERER_STARTUP_WAIT_MS);
 
@@ -1167,6 +1167,7 @@ function requestMainWindow(channel, responseChannel, payload, timeoutMs = 12000,
     if (signal?.aborted) {
       resolve({
         ok: false,
+        ...(onDispatchedAbort ? { commandDispatched: false } : {}),
         errorCode: 'RENDERER_REQUEST_CANCELLED',
         message: 'Renderer request was cancelled.',
       });
@@ -1215,7 +1216,7 @@ function requestMainWindow(channel, responseChannel, payload, timeoutMs = 12000,
       });
     };
 
-    const timer = setTimeout(() => {
+    const expire = () => {
       signal?.removeEventListener('abort', onAbort);
       ipcMain.removeListener(responseChannel, listener);
 
@@ -1224,9 +1225,10 @@ function requestMainWindow(channel, responseChannel, payload, timeoutMs = 12000,
       const result = { ok: false, errorCode: 'RENDERER_RESPONSE_TIMEOUT', message: '等待渲染进程响应超时' };
 
       if (!onDispatchedTimeout || rendererGeneration !== requestGeneration) { resolve(result); return; }
-
-      Promise.resolve().then(() => onDispatchedTimeout(requestGeneration)).finally(() => resolve(result)).catch(() => {});
-    }, remaining);
+      Promise.resolve().then(() => onDispatchedTimeout(requestGeneration, requestId)).finally(() => resolve(result)).catch(() => {});
+    };
+    let timer = setTimeout(expire, remaining);
+    let dispatched = false;
 
     const listener = (event, message) => {
       if (!isCurrentMainRenderer(event.sender)
@@ -1247,11 +1249,18 @@ function requestMainWindow(channel, responseChannel, payload, timeoutMs = 12000,
 
     const onAbort = () => {
       clearTimeout(timer);
+      if (dispatched && onDispatchedAbort) {
+        // Give the original operation time to report its actual settlement.
+        timer = setTimeout(expire, Math.min(remaining, 15000));
+        onDispatchedAbort(requestGeneration, requestId);
+        return;
+      }
       ipcMain.removeListener(responseChannel, listener);
       cancelRendererRequest();
 
       resolve({
         ok: false,
+        ...(onDispatchedAbort ? { commandDispatched: false } : {}),
         errorCode: 'RENDERER_REQUEST_CANCELLED',
         message: 'Renderer request was cancelled.',
       });
@@ -1277,7 +1286,7 @@ function requestMainWindow(channel, responseChannel, payload, timeoutMs = 12000,
 
       return;
     }
-
+    dispatched = true;
     mainWindow.webContents.send(channel, {
       ...payload,
       requestId,
@@ -1288,6 +1297,7 @@ function requestMainWindow(channel, responseChannel, payload, timeoutMs = 12000,
   return new Promise((resolve) => {
     const cancelled = () => resolve({
       ok: false,
+      ...(onDispatchedAbort ? { commandDispatched: false } : {}),
       errorCode: 'RENDERER_REQUEST_CANCELLED',
       message: 'Renderer request was cancelled.',
     });
@@ -1753,7 +1763,11 @@ async function handleCliBridgeCommand(action, payload, commandSignal) {
       };
 
       if (navigationRequest) releasePreparation = () => notifyNavigationStop?.();
-
+      const stopUpload = operation === 'project_upload' ? (generation, requestId, timedOut = false) => {
+        if (rendererGeneration === generation && isCurrentRendererGenerationReady())
+          mainWindow.webContents.send('cli-bridge:project-upload-stop', { requestId, rendererGeneration: generation, timedOut });
+      } : undefined;
+      if (stopUpload) releasePreparation = (generation, requestId) => stopUpload(generation, requestId, true);
       const onDispatch = operation === 'project_create' ? generation => retainDispatchedProjectCreate(payload, generation)
         : durableNavigation || navigationRequest ? dispatchNavigation
         : route.originalPublication ? () => { rendererSendStarted = true; } : undefined;
@@ -1774,6 +1788,7 @@ async function handleCliBridgeCommand(action, payload, commandSignal) {
         commandSignal,
         releasePreparation,
         onDispatch,
+        stopUpload,
       ).finally(() => { if (notifyNavigationStop) commandSignal?.removeEventListener('abort', notifyNavigationStop); });
 
       const result = operation === 'project_upload' && cliParams?.uploadRequest !== undefined

@@ -1,4 +1,5 @@
 import { HeaderComponent } from './header.component';
+import { SerialUploadConflictError } from '@domain/device/public-api';
 
 describe('Header compile readiness', () => {
   let header: any;
@@ -131,5 +132,35 @@ describe('Header compile readiness', () => {
     header.projectService.getProjectDependencyBlockMessage.and.returnValue('installing');
     expect(header.dependencyBlockMessage({ action: 'play', state: 'running' })).toBeUndefined();
     expect(header.dependencyBlockMessage({ action: 'upload', state: 'running' })).toBeUndefined();
+  });
+
+  it('publishes manual upload recovery and refuses retry on a replacement device', async () => {
+    const port = 'COM6';
+    const serialNumber = 'original';
+    const owner = { pid: 54, name: 'Other Monitor', source: 'fixture' };
+    const fail = new SerialUploadConflictError({ port, owner, release: 'manual' }, 'Serial port is busy.');
+    header.projectService.captureCurrentProjectGuard = () => () => true;
+    header.configService.getCompileSettingsKey = () => 'local';
+    header.serialService = {
+      currentPort: port,
+      currentPortInfo: { serialNumber },
+      getSerialPorts: jasmine.createSpy('ports').and.resolveTo([{ name: port, serialNumber: 'replacement' }]),
+    };
+    header.uploaderService.uploadManual = jasmine.createSpy('manual upload').and.rejectWith(fail);
+    header.operationFailures = { report: jasmine.createSpy('report') };
+    const item = { action: 'upload', state: 'default' };
+
+    await expectAsync(header.runToolbarUpload(item, 'manual')).toBeRejectedWith(fail);
+    const failure = header.operationFailures.report.calls.mostRecent().args[0];
+    expect(item.state).toBe('error');
+    expect(failure.exposeRetry).toBeTrue();
+    expect(failure.target).toEqual({ port, ownerName: owner.name, ownerPid: owner.pid });
+    await expectAsync(failure.retry()).toBeRejectedWithError('BLOCKLY_EDITOR.UPLOAD.SERIAL_RETRY_TARGET_CHANGED');
+    expect(header.uploaderService.uploadManual).toHaveBeenCalledTimes(1);
+
+    header.serialService.getSerialPorts.and.resolveTo([{ name: port, serialNumber }]);
+    header.uploaderService.uploadManual.and.resolveTo({ state: 'done' });
+    expect(await failure.retry()).toEqual({ state: 'done' });
+    expect(header.uploaderService.uploadManual).toHaveBeenCalledTimes(2);
   });
 });

@@ -11,7 +11,7 @@ import {
 } from '@core/platform/public-api';
 
 import { API } from '../../../configs/api.config';
-import { ProjectService } from '@domain/project/public-api';
+import { ProjectService, type PlatformDependencyFailure } from '@domain/project/public-api';
 import { TranslateService } from '@ngx-translate/core';
 import { satisfies, valid, gt, minVersion, coerce } from 'semver';
 
@@ -154,6 +154,31 @@ export class NpmService {
 
   private getNpmErrorMessage(error: any): string {
     return (error?.message || String(error)).replace(/^Error invoking remote method 'npm-run': Error:\s*/i, '');
+  }
+
+  private platformDependencyInstallError(error: unknown, target: Pick<PlatformDependencyFailure, 'packageName' | 'version'>) {
+    const detail = this.getNpmErrorMessage(error);
+    const npmCode = /\bnpm (?:error|ERR!) code ([A-Z0-9_]+)/i.exec(detail)?.[1]?.toUpperCase();
+    const systemCode = (error as { code?: unknown } | null)?.code;
+    const noVersion = `No matching version found for ${target.packageName}@${target.version}`;
+    const exactVersionMissing = valid(target.version) && npmCode === 'ETARGET'
+      && detail.split(/\r?\n/).some(line => line.trim().replace(/\.$/, '').endsWith(noVersion));
+    const transportErrors = ['EAI_AGAIN', 'ECONNRESET', 'ETIMEDOUT', 'ESOCKETTIMEDOUT'];
+    const retryable = transportErrors.some(code => code === npmCode || code === systemCode);
+    const disposition = exactVersionMissing ? 'unavailable' : retryable ? 'retryable' : 'blocked';
+    const dependencyFailure: PlatformDependencyFailure = { ...target, disposition };
+    return Object.assign(new Error(detail, { cause: error }), {
+      code: typeof systemCode === 'string' ? systemCode : npmCode || 'CODER_PLATFORM_DEPENDENCY_FAILED',
+      details: { dependencyFailure },
+    });
+  }
+
+  private coderDependencyRetryError(projectPath: string) {
+    const dependencyFailure = this.prjService.getProjectPlatformDependencyFailure(projectPath);
+    const error = new Error(this.translate.instant('NPM.DEPS_RETRY_REQUIRED'));
+    return dependencyFailure ? Object.assign(error, {
+      code: 'CODER_PLATFORM_DEPENDENCY_FAILED', buildOutcome: 'not-started', details: { dependencyFailure },
+    }) : error;
   }
 
   private traceToAppLog(event: string, data: any = {}): void {
@@ -753,7 +778,7 @@ export class NpmService {
       // Lookup recovery only reopens the admission gate after normal dependencies are ready.
       const ready = await this.ensureProjectAndBoardDeps(projectPath, undefined, session);
       guard();
-      if (!ready) throw new Error(this.translate.instant('NPM.DEPS_RETRY_REQUIRED'));
+      if (!ready) throw this.coderDependencyRetryError(projectPath);
     }
     if (wasCloud && backend === 'local') {
       await this.installBoardDeps(session);
@@ -785,7 +810,7 @@ export class NpmService {
         // Coder needs the complete local chain to attest readiness before the
         // compiler's disk check; installing SDKs alone does not mark it ready.
         if (!await this.ensureProjectAndBoardDeps(projectPath, undefined, session)) {
-          throw new Error(this.translate.instant('NPM.DEPS_RETRY_REQUIRED'));
+          throw this.coderDependencyRetryError(projectPath);
         }
       } else {
         await this.installBoardDeps(session, { showSuccessNotice: false });
@@ -948,6 +973,7 @@ export class NpmService {
     const promise = this.prjService.runProjectDependencyTask(session, async () => {
       let ready = false;
       let cloudPreflightFailed = false;
+      let platformFailure: PlatformDependencyFailure | undefined;
       try {
         // One owner reports completion; npm success alone does not unlock builds.
         if (!await this.ensureProjectDependenciesInstalled(projectPath, {
@@ -984,13 +1010,16 @@ export class NpmService {
         return true;
       } catch (error) {
         this.assertDependencySession(session);
+        platformFailure = (error as { details?: { dependencyFailure?: PlatformDependencyFailure } } | null)
+          ?.details?.dependencyFailure;
         const retryLocally = options?.onRetryLocally;
         const cloud = this.isCloudBuild(projectPath);
         const unsupported = cloud && isUnsupportedCloudBuild(error);
         const offerLocal = retryLocally && cloud && canRetryCloudBuildLocally(error);
         cloudPreflightFailed = cloud && this.configService.isCoderProduct()
           && this.isAilyCodeProjectRoot(projectPath) && isCoderCloudPreflightFailure(error);
-        const detail = this.getNpmErrorMessage(error);
+        const detail = (platformFailure ? `${platformFailure.packageName}@${platformFailure.version}\n` : '')
+          + this.getNpmErrorMessage(error);
         this.application.updateNotice({
           title: this.translate.instant(offerLocal || unsupported ? 'BLOCKLY_EDITOR.BUILD.FAILED_TITLE' : 'NPM.DEPENDENCY_INSTALL_FAILED_TITLE'),
           text: unsupported ? this.translate.instant('PROJECT.CLOUD_TARGET_UNAVAILABLE')
@@ -1006,7 +1035,9 @@ export class NpmService {
         });
         return false;
       } finally {
-        if (this.isDependencySessionCurrent(session)) this.prjService.setProjectDependencyResult(session, ready, cloudPreflightFailed);
+        if (this.isDependencySessionCurrent(session)) {
+          this.prjService.setProjectDependencyResult(session, ready, cloudPreflightFailed, platformFailure);
+        }
       }
     });
     pending.set(session, promise);
@@ -1642,6 +1673,7 @@ export class NpmService {
     }
     this.assertDependencySession(session);
 
+    let platformTarget: Pick<PlatformDependencyFailure, 'packageName' | 'version'> | undefined;
     try {
       if (manageInstallState) {
         this.isInstalling = true;
@@ -1672,6 +1704,8 @@ export class NpmService {
         const depPath = `${appDataPath}/node_modules/${key}`;
         const depPathPackageJson = `${depPath}/package.json`;
         const versionStr = declaredVersion.trim();
+        platformTarget = this.configService.isCoderProduct() && /^@aily-project\/(sdk|compiler|tool)-/.test(key)
+          ? { packageName: key, version: versionStr } : undefined;
         if (cloudMode) {
           await this.installIsolatedCloudPackage({ name: key, version: declaredVersion }, session, registry);
           this.assertDependencySession(session);
@@ -1789,6 +1823,7 @@ export class NpmService {
         console.log(`依赖 ${key} 安装成功, 时间: ${new Date().toISOString()}`);
         this.traceToAppLog('DEP_INSTALL_DONE', { name: key, version: declaredVersion });
       }
+      platformTarget = undefined;
 
       // this.uiService.updateFooterState({ state: 'done', text: this.translate.instant('NPM.BOARD_DEPS_INSTALL_COMPLETE') });
       if (showSuccessNotice) this.application.updateNotice({
@@ -1821,7 +1856,7 @@ export class NpmService {
         this.application.finishInstall(false, errorMessage);
       }
 
-      throw error;
+      throw platformTarget ? this.platformDependencyInstallError(error, platformTarget) : error;
     } finally {
       if (this.boardDependencyInstallProgress?.session === session) {
         this.boardDependencyInstallProgress = undefined;

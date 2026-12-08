@@ -176,7 +176,7 @@
 .welcome-title {
     display: flex;
     flex-wrap: wrap;
-    align-items: center;
+    align-items: baseline;
     gap: 9px;
 }
 
@@ -185,16 +185,27 @@
 }
 
 .title-brand {
-    display: inline-flex;
-    min-width: 0;
-    align-items: center;
-    gap: 9px;
+    white-space: nowrap;
+
+    &.has-suffix {
+        min-width: 0;
+        white-space: normal;
+        word-break: keep-all;
+    }
+}
+
+.title-wordmark,
+.title-ending {
+    display: inline-block;
+    white-space: nowrap;
 }
 
 .title-logo {
-    display: block;
+    display: inline-block;
     width: auto;
     height: 26px;
+    // 两款字标的下伸笔画在 26px 高时约占 6px。
+    vertical-align: -6px;
     object-fit: contain;
 }
 
@@ -202,12 +213,22 @@
     filter: brightness(0) invert(1);
 }
 
+.title-particle {
+    margin-inline-start: 4px;
+}
+
 .title-chevron {
-    display: block;
+    display: inline-block;
     width: 8px;
     height: 16px;
+    margin-inline-start: 9px;
+    vertical-align: calc((1cap - 16px) / 2);
     opacity: 0.62;
     filter: invert(1);
+}
+
+.login-box[dir="rtl"] .title-chevron {
+    transform: scaleX(-1);
 }
 
 :host-context([data-theme="light"]) {

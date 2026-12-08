@@ -564,6 +564,58 @@ describe('Coder dependency installation and recovery', () => {
     expect(npm.application.updateNotice.calls.allArgs().some(([notice]: any[]) => notice.state === 'done')).toBeFalse();
   });
 
+  it('reports the unavailable pinned SDK and retries that same version before unlocking builds', async () => {
+    const name = '@aily-project/sdk-esp32';
+    const version = '1.0.0';
+    const files = new Set<string>();
+    window['path'].isExists = (file: string) => files.has(file);
+    const board = { boardDependencies: { [name]: version } };
+    npm.installBoardDeps.and.callFake(() => npm.installBoardDependencies(board, false, true, session));
+    npm.cmdService.runAsyncChecked.and.rejectWith(new Error(
+      `npm error code ETARGET\nnpm error notarget No matching version found for ${name}@${version}.`,
+    ));
+
+    await expectAsync(npm.ensureProjectAndBoardDeps('/project', undefined, session)).toBeResolvedTo(false);
+    expect(project.getProjectPlatformDependencyFailure('/project')).toEqual({
+      packageName: name, version, disposition: 'unavailable',
+    });
+    expect(project.getProjectPlatformDependencyFailure('/other')).toBeUndefined();
+    expect(npm.application.updateNotice.calls.mostRecent().args[0].detail).toContain(`${name}@${version}`);
+    expect(window['npm'].run).not.toHaveBeenCalled();
+    await expectAsync(npm.prepareLocalCompileBackend('/project', () => false, () => {}))
+      .toBeRejectedWith(jasmine.objectContaining({ buildOutcome: 'not-started',
+        details: { dependencyFailure: { packageName: name, version, disposition: 'unavailable' } } }));
+
+    npm.cmdService.runAsyncChecked.and.callFake(async () => {
+      ['/sdk/esp32_1.0.0', '/sdk/esp32_1.0.0/boards.txt', '/sdk/esp32_1.0.0/platform.txt']
+        .forEach(file => files.add(file));
+    });
+    await expectAsync(npm.ensureProjectAndBoardDeps('/project', undefined, session)).toBeResolvedTo(true);
+    expect(npm.cmdService.runAsyncChecked.calls.allArgs().map(([command]: [string]) => command)).toEqual([
+      'node "/child/scripts/install-versioned-platform-resource.js" "@aily-project/sdk-esp32" "1.0.0"',
+      'node "/child/scripts/install-versioned-platform-resource.js" "@aily-project/sdk-esp32" "1.0.0"',
+      'node "/child/scripts/install-versioned-platform-resource.js" "@aily-project/sdk-esp32" "1.0.0"',
+    ]);
+    expect(project.getProjectDependencyStatus('/project')).toBe('ready');
+    expect(project.getProjectPlatformDependencyFailure('/project')).toBeUndefined();
+  });
+
+  it('does not mistake a transport error or a different missing npm package for an unavailable SDK', async () => {
+    const name = '@aily-project/sdk-esp32';
+    const version = '1.0.0';
+    const board = { boardDependencies: { [name]: version } };
+    window['path'].isExists = () => false;
+    for (const [message, disposition] of [
+      ['npm error code ETIMEDOUT', 'retryable'],
+      ['npm error code ETARGET\nnpm error notarget No matching version found for transitive-package@1.0.0.', 'blocked'],
+    ]) {
+      npm.cmdService.runAsyncChecked.and.rejectWith(new Error(message));
+      await expectAsync(npm.installBoardDependencies(board, false, true, session)).toBeRejectedWith(jasmine.objectContaining({
+        details: { dependencyFailure: { packageName: name, version, disposition } },
+      }));
+    }
+  });
+
   it('stages an incomplete pinned SDK without running postinstall in the shared npm prefix', async () => {
     const sdk = '/sdk/esp32_1.0.0';
     const files = new Set([sdk, '/app/node_modules/@aily-project/sdk-esp32/package.json']);

@@ -6,7 +6,8 @@ import { NoticeService, WorkflowService } from '@core/app-shell/public-api';
 import { CmdService, LogService } from '@core/platform/public-api';
 import { ProjectService, CODER_BOARD_REQUIRED_MESSAGE, type CoderExecutionPort } from '@domain/project/public-api';
 import { BuilderService, CompileService, BUILD_APPLICATION_PORT } from '@domain/build/public-api';
-import { SerialService, UploaderService, DEVICE_APPLICATION_PORT, selectSerialPort } from '@domain/device/public-api';
+import { SerialService, UploaderService, DEVICE_APPLICATION_PORT, assertSerialRetryDevice,
+  selectSerialPort, throwIfUploadCancelled } from '@domain/device/public-api';
 import { NpmService, DEPENDENCY_APPLICATION_PORT } from '@domain/dependencies/public-api';
 import { BuildApplicationAdapter } from '../build/build-application.adapter';
 import { DeviceApplicationAdapter } from '../device/device-application.adapter';
@@ -179,7 +180,10 @@ export class CoderProjectRuntimeService implements CoderExecutionPort {
     const recoverCloudPreflight = dependencyBlock && requestBoundFallback && this.isActive(path)
       && this.projects.hasCoderCloudPreflightFailure(path);
     if (dependencyBlock && !repairLocalDependencies && !recoverCloudPreflight && !joiningCloudPreparation) {
-      throw Object.assign(new Error(dependencyBlock), { state: 'warn' });
+      const dependencyFailure = this.projects.getProjectPlatformDependencyFailure(path);
+      throw Object.assign(new Error(dependencyBlock), { state: 'warn',
+        ...(dependencyFailure ? { buildOutcome: 'not-started', code: 'CODER_PLATFORM_DEPENDENCY_FAILED',
+          details: { dependencyFailure } } : {}) });
     }
     const session = this.getSession(path);
     if (session.busy) throw new Error(`工程正在${session.busy === 'build' ? '编译' : '上传'}: ${path}`);
@@ -270,17 +274,21 @@ export class CoderProjectRuntimeService implements CoderExecutionPort {
     return { session, ports, selection };
   }
 
-  async upload(path: string, port?: string): Promise<any> {
+  async upload(path: string, port?: string, signal?: AbortSignal, serialRetryDevice?: unknown): Promise<any> {
+    throwIfUploadCancelled(signal);
     if (!await this.projects.ensureCoderBoardSelected(path)) {
       return { state: 'warn', text: CODER_BOARD_REQUIRED_MESSAGE, buildOutcome: 'not-started' };
     }
     return this.run(path, 'upload', async session => {
+      throwIfUploadCancelled(signal);
       if (this.isActive(path)) this.capturePort(session);
       const uploader = session.injector.get(UploaderService);
       let device = '';
       if (uploader.requiresLocalPort()) {
         const { selection } = await this.resolvePort(path, port);
+        throwIfUploadCancelled(signal);
         if (!selection.selected) throw new Error(selection.message);
+        assertSerialRetryDevice(serialRetryDevice, selection.selected);
         session.serial.currentPort = selection.selected.name;
         session.serial.currentPortInfo = { ...selection.selected };
         device = `${selection.selected.type || 'serial'}:${selection.selected.name}`;
@@ -291,7 +299,7 @@ export class CoderProjectRuntimeService implements CoderExecutionPort {
           this.serial.currentPortInfo = session.serial.currentPortInfo;
         }
       }
-      try { return await uploader.upload(); }
+      try { return signal ? await uploader.upload(path, port, undefined, undefined, signal) : await uploader.upload(); }
       finally { if (device) this.uploadDevices.delete(device); }
     });
   }

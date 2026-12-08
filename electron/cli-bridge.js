@@ -19,7 +19,8 @@ const os = require('os');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
-const { watchDiscoveryFile } = require('./cli-discovery-lifecycle');
+const discovery = require('./cli-discovery-lifecycle');
+
 const BRIDGE_VERSION = 1;
 
 function getBridgeDir() {
@@ -40,8 +41,10 @@ function safeWriteDiscoveryFile(filePath, data) {
     } catch (_) {
       /* 某些平台 chmod 可能失败,忽略 */
     }
+    return true;
   } catch (e) {
     console.warn('[cli-bridge] 写发现文件失败:', e && e.message);
+    return false;
   }
 }
 
@@ -62,13 +65,14 @@ function startCliBridge({ handleCommand, getStatus, quitApplication, logger = co
   const pid = process.pid;
   const discoveryFile = getDiscoveryFilePath(pid);
   const instanceId = crypto.randomUUID();
-  let identity = {};
+  let identity;
+  let maintenance;
   let closed = false, published = false;
   let currentProject = getStatus?.()?.project || null;
   const quitCapability = quitApplication ? { applicationQuitVersion: 1 } : {};
 
   const writeDiscovery = (port) => {
-    safeWriteDiscoveryFile(discoveryFile, {
+    return safeWriteDiscoveryFile(discoveryFile, {
       version: BRIDGE_VERSION,
       nativeSaveReceiptVersion: 2,
       ...quitCapability,
@@ -250,20 +254,24 @@ function startCliBridge({ handleCommand, getStatus, quitApplication, logger = co
   });
 
   server.listen(0, '127.0.0.1', async () => {
-    const port = server.address().port;
-
-    identity = await watchDiscoveryFile(discoveryFile, instanceId, logger);
-
+    const address = server.address();
+    if (closed || !address) return;
+    const { port } = address;
+    maintenance = discovery.startDiscoveryFileMaintenance(discoveryFile, instanceId, logger);
+    identity = await maintenance.ready;
     if (closed) return;
-
-    writeDiscovery(port);
-
-    published = true;
-
+    published = writeDiscovery(port);
+    if (!published) {
+      maintenance.close();
+      return;
+    }
     logger.log(`[cli-bridge] 已启动,端口 ${port},发现文件 ${discoveryFile}`);
+    maintenance.prune();
   });
 
   const cleanup = () => {
+    if (!published) return;
+    published = false;
     try {
       fs.unlinkSync(discoveryFile);
     } catch (_) {
@@ -277,7 +285,8 @@ function startCliBridge({ handleCommand, getStatus, quitApplication, logger = co
     getInstanceId: () => instanceId,
     close: () => {
       closed = true;
-
+      maintenance?.close();
+      process.removeListener('exit', cleanup);
       cleanup();
 
       try {
@@ -294,8 +303,7 @@ function startCliBridge({ handleCommand, getStatus, quitApplication, logger = co
       currentProject = nextProject;
 
       const addr = server.address();
-
-      if (addr && published && !closed) writeDiscovery(addr.port);
+      if (addr && identity && !closed) published = writeDiscovery(addr.port) || published;
     },
     getPort: () => {
       if (!published || closed) return null;

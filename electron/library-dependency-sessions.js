@@ -73,6 +73,10 @@ class LibraryDependencySessions {
       return this.runIdentifiedWrite(operation, root, request);
     }
     if (operation === 'begin') {
+      const originalRequest = request?.originalRequest;
+      const tracked = originalRequest?.historyTracking === 'coder-install';
+      if (tracked && (!isRequestId(originalRequest.requestId) || request.requireClean !== true
+        || Object.keys(originalRequest).length !== 2)) throw notStarted('LIBRARY_OPERATION_INVALID', 'Invalid Coder install history request.');
       while (this.sessions.has(root)) await this.sessions.get(root).done;
       if (request?.requireClean && this.libraries.status(root).dirty) {
         throw notStarted('LIBRARY_CHANGES_UNSAVED', '请先保存或放弃手动库变更。');
@@ -88,7 +92,8 @@ class LibraryDependencySessions {
         }
         session.snapshot = JSON.parse(JSON.stringify({ manifest: this.libraries.effective(root), state: this.libraries.states.get(root) }));
         session.snapshot.locals = this.libraries.locals.snapshot(root);
-        session.snapshot.environmentAttempt = await this.libraries.beginEnvironmentAttempt(root, request?.originalRequest, control);
+        session.snapshot.environmentAttempt = await this.libraries.beginEnvironmentAttempt(root, originalRequest, control);
+        if (tracked) session.coderInstallRequestId = originalRequest.requestId;
         this.expire(root, session);
         return { transaction: session.token };
       } catch (error) { this.finish(root, session); throw error; }
@@ -119,8 +124,17 @@ class LibraryDependencySessions {
         else this.expire(root, session);
         throw error;
       }
-      this.finish(root, session);
-      return this.libraries.status(root);
+      let dependencyEnvironment;
+      try {
+        if (operation === 'end' && session.coderInstallRequestId) {
+          const { environment } = await this.libraries.observeEnvironment(root, { requestId: session.coderInstallRequestId });
+          if (environment.status === 'completed' && environment.current === true && environment.beforeHashes)
+            dependencyEnvironment = environment;
+        }
+      } catch {
+        // Persistence already succeeded. A failed readback cannot roll it back or supply an exact history receipt.
+      } finally { this.finish(root, session); }
+      return { ...this.libraries.status(root), ...(dependencyEnvironment ? { dependencyEnvironment } : {}) };
     }
     if (!['mutate', 'patch', 'configure', 'reconcile', 'pendingEnvironment', 'settleLinkedEnvironment', 'removeLocal', 'prepare', 'save', 'discard', 'historyBegin', 'historyCommit', 'historyPreview', 'historyRestore'].includes(operation)) throw new Error('Invalid library operation');
     if (token && !['mutate', 'patch', 'removeLocal'].includes(operation)) throw new Error('Invalid transaction operation');

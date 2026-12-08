@@ -1,4 +1,4 @@
-import { fakeAsync, flushMicrotasks, TestBed } from '@angular/core/testing';
+import { fakeAsync, flushMicrotasks, TestBed, tick } from '@angular/core/testing';
 import { TranslateService } from '@ngx-translate/core';
 import { Subject } from 'rxjs';
 import { _UploaderService } from './uploader.service';
@@ -401,12 +401,29 @@ describe('Uploader command lifecycle during project close', () => {
     flushMicrotasks();
     expect(service.cmdService.spawn).toHaveBeenCalledTimes(1);
     expect(service.cloudUploadInProgress).toBeFalse();
-    output.next({ type: 'stdout', data: 'writing firmware', streamId: 'local-upload' });
+    const { streamId } = service.cmdService.spawn.calls.mostRecent().args[2];
     service.cancel(); flushMicrotasks();
-    expect(service.cmdService.kill).toHaveBeenCalledWith('local-upload');
+    expect(service.cmdService.kill).toHaveBeenCalledWith(streamId, 12000, true);
+    expect(result).toBeUndefined();
+    expect(operation.release).not.toHaveBeenCalled();
+    output.next({ type: 'close', code: 1, streamId, ownershipReleased: true });
+    output.complete(); flushMicrotasks();
     expect(result.state).toBe('warn');
     expect(operation.release).toHaveBeenCalledTimes(1);
     expect(service.uploadInProgress).toBeFalse();
+  }));
+
+  it('stops a silent serial uploader at its deadline and settles only once it closes', fakeAsync(() => {
+    const { outcome } = startProgressUpload();
+    const { streamId } = service.cmdService.spawn.calls.mostRecent().args[2];
+    tick(300000);
+    expect(service.cmdService.kill).toHaveBeenCalledWith(streamId, 12000, true);
+    expect(outcome.result).toBeNull();
+    output.next({ type: 'close', code: 1, streamId, ownershipReleased: true });
+    output.complete(); flushMicrotasks();
+    expect(outcome.result).toEqual(jasmine.objectContaining({
+      code: 'PROJECT_UPLOAD_TIMEOUT', uploadStarted: true, uploadOutcome: 'failed',
+    }));
   }));
 
   for (const mode of ['serial', 'network-ota', 'softdevice']) {
@@ -423,7 +440,8 @@ describe('Uploader command lifecycle during project close', () => {
       const scope = { projectPath: '/project', projectSessionId: 'upload-opening' };
       if (mode === 'serial') {
         expect(service.cmdService.spawn).toHaveBeenCalledOnceWith('node', jasmine.any(Array),
-          { shellProfile: false, cwd: '/project', ...scope }, false);
+          { shellProfile: false, cwd: '/project', streamId: jasmine.any(String),
+            observeExit: true, requireOwnershipRelease: true, ...scope }, false);
       } else {
         expect(service.cmdService.run).toHaveBeenCalledOnceWith(jasmine.any(String), '/project', false, false, scope);
       }
