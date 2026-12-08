@@ -6,13 +6,12 @@ import { checkWifiSdk, type WifiSdkCapability } from './wifi-sdk-capability';
 
 type Values = Record<string, string>;
 type Board = { boardId: string; componentPackageId?: string; packageName: string | null; fqbn: string; requiredMenuOptions: Values;
-  requiredProperties: Values; wifi?: WifiSdkCapability; allowedPropertySets?: Values[];
+  requiredProperties: Values; alternateConfigurations?: { menuOptions: Values; resolvedProperties: Values }[]; wifi?: WifiSdkCapability; allowedPropertySets?: Values[];
   verifiedProfiles?: { boardPackageVersion: string; options: Record<string, string | string[]> }[]; psramInterface?: string; flashBytes: number | null };
 type Verdict = 'supported' | 'unsupported' | 'runtime-check';
 
 function optionVerdict(board: Board, key: string, item: IMenuItem, selected: Values, version: string, selectedFacts: Values): Verdict {
   const required = board.requiredMenuOptions[key];
-  if (required !== undefined && String(item.data) !== required) return 'unsupported';
 
   const facts: Values = item.extra?.sdkMenuProperties || {};
   const keys = Object.keys(facts);
@@ -20,6 +19,18 @@ function optionVerdict(board: Board, key: string, item: IMenuItem, selected: Val
   if (keys.some(k => k in board.requiredProperties && literal(facts[k]) && facts[k] !== board.requiredProperties[k])) return 'unsupported';
 
   const resolved = { ...selectedFacts, ...facts };
+  if (required !== undefined && String(item.data) !== required) {
+    const matches = board.alternateConfigurations?.filter(alternate =>
+      Object.entries(board.requiredMenuOptions).every(([name, expected]) =>
+        (name === key ? String(item.data) : selected[name]) === (alternate.menuOptions[name] ?? expected))
+      && Object.entries(alternate.resolvedProperties).every(([name, expected]) =>
+        !literal(resolved[name]) || resolved[name] === expected));
+    if (!matches?.length) return 'unsupported';
+    if (!matches.some(alternate => Object.keys(alternate.resolvedProperties).every(name => literal(resolved[name])))) {
+      return 'runtime-check';
+    }
+  }
+
   const constrained = board.allowedPropertySets?.some(set => keys.some(k => k in set));
   const matches = constrained ? board.allowedPropertySets!.filter(set =>
     Object.keys(set).every(k => !literal(resolved[k]) || resolved[k] === set[k])) : [];
