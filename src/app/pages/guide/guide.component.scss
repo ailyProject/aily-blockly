@@ -1,5 +1,7 @@
 :host {
   overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--aily-scrollbar-thumb) var(--aily-scrollbar-track);
 }
 
 .guide-box {
