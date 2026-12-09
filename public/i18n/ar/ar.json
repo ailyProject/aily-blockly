@@ -23,6 +23,14 @@
     "SURFACE_ERROR": "العرض المصغّر غير متاح",
     "SURFACE_TITLE": "عرض {{toolId}} {{surface}}"
   },
+  "BLOCKLY_FUNCTION_VIEW": {
+    "LABEL": "عرض دالة أو الملف بالكامل",
+    "ALL": "الملف بالكامل",
+    "GLOBAL": "التعريفات العامة",
+    "OTHER": "كتل أخرى",
+    "BLOCKS": "كتلة",
+    "UNNAMED": "دالة بلا اسم()"
+  },
     "CLOUD_SPACE_ERRORS": {
         "PUBLISH_FAILED": "تعذر نشر المشروع",
         "WORKSPACE_PROJECT_NOT_FOUND": "المشروع غير موجود",

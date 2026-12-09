@@ -23,6 +23,14 @@
     "SURFACE_ERROR": "Vista compacta no disponible",
     "SURFACE_TITLE": "Vista {{toolId}} {{surface}}"
   },
+  "BLOCKLY_FUNCTION_VIEW": {
+    "LABEL": "Ver una función o el archivo completo",
+    "ALL": "Archivo completo",
+    "GLOBAL": "Definiciones globales",
+    "OTHER": "Otros bloques",
+    "BLOCKS": "bloques",
+    "UNNAMED": "Función sin nombre()"
+  },
     "CLOUD_SPACE_ERRORS": {
         "PUBLISH_FAILED": "No se pudo publicar el proyecto",
         "WORKSPACE_PROJECT_NOT_FOUND": "Proyecto no encontrado",

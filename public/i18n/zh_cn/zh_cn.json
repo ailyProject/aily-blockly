@@ -28,7 +28,8 @@
     "ALL": "整个文件",
     "GLOBAL": "全局定义",
     "OTHER": "其他积木",
-    "BLOCKS": "块"
+    "BLOCKS": "块",
+    "UNNAMED": "未命名函数()"
   },
   "CODER_TABS": {
     "PROJECTS": "工程",

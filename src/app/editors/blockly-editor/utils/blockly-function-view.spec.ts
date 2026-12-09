@@ -157,8 +157,11 @@ for (const virtual of [false, true]) describe(`Blockly function display preserve
     view.setScope(''); expect(workspace.getBlocksBoundingBox()).toEqual(original);
   });
 
-  it('updates renamed options and recovers safely if the selected function is deleted', async () => {
-    view.setScope(second.id); second.setFieldValue('renamed', 'NAME'); await settle();
+  it('labels unnamed and renamed options and recovers safely if the selected function is deleted', async () => {
+    view.setScope(second.id);
+    second.setFieldValue('', 'NAME'); await settle();
+    expect(state.options.find(option => option.id === second.id)!.label).toBe('BLOCKLY_FUNCTION_VIEW.UNNAMED');
+    second.setFieldValue('renamed', 'NAME'); await settle();
     expect(state.options.find(option => option.id === second.id)!.label).toBe('renamed()');
     second.dispose(false); await settle();
     expect(state.scopeId).toBe(''); expect(isBlocklyFunctionViewBlockVisible(first)).toBeTrue();

@@ -23,6 +23,14 @@
     "SURFACE_ERROR": "コンパクト表示を利用できません",
     "SURFACE_TITLE": "{{toolId}} {{surface}} ビュー"
   },
+  "BLOCKLY_FUNCTION_VIEW": {
+    "LABEL": "関数またはファイル全体を表示",
+    "ALL": "ファイル全体",
+    "GLOBAL": "グローバル定義",
+    "OTHER": "その他のブロック",
+    "BLOCKS": "ブロック",
+    "UNNAMED": "名前のない関数()"
+  },
     "CLOUD_SPACE_ERRORS": {
         "PUBLISH_FAILED": "プロジェクトの公開に失敗しました",
         "WORKSPACE_PROJECT_NOT_FOUND": "プロジェクトが見つかりません",

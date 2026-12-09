@@ -128,6 +128,7 @@ export class MainWindowComponent implements OnDestroy {
   onboardingConfig = null;
   private oauthResultListener: (() => void) | null = null;
   private exampleListListener: (() => void) | null = null;
+  private settingChangedListener: (() => void) | null = null;
   private configNoticeSubscription: Subscription | null = null;
   private projectContextSubscription: Subscription | null = null;
   private projectStateSubscription: Subscription | null = null;
@@ -265,17 +266,9 @@ export class MainWindowComponent implements OnDestroy {
       this.cd.detectChanges();
     });
 
-    // 语言设置变化后，重新加载项目
-    window['ipcRenderer']?.on?.('setting-changed', async (event, data) => {
+    this.settingChangedListener = window['ipcRenderer']?.on?.('setting-changed', async () => {
       await this.configService.load();
-      if (data.action == 'language-changed' && this.router.url.includes('/main/blockly-editor')) {
-        console.log('mainwindow setLanguage', data);
-        this.projectService.save();
-        setTimeout(() => {
-          this.projectService.projectOpen();
-        }, 100);
-      }
-    });
+    }) ?? null;
   }
 
   private handleLoginDialogRequest(state: LoginDialogRequestState | null): void {
@@ -523,6 +516,8 @@ export class MainWindowComponent implements OnDestroy {
     this.oauthResultListener = null;
     this.exampleListListener?.();
     this.exampleListListener = null;
+    this.settingChangedListener?.();
+    this.settingChangedListener = null;
   }
 
   private watchConfigNotices() {

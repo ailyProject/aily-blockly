@@ -23,6 +23,14 @@
     "SURFACE_ERROR": "Vue compacte indisponible",
     "SURFACE_TITLE": "Vue {{toolId}} {{surface}}"
   },
+  "BLOCKLY_FUNCTION_VIEW": {
+    "LABEL": "Afficher une fonction ou le fichier entier",
+    "ALL": "Fichier entier",
+    "GLOBAL": "Définitions globales",
+    "OTHER": "Autres blocs",
+    "BLOCKS": "blocs",
+    "UNNAMED": "Fonction sans nom()"
+  },
     "CLOUD_SPACE_ERRORS": {
         "PUBLISH_FAILED": "Échec de la publication du projet",
         "WORKSPACE_PROJECT_NOT_FOUND": "Projet introuvable",

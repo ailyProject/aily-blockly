@@ -23,6 +23,14 @@
     "SURFACE_ERROR": "간략 보기를 사용할 수 없음",
     "SURFACE_TITLE": "{{toolId}} {{surface}} 보기"
   },
+  "BLOCKLY_FUNCTION_VIEW": {
+    "LABEL": "함수 또는 전체 파일 보기",
+    "ALL": "전체 파일",
+    "GLOBAL": "전역 정의",
+    "OTHER": "기타 블록",
+    "BLOCKS": "블록",
+    "UNNAMED": "이름 없는 함수()"
+  },
     "CLOUD_SPACE_ERRORS": {
         "PUBLISH_FAILED": "프로젝트 공개에 실패했습니다",
         "WORKSPACE_PROJECT_NOT_FOUND": "프로젝트를 찾을 수 없습니다",
