@@ -4,7 +4,7 @@ import type { BuildLocalFallbackControl } from '../../../../utils/cloud-build-pr
 /** Project-addressed Coder execution; the active UI tab is never an execution target. */
 export interface CoderExecutionPort {
   build(projectPath: string, options?: { preprocessOnly?: boolean; clearCache?: boolean; requestId?: string;
-    localFallback?: BuildLocalFallbackControl }): Promise<any>;
+    backend?: 'local'; localFallback?: BuildLocalFallbackControl }): Promise<any>;
   upload(projectPath: string, port?: string, signal?: AbortSignal): Promise<any>;
   cancel(projectPath: string, kind: 'build' | 'upload'): void;
 }

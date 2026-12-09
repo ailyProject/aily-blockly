@@ -51,6 +51,7 @@ interface DiskCompileOptions {
   recordProjectDelivery?: boolean;
   graphSemanticRevision?: string;
   requestId?: string;
+  backend?: 'local';
   localFallback?: BuildLocalFallbackControl;
 }
 
@@ -161,8 +162,10 @@ export class CompileService {
   private async compileAttemptWithBackend(options: DiskCompileOptions, retryLocally = false): Promise<DiskCompileResult> {
     options = { ...options, requestId: options.requestId ?? crypto.randomUUID() };
     const root = (options.projectPath || this.projectService.currentProjectPath || '').trim();
+    const explicitLocal = options.backend === 'local';
+    const prepareLocal = retryLocally || explicitLocal;
     const context: DiskCompileContext = {
-      cloud: this.configService.getCompileBackend() === 'cloud' && this.projectService.isCloudBuild(root),
+      cloud: !explicitLocal && this.configService.getCompileBackend() === 'cloud' && this.projectService.isCloudBuild(root),
       settingsKey: this.configService.getCompileSettingsKey(),
     };
     if (context.cloud) context.settings = { ...this.configService.getCloudBuildSettings() };
@@ -185,7 +188,7 @@ export class CompileService {
     const projectCurrent = this.projectService.captureCurrentProjectGuard();
     const explicitCoderBuild = coder && !options.preprocessOnly && !options.graphSemanticRevision && !options.recordProjectDelivery;
     const dependencyContextCurrent = () => projectCurrent() && context.settingsKey === this.configService.getCompileSettingsKey();
-    if (!context.cloud && !retryLocally) {
+    if (!context.cloud && !prepareLocal) {
       const status = explicitCoderBuild ? this.projectService.getProjectDependencyStatus(root) : undefined;
       if (status === 'idle' || status === 'installing') {
         // Local dependencies may acquire the installation workflow, so wait before starting the compiler.
@@ -256,7 +259,7 @@ export class CompileService {
     const execution = await capture.run(async () => {
     try {
       if (this.cancelled) throw new Error(this.t('CANCELLED_TITLE'));
-      if (!projectCurrent() || (explicitCoderBuild && !dependencyContextCurrent())) {
+      if (!projectCurrent() || ((explicitCoderBuild || explicitLocal) && !dependencyContextCurrent())) {
         throw Object.assign(buildSourceStale('project', 'Build project or settings changed before compilation.'), { buildOutcome: 'not-started' });
       }
       context.backendOperation = this.projectService.beginBuildBackendOperation(root);
@@ -270,6 +273,15 @@ export class CompileService {
         capture.append(`AI requested local compilation after cloud build ${fallback.fromRequestId}.\n`);
         await this.switchCloudCompileToLocal(root, context);
         await fallback.assertCurrent();
+      } else if (explicitLocal) {
+        if (context.backendOperation.isNested) {
+          throw Object.assign(new Error('A build already owns the project backend.'), { code: 'BUILD_BACKEND_UNAVAILABLE', buildOutcome: 'not-started' });
+        }
+        capture.append('Explicit local build backend requested.\n');
+        await this.switchCloudCompileToLocal(root, context, options.preprocessOnly === true);
+        if (!dependencyContextCurrent()) {
+          throw Object.assign(buildSourceStale('project', 'Build project or settings changed during local preparation.'), { buildOutcome: 'not-started' });
+        }
       } else if (retryLocally) {
         await this.switchCloudCompileToLocal(root, context);
       }
@@ -293,7 +305,7 @@ export class CompileService {
           };
         } catch { /* Failure to capture an exact source only withholds the fallback offer. */ }
       }
-      if (!fallback && !retryLocally && this.configService.getCompileBackend() === 'cloud') {
+      if (!fallback && !prepareLocal && this.configService.getCompileBackend() === 'cloud') {
         let recheckFailedPreparation = !!context.assertCloudFailureSource;
         if (context.cloud && explicitCoderBuild) {
           await this.waitForDependencies(dependencyContextCurrent, async signal => {
@@ -323,7 +335,7 @@ export class CompileService {
         return { success: false, result: { state: 'error', text: 'PROTOCOL_UNSUPPORTED: Cloud compilation does not support simulator or delivery builds.' } };
       }
 
-      if (context.cloud || retryLocally || fallback) {
+      if (context.cloud || prepareLocal || fallback) {
         const blocked = await this.checkCompileDependencies(root, context.cloud);
         if (this.cancelled) throw new Error(this.t('CANCELLED_TITLE'));
         if (context.cloud && (!projectCurrent() || context.settingsKey !== this.configService.getCompileSettingsKey())) {
@@ -354,7 +366,7 @@ export class CompileService {
         ...(unsupported ? { fullStdErr: detail } : {}),
         ...(typeof error?.code === 'string' ? { code: error.code } : {}),
         ...(error?.details?.dependencyFailure ? { details: { dependencyFailure: error.details.dependencyFailure } } : {}),
-        ...(error?.buildOutcome ? { buildOutcome: error.buildOutcome } : {}) } };
+        ...(error?.buildOutcome ? { buildOutcome: error.buildOutcome } : explicitLocal ? { buildOutcome: 'not-started' } : {}) } };
     } finally {
       if (this.application.currentProcessState === 'BUILDING') this.application.finishBuild(false, 'Build preparation failed');
       context.backendOperation?.release();
@@ -394,7 +406,7 @@ export class CompileService {
     }
   }
 
-  private async switchCloudCompileToLocal(root: string, context: DiskCompileContext): Promise<void> {
+  private async switchCloudCompileToLocal(root: string, context: DiskCompileContext, preserveCloudArtifact = false): Promise<void> {
     if (this.cancelled) throw new Error('Build cancelled.');
     if (root !== this.projectService.currentProjectPath || context.settingsKey !== this.configService.getCompileSettingsKey()) {
       throw new Error('BUILD_SOURCE_STALE: Cloud build settings or the active project changed; build again.');
@@ -404,7 +416,7 @@ export class CompileService {
     this.application.updateNotice({ title: this.t('PREPARING_TITLE'),
       text: this.translate.instant('CLOUD_BUILD.PREPARING_LOCAL'), state: 'doing', progress: 0,
       setTimeout: 0, stop: () => this.cancel() });
-    await this.npmService.prepareLocalCompileBackend(root, () => this.cancelled, () => this.cancel());
+    await this.npmService.prepareLocalCompileBackend(root, () => this.cancelled, () => this.cancel(), { preserveCloudArtifact });
   }
 
   private async checkCompileDependencies(root: string, cloud = false) {
@@ -452,7 +464,7 @@ export class CompileService {
     let compiledHash: string | undefined;
     let buildStatus: 'success' | 'failed' = 'failed';
     let finishReason: string | undefined;
-    const cloudOrigin = context.cloud || options.localFallback?.local !== undefined;
+    const boundToActiveSettings = context.cloud || options.localFallback?.local !== undefined || options.backend === 'local';
 
     try {
       const assertBufferCurrent = async () => {
@@ -461,14 +473,16 @@ export class CompileService {
         }
       };
       const assertCloudContext = () => {
-        if (!cloudOrigin) return;
+        if (!boundToActiveSettings) return;
         if (this.configService.getCompileSettingsKey() !== context.settingsKey
           || this.projectService.currentProjectPath !== root) {
-          throw new Error('BUILD_SOURCE_STALE: Cloud build settings or the active project changed; build again.');
+          throw buildSourceStale('settings', 'Build settings or the active project changed; build again.');
         }
       };
       assertCloudContext();
-      if (!context.cloud) await window['cloudBuild']?.invalidate?.({ projectPath: root });
+      if (!context.cloud && !(options.backend === 'local' && options.preprocessOnly)) {
+        await window['cloudBuild']?.invalidate?.({ projectPath: root });
+      }
       // Ignore only publisher-owned result metadata, which updateCodeHash writes.
       const assertManifest = captureBuildRequestGuard(() => {
         const { codeHash: _hash, buildInfo: _info, ...manifest } = JSON.parse(window['fs'].readFileSync(packagePath, 'utf8'));

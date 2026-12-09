@@ -822,7 +822,8 @@ export class NpmService {
   }
 
   /** 云任务已撤销后，在原任务内补齐本地编译依赖，保留取消和项目身份检查。 */
-  async prepareLocalCompileBackend(projectPath: string, isCancelled: () => boolean, stop: () => void): Promise<void> {
+  async prepareLocalCompileBackend(projectPath: string, isCancelled: () => boolean, stop: () => void,
+    { preserveCloudArtifact = false } = {}): Promise<void> {
     const session = this.prjService.getProjectDependencySession(projectPath);
     const project = this.getDependencyProject(session);
     const guard = () => {
@@ -834,7 +835,7 @@ export class NpmService {
     this.localCompilePreparation = preparation;
     try {
       guard();
-      await window['cloudBuild']?.invalidate?.({ projectPath });
+      if (!preserveCloudArtifact) await window['cloudBuild']?.invalidate?.({ projectPath });
       guard();
       if (this.configService.isCoderProduct() && this.prjService.isAilyCodeProject(projectPath)) {
         // A failed cloud preflight can leave a new/error dependency session.

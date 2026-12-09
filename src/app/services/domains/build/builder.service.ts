@@ -75,6 +75,7 @@ export class BuilderService {
     requestId?: string;
     expectedProjectPath?: string;
     clearCache?: boolean;
+    backend?: 'local';
     localFallback?: BuildLocalFallbackControl;
   } = {}) {
     const activePath = this.projectService.currentProjectPath;
@@ -92,6 +93,7 @@ export class BuilderService {
       if (coder) return await this.buildFromProjectPath(targetPath, options);
       return await this.buildCurrentBlocklyProject(targetPath, {
         source: options.source, requestId: options.requestId, clearCache: options.clearCache,
+        ...(options.backend ? { backend: options.backend } : {}),
         ...(options.localFallback ? { localFallback: options.localFallback } : {}),
         ...(options.preprocessOnly ? { preprocessOnly: true } : {}),
       });
@@ -145,6 +147,7 @@ export class BuilderService {
       requestId?: string;
       clearCache?: boolean;
       preprocessOnly?: boolean;
+      backend?: 'local';
       localFallback?: BuildLocalFallbackControl;
     },
   ) {
@@ -209,7 +212,7 @@ export class BuilderService {
   }
 
   private async buildFromProjectPath(projectPath: string, options: { preprocessOnly?: boolean; source?: BuildResultSnapshot['source']; requestId?: string;
-    localFallback?: BuildLocalFallbackControl } = {}, retryLocally = false) {
+    backend?: 'local'; localFallback?: BuildLocalFallbackControl } = {}, retryLocally = false) {
     let compileResult: Awaited<ReturnType<CompileService['runCompileFromDisk']>>;
     try {
       await this.persistActiveCoderProjectBeforeBuild(projectPath);

@@ -148,6 +148,19 @@ describe('Coder concurrent process integration', () => {
     expect(sourceCurrent).toHaveBeenCalledTimes(1);
   });
 
+  it('admits an explicit local build after cloud preflight fails, without joining an active dependency installation', async () => {
+    const builder = spyOn(runtime.getSession('/a').injector.get(BuilderService), 'build').and.resolveTo({ state: 'done' });
+    const options = { backend: 'local' as const, requestId: 'local-only', preprocessOnly: true };
+    project.getProjectDependencyBlockMessage.and.returnValue('dependency preparation is running');
+    await expectAsync(runtime.build('/a', options)).toBeRejectedWith(jasmine.objectContaining({ buildOutcome: 'not-started' }));
+    expect(builder).not.toHaveBeenCalled();
+
+    project.getProjectDependencyBlockMessage.and.returnValue('cloud preflight failed');
+    project.hasCoderCloudPreflightFailure.and.returnValue(true);
+    await runtime.build('/a', options);
+    expect(builder).toHaveBeenCalledOnceWith('/a', options);
+  });
+
   for (const state of ['done', 'error']) it(`owns the project while a notification retries locally and reports ${state}`, async () => {
     const session = runtime.getSession('/a');
     let complete!: () => void;
