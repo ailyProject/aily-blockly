@@ -23,6 +23,14 @@
     "SURFACE_ERROR": "Kompaktansicht nicht verfügbar",
     "SURFACE_TITLE": "Ansicht {{toolId}} {{surface}}"
   },
+  "BLOCKLY_FUNCTION_VIEW": {
+    "LABEL": "Funktion oder gesamte Datei anzeigen",
+    "ALL": "Gesamte Datei",
+    "GLOBAL": "Globale Definitionen",
+    "OTHER": "Weitere Blöcke",
+    "BLOCKS": "Blöcke",
+    "UNNAMED": "Unbenannte Funktion()"
+  },
     "CLOUD_SPACE_ERRORS": {
         "PUBLISH_FAILED": "Projekt konnte nicht veröffentlicht werden",
         "WORKSPACE_PROJECT_NOT_FOUND": "Projekt nicht gefunden",

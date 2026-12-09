@@ -28,7 +28,8 @@
     "ALL": "Whole file",
     "GLOBAL": "Global definitions",
     "OTHER": "Other blocks",
-    "BLOCKS": "blocks"
+    "BLOCKS": "blocks",
+    "UNNAMED": "Unnamed function()"
   },
   "CODER_TABS": {
     "PROJECTS": "Projects",

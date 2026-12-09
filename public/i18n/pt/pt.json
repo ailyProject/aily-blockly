@@ -23,6 +23,14 @@
     "SURFACE_ERROR": "Visualização compacta indisponível",
     "SURFACE_TITLE": "Visualização {{toolId}} {{surface}}"
   },
+  "BLOCKLY_FUNCTION_VIEW": {
+    "LABEL": "Exibir uma função ou o arquivo inteiro",
+    "ALL": "Arquivo inteiro",
+    "GLOBAL": "Definições globais",
+    "OTHER": "Outros blocos",
+    "BLOCKS": "blocos",
+    "UNNAMED": "Função sem nome()"
+  },
     "CLOUD_SPACE_ERRORS": {
         "PUBLISH_FAILED": "Falha ao publicar o projeto",
         "WORKSPACE_PROJECT_NOT_FOUND": "Projeto não encontrado",

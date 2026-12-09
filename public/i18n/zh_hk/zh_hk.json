@@ -28,7 +28,8 @@
     "ALL": "整個檔案",
     "GLOBAL": "全域定義",
     "OTHER": "其他積木",
-    "BLOCKS": "塊"
+    "BLOCKS": "塊",
+    "UNNAMED": "未命名函式()"
   },
   "CODER_TABS": {
     "PROJECTS": "專案",

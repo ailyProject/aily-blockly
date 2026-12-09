@@ -20,6 +20,7 @@ export class TranslationService {
 
   // 记录已加载的语言
   private loadedLanguages: Set<string> = new Set();
+  private languageRequest = 0;
 
   constructor(
     private translate: TranslateService,
@@ -81,19 +82,25 @@ export class TranslationService {
 
   async setLanguage(lang: string, options: { persist?: boolean } = {}) {
     const normalizedLang = normalizeLanguageCode(lang);
+    const persist = options.persist !== false;
+    const request = ++this.languageRequest;
+    // Broadcasts can arrive while a previous window-local catalog is still loading.
+    const superseded = () => !persist && request !== this.languageRequest;
 
     // 检查该语言是否已加载
     if (!this.loadedLanguages.has(normalizedLang)) {
       // 如果未加载，先加载语言数据
       const languageData = await this.getLanguageData(normalizedLang);
+      if (superseded()) return normalizedLang;
       this.translate.setTranslation(normalizedLang, languageData);
       this.loadedLanguages.add(normalizedLang);
     }
 
     // 使用该语言
     await lastValueFrom(this.translate.use(normalizedLang));
+    if (superseded()) return normalizedLang;
     this.configService.data['selectedLanguage'] = normalizedLang;
-    if (options.persist !== false) {
+    if (persist) {
       await this.configService.save();
     }
     return normalizedLang;

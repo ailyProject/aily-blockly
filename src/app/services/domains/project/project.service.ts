@@ -1445,6 +1445,7 @@ export class ProjectService {
   private activeProjectViewReservation?: ProjectViewReservation;
   private activeProjectDirectory?: ProjectStorageAttachment;
   private projectNavigationIntentRevision = 0;
+  private coderSaveClosePending = false;
   private closedRestartSession?: { project: string; sessionId: string };
   private readonly projectLifecycle = new ProjectLifecycleGate();
   private dependencyLifecycleState?: ProjectDependencyLifecycle;
@@ -5009,6 +5010,10 @@ export class ProjectService {
     return targetProjectPath;
   }
 
+  get isCoderSaveClosePending(): boolean {
+    return this.coderSaveClosePending;
+  }
+
   async close(options: { save?: boolean; lifecycleOwner?: symbol;
     onViewActivated?: (project: string | null, revision: number) => void | Promise<void> } = {}) {
     if (this.coderOperationsSubject.value.size) {
@@ -5053,6 +5058,20 @@ export class ProjectService {
 
     try {
       const closingPaths = [...new Set([...paths, opening?.path].filter((path): path is string => !!path))];
+      const path = this.currentProjectPath;
+      const mode = options.save && path ? this.getProjectMode(path) : null;
+      const saveCoder = options.save === true && !!path && (mode === 'coder'
+        || this.coderProjects.some(project => this.isSameProjectPath(project.path, path)));
+      const retainedCoderPaths = saveCoder ? this.coderProjects.map(project => project.path)
+        .filter(project => !this.isSameProjectPath(project, path)) : [];
+      if (saveCoder) {
+        if (mode !== 'coder') throw new ProjectLifecycleError('PROJECT_SAVE_FAILED', '无法确认当前 Coder 项目类型，已保留编辑器。');
+        // Returning home disposes the retained editors too. Saving the active
+        // project grants no authority to write or discard the other buffers.
+        await this.assertCoderProjectsSaved(retainedCoderPaths);
+        // Keep the iframe mounted for save/status while blocking input until disposal.
+        this.coderSaveClosePending = true;
+      }
 
       // A child window may veto close. Keep the editor and dependency session
       // intact until all user-visible close decisions have succeeded.
@@ -5074,22 +5093,34 @@ export class ProjectService {
 
       // Tool-triggered close must protect both the save and disposal, without
       // an await gap in which another project can become active.
-      const path = this.currentProjectPath;
-
-      if (options.save && path && this.getBlocklyProjectLoadStatus(path).ready) {
+      if (options.save && path && (saveCoder || this.getBlocklyProjectLoadStatus(path).ready)) {
         const saved = await this.save(path);
 
         if (!saved.success) throw new ProjectLifecycleError('PROJECT_SAVE_FAILED', `关闭项目前保存失败：${saved.error || '未知错误'}`);
       }
 
-      for (const project of closingPaths) {
-        if (this.isSameProjectPath(project, path) && this.getProjectMode(project) === 'blockly') {
-          if (!(await this.discardDepartingBlocklyProject(project, false, options.save === true ? undefined : 'discard'))) return false;
-        } else await this.discardLibraryChanges(project);
+      if (saveCoder) {
+        await this.assertCoderProjectsSaved([...retainedCoderPaths, path]);
+      } else {
+        for (const project of closingPaths) {
+          if (this.isSameProjectPath(project, path) && this.getProjectMode(project) === 'blockly') {
+            if (!(await this.discardDepartingBlocklyProject(project, false, options.save === true ? undefined : 'discard'))) return false;
+          } else await this.discardLibraryChanges(project);
+        }
       }
 
       return await this.closeInternal(closingPaths, options.onViewActivated);
-    } finally { lease.release(); }
+    } finally {
+      this.coderSaveClosePending = false;
+      lease.release();
+    }
+  }
+
+  private async assertCoderProjectsSaved(paths: readonly string[]): Promise<void> {
+    for (const path of paths) {
+      if (await this.application.hasSavedCoderProject(path).catch(() => false)) continue;
+      throw new ProjectLifecycleError('PROJECT_CLOSE_UNSAVED_CHANGES', `无法确认 Coder 项目已保存，请处理后重试：${path}`);
+    }
   }
 
   private async observeProjectCommandStop(

@@ -23,6 +23,14 @@
     "SURFACE_ERROR": "Компактное представление недоступно",
     "SURFACE_TITLE": "Представление {{toolId}} {{surface}}"
   },
+  "BLOCKLY_FUNCTION_VIEW": {
+    "LABEL": "Показать функцию или весь файл",
+    "ALL": "Весь файл",
+    "GLOBAL": "Глобальные определения",
+    "OTHER": "Другие блоки",
+    "BLOCKS": "блоков",
+    "UNNAMED": "Функция без имени()"
+  },
     "CLOUD_SPACE_ERRORS": {
         "PUBLISH_FAILED": "Не удалось опубликовать проект",
         "WORKSPACE_PROJECT_NOT_FOUND": "Проект не найден",
