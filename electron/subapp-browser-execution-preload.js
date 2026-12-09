@@ -1,8 +1,22 @@
 'use strict';
 
-// Scoped one-way MessagePort delivery only. No contextBridge, invoke, Node, file,
+// Scoped one-way delivery only. No contextBridge, invoke, Node, file,
 // compiler, Agent credentials, arbitrary IPC or localhost access is exposed.
 const { ipcRenderer } = require('electron');
+
+let windowTitle;
+
+ipcRenderer.on('subapp-browser-window-title', (_event, title) => {
+    if (!windowTitle) {
+        windowTitle = document.createElement('header');
+        windowTitle.id = 'aily-simulator-window-title';
+
+        document.body.prepend(windowTitle);
+    }
+
+    windowTitle.textContent = title;
+});
+
 ipcRenderer.on('subapp-browser-execution-port', (event, data) => {
     if (data?.protocol !== 'aily-browser-execution-v1' || event.ports.length !== 1
         || !['host', 'connection'].includes(data.role)
