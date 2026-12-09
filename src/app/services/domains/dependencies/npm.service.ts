@@ -13,7 +13,7 @@ import {
 import { API } from '../../../configs/api.config';
 import { ProjectService, type PlatformDependencyFailure } from '@domain/project/public-api';
 import { TranslateService } from '@ngx-translate/core';
-import { satisfies, valid, gt, minVersion, coerce } from 'semver';
+import { satisfies, valid, validRange, gt, minVersion, coerce } from 'semver';
 
 import {
   resolvePlatformPackageDirOnDisk,
@@ -2281,7 +2281,8 @@ export class NpmService {
   /**
    * 检查顶层依赖，并递归检查积木库声明的其他积木库依赖。
    */
-  async installedOk(path: string, session?: ProjectDependencySession, inventory?: { value?: CloudDependencyInventory; error?: unknown }): Promise<boolean> {
+  async installedOk(path: string, session?: ProjectDependencySession, inventory?: { value?: CloudDependencyInventory; error?: unknown },
+    checkBlocklyLibraryVersions = false): Promise<boolean> {
     if (this.isCloudBuild(path)) {
       // 将同一次扫描结果交给源码准备步骤，避免依赖检查通过后立即重复扫描。
       const ownerSession = session ?? this.prjService.getProjectDependencySession(path);
@@ -2310,6 +2311,12 @@ export class NpmService {
 
       const packageJson = JSON.parse(window['fs'].readFileSync(packageJsonPath, 'utf8'));
       const dependencies = { ...(packageJson.dependencies || {}), ...(packageJson.devDependencies || {}) };
+      let lockedPackages: Record<string, { version?: string; dependencies?: Record<string, string>; devDependencies?: Record<string, string> }> | undefined;
+      if (checkBlocklyLibraryVersions) {
+        const lockPath = ['npm-shrinkwrap.json', 'package-lock.json']
+          .map(name => window['path'].join(path, name)).find(file => window['path'].isExists(file));
+        if (lockPath) lockedPackages = JSON.parse(window['fs'].readFileSync(lockPath, 'utf8')).packages;
+      }
       const pending = Object.keys(dependencies);
       const checked = new Set<string>();
 
@@ -2334,6 +2341,13 @@ export class NpmService {
 
         if (isAilyLibraryPackageName(name)) {
           const dependencyPackageJson = JSON.parse(window['fs'].readFileSync(dependencyPackageJsonPath, 'utf8'));
+          const requested = dependencies[name];
+          if (checkBlocklyLibraryVersions && typeof requested === 'string' && validRange(requested)) {
+            if (!satisfies(dependencyPackageJson.version, requested)) return false;
+            const lockedRoot = lockedPackages?.[''];
+            if (lockedRoot && ((lockedRoot.devDependencies?.[name] ?? lockedRoot.dependencies?.[name]) !== requested
+              || lockedPackages?.[`node_modules/${name}`]?.version !== dependencyPackageJson.version)) return false;
+          }
 
           for (const childName of Object.keys(dependencyPackageJson.dependencies || {})) {
             if (isAilyLibraryPackageName(childName)) {
@@ -2384,9 +2398,10 @@ export class NpmService {
       return this.installCoderProjectDependencies(projectPath, options, session);
     }
 
-    // 已完整安装则不再跑 npm install，缩短冷启动
+    // 本地 Blockly 工程重开时，库目录存在仍需核对版本和已保存的 npm 锁。
+    const managedBlockly = !this.isAilyCodeProjectRoot(projectPath);
     const inventory: { value?: CloudDependencyInventory } = {};
-    const installed = await this.installedOk(projectPath, session, inventory);
+    const installed = await this.installedOk(projectPath, session, inventory, managedBlockly);
     this.assertDependencySession(session);
     if (installed) {
       return this.ensureCoderDependencyLibrarySources(projectPath, options, session, inventory.value);
@@ -2414,7 +2429,7 @@ export class NpmService {
     this.invalidateCloudDependencyInventory(session);
     let installFailure: unknown;
     try {
-      if (!this.isAilyCodeProjectRoot(projectPath)) {
+      if (managedBlockly) {
         const host = window['libraryDependencies'];
         if (host?.environmentVersion !== 2 || typeof host.reconcile !== 'function') throw new Error('The matching dependency environment publisher is unavailable.');
         const registry = this.configService.getNpmRegistryForProject(projectPackageJson);
@@ -2429,7 +2444,7 @@ export class NpmService {
     }
     this.assertDependencySession(session);
 
-    const installedAfterAttempt = await this.installedOk(projectPath, session, inventory);
+    const installedAfterAttempt = await this.installedOk(projectPath, session, inventory, managedBlockly);
     this.assertDependencySession(session);
     if (!installedAfterAttempt) {
       const detail = projectDependencyInstallDiagnostic(installFailure) || 'npm install 执行完成但依赖检查未通过';
