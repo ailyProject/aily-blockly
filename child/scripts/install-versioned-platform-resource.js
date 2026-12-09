@@ -4,8 +4,11 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { findToolPayload, platformResourcePaths } = require('./platform-resource-layout.cjs');
+const { downloadCompilerArchive } = require('./compiler-archive-download.cjs');
 
 const RESOURCE_ENV = { sdk: 'AILY_SDK_PATH', compiler: 'AILY_COMPILERS_PATH', tool: 'AILY_TOOLS_PATH' };
+// These registry wrappers accept a complete archive beside postinstall.js.
+const MANAGED_ESP_RV32_VERSIONS = new Set(['13.2.0', '14.2.0', '15.2.0']);
 
 function readExisting(read, fallback) {
     try {
@@ -29,7 +32,16 @@ function hasPayload(directory, kind, name) {
     return findToolPayload(name, process.platform === 'win32', isFile, list).length > 0;
 }
 
-function installVersionedPlatformResource(packageName, version, registry = '') {
+function runNpm(args, env) {
+    const npm = path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');
+    const result = fs.existsSync(npm)
+        ? spawnSync(process.execPath, [npm, ...args], { env, stdio: 'inherit', windowsHide: true })
+        : spawnSync('npm', args, { env, stdio: 'inherit', windowsHide: true, shell: process.platform === 'win32' });
+    if (result.error) throw result.error;
+    if (result.status !== 0) throw new Error('Platform package installation failed (' + result.status + ')');
+}
+
+async function installVersionedPlatformResource(packageName, version, registry = '') {
     const match = /^@aily-project\/(sdk|compiler|tool)-([a-zA-Z0-9][a-zA-Z0-9_.-]*)$/.exec(packageName || '');
     if (!match || !/^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?(?:\+[a-zA-Z0-9.-]+)?$/.test(version || '')) {
         throw new Error('Expected an exact versioned platform package');
@@ -61,12 +73,16 @@ function installVersionedPlatformResource(packageName, version, registry = '') {
         fs.mkdirSync(prefix);
         const args = ['install', packageName + '@' + version, '--prefix', prefix, '--no-save', '--no-audit',
             '--no-fund', '--foreground-scripts'];
-        const npm = path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');
-        const result = fs.existsSync(npm)
-            ? spawnSync(process.execPath, [npm, ...args], { env, stdio: 'inherit', windowsHide: true })
-            : spawnSync('npm', args, { env, stdio: 'inherit', windowsHide: true, shell: process.platform === 'win32' });
-        if (result.error) throw result.error;
-        if (result.status !== 0) throw new Error('Platform package installation failed (' + result.status + ')');
+        if (packageName === '@aily-project/compiler-esp-rv32' && MANAGED_ESP_RV32_VERSIONS.has(version)) {
+            runNpm([...args, '--ignore-scripts'], env);
+            const packageDir = path.join(prefix, 'node_modules', packageName);
+            const archive = `${name}@${version}.7z`;
+            const archivePath = path.join(packageDir, archive);
+            if (!fs.existsSync(archivePath)) await downloadCompilerArchive(archive, archivePath, env);
+            runNpm(['--prefix', packageDir, 'run', 'postinstall'], env);
+        } else {
+            runNpm(args, env);
+        }
 
         const outputRoot = env[RESOURCE_ENV[kind]];
         const directoryName = platformResourcePaths(kind, name, version, fs.readdirSync(outputRoot)).find(candidate => {
@@ -105,9 +121,10 @@ function installVersionedPlatformResource(packageName, version, registry = '') {
 }
 
 if (require.main === module) {
-    try {
-        const [name, version, encodedRegistry] = process.argv.slice(2);
-        installVersionedPlatformResource(name, version, encodedRegistry ? Buffer.from(encodedRegistry, 'base64').toString('utf8') : '');
-    }
-    catch (error) { console.error(error.message); process.exitCode = 1; }
+    const [name, version, encodedRegistry] = process.argv.slice(2);
+    const registry = encodedRegistry ? Buffer.from(encodedRegistry, 'base64').toString('utf8') : '';
+    installVersionedPlatformResource(name, version, registry).catch(error => {
+        console.error(error.message);
+        process.exitCode = 1;
+    });
 }
