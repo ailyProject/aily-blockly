@@ -6,7 +6,7 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { downloadCompilerArchive } = require('../child/scripts/compiler-archive-download.cjs');
+const { downloadPlatformArchive } = require('../child/scripts/platform-archive-download.cjs');
 
 const archiveName = 'esp-rv32@15.2.0.7z';
 const chunkSize = 160 * 1024;
@@ -59,7 +59,7 @@ test('receiving bytes keeps the archive download alive past one idle window', { 
         response.once('close', () => clearInterval(sendChunk));
     });
 
-    await downloadCompilerArchive(archiveName, fixture.destination, fixture.env, {
+    await downloadPlatformArchive('compiler', archiveName, fixture.destination, fixture.env, {
         idleTimeoutMs: 300,
         retryDelayMs: 10,
     });
@@ -78,7 +78,7 @@ test('a stalled primary switches directly to the backup archive source', { timeo
         response.end(archive);
     }, true);
 
-    await downloadCompilerArchive(archiveName, fixture.destination, fixture.env, {
+    await downloadPlatformArchive('compiler', archiveName, fixture.destination, fixture.env, {
         idleTimeoutMs: 150,
         retryDelayMs: 10,
     });
@@ -98,7 +98,7 @@ test('when both sources fail, retry the same source order and clean up partial a
         response.writeHead(503).end();
     }, true);
 
-    await assert.rejects(downloadCompilerArchive(archiveName, fixture.destination, fixture.env, {
+    await assert.rejects(downloadPlatformArchive('compiler', archiveName, fixture.destination, fixture.env, {
         idleTimeoutMs: 150,
         retryDelayMs: 10,
     }));

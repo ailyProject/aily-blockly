@@ -9,8 +9,9 @@ const { setTimeout: delay } = require('node:timers/promises');
 
 const MIB = 1024 * 1024;
 const DOWNLOAD_ATTEMPTS = 3;
+const ARCHIVE_FOLDERS = { sdk: 'sdk', compiler: 'compilers', tool: 'tools' };
 
-function archiveUrls(archiveName, env) {
+function archiveUrls(kind, archiveName, env) {
     const normalize = url => typeof url === 'string' ? url.trim().replace(/\/+$/, '') : '';
     const primary = normalize(env.AILY_ZIP_URL);
     let sources = [];
@@ -21,9 +22,13 @@ function archiveUrls(archiveName, env) {
         } catch { /* Use the explicitly selected single source if the list cannot be read. */ }
     }
     if (primary && !sources.includes(primary)) sources = [primary];
-    const arm = /^(arm|aarch)/i.test(process.arch);
+    const arm = process.platform === 'win32'
+        ? process.arch !== 'x64' && process.arch !== 'ia32'
+        : /^(arm|aarch)/i.test(process.arch);
     const arch = arm ? 'arm' : 'intel';
-    return [...new Set(sources)].map(source => `${source}/compilers/${process.platform}/${arch}/${archiveName}`);
+    const folder = ARCHIVE_FOLDERS[kind];
+    const directory = kind === 'sdk' ? folder : `${folder}/${process.platform}/${arch}`;
+    return [...new Set(sources)].map(source => `${source}/${directory}/${archiveName}`);
 }
 
 function openResponse(url, signal) {
@@ -66,8 +71,8 @@ async function downloadFromSource(url, destination, idleTimeoutMs) {
             },
         });
         await pipeline(response, progress, fs.createWriteStream(destination), { signal: controller.signal });
-        if ((total && received !== total) || received < MIB || fs.statSync(destination).size !== received) {
-            throw new Error(`Incomplete compiler archive: received ${received} bytes (${url})`);
+        if (!received || (total && received !== total) || fs.statSync(destination).size !== received) {
+            throw new Error(`Incomplete platform archive: received ${received} bytes (${url})`);
         }
         process.stdout.write('\n');
     } catch (error) {
@@ -78,8 +83,8 @@ async function downloadFromSource(url, destination, idleTimeoutMs) {
     }
 }
 
-async function downloadCompilerArchive(archiveName, destination, env, { idleTimeoutMs = 20_000, retryDelayMs = 2_000 } = {}) {
-    const urls = archiveUrls(archiveName, env);
+async function downloadPlatformArchive(kind, archiveName, destination, env, { idleTimeoutMs = 20_000, retryDelayMs = 2_000 } = {}) {
+    const urls = archiveUrls(kind, archiveName, env);
     if (!urls.length) throw new Error('Download base URL is not configured (set AILY_ZIP_URL or AILY_ZIP_URLS)');
 
     for (let attempt = 1; attempt <= DOWNLOAD_ATTEMPTS; attempt += 1) {
@@ -103,4 +108,4 @@ async function downloadCompilerArchive(archiveName, destination, env, { idleTime
     }
 }
 
-module.exports = { downloadCompilerArchive };
+module.exports = { ARCHIVE_FOLDERS, downloadPlatformArchive };
