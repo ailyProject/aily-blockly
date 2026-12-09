@@ -733,7 +733,7 @@ export class _BuilderService {
 
         const requestId = action.payload?.requestId as string | undefined;
         const preparation = { projectPath: action.payload?.projectPath, clearCache: action.payload?.clearCache === true,
-          localFallback: action.payload?.localFallback, sceneDocument: action.payload?.sceneDocument,
+          backend: action.payload?.backend, localFallback: action.payload?.localFallback, sceneDocument: action.payload?.sceneDocument,
           sourceDocumentSchemaVersion: action.payload?.sourceDocumentSchemaVersion,
           source: action.payload?.source, simulationDebug: action.payload?.simulationDebug === true };
 
@@ -1763,6 +1763,10 @@ export class _BuilderService {
 
     // Python 的“构建”只生成 main.py；没有 Python 路由时继续执行原 Arduino 编译流程。
     const pythonRoute = resolveLinuxBoardProjectRoute(this.projectService.currentPackageData);
+    if (pythonRoute && preparation.backend === 'local') {
+      throw Object.assign(new Error('This project generates a Python entry and has no local compiler.'),
+        { code: 'BUILD_BACKEND_UNAVAILABLE', buildOutcome: 'not-started' });
+    }
 
     if (!this.workflowService.startBuild()) {
       const state = this.workflowService.currentState;
@@ -1991,6 +1995,16 @@ export class _BuilderService {
           requestLog.append(`AI requested local compilation after cloud build ${fallback.fromRequestId}.\n`);
           await switchToLocal();
           await fallback.assertCurrent();
+        } else if (preparation.backend === 'local') {
+          if (backendOperation.isNested) {
+            throw Object.assign(new Error('A build already owns the project backend.'), { code: 'BUILD_BACKEND_UNAVAILABLE', buildOutcome: 'not-started' });
+          }
+          requestLog.append('Explicit local build backend requested.\n');
+          try { await switchToLocal(); }
+          catch (error) {
+            if (error && typeof error === 'object' && !('buildOutcome' in error)) Object.assign(error, { buildOutcome: 'not-started' });
+            throw error;
+          }
         } else if (retryLocally) {
           backendOperation.useLocal();
 
@@ -2044,7 +2058,7 @@ export class _BuilderService {
 
         captureFallbackSource();
 
-        if (!fallback && this.configService.getCompileBackend() === 'cloud') {
+        if (!fallback && preparation.backend !== 'local' && this.configService.getCompileBackend() === 'cloud') {
           await this.npmService.prepareCompileBackend(requestedProjectPath, () => cancellation.signal.aborted)
             .catch(rememberTargetLookupFailure);
 
@@ -3401,11 +3415,12 @@ export class _BuilderService {
    */
   private async preprocessProject(requestId: string, checkpoint: BuildCheckpoint, preparation: BuildPreparation): Promise<ActionState> {
     const project = preparation.projectPath;
+    const explicitLocal = preparation.backend === 'local';
     const rejectAdmission = (text: string) => Object.assign(new Error(text), { buildOutcome: 'not-started' });
 
     if (!project || project !== this.projectService.currentProjectPath || !this.blocklyService.workspace
       || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(requestId)
-      || !this.isolatedBuilds() || this.isCloudBuild()
+      || !this.isolatedBuilds() || !explicitLocal && this.isCloudBuild()
       || resolveLinuxBoardProjectRoute(this.projectService.currentPackageData)) {
       throw rejectAdmission('当前项目没有可用的本地 Blockly 预处理器。');
     }
@@ -3417,7 +3432,7 @@ export class _BuilderService {
     const owner: NonNullable<typeof this.explicitPreprocess> = { requestId, cancellation: new AbortController() };
     this.explicitPreprocess = owner;
 
-    const projectCurrent = this.projectService.captureCurrentProjectGuard();
+    let projectCurrent = this.projectService.captureCurrentProjectGuard();
     const settings = this.compileSettingsKey();
     const { signal } = owner.cancellation;
     const contextCurrent = () => projectCurrent() && this.explicitPreprocess === owner && this.compileSettingsKey() === settings;
@@ -3428,12 +3443,24 @@ export class _BuilderService {
     };
 
     let dispatched = false;
+    let backendOperation: ReturnType<ProjectService['beginBuildBackendOperation']> | undefined;
 
     try {
       const log = await createProjectBuildLog(project, requestId);
 
       return await log.run(async () => {
         assertCurrent();
+        if (explicitLocal) {
+          backendOperation = this.projectService.beginBuildBackendOperation(project);
+          if (backendOperation.isNested) throw rejectAdmission('已有项目操作正在使用编译后端。');
+          // Backend admission can refresh the dependency session under the same settings.
+          projectCurrent = this.projectService.captureCurrentProjectGuard();
+          backendOperation.useLocal();
+          log.append('Explicit local build backend requested.\n');
+          await this.npmService.prepareLocalCompileBackend(project, () => signal.aborted || !contextCurrent(),
+            () => this.cancel(requestId), { preserveCloudArtifact: true });
+          assertCurrent();
+        }
         await this.waitForAilyBuilderReady();
         assertCurrent();
 
@@ -3528,6 +3555,7 @@ export class _BuilderService {
       try { if (owner.config && !dispatched) await this.abandonPreparedPreprocess(owner.config); }
 
       finally {
+        backendOperation?.release();
         this.explicitPreprocess = undefined;
 
         // The workflow reserves the shared editor; the receipt owns preprocessing status.

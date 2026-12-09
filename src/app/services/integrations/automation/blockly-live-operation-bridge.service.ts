@@ -439,6 +439,17 @@ export class BlocklyLiveOperationBridgeService {
       }
     }
 
+    const explicitBuildBackend = (payload.operation === 'project_build' || payload.operation === 'project_build_status')
+      && Object.hasOwn(payload.params || {}, 'backend');
+    if (explicitBuildBackend && (payload.operation !== 'project_build' || payload.params?.['backend'] !== 'local'
+      || !Object.hasOwn(payload.params || {}, 'buildRequest')
+      || Object.hasOwn(payload.params || {}, 'local_fallback_from_request_id')
+      || payload.params?.['simulation'] !== undefined
+      || payload.params?.['preprocess_only'] === true && payload.params?.['clear_cache'] === true)) {
+      return { ok: false, operation: payload.operation, buildOutcome: 'not-started', code: 'BUILD_BACKEND_INVALID',
+        message: 'A local backend requires a new hardware build receipt. It cannot be combined with simulation, fallback, or preprocessing with cache clearing.' };
+    }
+
     if (payload.operation === 'project_build_status'
       || payload.operation === 'project_build' && Object.hasOwn(payload.params || {}, 'buildRequest')) {
       const project = payload.path || this.projectService.currentProjectPath;
@@ -470,12 +481,14 @@ export class BlocklyLiveOperationBridgeService {
 
         params['buildLogRequestId'] = request.requestId;
 
-        const signature = JSON.stringify([params['preprocess_only'] === true, params['clear_cache'] === true, params['simulation'] ?? null, fromRequestId]);
+        // Keep existing hardware and simulation receipt keys when no backend override is requested.
+        const signature = JSON.stringify([params['preprocess_only'] === true, params['clear_cache'] === true, params['simulation'] ?? null,
+          fromRequestId, ...(explicitBuildBackend ? [params['backend']] : [])]);
 
         return await receipts.start(project, request, signature, control => {
           if (control.local) params[buildFallbackControl] = control;
 
-          else if (params['preprocess_only'] !== true && params['simulation'] === undefined) {
+          else if (!explicitBuildBackend && params['preprocess_only'] !== true && params['simulation'] === undefined) {
             const capture = () => window['fs']?.captureProjectAttachment?.(project) as ProjectStorageAttachment | undefined;
             let attachment: ProjectStorageAttachment | undefined;
 
@@ -2868,6 +2881,7 @@ export class BlocklyLiveOperationBridgeService {
       const result = operation === 'project_upload'
         ? await this.coderRuntime.upload(path, params['port'], signal, params['serialRetryDevice'])
         : await this.coderRuntime.build(path, { preprocessOnly: params['preprocess_only'] === true, clearCache: params['clear_cache'] === true,
+          ...(params['backend'] === 'local' ? { backend: 'local' as const } : {}),
           requestId: params['buildLogRequestId'], ...(params[buildFallbackControl] ? { localFallback: params[buildFallbackControl] } : {}) });
 
       return { ok: true, operation, project: path, message: result?.text || '', result, ...(result?.buildLog ? { buildLog: result.buildLog } : {}) };
@@ -2944,6 +2958,7 @@ export class BlocklyLiveOperationBridgeService {
         clearCache: params['clear_cache'] === true,
         requestId,
         simulationDebug: simulation === 'headless',
+        backend: params['backend'] === 'local' ? 'local' : undefined,
         localFallback: params[buildFallbackControl],
       },
       projectPath,

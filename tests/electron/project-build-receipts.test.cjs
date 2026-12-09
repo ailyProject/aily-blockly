@@ -42,7 +42,11 @@ const source = ts.createSourceFile('main.js', main, ts.ScriptTarget.Latest, true
 const handler = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'handleCliBridgeCommand');
 assert.ok(handler, 'production CLI handler exists');
 const invoke = (result, operation, params = {}) => vm.runInNewContext(`(${handler.getText(source)})`, {
-  path, routeLiveOperationProject, getOpenedProjectPathFromWindow: () => 'D:/isolated', requestMainWindow: async () => result,
+  path, routeLiveOperationProject, getBuildProduct: () => 'coder', getOpenedProjectPathFromWindow: () => 'D:/isolated',
+  requestMainWindow: async (_channel, _reply, request) => {
+    assert.deepEqual(request.params, params);
+    return result;
+  },
 })('blockly-live-operation', { path: 'D:/isolated', operation, params });
 
 for (const errorCode of ['RENDERER_RESPONSE_TIMEOUT', 'RENDERER_REQUEST_CANCELLED', 'RENDERER_UNAVAILABLE', 'RENDERER_NOT_READY']) {
@@ -59,7 +63,7 @@ for (const errorCode of ['RENDERER_RESPONSE_TIMEOUT', 'RENDERER_REQUEST_CANCELLE
 }
 
 test('the native boundary preserves real compiler results and protocol rejections', async () => {
-  const params = { buildRequest: { version: 1, requestId: 'build' } };
+  const params = { backend: 'local', buildRequest: { version: 1, requestId: 'build' } };
   const compiler = { ok: true, buildReceipt: { state: 'completed' }, result: { ok: false, buildOutcome: 'failed', message: 'compiler error' } };
   assert.deepEqual(await invoke(compiler, 'project_build', params), compiler);
   const rejected = { ok: false, code: 'BUILD_RECEIPT_CONFLICT', buildOutcome: 'not-started' };

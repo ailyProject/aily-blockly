@@ -173,16 +173,18 @@ export class CoderProjectRuntimeService implements CoderExecutionPort {
 
   private async run(path: string, kind: 'build' | 'upload',
     execute: (session: CoderProjectSession, cloudPreflightCurrent?: () => boolean) => Promise<any>,
-    { repairLocalDependencies = false, preprocessOnly = false, requestBoundFallback = false, joinDependencyPreparation = false } = {}): Promise<any> {
+    { repairLocalDependencies = false, preprocessOnly = false, requestBoundFallback = false, explicitLocalBuild = false,
+      joinDependencyPreparation = false } = {}): Promise<any> {
     if (this.projects.isProjectTransitionInProgress(path)) throw new Error('工程配置正在更新，请完成后再编译或上传。');
     const dependencyBlock = this.projects.getProjectDependencyBlockMessage(path);
     const joiningPreparation = dependencyBlock && joinDependencyPreparation && this.canJoinDependencyPreparation(path);
-    const recoverCloudPreflight = dependencyBlock && requestBoundFallback && this.isActive(path)
+    const recoverCloudPreflight = dependencyBlock && (requestBoundFallback || explicitLocalBuild) && this.isActive(path)
       && this.projects.hasCoderCloudPreflightFailure(path);
     if (dependencyBlock && !repairLocalDependencies && !recoverCloudPreflight && !joiningPreparation) {
       const dependencyFailure = this.projects.getProjectPlatformDependencyFailure(path);
       throw Object.assign(new Error(dependencyBlock), { state: 'warn',
-        ...(dependencyFailure ? { buildOutcome: 'not-started', code: 'CODER_PLATFORM_DEPENDENCY_FAILED',
+        ...(explicitLocalBuild || dependencyFailure ? { buildOutcome: 'not-started' } : {}),
+        ...(dependencyFailure ? { code: 'CODER_PLATFORM_DEPENDENCY_FAILED',
           details: { dependencyFailure } } : {}) });
     }
     const session = this.getSession(path);
@@ -232,7 +234,8 @@ export class CoderProjectRuntimeService implements CoderExecutionPort {
     const recordCloudFailure = options.localFallback?.recordCloudFailure;
     const requestBoundFallback = !!options.requestId && !options.preprocessOnly && !options.clearCache
       && !!(recordCloudFailure || options.localFallback?.local);
-    const joinDependencyPreparation = !options.preprocessOnly && !options.clearCache && !options.localFallback?.local;
+    const explicitLocalBuild = options.backend === 'local';
+    const joinDependencyPreparation = !options.preprocessOnly && !options.clearCache && !options.localFallback?.local && !explicitLocalBuild;
     return this.run(path, 'build', async (session, cloudPreflightCurrent) => {
       const builder = session.injector.get(BuilderService);
       if (options.clearCache) await builder.clearBuildCache(path);
@@ -247,7 +250,7 @@ export class CoderProjectRuntimeService implements CoderExecutionPort {
           assertActiveProject();
         }),
       } });
-    }, { preprocessOnly: options.preprocessOnly, requestBoundFallback, joinDependencyPreparation });
+    }, { preprocessOnly: options.preprocessOnly, requestBoundFallback, explicitLocalBuild, joinDependencyPreparation });
   }
 
   buildForSimulation(path: string, input: CoderSimulationBuildInput): Promise<unknown> {

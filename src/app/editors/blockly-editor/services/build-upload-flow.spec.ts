@@ -1,6 +1,6 @@
 import { localCompileDiagnostic, localCompileErrorEvents } from '../../../../../tests/fixtures/local-compile-error-events';
 import { fakeAsync, tick } from '@angular/core/testing';
-import { Subject } from 'rxjs';
+import { of, Subject } from 'rxjs';
 import { CmdService } from '@core/platform/public-api';
 import { ProcessState, NoticeService } from '@core/app-shell/public-api';
 import { sha256Hex } from '../../../utils/crypto.utils';
@@ -692,6 +692,88 @@ describe('Blockly compile and upload handoff', () => {
     fixture.command.next({ type: 'close', code: 0 });
     fixture.command.complete();
     expect((await result).state).toBe('done');
+  });
+
+  it('selects local Blockly compilation for the requested build only', async () => {
+    const f = compileFixture();
+    const operation = { local: false, isNested: false, useLocal() { this.local = true; }, release: jasmine.createSpy('release') };
+    operation.release.and.callFake(() => { operation.local = false; });
+    f.service.projectService.beginBuildBackendOperation = () => operation;
+    f.service.projectService.isCloudBuild = () => !operation.local;
+    f.service.configService.getCompileBackend = () => 'cloud';
+    f.service.npmService.prepareLocalCompileBackend = jasmine.createSpy('prepareLocal').and.callFake(async () => {
+      expect(operation.local).toBeTrue();
+    });
+    f.service.npmService.prepareCompileBackend = jasmine.createSpy('prepareCloud').and.rejectWith(new Error('unexpected cloud lookup'));
+    f.service.runCloudCompilation = jasmine.createSpy('runCloud').and.rejectWith(new Error('unexpected cloud submission'));
+
+    const { result } = await f.start('local-only', { projectPath: '/project', backend: 'local' });
+    expect(f.service.cmdService.spawn).toHaveBeenCalledTimes(1);
+    f.command.next({ type: 'close', code: 0 });
+    f.command.complete();
+    expect((await result).state).toBe('done');
+    expect(f.service.npmService.prepareLocalCompileBackend).toHaveBeenCalledOnceWith('/project', jasmine.any(Function), jasmine.any(Function));
+    expect(f.service.npmService.prepareCompileBackend).not.toHaveBeenCalled();
+    expect(f.service.runCloudCompilation).not.toHaveBeenCalled();
+    expect(operation.release).toHaveBeenCalledTimes(1);
+    expect(f.service.projectService.isCloudBuild()).toBeTrue();
+    expect(f.service.configService.getCompileBackend()).toBe('cloud');
+  });
+
+  it('runs local Blockly preprocessing without invalidating a previous cloud artifact', async () => {
+    const { service } = compileFixture();
+    const project = '/project', requestId = 'local-analysis';
+    const operation = { local: false, isNested: false, useLocal() { this.local = true; }, release: jasmine.createSpy('release') };
+    operation.release.and.callFake(() => { operation.local = false; });
+    service.projectService.beginBuildBackendOperation = () => operation;
+    service.projectService.isCloudBuild = () => !operation.local;
+    service.configService.getCompileBackend = () => 'cloud';
+    service.npmService.prepareLocalCompileBackend = jasmine.createSpy('prepareLocal').and.resolveTo();
+    const invalidate = jasmine.createSpy('invalidate').and.resolveTo();
+    window['cloudBuild'] = { invalidate };
+    const execution = { id: '78fb9a03-1eae-4e3b-8470-932a279f4fd9', inputDigest: 'a'.repeat(64) };
+    const history = { operation: 'preprocess', inputDigest: execution.inputDigest, buildRequestId: requestId };
+    Object.assign(window['builder'], { isolatedBuildExecutionVersion: 1,
+      inspectBuildExecution: () => ({ executionId: execution.id, status: 'completed', buildHistory: history }) });
+    service.generateWorkspaceBuildSnapshotForPreprocess = async () => ({ code: 'void setup() {}', assertFresh() {} });
+    service.prepareExecution = async () => ({ currentProjectPath: project, execution });
+    service.cmdService.spawn.and.returnValue(of({ type: 'close', code: 0 }));
+
+    await expectAsync(service.preprocessProject(requestId, {}, { projectPath: project })).toBeRejectedWithError(/没有可用的本地 Blockly 预处理器/);
+    const prepared = await service.preprocessProject(requestId, {}, { projectPath: project, backend: 'local' });
+    expect(prepared).toEqual(jasmine.objectContaining({ state: 'done', buildHistory: history }));
+    expect(service.npmService.prepareLocalCompileBackend).toHaveBeenCalledOnceWith(project, jasmine.any(Function),
+      jasmine.any(Function), { preserveCloudArtifact: true });
+    expect(service.cmdService.spawn.calls.mostRecent().args[1]).toEqual(['/child/scripts/preprocess.js', '/request']);
+    expect(invalidate).not.toHaveBeenCalled();
+    expect(operation.release).toHaveBeenCalledTimes(1);
+    expect(service.projectService.isCloudBuild()).toBeTrue();
+  });
+
+  it('validates the backend at the host receipt boundary and includes it in the compile signature', async () => {
+    const bridge = Object.assign(Object.create(BlocklyLiveOperationBridgeService.prototype), {
+      projectService: { currentProjectPath: '/project', getProjectMode: () => 'blockly' },
+      executeAdmittedOperation: jasmine.createSpy('executeAdmittedOperation').and.resolveTo({ ok: true }),
+    });
+    const buildRequest = { version: 1, requestId: 'local-receipt', waitMs: 10_000 };
+    const run = (params: any, operation = 'project_build') => bridge.execute({ operation, path: '/project', params });
+    for (const params of [
+      { backend: 'cloud', buildRequest },
+      { backend: 'local' },
+      { backend: 'local', buildRequest, preprocess_only: true, clear_cache: true },
+      { backend: 'local', buildRequest, local_fallback_from_request_id: 'cloud-receipt' },
+    ]) expect(await run(params)).toEqual(jasmine.objectContaining({ code: 'BUILD_BACKEND_INVALID', buildOutcome: 'not-started' }));
+    expect(await run({ backend: 'local', buildRequest }, 'project_build_status'))
+      .toEqual(jasmine.objectContaining({ code: 'BUILD_BACKEND_INVALID' }));
+    expect(bridge.executeAdmittedOperation).not.toHaveBeenCalled();
+
+    const local = await run({ backend: 'local', buildRequest, preprocess_only: true });
+    expect(local.buildReceipt.state).toBe('completed');
+    expect(bridge.executeAdmittedOperation).toHaveBeenCalledOnceWith(jasmine.objectContaining({
+      params: { backend: 'local', preprocess_only: true, buildLogRequestId: 'local-receipt' },
+    }));
+    expect(await run({ buildRequest, preprocess_only: true })).toEqual(jasmine.objectContaining({ code: 'BUILD_RECEIPT_CONFLICT' }));
+    expect((await run({ buildRequest }, 'project_build_status')).result).toEqual({ ok: true });
   });
 
   it('publishes a cancellable preparation notice on admission, before writing the request log', async () => {

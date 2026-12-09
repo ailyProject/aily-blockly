@@ -349,6 +349,34 @@ describe('Coder build metadata', () => {
     return { compiler, operation };
   }
 
+  for (const preprocessOnly of [false, true]) {
+    it('honors a receipt-bound local backend with the cloud preference enabled: ' + (preprocessOnly ? 'preprocess' : 'compile'),
+      async () => {
+        const { compiler, operation } = createSwitchingCompiler();
+        operation.release.and.callFake(() => { operation.local = false; });
+        const previousCloud = window['cloudBuild'];
+        const invalidate = jasmine.createSpy('invalidate').and.resolveTo();
+        window['cloudBuild'] = { invalidate };
+        try {
+          const result = await compiler.runCompileFromDisk({ requestId: 'local-only', backend: 'local', preprocessOnly });
+          expect(result.success).toBeTrue();
+          expect(result.result.buildLog.requestId).toBe('local-only');
+          expect(compiler.runCloudCompile).not.toHaveBeenCalled();
+          expect(compiler.npmService.prepareLocalCompileBackend).toHaveBeenCalledOnceWith(root, jasmine.any(Function),
+            jasmine.any(Function), { preserveCloudArtifact: preprocessOnly });
+          expect(compiler.runOneShotCommand).toHaveBeenCalledOnceWith(jasmine.objectContaining({
+            scriptPath: preprocessOnly ? '/child/scripts/preprocess.js' : '/child/scripts/compile.js',
+          }), jasmine.any(Function), root, undefined);
+          expect(invalidate.calls.count()).toBe(preprocessOnly ? 0 : 1);
+          expect(operation.release).toHaveBeenCalledTimes(1);
+          expect(project.isCloudBuild()).toBeTrue();
+          expect(compiler.configService.getCompileBackend()).toBe('cloud');
+        } finally {
+          window['cloudBuild'] = previousCloud;
+        }
+      });
+  }
+
   it('waits for the exact Coder dependency session before the first explicit cloud build', async () => {
     const { compiler } = createSwitchingCompiler();
     const session = { projectPath: root, projectSessionId: 'warm-cloud-opening', signal: new AbortController().signal };

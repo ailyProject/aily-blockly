@@ -17,6 +17,7 @@ export interface BlocklyBuildInput {
   sourceDocumentSchemaVersion?: 1 | 2;
 
   sceneDocument?: SceneEditorDocumentV2;
+  backend?: 'local';
   localFallback?: BuildLocalFallbackControl;
 }
 
