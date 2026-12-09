@@ -1099,8 +1099,9 @@ contextBridge.exposeInMainWorld("electronAPI", {
     getZoomFactor: () => webFrame.getZoomFactor()
   },
   hubDesktop: {
-    begin: request => ipcRenderer.invoke('hub-desktop-begin', request),
+    begin: (request, hubOrigin) => ipcRenderer.invoke('hub-desktop-begin', request, hubOrigin),
     cancel: request => ipcRenderer.invoke('hub-desktop-cancel', request),
+    relay: (request, state, code) => ipcRenderer.invoke('hub-desktop-relay', request, state, code),
     onAuthorize: callback => {
       const listener = (_event, data) => callback(data);
       ipcRenderer.on('hub-desktop-authorize', listener);

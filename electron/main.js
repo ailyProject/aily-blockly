@@ -148,6 +148,8 @@ const isSupportedProtocolUrl = url => isProductProtocolUrl(getBuildProduct(), ur
 
 // Hub desktop handoffs are local, short-lived and independent of Console/OAuth.
 const hubDesktopRequests = new Map();
+const hubDesktopWebOrigins = new Set(['https://hub.aily.pro', 'https://hub.yiyu.pro']);
+const hubDesktopRelayPath = '/api/v1/hub/auth/desktop/relay';
 
 function isHubDesktopProtocol(value) {
   try {
@@ -161,6 +163,12 @@ function parseHubDesktopProtocol(value) {
   if (!isHubDesktopProtocol(value)) throw new Error('Invalid Hub handoff');
   const url = new URL(value);
   const keys = ['request', 'state', 'code_challenge', 'redirect_uri', 'sourceApiUrl', 'returnUrl'];
+  if (url.searchParams.has('relay_uri')) {
+    const rawRelay = url.searchParams.get('relay_uri');
+    const relay = new URL(rawRelay);
+    if (relay.protocol !== 'https:' || rawRelay !== relay.origin + hubDesktopRelayPath) throw new Error('Invalid Hub handoff');
+    keys.push('relay_uri');
+  }
   if (url.username || url.password || url.port || url.hash || value.length > 8192
       || [...url.searchParams.keys()].length !== keys.length
       || keys.some(key => url.searchParams.getAll(key).length !== 1)
@@ -193,14 +201,14 @@ function forwardHubDesktopAuthorization(value) {
   });
 }
 
-async function beginHubDesktopRequest(event, request) {
+async function beginHubDesktopRequest(event, request, hubOrigin) {
   const sender = event.sender, frame = event.senderFrame;
   if (typeof request !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(request) || frame !== sender.mainFrame
-      || sender.isDestroyed() || !BrowserWindow.fromWebContents(sender)
+      || !hubDesktopWebOrigins.has(hubOrigin) || sender.isDestroyed() || !BrowserWindow.fromWebContents(sender)
       || hubDesktopRequests.has(request)
       || [...hubDesktopRequests.values()].some(entry => entry.sender === sender)) return false;
   const pipe = hubDesktopPipe(request);
-  const entry = { sender, expiresAt: Date.now() + 120000, close: null };
+  const entry = { sender, expiresAt: Date.now() + 120000, close: null, relay: null };
   const navigated = (_event, _url, _inPlace, isMainFrame) => { if (isMainFrame) entry.close(); };
   const server = require('node:net').createServer(socket => {
     let input = '', handled = false;
@@ -214,9 +222,16 @@ async function beginHubDesktopRequest(event, request) {
       handled = true;
       try {
         const data = parseHubDesktopProtocol(input.slice(0, input.indexOf('\n')));
-        if (data.request !== request || hubDesktopRequests.get(request) !== entry
+        if (data.request !== request || hubDesktopRequests.get(request) !== entry || entry.relay
             || Date.now() >= entry.expiresAt || sender.isDestroyed() || sender.mainFrame !== frame) throw new Error();
-        entry.close();
+        if (data.relay_uri) {
+          if (data.relay_uri !== hubOrigin + hubDesktopRelayPath
+              && data.relay_uri !== 'https://hubapi.aily.pro' + hubDesktopRelayPath) throw new Error();
+          entry.relay = { uri: data.relay_uri, state: data.state, frame };
+          server.close();
+        } else {
+          entry.close();
+        }
         frame.send('hub-desktop-authorize', data);
         socket.end('ok\n');
       } catch { socket.end('stale\n'); }
@@ -249,6 +264,25 @@ async function beginHubDesktopRequest(event, request) {
     server.on('error', () => entry.close());
     return true;
   } catch { entry.close(); return false; }
+}
+
+async function relayHubDesktopCode(event, request, state, code) {
+  const entry = hubDesktopRequests.get(request);
+  if (!entry?.relay || !isCurrentMainRenderer(event.sender) || event.sender !== entry.sender
+      || event.senderFrame !== entry.relay.frame || event.senderFrame !== event.sender.mainFrame
+      || Date.now() >= entry.expiresAt || state !== entry.relay.state
+      || typeof code !== 'string' || !code || code.length > 1024) return false;
+  entry.close();
+  const response = await fetch(entry.relay.uri, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ request, state, code }),
+    credentials: 'omit',
+    redirect: 'error',
+    signal: AbortSignal.timeout(15_000),
+  });
+  await response.body?.cancel();
+  return response.ok;
 }
 
 // A protocol-launched process only forwards to an already registered local owner.
@@ -4412,7 +4446,8 @@ ipcMain.on("host-auth-state-changed", (event, data = {}) => {
 
 ipcMain.handle("host-auth-state-get", () => ({ ...hostAuthState }));
 
-ipcMain.handle('hub-desktop-begin', (event, request) => beginHubDesktopRequest(event, request));
+ipcMain.handle('hub-desktop-begin', (event, request, hubOrigin) => beginHubDesktopRequest(event, request, hubOrigin));
+ipcMain.handle('hub-desktop-relay', (event, request, state, code) => relayHubDesktopCode(event, request, state, code));
 ipcMain.handle('hub-desktop-cancel', (event, request) => {
   const entry = hubDesktopRequests.get(request);
   if (entry?.sender === event.sender) entry.close();

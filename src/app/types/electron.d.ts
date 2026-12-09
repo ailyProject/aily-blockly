@@ -100,8 +100,9 @@ declare global {
       };
       ipcRenderer: any;
       hubDesktop?: {
-        begin: (request: string) => Promise<boolean>;
+        begin: (request: string, hubOrigin: string) => Promise<boolean>;
         cancel: (request: string) => Promise<void>;
+        relay: (request: string, state: string, code: string) => Promise<boolean>;
         onAuthorize: (callback: (data: {
           request: string;
           state: string;
@@ -109,6 +110,7 @@ declare global {
           redirect_uri: string;
           sourceApiUrl: string;
           returnUrl: string;
+          relay_uri?: string;
         }) => void) => () => void;
       };
       path: any;

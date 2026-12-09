@@ -14,6 +14,7 @@ interface HubDesktopRequest {
   redirect_uri: string;
   sourceApiUrl: string;
   returnUrl: string;
+  relay_uri?: string;
 }
 
 interface PendingHubNavigation {
@@ -83,10 +84,11 @@ export class HubNavigationService implements OnDestroy {
         .pipe(timeout(12_000)));
       if (identity.status !== 200 || identity.data?.id !== pending.accountId
         || await this.auth.getToken2() !== pending.accessToken || !this.isCurrent(pending)) throw new Error();
-      if (!await this.bridge.begin(pending.request) || !this.isCurrent(pending)) throw new Error();
+      if (!await this.bridge.begin(pending.request, pending.hubOrigin) || !this.isCurrent(pending)) throw new Error();
       this.timer = setTimeout(() => this.clear(pending), 120_000);
       const desktop = new URL('/auth/desktop', pending.hubOrigin);
       for (const key of ['request', 'sourceApiUrl', 'product', 'returnUrl'] as const) desktop.searchParams.set(key, pending[key]);
+      desktop.searchParams.set('delivery', 'relay');
       this.electron.openUrl(desktop.toString());
     } catch {
       if (!pending || this.pending === pending) {
@@ -129,13 +131,18 @@ export class HubNavigationService implements OnDestroy {
       if (await this.auth.getToken2() !== pending.accessToken || !this.isCurrent(pending)) return;
       const redirect = new URL(result?.data?.redirect_url);
       const keys = Array.from(redirect.searchParams.keys());
+      const code = redirect.searchParams.get('code');
       if (result.status !== 200 || redirect.origin !== pending.hubOrigin || redirect.pathname !== '/auth/callback'
         || redirect.username || redirect.password || redirect.hash
         || keys.length !== 2 || !keys.includes('code') || !keys.includes('state')
-        || !redirect.searchParams.get('code') || redirect.searchParams.get('state') !== request.state) throw new Error();
-      const desktop = new URL('/auth/desktop', pending.hubOrigin);
-      desktop.search = redirect.search;
-      this.electron.openUrl(desktop.toString());
+        || !code || redirect.searchParams.get('state') !== request.state) throw new Error();
+      if (request.relay_uri) {
+        if (!await this.bridge?.relay(pending.request, request.state, code)) throw new Error();
+      } else {
+        const desktop = new URL('/auth/desktop', pending.hubOrigin);
+        desktop.search = redirect.search;
+        this.electron.openUrl(desktop.toString());
+      }
     } catch {
       if (this.pending === pending) this.message.error('Hub 账号交接失败，请从客户端重新打开。');
     } finally {

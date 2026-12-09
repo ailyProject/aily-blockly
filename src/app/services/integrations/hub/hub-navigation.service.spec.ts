@@ -9,6 +9,7 @@ describe('Hub desktop account navigation', () => {
   let result: Subject<any>, previousBridge: any;
   const settle = () => new Promise(resolve => setTimeout(resolve, 0));
   const returnUrl = '/publish?cloudProject=cloud&app=ailyblockly';
+  const relayPath = '/api/v1/hub/auth/desktop/relay';
 
   beforeEach(() => {
     setServerUrl('https://api.example');
@@ -19,6 +20,7 @@ describe('Hub desktop account navigation', () => {
     config = { getHubWebUrl: (path = '') => `https://hub.example${path}${path.includes('?') ? '&' : '?'}app=ailyblockly`,
       isCoderProduct: () => false };
     bridge = { begin: jasmine.createSpy().and.resolveTo(true), cancel: jasmine.createSpy().and.resolveTo(),
+      relay: jasmine.createSpy().and.resolveTo(true),
       onAuthorize: (callback: any) => { listener = callback; return () => {}; } };
     window['electronAPI'] = { hubDesktop: bridge } as any;
     electron = { openUrl: jasmine.createSpy('openUrl') };
@@ -59,10 +61,11 @@ describe('Hub desktop account navigation', () => {
     const url = new URL(electron.openUrl.calls.mostRecent().args[0]);
     expect(url.pathname).toBe('/auth/desktop');
     expect(url.searchParams.get('request')).toMatch(/^[A-Za-z0-9_-]{43}$/);
-    expect(bridge.begin).toHaveBeenCalledOnceWith(url.searchParams.get('request'));
+    expect(bridge.begin).toHaveBeenCalledOnceWith(url.searchParams.get('request'), url.origin);
     expect(url.searchParams.get('sourceApiUrl')).toBe('https://api.example');
     expect(url.searchParams.get('product')).toBe('blockly');
     expect(url.searchParams.get('returnUrl')).toBe(returnUrl);
+    expect(url.searchParams.get('delivery')).toBe('relay');
     expect(electron.openUrl).toHaveBeenCalledTimes(1);
   });
 
@@ -88,7 +91,7 @@ describe('Hub desktop account navigation', () => {
       const initial = new URL(electron.openUrl.calls.mostRecent().args[0]);
       expect(initial.origin + initial.pathname).toBe(`${origin}/auth/desktop`);
       expect(initial.searchParams.get('returnUrl')).toBe(returnUrl);
-      const data = protocol();
+      const data = { ...protocol(), relay_uri: `${buildFlavor === 'cn' ? 'https://hubapi.aily.pro' : origin}${relayPath}` };
       listener({ ...data, request: 'another-device' });
       expect(http.post).not.toHaveBeenCalled();
       listener(data);
@@ -100,11 +103,36 @@ describe('Hub desktop account navigation', () => {
       });
       respond(data);
       await settle();
-      expect(electron.openUrl.calls.mostRecent().args[0]).toBe(`${origin}/auth/desktop?code=fixture-code&state=${data.state}`);
+      expect(bridge.relay).toHaveBeenCalledOnceWith(data.request, data.state, 'fixture-code');
+      expect(electron.openUrl).toHaveBeenCalledTimes(1);
       listener(data);
       expect(http.post).toHaveBeenCalledTimes(1);
     });
   }
+
+  it('opens the legacy browser callback when Hub supplies no relay URI', async () => {
+    await service.open('/publish?cloudProject=cloud');
+    const data = protocol();
+    listener(data);
+    await settle();
+    respond(data);
+    await settle();
+    expect(bridge.relay).not.toHaveBeenCalled();
+    expect(electron.openUrl).toHaveBeenCalledTimes(2);
+    expect(electron.openUrl.calls.mostRecent().args[0]).toBe(`https://hub.example/auth/desktop?code=fixture-code&state=${data.state}`);
+  });
+
+  it('reports relay failure without opening a second browser tab', async () => {
+    bridge.relay.and.resolveTo(false);
+    await service.open('/publish?cloudProject=cloud');
+    const data = { ...protocol(), relay_uri: 'https://hubapi.aily.pro' + relayPath };
+    listener(data);
+    await settle();
+    respond(data);
+    await settle();
+    expect(electron.openUrl).toHaveBeenCalledTimes(1);
+    expect(message.error).toHaveBeenCalledOnceWith('Hub 账号交接失败，请从客户端重新打开。');
+  });
 
   for (const change of ['account', 'credentials', 'shared-token', 'API', 'Hub', 'logout', 'expiry', 'source', 'redirect', 'returnUrl']) {
     it(`rejects a pending request after its ${change} changes`, async () => {
@@ -130,13 +158,14 @@ describe('Hub desktop account navigation', () => {
 
   it('discards a late authorization response after the client changes accounts', async () => {
     await service.open('/publish?cloudProject=cloud');
-    const data = protocol();
+    const data = { ...protocol(), relay_uri: 'https://hubapi.aily.pro' + relayPath };
     listener(data);
     await settle();
     auth.currentUser = { id: 'account-b' };
     respond(data);
     await settle();
     expect(electron.openUrl).toHaveBeenCalledTimes(1);
+    expect(bridge.relay).not.toHaveBeenCalled();
   });
 
   it('allows a fresh handoff after account change instead of retaining the former account request', async () => {
