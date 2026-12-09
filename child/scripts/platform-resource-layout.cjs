@@ -2,6 +2,7 @@
 
 const legacyResourceVersions = {
     'ctags@5.8.0': '5.8-arduino11',
+    'pqt-gcc@4.1.0': '4.1.0-1aec55e',
     'pqt-mklittlefs@4.1.0': '4.1.0-1aec55e',
     'pqt-picotool@4.1.0': '4.1.0-1aec55e',
     'pqt-pioasm@4.1.0': '4.1.0-1aec55e',

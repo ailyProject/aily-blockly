@@ -204,14 +204,17 @@ test('standard compiler, SDK and tool wrappers share archive failover and retain
     const fixtures = [
         { kind: 'compiler', resource: 'fixture-gcc', route: `/compilers/${platformPath}`, rootKey: 'AILY_COMPILERS_PATH',
             output: `fixture-gcc@${version}`, files: [windows ? 'bin/gcc.exe' : 'bin/gcc'] },
+        { kind: 'compiler', resource: 'pqt-gcc', version: '4.1.0', route: `/compilers/${platformPath}`,
+            rootKey: 'AILY_COMPILERS_PATH', output: 'pqt-gcc@4.1.0-1aec55e',
+            files: [windows ? 'bin/arm-none-eabi-g++.exe' : 'bin/arm-none-eabi-g++'] },
         { kind: 'sdk', resource: 'fixture-core', route: '/sdk', rootKey: 'AILY_SDK_PATH',
             output: `fixture-core_${version}`, files: ['boards.txt', 'platform.txt'] },
         { kind: 'tool', resource: 'fixture-tool', route: `/tools/${platformPath}`, rootKey: 'AILY_TOOLS_PATH',
             output: `fixture-tool@${version}`, files: [windows ? 'bin/fixture.exe' : 'bin/fixture'] },
-    ].map(fixture => ({
-        ...fixture, version,
+    ].map(({ version: resourceVersion = version, ...fixture }) => ({
+        ...fixture, version: resourceVersion,
         name: `@aily-project/${fixture.kind}-${fixture.resource}`,
-        archiveRoute: `${fixture.route}/${fixture.resource}@${version}.7z`,
+        archiveRoute: `${fixture.route}/${fixture.resource}@${resourceVersion}.7z`,
         archiveBody: `small ${fixture.kind} archive fixture`,
     }));
     const packages = await Promise.all(fixtures.map(fixture => standardFixture(root, fixture)));
@@ -231,13 +234,15 @@ test('standard compiler, SDK and tool wrappers share archive failover and retain
         ...Object.fromEntries(fixtures.map(({ kind, rootKey }) => [rootKey, path.join(root, kind)])),
     });
     const encodedRegistry = Buffer.from(registry).toString('base64');
+    const installed = new Map();
     for (const fixture of fixtures) {
         const base = env[fixture.rootKey];
-        await exec(process.execPath, [installer, fixture.name, version, encodedRegistry], { cwd: root, env, timeout: 10_000 });
+        await exec(process.execPath, [installer, fixture.name, fixture.version, encodedRegistry], { cwd: root, env, timeout: 10_000 });
         for (const file of fixture.files) {
             assert.equal(fs.readFileSync(path.join(base, fixture.output, file), 'utf8'), fixture.archiveBody);
         }
-        assert.deepEqual(fs.readdirSync(base), [fixture.output]);
+        installed.set(base, [...(installed.get(base) || []), fixture.output]);
+        assert.deepEqual(fs.readdirSync(base).sort(), installed.get(base).sort());
     }
     assert.deepEqual(requests, fixtures.flatMap(({ archiveRoute }) => ['/primary' + archiveRoute, '/backup' + archiveRoute]));
 });
