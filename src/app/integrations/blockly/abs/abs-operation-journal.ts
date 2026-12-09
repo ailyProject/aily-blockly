@@ -3,6 +3,7 @@ import { AbsBaselineStore, type AbsDiskSnapshot, type AbsSyncStorageAccess, type
 import { assertGenerationValidation } from './abs-generation-protocol';
 import { absJson, hashAbsText } from './abs-identity-map';
 import { absMapJson } from './abs-map-json';
+import { NativeSavePublications } from './abs-native-save-publication';
 import { AbsSyncError } from './abs-state';
 import { assertNativeSaveIdentity, nativeSaveCapability, nativeSaveIndexKey, nativeSaveError, nativeSaveSettlementKey, readNativeSaveRequest,
   type NativeSaveIdentity, type NativeSaveOperationRef } from './abs-native-save-protocol';
@@ -97,7 +98,8 @@ export class AbsOperationJournal {
     return this.port.withLock(storage => this.inspectUnpublishedSaveLocked(ref, guard, storage));
   }
 
-  private async inspectUnpublishedSaveLocked(ref: NativeSaveOperationRef, guard: () => void, storage: AbsSyncStorageAccess): Promise<AbsUnpublishedDocumentSave | null> {
+  private async inspectUnpublishedSaveLocked(ref: NativeSaveOperationRef, guard: () => void, storage: AbsSyncStorageAccess,
+    requireRestoredPreimage = false): Promise<AbsUnpublishedDocumentSave | null> {
     const context = nativeSaveCapability(this.port);
     guard();
     const original = await readNativeSaveRequest({ ...context, read: key => storage.read(key) }, this.project, ref.request);
@@ -106,8 +108,9 @@ export class AbsOperationJournal {
     if (pointerText === null) return null;
     const pointer = this.pointer(pointerText);
     if (pointer.id !== ref.operationId || pointer.hash !== original.snapshotHash || pointer.state === 'completed') return null;
+    if (requireRestoredPreimage && (pointer.state !== 'restored' || pointer.sourceCommitted !== undefined)) return null;
     const source = await this.unpublishedSource(storage, pointerText, original.snapshot, guard);
-    if (!source) return null;
+    if (!source || requireRestoredPreimage && source.saved.absHash !== await hashNullable(original.snapshot.disk.abs)) return null;
     const oldWriter = await this.port.observeExecutor!(ref.executor);
     if (!exitedApplicationWriter(oldWriter) || !await source.unchanged()
       || absJson(await this.port.observeExecutor!(ref.executor)) !== absJson(oldWriter)) return null;
@@ -115,6 +118,28 @@ export class AbsOperationJournal {
     return { version: 1, kind: 'source-not-published', requestId: ref.request.requestId, operationId: ref.operationId,
       attachment: context.attachment, originalExecutor: ref.executor, observerExecutor: context.executor,
       oldWriter, snapshotHash: original.snapshotHash, saved: source.saved };
+  }
+
+  /** A recovered view can close the original History request without publishing its target. */
+  async settleRestoredHistorySave(ref: NativeSaveOperationRef, guard: () => void): Promise<boolean> {
+    if (ref.request.operation !== 'history_restore' || !this.port.observeExecutor) return false;
+    guard();
+    const text = await this.port.read(currentKey);
+    if (text === null) return false;
+    const pointer = this.pointer(text);
+    if (pointer.id !== ref.operationId || pointer.state !== 'restored') return false;
+    return this.port.withLock(storage => this.settleRestoredHistorySaveLocked(ref, guard, storage));
+  }
+
+  private async settleRestoredHistorySaveLocked(ref: NativeSaveOperationRef, guard: () => void, storage: AbsSyncStorageAccess): Promise<boolean> {
+    if (!await this.inspectUnpublishedSaveLocked(ref, guard, storage, true)) return false;
+    const locked: AbsSyncStoragePort = { ...this.port, read: key => storage.read(key), withLock: action => action(storage) };
+    await new NativeSavePublications(locked, this.project).completeNativeSave(ref, {
+      projectSaved: false, generatedCodePublished: false, partial: false, publication: { status: 'NOT_COMMITTED' },
+      requiresReload: false, code: 'ABS_HISTORY_COLD_ROLLBACK',
+      error: 'The original History request did not publish its target. The previous project view was restored.',
+    }, guard);
+    return true;
   }
 
   /** Release only the old writer. An immutable record outlives the current
@@ -272,10 +297,15 @@ export class AbsOperationJournal {
     const text = await storage.read(snapshotKey(pointer.id));
     if (text === null || await hashAbsText(text) !== pointer.hash) throw conflict();
     const snapshot = await readSaveSnapshot(storage, text) as AbsOperationSnapshot;
-    if (snapshot.kind === 'document-save' && snapshot.nativeSave && nativeSaveAdmissionIdentity(snapshot.nativeSave)) {
+    if (snapshot.kind === 'document-save' && snapshot.nativeSave
+      && (snapshot.nativeSave.operation === 'history_restore' || nativeSaveAdmissionIdentity(snapshot.nativeSave))) {
       const original = await readNativeSaveRequest({ ...nativeSaveCapability(this.port), read: key => storage.read(key) },
         this.project, snapshot.nativeSave);
       if (!original || original.ref.operationId !== pointer.id || original.snapshotHash !== pointer.hash) return;
+      if (snapshot.nativeSave.operation === 'history_restore') {
+        await this.settleRestoredHistorySaveLocked(original.ref, guard, storage);
+        return;
+      }
     } else if (snapshot.kind === 'abs-apply' && snapshot.application) {
       const original = await this.indexedApplication(snapshot.application.requestId, storage);
       if (!original || original.snapshot.id !== pointer.id || original.snapshotHash !== pointer.hash) return;

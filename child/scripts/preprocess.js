@@ -416,10 +416,16 @@ async function preprocessProject(config, workspace) {
         '--tool-versions', `"${toolVersions.join(',')}"`,
         '--save-result', `"${preprocessCachePath}"`
     ];
-    const explicitPaths = projectLibraryPaths.length && readBuilderCapabilities(builderCommand).projectLibraryPaths
+    const capabilities = (isAilyCode || projectLibraryPaths.length) ? readBuilderCapabilities(builderCommand) : {};
+    const explicitPaths = projectLibraryPaths.length && capabilities.projectLibraryPaths
         ? new Set(projectLibraryPaths) : new Set();
     for (const librarySearchPath of librarySearchPaths) {
         pre_args.push(explicitPaths.has(librarySearchPath) ? '--project-library-path' : '--libraries-path', `"${librarySearchPath}"`);
+    }
+    if (isAilyCode && capabilities.projectSketchSources) {
+        for (const sourceRoot of ailyCodeProject.resolveProjectSourceRoots(currentProjectPath, projectPackageJson, compileSourcePath)) {
+            pre_args.push('--sketch-source-root', `"${sourceRoot}"`);
+        }
     }
 
     // 添加项目配置参数（如 UploadSpeed, FlashMode, FlashSize, PartitionScheme, PSRAM 等）

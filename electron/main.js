@@ -3057,7 +3057,14 @@ function createWindow() {
         try { return { ok: true, failures: await librarySessions.run(operation, projectPath, request) }; }
         catch (error) { return { ok: false, code: error.code, message: error.message }; }
       }
-      return runProjectLibraryOperation(operation, projectPath, request);
+      try { return await runProjectLibraryOperation(operation, projectPath, request); }
+      catch (error) {
+        // Electron drops custom Error fields when rejecting an IPC invocation.
+        if (error?.code === 'LIBRARY_HISTORY_RECOVERY_CONFLICT') {
+          return { ok: false, code: error.code, message: error.message };
+        }
+        throw error;
+      }
     });
   }
   if (!buildDeliveryAuthority) {

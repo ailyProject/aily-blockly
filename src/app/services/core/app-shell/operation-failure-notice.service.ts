@@ -33,6 +33,7 @@ type RepairHandler = (
 
 interface OperationFailureRecord {
   id: string;
+  evidence: OperationFailureEvidence;
   retry?: () => Promise<unknown>;
   retrying?: boolean;
 }
@@ -100,7 +101,7 @@ export class OperationFailureNoticeService {
     const evidence = operationFailureEvidence(failure);
     const id = crypto.randomUUID();
     const owner = JSON.stringify(['operation-failure', evidence.operation, evidence.projectPath, evidence.stage, evidence.target]);
-    const record: OperationFailureRecord = { id, retry: failure.retry };
+    const record: OperationFailureRecord = { id, evidence, retry: failure.retry };
     if (!this.failures.has(owner) && this.failures.size >= 20) {
       const oldest = this.failures.keys().next().value;
       this.failures.delete(oldest);
@@ -142,6 +143,17 @@ export class OperationFailureNoticeService {
         this.notice.clearOwned(owner);
       },
     });
+  }
+
+  resolve(operation: string, stage: string, target: NonNullable<OperationFailure['target']>): void {
+    const fields = Object.entries(target);
+    if (!fields.length) return;
+    for (const [owner, { evidence }] of this.failures) {
+      if (evidence.operation !== operation || evidence.stage !== stage ||
+        !fields.every(([key, value]) => evidence.target?.[key] === value)) continue;
+      this.failures.delete(owner);
+      this.notice.clearOwned(owner);
+    }
   }
 
   async startRepair(evidence: OperationFailureEvidence, retry?: () => Promise<OperationRepairResult>): Promise<OperationRepairResult> {

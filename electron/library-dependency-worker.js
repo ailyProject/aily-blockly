@@ -46,13 +46,19 @@ async function run(request) {
     const manifest = request.manifest;
     const dependencies = Object.assign({}, ...['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'].map(field => manifest[field]));
     const libraries = collectLibraryPackages(dependencies, process.cwd());
-    const expansions = libraries.filter(library => !fs.existsSync(path.join(library.packagePath, 'src')) && fs.existsSync(path.join(library.packagePath, 'src.7z')));
+    // History binds the canonical files exactly. The compiler can read
+    // src.7z in its own build workspace without expanding it through the link.
+    const realpath = fs.realpathSync.native || fs.realpathSync;
+    const canonical = new Set((request.historyCanonicalSources ?? []).map(relative => path.resolve(process.cwd(), relative)));
+    const expansions = libraries.filter(({ packagePath }) => !fs.existsSync(path.join(packagePath, 'src'))
+      && fs.existsSync(path.join(packagePath, 'src.7z')) && (!canonical.size || !canonical.has(realpath(packagePath))));
+    const expandable = new Set(expansions.map(library => library.packagePath));
     if (expansions.length) await checkpoint(expansions.map(library => path.posix.join('node_modules', library.packageName)));
     for (const library of libraries) {
       const source = path.join(library.packagePath, 'src');
       const archive = path.join(library.packagePath, 'src.7z');
       try {
-        if (!fs.existsSync(source) && fs.existsSync(archive)) {
+        if (!fs.existsSync(source) && expandable.has(library.packagePath)) {
           try { extractLibrarySourceArchive(request.extractor, archive, source); }
           catch (error) { throw new Error(`库 ${library.packageName} 解压失败: ${error.message}`); }
         }

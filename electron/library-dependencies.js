@@ -1,5 +1,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
+const { isDeepStrictEqual } = require('node:util');
 const { spawn, getOwnedProcessInfo } = require('./owned-process');
 const { captureRegisteredProcessIdentity, killRegisteredProcessTree } = require('./process-tree');
 const { createProjectFileAccess, acquireProjectFileLock, assertNoPendingAbsGeneration } = require('./project-file-access');
@@ -7,6 +8,8 @@ const { readProjectMode } = require('./project-companion');
 const { openProjectSyncStorage } = require('./project-sync-storage');
 const { mergeDependencies, LibraryDependencyConflicts, archiveDependencyResolution, digest, fault } = require('./library-dependency-conflicts');
 const { manifestInput, retainDerivedManifest } = require('./library-manifest-input');
+const { historyEnvironmentDigest, prepareHistoryLocalSources,
+  materializeHistoryLocalSources, verifyHistoryLocalSources } = require('./library-history-local-sources');
 
 const fields = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'];
 const isolatedLibraryName = /^@aily-project(?:-linux)?\/lib-(?!core-)[a-z\d][a-z\d._-]*$/;
@@ -18,7 +21,7 @@ const deps = manifest => Object.assign({}, ...fields.map(field => manifest[field
 // Build fingerprints can be refreshed independently while npm is running.
 // Keep all other project inputs guarded, and preserve the latest fingerprints.
 const sameLibraryInput = (before, after) => {
-  try { return require('node:util').isDeepStrictEqual(manifestInput(before), manifestInput(after)); } catch { return false; }
+  try { return isDeepStrictEqual(manifestInput(before), manifestInput(after)); } catch { return false; }
 };
 const conflict = () => fault('LIBRARY_DEPENDENCY_INPUT_CHANGED', 'Project dependencies changed outside this operation. Inspect dependency recovery; every version was retained.');
 const workers = new Set();
@@ -359,9 +362,10 @@ class LibraryDependencies {
     }));
   }
 
-  async prepareSources(root, assertCurrent, control) {
+  async prepareSources(root, assertCurrent, control, historyCanonicalSources) {
     const before = this.dependencyInput(root);
-    await this.run(root, { materializeSources: true, manifest: this.effective(root) }, control);
+    await this.run(root, { materializeSources: true, manifest: this.effective(root),
+      ...(historyCanonicalSources ? { historyCanonicalSources } : {}) }, control);
     control?.assertActive();
     assertCurrent();
     const after = this.dependencyInput(root);
@@ -634,20 +638,32 @@ class LibraryDependencies {
   }
 
   configure(project, request) {
-    return this.queue(project, root => this.locked(root, async assertCurrent => {
+    const historySources = request?.localSources !== undefined || request?.programRef?.request?.historyEnvironmentDigest !== undefined;
+    if (historySources && (request.operation !== 'history-environment' || request.programRef?.request?.operation !== 'history_restore'
+      || request.version !== 1 || typeof request.requestId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(request.requestId)
+      || !request.localSources || Object.keys(request).some(key => !['version', 'requestId', 'files', 'localSources', 'operation', 'programRef'].includes(key)))) {
+      return Promise.reject(fault('LIBRARY_ENVIRONMENT_INVALID', 'Local sources require their original History environment.'));
+    }
+    const existing = root => {
+      if (!request?.requestId) return;
+      const original = this.environment.find(root, request.requestId);
+      if (!original) return;
+      const saved = original.record.request;
+      if (!isDeepStrictEqual(saved.files, request.files) || !isDeepStrictEqual(saved.programRef, request.programRef)
+        || !isDeepStrictEqual(saved.localSources, request.localSources)
+        || saved.operation !== (request.operation || 'environment-configure')) {
+        throw fault('LIBRARY_ENVIRONMENT_INVALID', 'The original environment request arguments changed.');
+      }
+      return { ...this.status(root), environment: this.environment.observe(root, request.requestId), candidateApplied: false };
+    };
+    return this.queue(project, root => (historySources && existing(root)) || this.locked(root, async assertCurrent => {
       const coderHistory = request?.operation === 'coder-history';
       if (coderHistory) {
         if (!isCoderProject(root)) throw fault('CODER_PROJECT_REQUIRED', 'A Coder project is required to restore library history.');
         if (this.status(root).dirty) throw fault('LIBRARY_CHANGES_UNSAVED', '请先保存或放弃手动库变更。');
       }
-      if (request?.requestId) {
-        const original = this.environment.find(root, request.requestId);
-        if (original) {
-          if (!same(original.record.request.files, request.files)
-            || original.record.request.operation !== (request.operation || 'environment-configure')) throw fault('LIBRARY_ENVIRONMENT_INVALID', 'The original environment request arguments changed.');
-          return { ...this.status(root), environment: this.environment.observe(root, request.requestId), candidateApplied: false };
-        }
-      }
+      const retained = existing(root);
+      if (retained) return retained;
       const originalFiles = request?.files;
       if (!originalFiles || !originalFiles['package.json'] || Object.keys(originalFiles).some(name => !['package.json', 'package-lock.json', '.npmrc', 'npm-shrinkwrap.json', 'yarn.lock'].includes(name))) {
         throw fault('LIBRARY_ENVIRONMENT_INVALID', 'Environment publication requires exact whitelisted target files.');
@@ -675,12 +691,23 @@ class LibraryDependencies {
       }
       const manifest = JSON.parse(files['package.json'].content);
       if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) throw fault('LIBRARY_ENVIRONMENT_INVALID', 'Invalid target manifest.');
+      let localSources;
+      if (historySources) {
+        localSources = await prepareHistoryLocalSources(root, request.localSources, deps(manifest), assertCurrent);
+        this.environment.assertHistorySourceAdmission(root, request.programRef, historyEnvironmentDigest(request), assertCurrent);
+      }
       if (!coderHistory)
         files['package.json'].content = retainDerivedManifest(files['package.json'].content, fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
       const restoreOnFailure = request.operation === 'environment-reconcile' && !request.programRef && !this.environment.owned.has(root);
       const preparation = this.environment.begin(root, { operation: request.operation || 'environment-configure', requestId: request.requestId,
-        files: originalFiles, effectiveFiles: files, ...(request.programRef ? { programRef: request.programRef } : {}) }, this.states.get(root), assertCurrent);
+        files: originalFiles, effectiveFiles: files, ...(request.programRef ? { programRef: request.programRef } : {}),
+        ...(localSources ? { localSources: request.localSources } : {}) }, this.states.get(root), assertCurrent);
+      let completed;
       try {
+        if (localSources) {
+          this.environment.preserve(root, localSources.locations, assertCurrent);
+          materializeHistoryLocalSources(localSources, preparation.folder, assertCurrent);
+        }
         // The desired bytes are durable before the first manifest/lock write.
         for (const [name, value] of Object.entries(files)) {
           const file = path.join(root, name), temporary = `${file}.${require('node:crypto').randomUUID()}.tmp`;
@@ -706,24 +733,30 @@ class LibraryDependencies {
             assertCurrent(); fs.renameSync(temporary, path.join(root, 'package.json'));
           } finally { fs.rmSync(temporary, { force: true }); }
         }
-        await this.prepareSources(root, assertCurrent);
+        await this.prepareSources(root, assertCurrent, undefined, localSources?.canonicalSources);
+        if (localSources) verifyHistoryLocalSources(localSources);
         for (const [name, value] of Object.entries(files)) {
           const actual = fs.existsSync(path.join(root, name)) ? fs.readFileSync(path.join(root, name), 'utf8') : null;
           if (actual !== value.content) throw conflict();
         }
+        if (localSources) completed = this.environment.complete(root, assertCurrent);
       } catch (error) {
-        // Once a standalone reconcile fails, the manual recovery needs its own
-        // request. Restore this checkpoint while its original lock is held.
-        if (restoreOnFailure) {
+        // This call has not returned a successful environment to the native
+        // program publisher. Restore its original inputs while still locked.
+        if (restoreOnFailure || localSources) {
           try { this.environment.restore(root, preparation, assertCurrent); }
           catch (rollback) {
+            if (rollback?.code === 'LIBRARY_HISTORY_RECOVERY_CONFLICT') {
+              if (this.environment.owned.get(root) === preparation) this.environment.owned.delete(root);
+              throw Object.assign(new AggregateError([error, rollback], rollback.message), { code: rollback.code });
+            }
             throw new AggregateError([error, rollback], `依赖修复失败，恢复原依赖也失败：${error.message}；${rollback.message}`);
           }
         }
         throw error;
       }
       this.states.delete(root);
-      const completed = this.environment.complete(root, assertCurrent);
+      completed ??= this.environment.complete(root, assertCurrent);
       if (request.operation === 'environment-reconcile') this.blocklyLibraryFailures.delete(root);
       return { ...this.status(root), environment: this.environment.observe(root, completed.requestId), candidateApplied: false };
     }));

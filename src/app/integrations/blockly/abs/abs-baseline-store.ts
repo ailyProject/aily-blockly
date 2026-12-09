@@ -696,6 +696,13 @@ export class AbsBaselineStore {
     return successor !== null && await this.port.read(COMMITTED) === initial;
   }
 
+  /** A retained History sidecar may still name an earlier accepted program.
+   * Only bytes witnessed by a publication can explain this divergence. */
+  async hasPublishedHistoryAuthor(source: string): Promise<boolean> {
+    return (await this.findCommittedGeneration(record => record.projection.map.scope.projectKey === this.scope.projectKey
+      && (record.projection.abs === source || record.authorSource?.disposition === 'accepted' && record.inputAbs === source))) !== null;
+  }
+
   private async findCommittedGeneration(matches: (record: GenerationRecord) => boolean): Promise<AbsCommittedProgramSnapshot | null> {
     const current = await this.port.read(COMMITTED);
     for await (const { record, text } of this.committedLineage(current)) {

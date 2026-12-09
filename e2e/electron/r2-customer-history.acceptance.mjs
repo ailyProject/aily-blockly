@@ -6,15 +6,16 @@ import { parseArgs, promisify } from 'node:util'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { execFile } from 'node:child_process'
 import { _electron } from '@playwright/test'
-import { loadHistorySdk, wireHistoryLifecycle, appendHistoryUserAnchor } from './fixtures/r2-history-sdk.mjs'
+import { loadHistorySdk, wireHistoryLifecycle, admitHistoryWriter, appendHistoryUserAnchor } from './fixtures/r2-history-sdk.mjs'
 import { installHistoryPublicationFault } from './fixtures/r2-history-publication-fault.mjs'
 import { loadHistoryResume } from './fixtures/r2-history-resume.mjs'
-import { historyFieldPlans, historyExpectedDocument, pendingHistoryStep } from './fixtures/r2-history-document.mjs'
+import { historyFieldPlans, historyExpectedDocument, historyExpectedLayout, moveHistoryRoot, pendingHistoryStep } from './fixtures/r2-history-document.mjs'
 import { sha, documentHash, inventory, nativeDocument, editWorking, delay } from './fixtures/r1-customer-native.mjs'
 
 // R2 actual packaged program publisher and real SDK History/SessionManager/Worker.
-// Frozen-base undo/redo must preserve unrelated GUI C; a second undo loses its
-// genuine terminal HTTP response and is observed by the automatic SDK lifecycle.
+// History refuses a newer program edit and preserves a pure GUI root move C.
+// A second undo loses its genuine terminal HTTP response. The SDK lifecycle
+// then observes that same request automatically.
 // No paid model or Chat UI navigation is claimed here.
 const repo = fileURLToPath(new URL('../../', import.meta.url))
 const names = ['project-input', 'test-root', 'output', 'executable-path', 'expected-host-hash', 'agent-root', 'case']
@@ -177,6 +178,7 @@ try {
     sdk=resume.sdk;manager=resume.manager;store=resume.store;checkpointA=resume.checkpoint;sessionFile=resume.sessionFile
     plans=resume.previous.plans;expectedAC=resume.expectedAC;expectedC=resume.expectedC
     evidence.plans=plans;evidence.historyCommit=resume.previous.historyCommit;evidence.undoRedo=resume.previous.undoRedo
+    if(resume.previous.programEditRefusal)evidence.programEditRefusal=resume.previous.programEditRefusal
     await phase('resume-product-auto-cold-start-exact-original-suite-and-checkpoint');await launch(1)
     await assertDocument(expectedAC)
     assert.deepEqual(await Promise.all(resume.mirrors.map(async({name})=>({name,sha256:sha(await fs.readFile(path.join(project,name)))}))),resume.mirrors,'Cold launch cannot publish a different head before the remaining fault stage')
@@ -201,7 +203,7 @@ try {
   manager=SessionManager.create(project,path.join(suite,'sdk-sessions'))
   appendHistoryUserAnchor(manager)
   wireLifecycle();store=new WorkspaceHistoryStore(project,path.join(project,'.workspace-history'))
-  await handlers.get('session_start')({},context);await handlers.get('before_agent_start')({},context)
+  await handlers.get('session_start')({},context);await admitHistoryWriter({history,handlers,context})
   const privateBefore=await fs.readFile(path.join(history.executionRoot,'project.abs'))
   assert.equal(sha(privateBefore),sha(publishedS0.abs))
   await phase('real-gui-A-save-and-metadata-only-history-record')
@@ -218,21 +220,40 @@ try {
   const commit=store.readCommit(checkpointA.checkpointId),program=commit.changes.find(change=>change.path==='project.abs')
   assert.equal(program?.beforeHash,sha(publishedS0.abs));assert.equal(program?.afterHash,sha(publishedA.abs));assert.equal(program.draftOnly,undefined)
   evidence.historyCommit={checkpoint:checkpointA,before:program.beforeHash,after:program.afterHash,realNativeAdoption:true,canonicalWrittenByHistory:false}
-  await phase('unrelated-latest-GUI-C-remains-dirty')
+  await phase('effective-GUI-edit-refuses-History-without-changing-program-or-cursor')
+  const programSession=store.readSession(checkpointA.historySessionId),headBeforeRefusal=store.readWorkspace().headCommitId
+  const acceptedPointer=path.join(project,'.aily/abs-sync/committed.json')
+  const savedBeforeRefusal=await mirrors(),pointerBeforeRefusal=await fs.readFile(acceptedPointer,'utf8')
   await editWorking(page,project,plans.C,plans.C.valueA)
-  expectedAC=historyExpectedDocument(expectedA,plans.C,plans.C.valueA);expectedC=historyExpectedDocument(original,plans.C,plans.C.valueA)
+  const editedProgram=historyExpectedDocument(expectedA,plans.C,plans.C.valueA)
+  assert.equal(documentHash(await nativeDocument(page,project)),documentHash(editedProgram))
+  await assert.rejects(history.revertTurn(checkpointA.historySessionId,checkpointA.turnIndex),{code:'ABS_HISTORY_PROGRAM_CHANGED'})
+  assert.equal(documentHash(await nativeDocument(page,project)),documentHash(editedProgram))
+  assert.deepEqual(await mirrors(),savedBeforeRefusal)
+  assert.equal(await fs.readFile(acceptedPointer,'utf8'),pointerBeforeRefusal)
+  assert.deepEqual(store.readSession(checkpointA.historySessionId),programSession)
+  assert.equal(store.readWorkspace().headCommitId,headBeforeRefusal)
+  assert.deepEqual(store.listTransactions(),[],'A confirmed refusal must release the unstarted History navigation')
+  evidence.programEditRefusal={code:'ABS_HISTORY_PROGRAM_CHANGED',liveDocumentHash:documentHash(editedProgram),
+    savedFilesUnchanged:true,acceptedPointerUnchanged:true,cursorUnchanged:true,transactionReleased:true}
+  await editWorking(page,project,plans.C,plans.C.oldValue)
+  await assertDocument(expectedA)
+  await phase('pure-GUI-root-move-C-remains-dirty')
+  await moveHistoryRoot(page,project,plans.layout)
+  expectedAC=historyExpectedLayout(expectedA,plans.layout);expectedC=historyExpectedLayout(original,plans.layout)
   assert.equal(documentHash(await nativeDocument(page,project)),documentHash(expectedAC))
   assert.equal(documentHash(JSON.parse(await fs.readFile(path.join(project,'project.abi'),'utf8'))),documentHash(expectedA))
-  await phase('real-History-undo-preserves-complete-GUI-C')
+  await phase('real-History-undo-preserves-complete-GUI-layout-C')
   const undo=await history.revertTurn(checkpointA.historySessionId,checkpointA.turnIndex)
   assert.equal(undo.ok,true);assert.ok(undo.nativeHistory);await assertDocument(expectedC)
   assert.equal(store.readSession(checkpointA.historySessionId).commits.find(ref=>ref.commitId===checkpointA.checkpointId).active,false)
-  await phase('real-History-redo-uses-frozen-before-source-and-preserves-C')
+  await phase('real-History-redo-uses-frozen-before-source-and-preserves-layout-C')
   const redo=await history.reapplyTurn(checkpointA.historySessionId,checkpointA.turnIndex)
   assert.equal(redo.ok,true);assert.ok(redo.nativeHistory);await assertDocument(expectedAC)
   const afterRedo=store.readSession(checkpointA.historySessionId)
   assert.equal(afterRedo.commits.find(ref=>ref.commitId===checkpointA.checkpointId).active,true)
-  evidence.undoRedo={undo,redo,undoFullDocumentHash:documentHash(expectedC),redoFullDocumentHash:documentHash(expectedAC),unrelatedCPreserved:true,frozenBase:program.beforeHash}
+  evidence.undoRedo={undo,redo,undoFullDocumentHash:documentHash(expectedC),redoFullDocumentHash:documentHash(expectedAC),
+    unrelatedCPreserved:true,layoutCPreserved:true,frozenBase:program.beforeHash}
   }
   const {SessionManager}=sdk
   await phase('second-undo-terminal-genuine-COMMITTED-response-lost')

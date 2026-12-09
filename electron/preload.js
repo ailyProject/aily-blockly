@@ -38,7 +38,11 @@ async function readDependencyEnvironmentCapability() {
 
 async function invokeDependencyEnvironmentMutation(operation, projectPath, request) {
   await readDependencyEnvironmentCapability();
-  return ipcRenderer.invoke('library-dependencies', { operation, projectPath, request });
+  const result = await ipcRenderer.invoke('library-dependencies', { operation, projectPath, request });
+  if (result?.ok === false && result.code === 'LIBRARY_HISTORY_RECOVERY_CONFLICT') {
+    throw Object.assign(new Error(result.message), { code: result.code });
+  }
+  return result;
 }
 
 async function readBlocklyLibraryInstallFailures(projectPath) {

@@ -20,10 +20,14 @@ function manifestInput(text) {
   return manifest;
 }
 
-function environmentManifest(text) {
+const ENVIRONMENT_FIELDS = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies', 'boardDependencies',
+  'ailyLocalLibrarySources', 'ailyBoardOverrides', 'projectConfig', 'devmode', 'MACROS', 'blocklyToolboxOrder', 'framework', 'compileBackend'];
+const LOCAL_SOURCE_RECOVERY_FIELDS = ENVIRONMENT_FIELDS.filter(name => name !== 'blocklyToolboxOrder')
+  .concat(['macros', 'type', 'entry', 'arduinoSketch']);
+
+function environmentManifest(text, { localSourceRecovery = false } = {}) {
   const manifest = manifestInput(text); if (manifest === null) return null;
-  const fields = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies', 'boardDependencies',
-    'ailyLocalLibrarySources', 'ailyBoardOverrides', 'projectConfig', 'devmode', 'MACROS', 'blocklyToolboxOrder', 'framework', 'compileBackend'];
+  const fields = localSourceRecovery ? LOCAL_SOURCE_RECOVERY_FIELDS : ENVIRONMENT_FIELDS;
   return Object.fromEntries(fields.filter(name => Object.hasOwn(manifest, name)).map(name => [name, manifest[name]]));
 }
 
@@ -47,11 +51,12 @@ function retainDerivedManifest(targetText, currentText) {
 
 /** Roll back only keys changed by this environment operation. Independent
  * project metadata, including later generated fields, remains with its owner. */
-function restoreEnvironmentManifest(beforeText, desiredText, currentText) {
+function restoreEnvironmentManifest(beforeText, desiredText, currentText, { localSourceRecovery = false } = {}) {
   const before = manifestInput(beforeText), desired = manifestInput(desiredText ?? beforeText);
   const current = JSON.parse(currentText), semantic = manifestInput(currentText);
   const result = { ...current };
   for (const key of new Set([...Object.keys(before), ...Object.keys(desired)])) {
+    if (localSourceRecovery && key === 'blocklyToolboxOrder') continue;
     if (isDeepStrictEqual(before[key], desired[key])) continue;
     if (!isDeepStrictEqual(semantic[key], before[key]) && !isDeepStrictEqual(semantic[key], desired[key])) {
       throw Object.assign(new Error('An owned environment input changed after its original operation.'), { code: 'LIBRARY_ENVIRONMENT_UNCERTAIN' });

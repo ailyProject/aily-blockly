@@ -1151,6 +1151,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
       this.log('iframe url prepared', this.sanitizeUrl(childToolUrl));
       this.iframeSrc = this.sanitizer.bypassSecurityTrustResourceUrl(childToolUrl);
       this.hostStatus = 'ready';
+      this.operationFailures.resolve('subapp.start', 'start-runtime', { toolId });
     } catch (error) {
       this.hostStatus = 'error';
       this.errorMessage = error instanceof Error ? error.message : String(error || '');
