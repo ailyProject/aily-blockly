@@ -205,29 +205,34 @@ describe('ConfigService Hub navigation', () => {
     expect(service.getOfficialHubHomeUrl()).toBe('https://hub.aily.pro/');
   });
 
-  it('uses the regional Hub and the product identity instead of the development mode', () => {
+  it('uses the product identity instead of the development mode', () => {
     service.data = {
-      region: 'localhost',
-      regions: { localhost: { hub_web: 'http://localhost:4300/' } },
+      build_flavor: 'global',
       coder: { enabled: true },
       developmentModePreference: 'coder',
     };
 
-    expect(service.getHubWebUrl('/projects')).toBe('http://localhost:4300/projects?app=ailyblockly');
+    expect(service.getHubWebUrl('/projects')).toBe('https://hub.aily.pro/projects?app=ailyblockly');
 
     (service as any).runtimeBuildProduct = 'coder';
-    expect(service.getHubWebUrl('/projects')).toBe('http://localhost:4300/projects?app=ailycoder');
+    expect(service.getHubWebUrl('/projects')).toBe('https://hub.aily.pro/projects?app=ailycoder');
   });
 
-  it('preserves the cloud project identifier when adding the app parameter', () => {
-    service.data = { regions: {} };
-    const hubUrl = new URL(service.getHubWebUrl(`/publish?cloudProject=${encodeURIComponent('cloud & project')}`));
+  for (const [buildFlavor, origin] of [['cn', 'https://hub.yiyu.pro'], ['global', 'https://hub.aily.pro']] as const) {
+    it(`publishes on the ${buildFlavor} Hub even when using a custom service region`, () => {
+      service.data = {
+        build_flavor: buildFlavor,
+        region: 'localhost',
+        regions: { localhost: { hub_web: 'http://localhost:4300/' } },
+      };
+      const hubUrl = new URL(service.getHubWebUrl(`/publish?cloudProject=${encodeURIComponent('cloud & project')}`));
 
-    expect(hubUrl.origin).toBe('https://hub.aily.pro');
-    expect(hubUrl.pathname).toBe('/publish');
-    expect(hubUrl.searchParams.get('cloudProject')).toBe('cloud & project');
-    expect(hubUrl.searchParams.get('app')).toBe('ailyblockly');
-  });
+      expect(hubUrl.origin).toBe(origin);
+      expect(hubUrl.pathname).toBe('/publish');
+      expect(hubUrl.searchParams.get('cloudProject')).toBe('cloud & project');
+      expect(hubUrl.searchParams.get('app')).toBe('ailyblockly');
+    });
+  }
 });
 
 describe('ConfigService ZIP download sources', () => {

@@ -1136,9 +1136,8 @@ export class ConfigService {
   }
 
   getHubWebUrl(path = ''): string {
-    const url = this.getCurrentRegionConfig()?.hub_web || 'https://hub.aily.pro';
-    const baseUrl = url.endsWith('/') ? url.slice(0, -1) : url;
-    const hubUrl = new URL(`${baseUrl}${path}`);
+    const hubOrigin = new URL(this.getOfficialHubHomeUrl()).origin;
+    const hubUrl = new URL(`${hubOrigin}${path}`);
     hubUrl.searchParams.set('app', this.isCoderProduct() ? 'ailycoder' : 'ailyblockly');
     return hubUrl.toString();
   }

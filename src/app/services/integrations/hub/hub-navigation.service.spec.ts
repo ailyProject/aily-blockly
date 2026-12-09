@@ -1,4 +1,5 @@
-import { of, Subject } from 'rxjs';
+import { ConfigService } from '@core/preferences/public-api';
+import { EMPTY, of, Subject } from 'rxjs';
 import { setServerUrl } from '../../../configs/api.config';
 import { HubNavigationService } from './hub-navigation.service';
 
@@ -36,10 +37,10 @@ describe('Hub desktop account navigation', () => {
   function protocol() {
     const initial = new URL(electron.openUrl.calls.mostRecent().args[0]);
     return { request: initial.searchParams.get('request'), state: 's'.repeat(43), code_challenge: 'c'.repeat(43),
-      sourceApiUrl: 'https://api.example', redirect_uri: 'https://hub.example/auth/callback', returnUrl };
+      sourceApiUrl: 'https://api.example', redirect_uri: `${initial.origin}/auth/callback`, returnUrl };
   }
 
-  function respond(data: any, redirect = `https://hub.example/auth/callback?code=fixture-code&state=${data.state}`) {
+  function respond(data: any, redirect = `${data.redirect_uri}?code=fixture-code&state=${data.state}`) {
     result.next({ status: 200, data: { redirect_url: redirect } });
     result.complete();
   }
@@ -75,24 +76,35 @@ describe('Hub desktop account navigation', () => {
     expect(http.post).not.toHaveBeenCalled();
   });
 
-  it('authorizes a matching local request once, using the fixed Hub contract', async () => {
-    await service.open('/publish?cloudProject=cloud');
-    const data = protocol();
-    listener({ ...data, request: 'another-device' });
-    expect(http.post).not.toHaveBeenCalled();
-    listener(data);
-    listener(data);
-    await settle();
-    expect(http.post).toHaveBeenCalledOnceWith('https://api.example/api/v1/auth/hub/authorize', {
-      client_id: 'aily-hub', redirect_uri: data.redirect_uri, state: data.state, code_challenge: data.code_challenge,
-      code_challenge_method: 'S256', scope: 'identity workspace:read', approved: true,
+  for (const [buildFlavor, origin] of [['cn', 'https://hub.yiyu.pro'], ['global', 'https://hub.aily.pro']] as const) {
+    it(`authorizes a matching local publishing request once for the ${buildFlavor} edition`, async () => {
+      const editionConfig = new ConfigService({} as any, {} as any, {
+        isLoggedIn$: EMPTY, authSnapshot$: EMPTY, canUseCloudCompilation: false,
+      } as any);
+      editionConfig.data = { build_flavor: buildFlavor };
+      config.getHubWebUrl = editionConfig.getHubWebUrl.bind(editionConfig);
+
+      await service.open('/publish?cloudProject=cloud');
+      const initial = new URL(electron.openUrl.calls.mostRecent().args[0]);
+      expect(initial.origin + initial.pathname).toBe(`${origin}/auth/desktop`);
+      expect(initial.searchParams.get('returnUrl')).toBe(returnUrl);
+      const data = protocol();
+      listener({ ...data, request: 'another-device' });
+      expect(http.post).not.toHaveBeenCalled();
+      listener(data);
+      listener(data);
+      await settle();
+      expect(http.post).toHaveBeenCalledOnceWith('https://api.example/api/v1/auth/hub/authorize', {
+        client_id: 'aily-hub', redirect_uri: `${origin}/auth/callback`, state: data.state, code_challenge: data.code_challenge,
+        code_challenge_method: 'S256', scope: 'identity workspace:read', approved: true,
+      });
+      respond(data);
+      await settle();
+      expect(electron.openUrl.calls.mostRecent().args[0]).toBe(`${origin}/auth/desktop?code=fixture-code&state=${data.state}`);
+      listener(data);
+      expect(http.post).toHaveBeenCalledTimes(1);
     });
-    respond(data);
-    await settle();
-    expect(electron.openUrl.calls.mostRecent().args[0]).toBe(`https://hub.example/auth/desktop?code=fixture-code&state=${data.state}`);
-    listener(data);
-    expect(http.post).toHaveBeenCalledTimes(1);
-  });
+  }
 
   for (const change of ['account', 'credentials', 'shared-token', 'API', 'Hub', 'logout', 'expiry', 'source', 'redirect', 'returnUrl']) {
     it(`rejects a pending request after its ${change} changes`, async () => {
