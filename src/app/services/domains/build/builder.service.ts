@@ -90,6 +90,7 @@ export class BuilderService {
     expectedProjectPath?: string;
     clearCache?: boolean;
     simulationDebug?: boolean;
+    backend?: 'local';
     localFallback?: BuildLocalFallbackControl;
   } = {}) {
     const activePath = this.projectService.currentProjectPath;
@@ -114,6 +115,7 @@ export class BuilderService {
 
       return await this.buildCurrentBlocklyProject(targetPath, {
         source: options.source, requestId: options.requestId, clearCache: options.clearCache, simulationDebug: options.simulationDebug,
+        ...(options.backend ? { backend: options.backend } : {}),
         ...(options.localFallback ? { localFallback: options.localFallback } : {}),
         ...(options.preprocessOnly ? { preprocessOnly: true } : {}),
       });
@@ -200,6 +202,7 @@ export class BuilderService {
       requestId?: string;
       clearCache?: boolean;
       preprocessOnly?: boolean;
+      backend?: 'local';
       localFallback?: BuildLocalFallbackControl;
     },
   ) {

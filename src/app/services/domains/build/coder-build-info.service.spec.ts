@@ -72,6 +72,7 @@ describe('Coder build metadata', () => {
       getProjectDependencyStatus: () => 'ready',
       ensureCustomPartitionFile: async (_path: string, assertCurrent: () => void) => { assertCurrent(); return null; },
       getProjectDependencyBlockMessage: () => undefined,
+      getProjectPlatformDependencyFailure: () => undefined,
       ensureCoderBoardSelected: jasmine.createSpy('selectBoard').and.resolveTo(true) };
     metadata = new CoderBuildInfoService(electron);
     window['builder'] = { captureBuildSource: jasmine.createSpy('captureBuildSource').and.returnValue({ digest: 'captured' }),
@@ -171,7 +172,7 @@ describe('Coder build metadata', () => {
       { instant: (key: string) => key } as any, metadata,
       { assertCoderDependenciesReady: jasmine.createSpy('preflight').and.resolveTo(),
         ensureLocalCompilerDependencies: jasmine.createSpy('compilerIntegrity').and.resolveTo(),
-        prepareCoderCloudBuildDependencies: jasmine.createSpy('prepareCoderCloudBuildDependencies').and.resolveTo() } as any,
+        prepareCoderBuildDependencies: jasmine.createSpy('prepareCoderBuildDependencies').and.resolveTo() } as any,
       { record: jasmine.createSpy('record') } as any,
     );
     let calls = 0;
@@ -348,6 +349,34 @@ describe('Coder build metadata', () => {
     return { compiler, operation };
   }
 
+  for (const preprocessOnly of [false, true]) {
+    it('honors a receipt-bound local backend with the cloud preference enabled: ' + (preprocessOnly ? 'preprocess' : 'compile'),
+      async () => {
+        const { compiler, operation } = createSwitchingCompiler();
+        operation.release.and.callFake(() => { operation.local = false; });
+        const previousCloud = window['cloudBuild'];
+        const invalidate = jasmine.createSpy('invalidate').and.resolveTo();
+        window['cloudBuild'] = { invalidate };
+        try {
+          const result = await compiler.runCompileFromDisk({ requestId: 'local-only', backend: 'local', preprocessOnly });
+          expect(result.success).toBeTrue();
+          expect(result.result.buildLog.requestId).toBe('local-only');
+          expect(compiler.runCloudCompile).not.toHaveBeenCalled();
+          expect(compiler.npmService.prepareLocalCompileBackend).toHaveBeenCalledOnceWith(root, jasmine.any(Function),
+            jasmine.any(Function), { preserveCloudArtifact: preprocessOnly });
+          expect(compiler.runOneShotCommand).toHaveBeenCalledOnceWith(jasmine.objectContaining({
+            scriptPath: preprocessOnly ? '/child/scripts/preprocess.js' : '/child/scripts/compile.js',
+          }), jasmine.any(Function), root, undefined);
+          expect(invalidate.calls.count()).toBe(preprocessOnly ? 0 : 1);
+          expect(operation.release).toHaveBeenCalledTimes(1);
+          expect(project.isCloudBuild()).toBeTrue();
+          expect(compiler.configService.getCompileBackend()).toBe('cloud');
+        } finally {
+          window['cloudBuild'] = previousCloud;
+        }
+      });
+  }
+
   it('waits for the exact Coder dependency session before the first explicit cloud build', async () => {
     const { compiler } = createSwitchingCompiler();
     const session = { projectPath: root, projectSessionId: 'warm-cloud-opening', signal: new AbortController().signal };
@@ -360,7 +389,7 @@ describe('Coder build metadata', () => {
     let finishPreparation!: () => void;
     const preparing = new Promise<void>(resolve => { enterPreparation = resolve; });
     const preparation = new Promise<void>(resolve => { finishPreparation = resolve; });
-    const prepareDependencies = compiler.npmService.prepareCoderCloudBuildDependencies.and.callFake(() => {
+    const prepareDependencies = compiler.npmService.prepareCoderBuildDependencies.and.callFake(() => {
       enterPreparation();
       return preparation;
     });
@@ -383,9 +412,9 @@ describe('Coder build metadata', () => {
     expect(compiler.runOneShotCommand).not.toHaveBeenCalled();
   });
 
-  function waitForCloudDependencySignal(compiler: any): Promise<AbortSignal> {
+  function waitForDependencySignal(compiler: any): Promise<AbortSignal> {
     return new Promise(entered => {
-      compiler.npmService.prepareCoderCloudBuildDependencies.and.callFake((_path: string, _session: unknown, signal: AbortSignal) =>
+      compiler.npmService.prepareCoderBuildDependencies.and.callFake((_path: string, _session: unknown, signal: AbortSignal) =>
         new Promise<void>((_resolve, reject) => {
           signal.addEventListener('abort', () => reject(signal.reason), { once: true });
           entered(signal);
@@ -399,7 +428,7 @@ describe('Coder build metadata', () => {
     const session = { projectPath: root, projectSessionId: 'warm-cloud-opening', signal: new AbortController().signal };
     project.getProjectDependencySession = () => session;
     const prepareBackend = spyOn(compiler.npmService, 'prepareCompileBackend');
-    const preparing = waitForCloudDependencySignal(compiler);
+    const preparing = waitForDependencySignal(compiler);
     const recordCloudFailure = jasmine.createSpy('recordCloudFailure');
 
     const pending = compiler.runCompileFromDisk({ requestId: 'cancel-warm-cloud-build', localFallback: { recordCloudFailure } });
@@ -427,7 +456,7 @@ describe('Coder build metadata', () => {
       getCompileBackend: () => backend, getCompileSettingsKey: () => backend, configReloaded$: settingsChanged,
     });
     const prepareBackend = spyOn(compiler.npmService, 'prepareCompileBackend');
-    const preparing = waitForCloudDependencySignal(compiler);
+    const preparing = waitForDependencySignal(compiler);
 
     const pending = compiler.runCompileFromDisk({ requestId: 'obsolete-warm-cloud-build' });
     const signal = await preparing;
@@ -469,7 +498,7 @@ describe('Coder build metadata', () => {
     expect(compiler.npmService.assertCoderDependenciesReady).toHaveBeenCalledBefore(compiler.runOneShotCommand);
     expect(compiler.runOneShotCommand).toHaveBeenCalledTimes(1);
     expect(cloudPreflight).not.toHaveBeenCalled();
-    expect(compiler.npmService.prepareCoderCloudBuildDependencies).not.toHaveBeenCalled();
+    expect(compiler.npmService.prepareCoderBuildDependencies).not.toHaveBeenCalled();
     expect(compiler.runCloudCompile).not.toHaveBeenCalled();
     expect(operation.release).toHaveBeenCalledTimes(1);
     expect(operation.local).toBeFalse();
@@ -740,6 +769,66 @@ describe('Coder build metadata', () => {
       expect(window['builder'].captureBuildSource).not.toHaveBeenCalled();
     });
   }
+
+  for (const startingStatus of ['idle', 'installing']) it(`prepares the current ${startingStatus} session before the first explicit local compile`, async () => {
+    const command = jasmine.createSpy('command').and.returnValue(0);
+    const compiler = createCompiler(command) as any;
+    const session = { projectPath: root, projectSessionId: 'local-after-cloud', signal: new AbortController().signal };
+    project.getProjectDependencySession = () => session;
+    let status = startingStatus;
+    project.getProjectDependencyStatus = () => status;
+    project.getProjectDependencyBlockMessage = () => status === 'installing' ? 'installing dependencies' : undefined;
+    let enterPreparation!: () => void;
+    let finishPreparation!: () => void;
+    const entered = new Promise<void>(resolve => { enterPreparation = resolve; });
+    const preparation = new Promise<void>(resolve => { finishPreparation = resolve; });
+    const prepare = compiler.npmService.prepareCoderBuildDependencies.and.callFake(() => {
+      enterPreparation();
+      return preparation;
+    });
+    const lock = spyOn(compiler.application, 'startBuild').and.returnValue(true);
+
+    const pending = compiler.runCompileFromDisk({ requestId: 'first-local-after-cloud' });
+    await entered;
+    expect(prepare).toHaveBeenCalledOnceWith(root, session, jasmine.any(AbortSignal));
+    expect(lock).not.toHaveBeenCalled();
+    expect(command).not.toHaveBeenCalled();
+    status = 'ready';
+    finishPreparation();
+
+    const result = await pending;
+    expect(result.success).toBeTrue();
+    expect(result.result.buildLog.requestId).toBe('first-local-after-cloud');
+    expect(lock).toHaveBeenCalledTimes(1);
+    expect(command).toHaveBeenCalled();
+  });
+
+  for (const reason of ['cancel', 'settings']) it(`does not dispatch a local compile when ${reason} interrupts dependency preparation`, async () => {
+    const command = jasmine.createSpy('command').and.returnValue(0);
+    const compiler = createCompiler(command) as any;
+    const session = { projectPath: root, projectSessionId: 'local-after-cloud', signal: new AbortController().signal };
+    project.getProjectDependencySession = () => session;
+    project.getProjectDependencyStatus = () => 'idle';
+    const settingsChanged = new Subject<void>();
+    let settingsKey = 'local';
+    Object.assign(compiler.configService, { getCompileSettingsKey: () => settingsKey, configReloaded$: settingsChanged });
+    const lock = spyOn(compiler.application, 'startBuild');
+    const entered = waitForDependencySignal(compiler);
+
+    const pending = compiler.runCompileFromDisk({ requestId: 'interrupted-local-first-build' });
+    const signal = await entered;
+    if (reason === 'cancel') compiler.cancel();
+    else { settingsKey = 'cloud'; settingsChanged.next(); }
+
+    const result = await pending;
+    expect(result.success).toBeFalse();
+    expect(result.result.code).toBe(reason === 'cancel' ? 'BUILD_CANCELLED' : 'BUILD_SOURCE_STALE');
+    expect(signal.aborted).toBeTrue();
+    expect(session.signal.aborted).toBeFalse();
+    expect(settingsChanged.observed).toBeFalse();
+    expect(lock).not.toHaveBeenCalled();
+    expect(command).not.toHaveBeenCalled();
+  });
 
   it('waits for disk dependency verification before acquiring the build lock or starting a compiler', async () => {
     const command = jasmine.createSpy('command').and.returnValue(0);

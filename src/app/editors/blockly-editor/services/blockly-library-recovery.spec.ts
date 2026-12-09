@@ -196,6 +196,63 @@ describe('Blockly library failure recovery', () => {
     expect(toolbox('second_bad').ailyLibraryLoadFailed).toBeTrue();
   });
 
+  it('shows multiple missing installations beside loaded libraries and retries only the chosen package', async () => {
+    library('healthy_install_neighbor');
+    await load('healthy_install_neighbor');
+    let finish!: () => void;
+    const ready = new Promise<void>(resolve => { finish = resolve; });
+    const retryFirst = jasmine.createSpy('retry first installation').and.callFake(async () => {
+      await ready;
+      library('missing_install_first');
+      await load('missing_install_first');
+      return true;
+    });
+    const retrySecond = jasmine.createSpy('retry second installation').and.resolveTo(false);
+    service.setMissingLibraryInstallFailure(name('missing_install_first'), projectPath, 'first version is absent', retryFirst);
+    service.setMissingLibraryInstallFailure(name('missing_install_second'), projectPath, 'second version is absent', retrySecond);
+
+    library('broken_runtime_neighbor', 'missingNeighborRecoverySymbol;');
+    await load('broken_runtime_neighbor');
+    expect(toolbox('missing_install_first').ailyLibraryLoadFailed).toBeTrue();
+    expect(toolbox('missing_install_first').contents).toEqual([]);
+    expect(toolbox('missing_install_second').ailyLibraryLoadFailed).toBeTrue();
+    expect(toolbox('broken_runtime_neighbor').ailyLibraryLoadFailed).toBeTrue();
+    expect(toolbox('healthy_install_neighbor').ailyLibraryLoadFailed).toBeFalse();
+
+    const first = service.retryLibrary(name('missing_install_first'), projectPath);
+    const duplicate = service.retryLibrary(name('missing_install_first'), projectPath);
+    await Promise.resolve();
+    expect(retryFirst).toHaveBeenCalledTimes(1);
+    finish();
+    expect(await Promise.all([first, duplicate])).toEqual([true, true]);
+    expect(retrySecond).not.toHaveBeenCalled();
+    expect(toolbox('missing_install_first').ailyLibraryLoadFailed).toBeFalse();
+    expect(toolbox('missing_install_second').ailyLibraryLoadFailed).toBeTrue();
+    expect(toolbox('broken_runtime_neighbor').ailyLibraryLoadFailed).toBeTrue();
+    expect(toolbox('healthy_install_neighbor').ailyLibraryLoadFailed).toBeFalse();
+  });
+
+  it('keeps install diagnostics scoped to the still-current item and guards its notice retry', async () => {
+    const retry = jasmine.createSpy('retry installation').and.rejectWith(new Error(
+      'npm error No matching version found for @aily-project/lib-install_notice@1.0.0.\nAuthorization: Bearer private-value',
+    ));
+    service.setMissingLibraryInstallFailure(name('install_notice'), projectPath, 'original missing package', retry);
+    expect(await service.retryLibrary(name('install_notice'), projectPath)).toBeFalse();
+    const notice = service.noticeService.update.calls.mostRecent().args[0];
+    expect(notice.projectPath).toBe(projectPath);
+    expect(notice.detail).toContain('No matching version found');
+    expect(notice.detail).not.toContain('private-value');
+
+    service.clearMissingLibraryInstallFailure(name('install_notice'), projectPath);
+    const reopened = jasmine.createSpy('retry in replacement view').and.resolveTo(false);
+    service.setMissingLibraryInstallFailure(name('install_notice'), projectPath, 'reopened', reopened);
+    notice.onRetry();
+    await Promise.resolve();
+    expect(retry).toHaveBeenCalledTimes(1);
+    expect(reopened).not.toHaveBeenCalled();
+    expect(toolbox('install_notice').ailyLibraryLoadFailed).toBeTrue();
+  });
+
   it('waits for settled native readback before acknowledging a repaired library', async () => {
     library('bad', 'missingRecoverySymbol;'); await load('bad');
     sources.set(`${path('bad')}/generator.js`, 'Arduino.forBlock.recovery_bad = () => "fixed";');

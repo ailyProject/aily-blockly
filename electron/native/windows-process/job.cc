@@ -1,3 +1,7 @@
+#if defined(__AVX__) || defined(__AVX2__) || defined(__AVX512F__)
+#error The Aily Windows process runtime must build for x64 without AVX.
+#endif
+
 #define NAPI_VERSION 8
 #include <node_api.h>
 #include <windows.h>

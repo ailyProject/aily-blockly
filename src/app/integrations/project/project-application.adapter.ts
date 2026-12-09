@@ -256,6 +256,10 @@ export class ProjectApplicationAdapter implements ProjectApplicationPort {
     });
   }
 
+  hasSavedCoderProject(path: string): Promise<boolean> {
+    return this.injector.get(CodeEditorProProjectService).hasSavedProject(path);
+  }
+
   observeProjectPublication(path: string, request: ProjectSaveRequest, originalTargetPid?: number) {
     return this.injector.get(AbsWorkspaceSyncService).observeNativeSave(path, request, originalTargetPid,
       () => this.projectService.projectViewRevision);

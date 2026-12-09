@@ -150,6 +150,14 @@ describe('project lifecycle admission across sessions', () => {
     return { service, registry };
   }
 
+  function coderCloseFixture() {
+    const { service } = fixture();
+    service.projectNavigationIntentRevision = 0;
+    service.getProjectMode = () => 'coder';
+    service.application.hasSavedCoderProject = jasmine.createSpy('hasSavedCoderProject').and.resolveTo(true);
+    return service;
+  }
+
   it('allows manual open, reload and close while a session remains active', async () => {
     const { service, registry } = fixture();
 
@@ -252,6 +260,59 @@ describe('project lifecycle admission across sessions', () => {
     await expectAsync(service.close({ save: true })).toBeRejectedWith(jasmine.objectContaining({ code: 'PROJECT_SAVE_FAILED' }));
     expect(service.closeInternal).not.toHaveBeenCalled();
     expect(service.isProjectTransitionInProgress('/a')).toBeFalse();
+  });
+
+  it('saves the exact Coder target before closing even without a ready Blockly runtime', async () => {
+    const service = coderCloseFixture();
+    service.getBlocklyProjectLoadStatus = jasmine.createSpy('getBlocklyProjectLoadStatus').and.returnValue({ ready: false });
+    service.coderProjectsSubject.next([{ path: '/a' }, { path: '/b' }]);
+    service.save.and.callFake(async (path: string) => {
+      expect(service.isProjectTransitionInProgress(path)).toBeTrue();
+      expect(service.isCoderSaveClosePending).toBeTrue();
+      expect(service.closeInternal).not.toHaveBeenCalled();
+      return { success: true };
+    });
+    service.closeInternal.and.callFake(async () => {
+      expect(service.isCoderSaveClosePending).toBeTrue();
+      return true;
+    });
+    expect(await service.close({ save: true })).toBeTrue();
+    expect(service.isCoderSaveClosePending).toBeFalse();
+    expect(service.save).toHaveBeenCalledOnceWith('/a');
+    expect(service.getBlocklyProjectLoadStatus).not.toHaveBeenCalled();
+    expect(service.application.hasSavedCoderProject.calls.allArgs()).toEqual([['/b'], ['/b'], ['/a']]);
+    expect(service.closeInternal).toHaveBeenCalledOnceWith(['/a', '/b'], undefined);
+  });
+
+  it('keeps a Coder editor open on a failed save and permits a new close', async () => {
+    const service = coderCloseFixture();
+    service.save.and.resolveTo({ success: false, error: 'read-only source' });
+    await expectAsync(service.close({ save: true })).toBeRejectedWith(jasmine.objectContaining({ code: 'PROJECT_SAVE_FAILED' }));
+    expect(service.currentProjectPath).toBe('/a');
+    expect(service.closeInternal).not.toHaveBeenCalled();
+    expect(service.isProjectTransitionInProgress('/a')).toBeFalse();
+    expect(service.isCoderSaveClosePending).toBeFalse();
+    service.save.and.resolveTo({ success: true });
+    expect(await service.close({ save: true })).toBeTrue();
+  });
+
+  it('rejects closing a Coder view with a dirty or unconfirmed retained tab before any save', async () => {
+    const service = coderCloseFixture();
+    service.coderProjectsSubject.next([{ path: '/a' }, { path: '/b' }]);
+    service.application.hasSavedCoderProject.and.resolveTo(false);
+    await expectAsync(service.close({ save: true })).toBeRejectedWith(jasmine.objectContaining({ code: 'PROJECT_CLOSE_UNSAVED_CHANGES' }));
+    expect(service.application.hasSavedCoderProject).toHaveBeenCalledOnceWith('/b');
+    expect(service.save).not.toHaveBeenCalled();
+    expect(service.stopProjectCommands).not.toHaveBeenCalled();
+    expect(service.closeInternal).not.toHaveBeenCalled();
+  });
+
+  it('leaves Coder open when edits arrive before post-save verification', async () => {
+    const service = coderCloseFixture();
+    service.application.hasSavedCoderProject.and.resolveTo(false);
+    await expectAsync(service.close({ save: true })).toBeRejectedWith(jasmine.objectContaining({ code: 'PROJECT_CLOSE_UNSAVED_CHANGES' }));
+    expect(service.save).toHaveBeenCalledOnceWith('/a');
+    expect(service.closeInternal).not.toHaveBeenCalled();
   });
 
   it('does not close the active project for a stale cross-project tool request', async () => {

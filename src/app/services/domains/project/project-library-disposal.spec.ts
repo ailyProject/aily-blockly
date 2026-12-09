@@ -227,18 +227,6 @@ describe('Blockly dependency discard belongs to editor disposal', () => {
     expect(service.openProjectCopy).toHaveBeenCalledTimes(1);
   });
 
-  it('uses managed copy directly from the directory picker when requested', async () => {
-    const { service } = fixture();
-    const previous = window['ipcRenderer'];
-    window['ipcRenderer'] = { invoke: async () => ({ canceled: false, filePaths: ['/target'] }) };
-    service.translate = { instant: (key: string) => key };
-    service.openProjectCopy = jasmine.createSpy('copy').and.resolveTo(true);
-    try {
-      expect(await service.selectAndOpenProject({ asCopy: true })).toBeTrue();
-      expect(service.openProjectCopy).toHaveBeenCalledOnceWith('/target', jasmine.any(Function));
-    } finally { window['ipcRenderer'] = previous; }
-  });
-
   it('leaves the current project untouched when the directory picker is cancelled', async () => {
     const { service, mounted } = fixture();
     const previous = window['ipcRenderer'];

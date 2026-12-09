@@ -16,7 +16,11 @@ const librarySubmission = (operation, request) => ({
 });
 const fail = message => Object.assign(new Error(message), { code: 'LIBRARY_ENVIRONMENT_UNCERTAIN' });
 const raw = file => { try { return fs.readFileSync(file, 'utf8'); } catch (error) { if (error.code === 'ENOENT') return null; throw error; } };
-const inputNames = ['package.json', 'package-lock.json', '.npmrc', 'npm-shrinkwrap.json', 'yarn.lock', 'node_modules/.package-lock.json'];
+const dependencyInputs = { package: 'package.json', lock: 'package-lock.json', npmrc: '.npmrc',
+  shrinkwrap: 'npm-shrinkwrap.json', yarn: 'yarn.lock' };
+const inputNames = [...Object.values(dependencyInputs), 'node_modules/.package-lock.json'];
+const inputHashes = files => Object.fromEntries(Object.entries(dependencyInputs).map(([key, name]) =>
+  [key, files[name] === null ? null : digest(files[name])]));
 const inputs = root => Object.fromEntries(inputNames.map(name => {
   const file = path.join(root, name), stat = fs.lstatSync(file, { throwIfNoEntry: false });
   if (stat && (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1)) throw fail('Dependency input must remain a regular unlinked file.');
@@ -250,6 +254,22 @@ function tree(source, target, ancestors = new Set(), allowLinks = true) {
   return { hash: digest(JSON.stringify(entries)), entries };
 }
 
+function danglingLinkTarget(file, stat) {
+  if (!stat.isSymbolicLink()) return undefined;
+  try { fs.statSync(file); }
+  catch (error) {
+    if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
+    return fs.readlinkSync(file);
+  }
+}
+
+const danglingLinkHash = target => digest(JSON.stringify({ danglingLink: target }));
+
+function installedTree(file, stat) {
+  const target = danglingLinkTarget(file, stat);
+  return target === undefined ? tree(file) : { hash: danglingLinkHash(target) };
+}
+
 /** Recorded archives are never written again, so attempts checkpointed in the
  * same call share their original's fsynced bytes instead of copying them. */
 function linkArchive(from, to) {
@@ -376,12 +396,18 @@ class LibraryEnvironmentJournal {
       const key = digest(relative).slice(7), metadata = path.join(base, `${key}.json`);
       if (fs.existsSync(metadata)) { readRecord(metadata); continue; }
       const shared = retained && fresh.get(relative);
-      if (shared && (!shared.record.exists || linkArchive(shared.destination, path.join(base, key)))) {
+      if (shared && (!shared.record.exists || shared.record.danglingTarget !== undefined
+        || linkArchive(shared.destination, path.join(base, key)))) {
         immutable(metadata, shared.record); assertCurrent(); continue;
       }
       const logical = path.join(root, relative), stat = fs.lstatSync(logical, { throwIfNoEntry: false });
       const record = { version: 1, relative, exists: !!stat };
-      if (stat) {
+      const danglingTarget = stat && danglingLinkTarget(logical, stat);
+      if (danglingTarget !== undefined) {
+        Object.assign(record, { danglingTarget, hash: danglingLinkHash(danglingTarget) });
+        if (danglingLinkTarget(logical, fs.lstatSync(logical)) !== danglingTarget)
+          throw fail('Library link changed while it was being preserved.');
+      } else if (stat) {
         const source = fs.realpathSync(logical), relation = path.relative(source, operation.folder);
         if (!relation || (!path.isAbsolute(relation) && relation !== '..' && !relation.startsWith(`..${path.sep}`))) throw fail('A linked package overlaps its recovery archive.');
         const destination = path.join(base, key);
@@ -413,9 +439,9 @@ class LibraryEnvironmentJournal {
     const trees = [];
     for (const name of fs.existsSync(treeDirectory) ? fs.readdirSync(treeDirectory).filter(name => name.endsWith('.json')) : []) {
       const before = readRecord(path.join(treeDirectory, name)), logical = path.join(root, before.relative);
-      const exists = !!fs.lstatSync(logical, { throwIfNoEntry: false });
-      const after = { relative: before.relative, exists };
-      if (exists) Object.assign(after, tree(logical));
+      const stat = fs.lstatSync(logical, { throwIfNoEntry: false });
+      const after = { relative: before.relative, exists: !!stat };
+      if (stat) Object.assign(after, installedTree(logical, stat));
       trees.push(after); assertCurrent();
     }
     const result = { version: 1, requestId: operation.record.requestId, status, after: inputs(root), trees, candidateApplied: false };
@@ -512,13 +538,23 @@ class LibraryEnvironmentJournal {
       if (logicalRoot(data.relative) !== data.relative) throw fail('A retained package path changed.');
       assertCurrent(); parentIsPhysical(root, data.relative, data.exists);
       const target = path.join(root, data.relative), backup = path.join(trees, file.slice(0, -5));
-      if (data.exists && !same(tree(backup, undefined, new Set(), false), { hash: data.hash, entries: data.entries })) throw fail('Retained library bytes changed.');
+      const dangling = data.danglingTarget !== undefined;
+      if (dangling && (!data.exists || typeof data.danglingTarget !== 'string' || !data.danglingTarget
+        || data.danglingTarget.includes('\0') || data.hash !== danglingLinkHash(data.danglingTarget)))
+        throw fail('A retained dangling library link changed.');
+      if (data.exists && !dangling && !same(tree(backup, undefined, new Set(), false), { hash: data.hash, entries: data.entries }))
+        throw fail('Retained library bytes changed.');
       if (fs.lstatSync(target, { throwIfNoEntry: false })) {
         // Never delete an unknown newer library or write through a junction.
         // Its original logical directory/link stays inside this same record.
         fs.renameSync(target, path.join(operation.folder, `displaced-${randomUUID()}`));
       }
-      if (data.exists) {
+      if (dangling) {
+        const kind = data.relative.startsWith('node_modules/.bin/') ? 'file'
+          : process.platform === 'win32' && path.isAbsolute(data.danglingTarget) ? 'junction' : 'dir';
+        fs.symlinkSync(data.danglingTarget, target, kind);
+        if (fs.readlinkSync(target) !== data.danglingTarget) throw fail('The restored dangling library link changed.');
+      } else if (data.exists) {
         if (data.entries[0]?.directory === true) fs.mkdirSync(target);
         tree(backup, target, new Set(), false);
       }
@@ -696,12 +732,14 @@ class LibraryEnvironmentJournal {
     if (!fs.existsSync(path.join(folder, 'result.json'))) return { ...identity, status: 'unknown', requestId, current: false, candidateApplied: false };
     const result = readEnvironmentResult(folder, record, fs.existsSync(path.join(folder, 'restoration.json')) ? 'restoration.json' : 'result.json');
     const actual = inputs(root), expected = result.after ?? record.before;
-    let current = ['package.json', 'package-lock.json', '.npmrc', 'npm-shrinkwrap.json', 'yarn.lock'].every(name => name === 'package.json'
+    const coderInstall = record.request.operation === 'library-change' && record.request.historyTracking === 'coder-install';
+    const exact = coderInstall || record.request.operation === 'coder-history';
+    let current = Object.values(dependencyInputs).every(name => !exact && name === 'package.json'
       ? same(relevantPackage(actual[name]), relevantPackage(expected[name])) : actual[name] === expected[name]);
     for (const value of result.trees ?? []) {
       if (logicalRoot(value.relative) !== value.relative) throw fail('Environment result path changed.');
-      const logical = path.join(root, value.relative), exists = !!fs.lstatSync(logical, { throwIfNoEntry: false });
-      if (exists !== value.exists || exists && tree(logical).hash !== value.hash) current = false;
+      const logical = path.join(root, value.relative), stat = fs.lstatSync(logical, { throwIfNoEntry: false });
+      if (!!stat !== value.exists || stat && installedTree(logical, stat).hash !== value.hash) current = false;
     }
     return { ...identity, status: result.status, requestId, current, candidateApplied: false,
       ...(record.request.operation === 'library-change' && ['install', 'remove'].includes(record.request.action)
@@ -710,11 +748,8 @@ class LibraryEnvironmentJournal {
         }) } } : {}),
       ...(record.request.localSource ? { ownedPaths: (result.trees ?? []).filter(value => value.relative === `local-libraries/${record.request.localSource.packageName}`)
         .map(value => ({ path: value.relative, exists: value.exists, ...(value.exists ? { hash: value.hash } : {}) })) } : {}),
-      hashes: { package: actual['package.json'] === null ? null : digest(actual['package.json']),
-        lock: actual['package-lock.json'] === null ? null : digest(actual['package-lock.json']),
-        npmrc: actual['.npmrc'] === null ? null : digest(actual['.npmrc']),
-        shrinkwrap: actual['npm-shrinkwrap.json'] === null ? null : digest(actual['npm-shrinkwrap.json']),
-        yarn: actual['yarn.lock'] === null ? null : digest(actual['yarn.lock']) } };
+      ...(coderInstall && result.status === 'completed' ? { beforeHashes: inputHashes(record.before) } : {}),
+      hashes: inputHashes(exact ? expected : actual) };
   }
 }
 

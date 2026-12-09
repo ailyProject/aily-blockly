@@ -115,6 +115,18 @@ describe('board configuration menu SDK readiness', () => {
     expect(errorLog).not.toHaveBeenCalled();
   });
 
+  it('leaves runtime CDC projection undecided before the local SDK is installed', async () => {
+    const { service } = fixture();
+    const board = { type: 'esp32:esp32:esp32s3', core: 'esp32', cdcSerialPort: [{}] };
+    existingPaths.clear();
+    expect(await service.isCdcOnBootEnabledForProject(board, undefined, null, { optionalSdk: true })).toBeUndefined();
+    expect(errorLog).not.toHaveBeenCalled();
+    expect(warningLog).toHaveBeenCalled();
+    existingPaths.add(sdkPath);
+    existingPaths.add(boardsPath);
+    expect(await service.isCdcOnBootEnabledForProject(board, undefined, null, { optionalSdk: true })).toBeTrue();
+  });
+
   it('does not persist menu defaults when the SDK directory exists but boards.txt is missing', async () => {
     const { service, manifest } = fixture();
 

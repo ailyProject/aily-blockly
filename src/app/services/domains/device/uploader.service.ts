@@ -6,6 +6,8 @@ import { NpmService } from '@domain/dependencies/public-api';
 import { ConfigService } from '@core/preferences/public-api';
 import { MetricsService } from '@core/metrics/public-api';
 import { SerialService } from './serial.service';
+import { captureSerialUploadDevice, inspectUploadSerialPort, readSerialUploadConflict, serialUploadConflict } from './serial-upload-conflict';
+import { throwIfUploadCancelled } from './upload-cancellation';
 import type { UploadRecoveryPolicy } from './policies/upload-recovery-policy';
 import { ProjectService, CODER_EXECUTION_PORT, CODER_BOARD_REQUIRED_MESSAGE, type CoderExecutionPort } from '@domain/project/public-api';
 import { resolveUploadDispatchMode } from './policies/upload-dispatch-policy';
@@ -35,7 +37,7 @@ export type FirmwareUploadOptions =
 
 export class UploaderService {
   private uploadOperationSequence = 0;
-  private directUploaderActive = false;
+  private activeUpload?: AbortController;
 
   constructor(
     @Inject(DEVICE_APPLICATION_PORT)
@@ -247,13 +249,16 @@ export class UploaderService {
 
       return result;
     } catch (error: any) {
-      await finish({ state: error?.state ?? 'error', notStarted: error?.uploadStarted === false });
-
+      await finish({ state: error?.state ?? 'error', notStarted: error?.uploadStarted === false,
+        ...(error?.code ? { code: error.code } : {}),
+        ...(error?.uploadOutcome === 'failed' ? { uploadOutcome: 'failed', uploadStarted: error.uploadStarted } : {}) });
       throw error;
     }
   }
+
   async upload(projectPath = this.projectService.currentProjectPath, port?: string, target?: FirmwareUploadOptions | string,
-    manualTargetCurrent?: () => boolean) {
+    manualTargetCurrent?: () => boolean, requestSignal?: AbortSignal) {
+    throwIfUploadCancelled(requestSignal);
     if (this.configService.isCoderProduct() && !await this.projectService.ensureCoderBoardSelected(projectPath)) {
       return { state: 'warn', text: CODER_BOARD_REQUIRED_MESSAGE, buildOutcome: 'not-started' };
     }
@@ -267,6 +272,7 @@ export class UploaderService {
     const projectCurrent = firmware ? this.projectService.captureCurrentProjectGuard() : undefined;
 
     const assertUploadCurrent = () => {
+      throwIfUploadCancelled(requestSignal);
       if (manualTargetCurrent && !manualTargetCurrent()) {
         throw Object.assign(new Error(this.translate.instant('SERIAL.SELECT_PORT_FIRST')), { uploadStarted: false });
       }
@@ -280,22 +286,30 @@ export class UploaderService {
     };
 
     assertUploadCurrent();
-
-    if (this.coderExecution && this.projectService.isAilyCodeProject(projectPath) && !this.projectService.isCoderProjectContext) return this.coderExecution.upload(projectPath, port);
+    if (this.coderExecution && this.projectService.isAilyCodeProject(projectPath) && !this.projectService.isCoderProjectContext) {
+      return requestSignal ? this.coderExecution.upload(projectPath, port, requestSignal) : this.coderExecution.upload(projectPath, port);
+    }
     if (this.configService.isCoderProduct()) await this.npmService.assertCoderDependenciesReady(projectPath, 'firmware-upload');
 
     assertUploadCurrent();
-
+    if (this.activeUpload) throw { state: 'warn', text: this.translate.instant('BLOCKLY_EDITOR.UPLOAD.BUSY_UPLOADING') };
+    const upload = new AbortController();
+    const signal = requestSignal ? AbortSignal.any([requestSignal, upload.signal]) : upload.signal;
+    this.activeUpload = upload;
     const finish = this.projectService.beginCoderOperation('upload');
 
     try {
-      return await this.uploadCurrentProject(firmware, assertUploadCurrent);
+      return await this.uploadCurrentProject(firmware, () => {
+        throwIfUploadCancelled(signal);
+        assertUploadCurrent();
+      }, signal);
     } finally {
+      this.activeUpload = undefined;
       finish();
     }
   }
 
-  private async uploadCurrentProject(firmware: FirmwareUploadOptions | undefined, assertUploadCurrent: () => void) {
+  private async uploadCurrentProject(firmware: FirmwareUploadOptions | undefined, assertUploadCurrent: () => void, signal?: AbortSignal) {
     // Python 将 main.py 交给 Linux connector 同步并运行；其余项目保留原 Arduino 固件上传流程。
     if (this.isPythonProject()) {
       const pythonRoute = this.currentLinuxBoardRoute();
@@ -313,11 +327,13 @@ export class UploaderService {
 
     const uploadPort = this.serialService.currentPort;
     const uploadPortType = this.serialService.currentPortInfo?.type;
+    const uploadDevice = typeof uploadPort === 'string'
+      ? captureSerialUploadDevice(uploadPort, this.serialService.currentPortInfo) : undefined;
     const projectPath = this.projectService.currentProjectPath;
     const operationId = this.createUploadOperationId('firmware-upload', uploadPort);
     let uploadOutcome = 'failed';
     let resourceRecovery: UploadRecoveryPolicy | undefined;
-
+    let restoreSerial = true;
     // Coder has already presented its project-scoped notice before board and port selection.
     const preparation = this.projectService.isCoderProjectContext ? undefined : this.application.beginUploadPreparation(
       this.translate.instant('BLOCKLY_EDITOR.UPLOAD.UPLOADING_TITLE'),
@@ -329,7 +345,14 @@ export class UploaderService {
         preparation?.painted,
         this.sendSerialResourceUploadSignal('serial-monitor:disconnect', uploadPort, uploadPortType, { operationId }),
       ]);
-
+      if (typeof uploadPort === 'string' && this.isSerialPortType(uploadPortType)) {
+        const ownership = await inspectUploadSerialPort(uploadPort);
+        assertUploadCurrent();
+        if (ownership.status === 'occupied') {
+          throw serialUploadConflict(uploadPort, ownership,
+            this.translate.instant('BLOCKLY_EDITOR.UPLOAD.SERIAL_PORT_BUSY', { port: uploadPort }), undefined, uploadDevice);
+        }
+      }
       const hasBlocklyUploader = this.application.hasActionListener('uploader-upload-begin');
       const isAilyCodeProject = this.projectService.isAilyCodeProject();
       const uploadDispatchMode = resolveUploadDispatchMode({ isAilyCodeProject, hasBlocklyUploader });
@@ -344,19 +367,11 @@ export class UploaderService {
         // Coder 路由不挂载 BlocklyEditorComponent，因此没有 upload-begin 监听器。
         // 直接进入共享上传器，避免等待五分钟超时；共享上传器只在构建入口和
         // buildPath 上区分 Coder，串口、板卡命令、进度与恢复语义保持一致。
-        this.directUploaderActive = true;
-
-        try {
-          uploadResult = await this.application.uploadFromBlocklyEditor();
-        } finally {
-          this.directUploaderActive = false;
-        }
+        uploadResult = await this.application.uploadFromBlocklyEditor(signal);
       } else if (uploadDispatchMode === 'blockly-action') {
-        const timeout = uploadPortType === 'ble' ? 900000 : 300000;
-
+        const payload = firmware ? { ...firmware, projectPath, port: uploadPort } : {};
         const feedback = await this.application.dispatchActionWithFeedback('upload-begin',
-          firmware ? { ...firmware, projectPath, port: uploadPort } : {}, timeout);
-
+          { ...payload, signal }, 0);
         uploadResult = feedback?.data?.result;
         uploadFeedbackError = feedback?.error || '';
         uploadFeedbackSuccess = feedback?.success !== false && feedback?.data?.success !== false;
@@ -371,12 +386,15 @@ export class UploaderService {
         && uploadResult?.state !== 'error';
 
       if (!uploadSuccess) {
+        const conflict = readSerialUploadConflict(uploadResult);
+        if (conflict) throw conflict;
         const error: any = new Error(uploadResult?.text || uploadFeedbackError || '上传失败');
         error.state = uploadResult?.state || 'error';
         error.text = uploadResult?.text || uploadFeedbackError || '上传失败';
-
-        if (firmware && uploadResult?.code) error.code = uploadResult.code;
-
+        if ((firmware || signal?.aborted) && uploadResult?.code) error.code = uploadResult.code;
+        if (typeof uploadResult?.uploadStarted === 'boolean') error.uploadStarted = uploadResult.uploadStarted;
+        if (uploadResult?.uploadOutcome) error.uploadOutcome = uploadResult.uploadOutcome;
+        if (uploadResult?.cleanupConfirmed === false) error.cleanupConfirmed = false;
         error.result = uploadResult;
 
         throw error;
@@ -392,6 +410,16 @@ export class UploaderService {
 
       return uploadResult;
     } catch (error: any) {
+      restoreSerial = error?.cleanupConfirmed !== false;
+      const conflict = readSerialUploadConflict(error);
+      if (conflict) {
+        const diagnosed = conflict.serialPortConflict.owner || !conflict.detail || typeof uploadPort !== 'string'
+          ? conflict
+          : serialUploadConflict(uploadPort, await inspectUploadSerialPort(uploadPort), conflict.text, conflict.detail, uploadDevice);
+        this.application.publishUploadFailure(this.translate.instant('BLOCKLY_EDITOR.UPLOAD.FAILED_TITLE'),
+          diagnosed.text, diagnosed.detail);
+        throw diagnosed;
+      }
       if (!this.electronService.isWindowFocused()) {
         this.electronService.notify('上传', error?.text || error?.message || '上传失败');
       }
@@ -399,8 +427,7 @@ export class UploaderService {
       throw error;
     } finally {
       preparation?.close();
-
-      await this.sendSerialResourceUploadSignal(
+      if (restoreSerial) await this.sendSerialResourceUploadSignal(
         'serial-monitor:connect',
         uploadPort,
         uploadPortType,
@@ -423,10 +450,8 @@ export class UploaderService {
 
   cancel(projectPath = this.projectService.currentProjectPath) {
     if (this.coderExecution && this.projectService.isAilyCodeProject(projectPath) && !this.projectService.isCoderProjectContext) { this.coderExecution.cancel(projectPath, 'upload'); return; }
-
-    if (this.directUploaderActive) {
-      this.application.cancelBlocklyEditorUpload();
-
+    if (this.activeUpload) {
+      this.activeUpload.abort();
       return;
     }
 

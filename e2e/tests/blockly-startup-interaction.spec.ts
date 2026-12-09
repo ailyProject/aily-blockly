@@ -1,20 +1,23 @@
-import { cp, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { cp, mkdtemp, realpath, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { expect, getMainWindow, launchAilyElectron, openBlocklyProject, test } from '../fixtures/electron-app';
 
 const SOURCE = process.env['AILY_E2E_PROJECT'];
+const interruptedGesture = (call: { name: string; phase: string; gesture: boolean; flyout: boolean; dragging: boolean; field: boolean }) =>
+  call.name === 'cancelCurrentGesture' && (call.phase !== 'load' || call.gesture || call.flyout || call.dragging || call.field);
 
 for (const entry of ['open', 'new-from-template']) {
 test(`startup, toolbox and passive notices preserve Blockly interaction (${entry})`, async ({}, testInfo) => {
   test.skip(!SOURCE, 'Set AILY_E2E_PROJECT to an installed Blockly project.');
-  const root = await mkdtemp(path.join(os.tmpdir(), 'aily-startup-interaction-'));
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'aily-startup-interaction-')));
   const project = path.join(root, 'project');
   await cp(SOURCE!, project, { recursive: true, filter: source => ![
     '.git', '.aily', '.temp', '.build', '.log', '.workspace-history', 'project-open.lock',
   ].includes(path.basename(source)) });
   const launched = await launchAilyElectron({ config: { blocklyOnboardingCompleted: true, blockly: { minimap: true } } });
   const win = await getMainWindow(launched.app);
+  await win.addLocatorHandler(win.locator('app-login .login-close'), close => close.click());
   const errors: string[] = [];
   win.on('console', message => {
     if (/Code generation error|Trying to end a gesture recursively|Tried to start same gesture twice|Failed to generate the project source artifact/.test(message.text())) errors.push(message.text());
@@ -36,7 +39,19 @@ test(`startup, toolbox and passive notices preserve Blockly interaction (${entry
       await expect(win.locator('app-blockly-editor')).toHaveCount(0);
     }
     await win.evaluate(() => {
-      const probe = (window as any).__startupProbe = { calls: [], phase: 'load' };
+      const probe = (window as any).__startupProbe = { calls: [], pointerBoundary: [], phase: 'load' };
+      const recordBoundary = (event: Event) => {
+        const target = event.target instanceof Element ? event.target : null;
+        probe.pointerBoundary.push({ type: event.type, phase: probe.phase, at: event.timeStamp,
+          target: target?.localName, className: target?.getAttribute('class'),
+          ...(event instanceof PointerEvent ? { pointerId: event.pointerId, buttons: event.buttons } : {}),
+          focused: document.hasFocus(), visibility: document.visibilityState });
+      };
+      for (const event of ['gotpointercapture', 'lostpointercapture', 'pointercancel']) {
+        document.addEventListener(event, recordBoundary, true);
+      }
+      window.addEventListener('blur', recordBoundary);
+      document.addEventListener('visibilitychange', recordBoundary);
       const timer = setInterval(() => {
         const B = (window as any).Blockly;
         const ws = (window as any).blocklyWorkspace;
@@ -47,7 +62,7 @@ test(`startup, toolbox and passive notices preserve Blockly interaction (${entry
           ws[name] = function (...args) {
             if (this === (window as any).blocklyWorkspace) {
               probe.calls.push({ name, phase: probe.phase, args: name === 'hideChaff' ? args : [],
-                flyout: this.getFlyout()?.isVisible(), dragging: this.isDragging(),
+                gesture: Boolean(this.currentGesture_), flyout: this.getFlyout()?.isVisible(), dragging: this.isDragging(),
                 field: B.WidgetDiv.isVisible(), stack: new Error().stack });
             }
             return original.apply(this, args);
@@ -55,6 +70,8 @@ test(`startup, toolbox and passive notices preserve Blockly interaction (${entry
         }
       }, 5);
     });
+    const previousPreviewTime = await win.evaluate(async () =>
+      (await (window as any).electronAPI.codeViewer.getState()).updatedAt ?? 0);
     let creation: Promise<boolean> | undefined;
     if (entry === 'open') await openBlocklyProject(win, project);
     else creation = win.evaluate(({ project, root }) => {
@@ -71,10 +88,6 @@ test(`startup, toolbox and passive notices preserve Blockly interaction (${entry
     if (creation) expect(await creation).toBe(true);
     expect(await win.evaluate(() => (window as any).blocklyWorkspace.getFlyout().isVisible())).toBe(true);
     const publishedProject = entry === 'open' ? project : path.join(root, 'created');
-    await expect.poll(async () => readFile(path.join(publishedProject, '.temp/sketch/sketch.ino'), 'utf8')
-      .then(code => code.length).catch(() => 0)).toBeGreaterThan(0);
-    expect(await win.evaluate(() => (window as any).__startupProbe.calls.filter(call => call.name === 'cancelCurrentGesture'))).toEqual([]);
-    await win.screenshot({ path: testInfo.outputPath('startup-toolbox.png') });
     await win.evaluate(() => {
       const realm = (document.querySelector('iframe[data-blockly-generator-runtime]') as HTMLIFrameElement).contentWindow as any;
       const records = realm.projectService.injector.records;
@@ -84,8 +97,19 @@ test(`startup, toolbox and passive notices preserve Blockly interaction (${entry
       (window as any).__startupEditor = editor;
       (window as any).__startupProbe.phase = 'notification';
     });
-    await expect.poll(() => win.evaluate(() => (window as any).__startupEditor.getGeneratedCode()))
-      .toBe(await readFile(path.join(publishedProject, '.temp/sketch/sketch.ino'), 'utf8'));
+    // An isolated local startup publishes the active editor's preview through
+    // IPC. A compiler input file is created only by a build or explicit export.
+    await expect.poll(() => win.evaluate(async ({ project, previousPreviewTime }) => {
+      const { code, updatedAt } = await (window as any).electronAPI.codeViewer.getState();
+      const editor = (window as any).__startupEditor;
+      const frame = document.querySelector('iframe[data-blockly-generator-runtime]');
+      return frame?.getAttribute('data-runtime-project-path') === project && updatedAt > previousPreviewTime
+        && typeof code === 'string' && code.length > 0 && code === editor.getGeneratedCode();
+    }, { project: publishedProject, previousPreviewTime })).toBe(true);
+    // The initial project load fences input before a gesture or flyout exists.
+    const startupCalls = await win.evaluate(() => (window as any).__startupProbe.calls);
+    expect(startupCalls.filter(interruptedGesture)).toEqual([]);
+    await win.screenshot({ path: testInfo.outputPath('startup-toolbox.png') });
     await win.evaluate(() => (window as any).__startupEditor.noticeService.update({
       title: 'Interaction regression', text: 'Passive progress update', state: 'doing', progress: 42, sendToLog: false,
     }));
@@ -205,11 +229,14 @@ test(`startup, toolbox and passive notices preserve Blockly interaction (${entry
     await expect.poll(() => win.evaluate(() => (window as any).__startupEditor.getGeneratedCode())).toContain('连续输入 42 B');
     await expect.poll(() => win.evaluate(() => (window as any).__startupEditor.getGeneratedCode())).toContain('通知更新不打断注释');
     const calls = await win.evaluate(() => { clearInterval((window as any).__noticeTimer); return (window as any).__startupProbe.calls; });
-    expect(calls.filter(call => call.name === 'cancelCurrentGesture')).toEqual([]);
+    expect(calls.filter(interruptedGesture)).toEqual([]);
     expect(errors).toEqual([]);
     await testInfo.attach('interaction-calls', { contentType: 'application/json', body: JSON.stringify(calls, null, 2) });
   } catch (error) {
-    console.log('[startup-failure]', await win.evaluate(() => (window as any).__startupProbe));
+    const probe = await win.evaluate(() => (window as any).__startupProbe).catch(() => null);
+    if (probe) {
+      await testInfo.attach('startup-failure-probe', { contentType: 'application/json', body: JSON.stringify(probe, null, 2) });
+    }
     await win.screenshot({ path: testInfo.outputPath('failure.png') }).catch(() => {});
     throw error;
   } finally {

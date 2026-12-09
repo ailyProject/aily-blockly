@@ -128,6 +128,59 @@ test('actual missing-library component installs local bytes only through the ori
   for (const [file, bytes] of f.programs) assert.ok(fs.readFileSync(path.join(f.root, file)).equals(bytes));
 });
 
+test('a failed open-time reconcile releases a moved local library for manual recovery in the same Main', { timeout: 60000 }, async t => {
+  const f = fixture(t, ({ project, request, hooks }) => runDependencyWorker(project, request, {
+    ...hooks,
+    beforeReify: async (...args) => {
+      await hooks.beforeReify(...args);
+      if (request.reconcileOnly) throw new Error('Open-time reconcile failed before npm modified the tree');
+    },
+  })), c = component(f);
+  const relative = `local-libraries/${f.name}`;
+  const canonical = path.join(f.root, relative), installed = path.join(f.root, 'node_modules', f.name);
+  fs.mkdirSync(path.dirname(canonical), { recursive: true });
+  fs.renameSync(f.external, canonical);
+  const manifest = path.join(f.root, 'package.json');
+  fs.writeFileSync(manifest, JSON.stringify({ name: 'missing-library-project', dependencies: { [f.name]: `file:${relative}` } }));
+  const options = { offline: true, installLinks: false };
+  await runDependencyWorker(f.root, { save: true, options });
+  await runDependencyWorker(f.root, { options });
+  fs.renameSync(canonical, f.external);
+  assert.ok(fs.lstatSync(installed).isSymbolicLink());
+  assert.equal(fs.existsSync(installed), false);
+  const before = fs.readFileSync(manifest);
+  const lockFile = path.join(f.root, 'package-lock.json');
+  const lockBefore = fs.readFileSync(lockFile);
+
+  await assert.rejects(f.sessions.run('reconcile', f.root, { options }), /Open-time reconcile failed/);
+  assert.equal(f.manager.environment.describe(f.root)?.status, 'restored');
+  assert.deepEqual(f.manager.environment.pending(f.root), []);
+  assert.ok(fs.readFileSync(manifest).equals(before));
+  assert.ok(fs.readFileSync(lockFile).equals(lockBefore));
+  assert.ok(fs.lstatSync(installed).isSymbolicLink());
+  assert.equal(fs.existsSync(installed), false);
+
+  let installError;
+  c.subject.modal.create = ({ nzData }) => ({
+    afterClose: { subscribe: notify => {
+      const selected = [{ ...nzData.missingLibs[0], localPath: f.external }];
+      nzData.installFn(selected).then(() => notify({ result: 'installed' }), error => {
+        installError = error;
+        notify();
+      });
+    } },
+  });
+  const restored = await c.subject.restoreMissingProjectLibraries(f.root,
+    [{ name: f.name, version: `file:${relative}`, localPath: canonical }], c.session);
+  assert.ifError(installError);
+  assert.equal(restored, true);
+  assert.equal(fs.realpathSync(installed), fs.realpathSync(canonical));
+  assert.equal(fs.readFileSync(path.join(installed, 'definition.json'), 'utf8'), '{"preserved":"external original"}');
+  assert.equal(fs.readFileSync(path.join(f.external, 'definition.json'), 'utf8'), '{"preserved":"external original"}');
+  assert.equal(f.manager.environment.describe(f.root)?.status, 'completed');
+  for (const [file, bytes] of f.programs) assert.ok(fs.readFileSync(path.join(f.root, file)).equals(bytes));
+});
+
 test('old Main capability refuses missing-library mutation without raw fallback or a checkpoint', async t => {
   const f = fixture(t), c = component(f);
   f.port.capabilities = async () => ({ dependencyEnvironmentVersion: 1 });

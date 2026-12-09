@@ -19,7 +19,8 @@ const os = require('os');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
-const { watchDiscoveryFile } = require('./cli-discovery-lifecycle');
+const discovery = require('./cli-discovery-lifecycle');
+
 const BRIDGE_VERSION = 1;
 
 function getBridgeDir() {
@@ -40,8 +41,10 @@ function safeWriteDiscoveryFile(filePath, data) {
     } catch (_) {
       /* 某些平台 chmod 可能失败,忽略 */
     }
+    return true;
   } catch (e) {
     console.warn('[cli-bridge] 写发现文件失败:', e && e.message);
+    return false;
   }
 }
 
@@ -52,23 +55,26 @@ function safeWriteDiscoveryFile(filePath, data) {
  * @param {(action: string, payload: object, signal: AbortSignal) => Promise<object>|object} deps.handleCommand
  *        处理 open/close/reload/refresh 等动作,返回 { ok, message, project? }。
  * @param {() => object} deps.getStatus 返回当前状态 { pid, project, serve }。
+ * @param {() => void} [deps.quitApplication] 通过正常应用流程请求退出。
  * @param {object} [deps.logger]
  * @returns {{ close: () => void, updateProject: (project: string|null) => void, getPort: () => number|null }}
  */
-
-function startCliBridge({ handleCommand, getStatus, logger = console }) {
+function startCliBridge({ handleCommand, getStatus, quitApplication, logger = console }) {
   const token = crypto.randomBytes(16).toString('hex');
   const pid = process.pid;
   const discoveryFile = getDiscoveryFilePath(pid);
   const instanceId = crypto.randomUUID();
-  let identity = {};
+  let identity;
+  let maintenance;
   let closed = false, published = false;
   let currentProject = getStatus?.()?.project || null;
+  const quitCapability = quitApplication ? { applicationQuitVersion: 1 } : {};
 
   const writeDiscovery = (port) => {
-    safeWriteDiscoveryFile(discoveryFile, {
+    return safeWriteDiscoveryFile(discoveryFile, {
       version: BRIDGE_VERSION,
       nativeSaveReceiptVersion: 2,
+      ...quitCapability,
       ...(getStatus?.()?.nativeSaveWriterVersion === 1 ? { nativeSaveWriterVersion: 1 } : {}),
       pid,
       port,
@@ -104,9 +110,7 @@ function startCliBridge({ handleCommand, getStatus, logger = console }) {
       } catch (_) {
         /* ignore */
       }
-
-      sendJson(200, { ok: true, pid, ...status, nativeSaveReceiptVersion: 2 });
-
+      sendJson(200, { ok: true, pid, ...status, nativeSaveReceiptVersion: 2, ...quitCapability });
       return;
     }
 
@@ -171,9 +175,34 @@ function startCliBridge({ handleCommand, getStatus, logger = console }) {
         } catch (_) {
           /* ignore */
         }
+        sendJson(200, { ok: true, ...status, ...quitCapability });
+        return;
+      }
 
-        sendJson(200, { ok: true, ...status });
-
+      if (action === 'application-quit') {
+        if (!quitApplication) {
+          sendJson(400, { ok: false, code: 'APPLICATION_QUIT_UNSUPPORTED', message: 'Application quit is unavailable.' });
+          return;
+        }
+        if (payload.confirm !== true || payload.targetPid !== pid || payload.instanceId !== instanceId) {
+          sendJson(400, {
+            ok: false,
+            code: 'APPLICATION_QUIT_SCOPE_MISMATCH',
+            message: 'Application quit requires confirmation for this exact host instance.',
+          });
+          return;
+        }
+        // Acknowledge the request before the native quit coordinator can close
+        // this bridge. Save prompts and final exit remain under that coordinator.
+        res.once('finish', () => setImmediate(() => {
+          if (closed) return;
+          try {
+            quitApplication();
+          } catch (error) {
+            logger.error('[cli-bridge] 应用退出请求失败:', error);
+          }
+        }));
+        sendJson(200, { ok: true, action, targetPid: pid, instanceId, state: 'accepted' });
         return;
       }
 
@@ -221,20 +250,24 @@ function startCliBridge({ handleCommand, getStatus, logger = console }) {
   });
 
   server.listen(0, '127.0.0.1', async () => {
-    const port = server.address().port;
-
-    identity = await watchDiscoveryFile(discoveryFile, instanceId, logger);
-
+    const address = server.address();
+    if (closed || !address) return;
+    const { port } = address;
+    maintenance = discovery.startDiscoveryFileMaintenance(discoveryFile, instanceId, logger);
+    identity = await maintenance.ready;
     if (closed) return;
-
-    writeDiscovery(port);
-
-    published = true;
-
+    published = writeDiscovery(port);
+    if (!published) {
+      maintenance.close();
+      return;
+    }
     logger.log(`[cli-bridge] 已启动,端口 ${port},发现文件 ${discoveryFile}`);
+    maintenance.prune();
   });
 
   const cleanup = () => {
+    if (!published) return;
+    published = false;
     try {
       fs.unlinkSync(discoveryFile);
     } catch (_) {
@@ -248,7 +281,8 @@ function startCliBridge({ handleCommand, getStatus, logger = console }) {
     getInstanceId: () => instanceId,
     close: () => {
       closed = true;
-
+      maintenance?.close();
+      process.removeListener('exit', cleanup);
       cleanup();
 
       try {
@@ -265,8 +299,7 @@ function startCliBridge({ handleCommand, getStatus, logger = console }) {
       currentProject = nextProject;
 
       const addr = server.address();
-
-      if (addr && published && !closed) writeDiscovery(addr.port);
+      if (addr && identity && !closed) published = writeDiscovery(addr.port) || published;
     },
     getPort: () => {
       if (!published || closed) return null;

@@ -144,6 +144,38 @@ test('R0: execution capture scope is compilation inputs, not a complete restorab
     conclusion: 'reuse byte-detachment primitive; R1 environment record must explicitly pin missing definition/source/tool inputs' });
 });
 
+test('Blockly execution preserves pinned inputs on disk and omits only the verified failed roots', async () => {
+  const f = await fixture('isolated-unavailable-libraries');
+  await f.install();
+  const stale = '@aily-project/lib-stale', absent = '@aily-project/lib-absent';
+  const manifest = JSON.parse(read(f.root, 'package.json'));
+  Object.assign(manifest.dependencies, { [stale]: '2.0.0', [absent]: '2.0.0' });
+  put(f.root, 'package.json', manifest);
+  const rootBytes = read(f.root, 'package.json');
+  const staleFile = path.join('node_modules', stale, 'package.json');
+  put(f.root, staleFile, { name: stale, version: '1.0.0' });
+  const failed = [{ name: stale, spec: '2.0.0', installedManifestSha256: oracle.sha(read(f.root, staleFile)) },
+    { name: absent, spec: '2.0.0', installedManifestSha256: null }];
+  const config = { ...f.config, isolatedBlocklyLibraryFailures: failed };
+  const prepared = build.prepareBuildExecution(config);
+  const captured = JSON.parse(read(prepared.currentProjectPath, 'package.json'));
+  assert.equal(captured.dependencies[stale], undefined);
+  assert.equal(captured.dependencies[absent], undefined);
+  assert.equal(captured.dependencies[names.lib], manifest.dependencies[names.lib]);
+  assert.ok(fs.existsSync(path.join(prepared.currentProjectPath, 'node_modules', names.lib, 'src/original.h')));
+  assert.equal(fs.existsSync(path.join(prepared.currentProjectPath, staleFile)), false);
+  assert.equal(read(f.root, 'package.json'), rootBytes);
+  const healthyManifest = JSON.parse(read(f.local, 'package.json'));
+  healthyManifest.dependencies[stale] = '1.0.0';
+  put(f.local, 'package.json', healthyManifest);
+  const dependent = build.prepareBuildExecution({ ...config, buildRequestId: 'healthy-transitive-library' });
+  assert.equal(read(dependent.currentProjectPath, staleFile), read(f.root, staleFile));
+  assert.equal(JSON.parse(read(dependent.currentProjectPath, 'package.json')).dependencies[stale], undefined);
+  put(f.root, staleFile, { name: stale, version: '2.0.0' });
+  assert.throws(() => build.prepareBuildExecution({ ...config, buildRequestId: 'repaired-library' }),
+    { code: 'BUILD_SOURCE_STALE' });
+});
+
 test('R0: original customer whole-document oracle detects truncated bodies and variable identity drift',
   { skip: !process.env.AILY_R0_ORACLE_WORKSPACE && 'set AILY_R0_ORACLE_WORKSPACE to the private extracted-evidence workspace' }, () => {
     const workspace = process.env.AILY_R0_ORACLE_WORKSPACE;

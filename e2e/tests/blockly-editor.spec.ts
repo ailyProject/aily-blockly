@@ -54,11 +54,24 @@ test.describe('Blockly 编辑器', () => {
     })).toBe(true);
   });
 
-  test('连续打开两个项目时应重建 generator realm', async ({ electronApp }) => {
+  test('从菜单连续打开两个项目时应重建 generator realm', async ({ electronApp }, testInfo) => {
     test.skip(!SECOND_PROJECT_PATH, '未设置 AILY_E2E_PROJECT_SECOND，跳过项目切换隔离用例。');
     const win = await getMainWindow(electronApp);
     const pageErrors: string[] = [];
     win.on('pageerror', (error) => pageErrors.push(error.message));
+    await win.addLocatorHandler(win.locator('app-login .login-close'), button => button.click());
+
+    const openFromMenu = async (project: string) => {
+      // Only the result of the native directory picker is supplied by the test.
+      await electronApp.evaluate((runtime, folder) => {
+        const { dialog } = runtime as unknown as {
+          dialog: { showOpenDialog: () => Promise<{ canceled: boolean; filePaths: string[] }> };
+        };
+        dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [folder] });
+      }, project);
+      await win.locator('app-header .header-box > .menu').click();
+      await win.locator('app-header app-menu:not(.ports) .menu-item:has(i.fa-folder-open)').click();
+    };
 
     const readRuntime = () => win.evaluate(() => {
       const iframe = document.querySelector<HTMLIFrameElement>('iframe[data-blockly-generator-runtime]');
@@ -81,21 +94,41 @@ test.describe('Blockly 编辑器', () => {
         : '';
     });
 
-    await openBlocklyProject(win, PROJECT_PATH!);
-    await expect.poll(async () => (await readRuntime()).ready, { timeout: 60_000 }).toBe(true);
-    await expect.poll(async () => (await readRuntime()).projectPath, { timeout: 60_000 }).toBe(PROJECT_PATH);
-    const firstRuntime = await readRuntime();
-    expect((await generateCurrentCode()).length).toBeGreaterThan(0);
+    const toolbox = win.locator('app-blockly-toolbox-pane .toolbox-list > .toolbox-node');
+    const readToolbox = () => toolbox.evaluateAll(nodes => nodes.map(node => node.getAttribute('data-toolbox-sort-key')));
+    const waitForProject = (projectPath: string) => expect.poll(readRuntime, { timeout: 60_000 })
+      .toMatchObject({ ready: true, projectPath });
+    try {
+      await openFromMenu(PROJECT_PATH!);
+      await waitForProject(PROJECT_PATH!);
+      const firstRuntime = await readRuntime();
+      const firstToolbox = await readToolbox();
+      expect(firstRuntime.epoch).toBeTruthy();
+      expect(firstToolbox.length).toBeGreaterThan(0);
+      expect((await generateCurrentCode()).length).toBeGreaterThan(0);
 
-    await openBlocklyProject(win, SECOND_PROJECT_PATH!);
-    await expect.poll(async () => (await readRuntime()).epoch, { timeout: 60_000 }).not.toBe(firstRuntime.epoch);
-    await expect.poll(async () => (await readRuntime()).ready, { timeout: 60_000 }).toBe(true);
-    await expect.poll(async () => (await readRuntime()).projectPath, { timeout: 60_000 }).toBe(SECOND_PROJECT_PATH);
-    expect((await readRuntime()).generatorCount).toBeGreaterThan(0);
-    expect((await generateCurrentCode()).length).toBeGreaterThan(0);
-    await expect(win.locator('app-blockly-editor .blocklyBox')).toBeVisible();
+      await openFromMenu(SECOND_PROJECT_PATH!);
+      await waitForProject(SECOND_PROJECT_PATH!);
+      const secondRuntime = await readRuntime();
+      const secondToolbox = await readToolbox();
+      expect(secondRuntime.epoch).toBeTruthy();
+      expect(secondRuntime.epoch).not.toBe(firstRuntime.epoch);
+      expect(secondRuntime.generatorCount).toBeGreaterThan(0);
+      expect(secondToolbox.length).toBeGreaterThan(0);
+      expect(secondToolbox).not.toContain(null);
+      expect(new Set(secondToolbox).size).toBe(secondToolbox.length);
+      expect((await generateCurrentCode()).length).toBeGreaterThan(0);
+      await expect(win.locator('app-blockly-editor .blocklyBox')).toBeVisible();
 
-    expect(pageErrors.filter((message) => /already been declared|generator runtime|generator loading failed/i.test(message))).toEqual([]);
+      expect(pageErrors.filter((message) => /already been declared|generator runtime|generator loading failed/i.test(message))).toEqual([]);
+      await testInfo.attach('project-switch', { contentType: 'application/json', body: JSON.stringify({
+        first: { ...firstRuntime, toolbox: firstToolbox }, second: { ...secondRuntime, toolbox: secondToolbox },
+      }, null, 2) });
+      await win.screenshot({ path: testInfo.outputPath('project-switch.png') });
+    } catch (error) {
+      await win.screenshot({ path: testInfo.outputPath('project-switch-failure.png') }).catch(() => {});
+      throw error;
+    }
   });
 
   test('移除未使用库后应原地重建 runtime 且不重载编辑器', async ({ electronApp }) => {

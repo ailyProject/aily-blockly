@@ -56,6 +56,28 @@ $footer-inner-height: 28px;
   }
 }
 
+.project-warning-indicator {
+  display: grid;
+  width: $footer-inner-height;
+  height: $footer-inner-height;
+  margin-right: 4px;
+  padding: 0;
+  place-items: center;
+  border: 0;
+  background: transparent;
+  color: var(--aily-color-error-notice);
+  cursor: pointer;
+
+  &:hover {
+    background: var(--aily-bg-tertiary);
+  }
+
+  &:focus-visible {
+    outline: 1px solid currentColor;
+    outline-offset: -2px;
+  }
+}
+
 .update-indicator {
   display: grid;
   width: $footer-inner-height;

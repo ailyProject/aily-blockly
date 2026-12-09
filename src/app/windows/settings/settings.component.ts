@@ -5,6 +5,7 @@ import { NzButtonModule } from 'ng-zorro-antd/button';
 import { NzInputModule } from 'ng-zorro-antd/input';
 import { FormsModule } from '@angular/forms';
 import { CommonModule } from '@angular/common';
+import { BidiModule } from '@angular/cdk/bidi';
 import { OperationFailureNoticeService, UiService } from '@core/app-shell/public-api';
 import { NotificationComponent } from '../../components/notification/notification.component';
 import { NzRadioModule } from 'ng-zorro-antd/radio';
@@ -63,6 +64,7 @@ interface HostAuthState {
   imports: [
     NotificationComponent,
     CommonModule,
+    BidiModule,
     FormsModule,
     SubWindowComponent,
     NzButtonModule,
@@ -105,12 +107,12 @@ export class SettingsComponent implements OnDestroy {
       icon: 'fa-light fa-gift'
     },
     {
-      name: 'SETTINGS.SECTIONS.COMPILATION',
-      icon: 'fa-light fa-screwdriver-wrench'
-    },
-    {
       name: 'SETTINGS.SECTIONS.BLOCKLY',
       icon: 'fa-light fa-puzzle-piece'
+    },
+    {
+      name: 'SETTINGS.SECTIONS.COMPILATION',
+      icon: 'fa-light fa-screwdriver-wrench'
     },
     {
       name: 'SETTINGS.SECTIONS.REPOSITORY',
@@ -234,6 +236,12 @@ export class SettingsComponent implements OnDestroy {
   // 获取区域列表（仅启用的区域）
   get regionList() {
     return this.configService.getEnabledRegionList();
+  }
+
+  getRegionLabel(region: { key: string; name: string }): string {
+    const translationKey = `SETTINGS.FIELDS.REGION_${region.key.toUpperCase()}`;
+    const translated = this.translateService.instant(translationKey);
+    return translated !== translationKey ? translated : region.name;
   }
 
   // 获取区域对应的国旗
@@ -404,6 +412,12 @@ export class SettingsComponent implements OnDestroy {
   get currentLang() {
     return this.translationService.getSelectedLanguage();
   }
+
+  get settingsDirection(): 'ltr' | 'rtl' {
+    return this.currentLang === 'ar' ? 'rtl' : 'ltr';
+  }
+
+  languageChanging = false;
 
   get configData() {
     return this.configService.data;
@@ -911,9 +925,26 @@ export class SettingsComponent implements OnDestroy {
     }
   }
 
-  selectLang(lang) {
-    this.translationService.setLanguage(lang.code);
-    window['ipcRenderer'].send('setting-changed', { action: 'language-changed', data: lang.code });
+  async selectLang(lang: { code: string }): Promise<void> {
+    const previousLanguage = this.currentLang;
+    if (this.languageChanging || lang.code === previousLanguage) {
+      return;
+    }
+
+    this.languageChanging = true;
+    let selectedLanguage: string;
+    try {
+      selectedLanguage = await this.translationService.setLanguage(lang.code);
+    } catch (error) {
+      await this.translationService.setLanguage(previousLanguage, { persist: false });
+      console.error('Failed to save settings language', error);
+      return;
+    } finally {
+      this.languageChanging = false;
+      this.cdr.markForCheck();
+    }
+
+    window['ipcRenderer']?.send?.('setting-changed', { action: 'language-changed', data: selectedLanguage });
   }
 
   async selectProjectFolder(): Promise<void> {

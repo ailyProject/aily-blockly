@@ -5,7 +5,7 @@ import type { BuildLocalFallbackControl } from '../../utils/cloud-build-progress
 
 export async function runProjectBuild(
   builderService: BuilderService,
-  input: { preprocessOnly?: boolean; clearCache?: boolean; requestId?: string; simulationDebug?: boolean; localFallback?: BuildLocalFallbackControl },
+  input: { preprocessOnly?: boolean; clearCache?: boolean; requestId?: string; simulationDebug?: boolean; backend?: 'local'; localFallback?: BuildLocalFallbackControl },
   projectPath: string,
   buildScene?: () => ReturnType<BuilderService['build']>,
 ): Promise<HostToolResult> {
@@ -17,6 +17,7 @@ export async function runProjectBuild(
       expectedProjectPath: projectPath,
       clearCache: input.clearCache,
       simulationDebug: input.simulationDebug,
+      ...(input.backend ? { backend: input.backend } : {}),
       ...(input.localFallback ? { localFallback: input.localFallback } : {}),
     }));
 

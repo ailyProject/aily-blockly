@@ -1,7 +1,44 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
+const { createHash } = require('node:crypto');
 const isPathWithin = (root, candidate) => { const relative = path.relative(root, candidate); return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative); };
+
+// Use only the top-level edges admitted by the installed environment. A
+// healthy library can still resolve a different version as its own dependency.
+function projectBlocklyLibraryDependencies(dependencies, projectRoot, failures) {
+    if (!failures?.length) return dependencies;
+    const projected = { ...dependencies };
+    for (const { name, spec, installedManifestSha256 } of failures) {
+        if (!/^@aily-project(?:-coder|-linux)?\/lib-[\w.-]+$/u.test(name) || /\/lib-core/u.test(name)
+            || !Object.hasOwn(projected, name)) continue;
+        if (projected[name] !== spec || readInstallManifestDigest(projectRoot, name) !== installedManifestSha256) {
+            throw Object.assign(new Error(`BUILD_SOURCE_STALE: Library dependency ${name} changed; build again.`),
+                { code: 'BUILD_SOURCE_STALE' });
+        }
+        delete projected[name];
+    }
+    return projected;
+}
+
+function readInstallManifestDigest(root, name) {
+    const manifest = path.join(root, 'node_modules', name, 'package.json');
+    let fd;
+    try {
+        fd = fs.openSync(manifest, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+        const entry = fs.fstatSync(fd);
+        if (!entry.isFile() || entry.size > 2 * 1024 * 1024) {
+            throw Object.assign(new Error(`BUILD_SOURCE_STALE: Invalid library manifest for ${name}.`), { code: 'BUILD_SOURCE_STALE' });
+        }
+        const bytes = Buffer.alloc(entry.size + 1);
+        const size = fs.readSync(fd, bytes);
+        if (size !== entry.size || fs.fstatSync(fd).size !== entry.size) {
+            throw Object.assign(new Error(`BUILD_SOURCE_STALE: Library manifest for ${name} changed.`), { code: 'BUILD_SOURCE_STALE' });
+        }
+        return createHash('sha256').update(bytes.subarray(0, size)).digest('hex');
+    } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+    finally { if (fd !== undefined) fs.closeSync(fd); }
+}
 
 function isCompilableLibraryPackage(packageName) {
     return typeof packageName === 'string'
@@ -86,4 +123,4 @@ function resolveLibraryDependencyPath(parentPackagePath, projectRoot, dependency
     return null;
 }
 
-module.exports = { isCompilableLibraryPackage, collectLibraryPackages };
+module.exports = { isCompilableLibraryPackage, collectLibraryPackages, projectBlocklyLibraryDependencies };

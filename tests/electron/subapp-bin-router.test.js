@@ -124,7 +124,7 @@ test('the stable router delegates stdio without changing the client working dire
   fs.mkdirSync(expectedCwd);
   const selected = await publish(f.rootDir, '1.2.3', {
     binSource: [
-      "const payload = { cwd: process.cwd(), args: process.argv.slice(2), version: process.env.AILY_SUBAPP_VERSION, source: process.env.AILY_SUBAPP_SOURCE };",
+      "const payload = { cwd: process.cwd(), args: process.argv.slice(2), version: process.env.AILY_SUBAPP_VERSION, source: process.env.AILY_SUBAPP_SOURCE, externalMcp: process.env.AILY_MCP_EXTERNAL };",
       "process.stdout.write(`${JSON.stringify(payload)}\\n`);",
     ].join('\n'),
   });
@@ -132,6 +132,7 @@ test('the stable router delegates stdio without changing the client working dire
   const router = ensureStableRouter(f.rootDir);
   const result = spawnSync(process.execPath, [router, PACKAGE, BIN, '--probe'], {
     cwd: expectedCwd,
+    env: { ...process.env, AILY_MCP_EXTERNAL: '' },
     encoding: 'utf8',
   });
 
@@ -141,6 +142,7 @@ test('the stable router delegates stdio without changing the client working dire
     args: ['--probe'],
     version: '1.2.3',
     source: 'version-store',
+    externalMcp: '1',
   });
 });
 

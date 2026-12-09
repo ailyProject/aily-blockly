@@ -20,6 +20,7 @@ import {
   BleOtaDeviceItem,
   UploaderBleService,
   hasLinkUploadParam,
+  readSerialUploadConflict,
   selectSerialPort,
 } from '@domain/device/public-api';
 
@@ -746,14 +747,7 @@ export class HeaderComponent implements OnInit, OnDestroy {
       if (ports && ports.length === 1 && !this.currentPort) {
         // 只有一个串口且当前没有选择串口时，设为默认
         this.currentPort = ports[0].name;
-
-        this.serialService.currentPortInfo = {
-          name: ports[0].name,
-          text: ports[0].text,
-          type: ports[0].type,
-          icon: ports[0].icon,
-        };
-
+        this.serialService.currentPortInfo = { ...ports[0] };
         // 使用 setTimeout 将变更检测推迟到下一个变更检测周期，避免 ExpressionChangedAfterItHasBeenCheckedError
         setTimeout(() => {
           this.cd.detectChanges();
@@ -1135,6 +1129,10 @@ export class HeaderComponent implements OnInit, OnDestroy {
         text: item.text,
         type: item.type,
         icon: item.icon,
+        vendorId: item.vendorId,
+        productId: item.productId,
+        pnpId: item.pnpId,
+        serialNumber: item.serialNumber,
         probeSerial: item.extra?.serial || '',
         probeVidPid: item.extra?.vidPid || '',
         extra: item.extra,
@@ -1528,11 +1526,10 @@ export class HeaderComponent implements OnInit, OnDestroy {
     return folderPath;
   }
 
-  async openProject(asCopy = false) {
+  async openProject() {
     return this.projectService.selectAndOpenProject({
       defaultPath: this.projectData.path,
       beforeOpen: async () => !this.isLoaded() || this.checkUnsavedChanges('open'),
-      asCopy,
     });
   }
 
@@ -1762,7 +1759,7 @@ export class HeaderComponent implements OnInit, OnDestroy {
     // A running program must remain stoppable while dependencies are repaired.
     if (['play', 'upload'].includes(item.action) && (this.connectorState.running || item.state === 'running')) return undefined;
     const dependencyBlock = this.projectService.getProjectDependencyBlockMessage();
-    if (dependencyBlock && item.action === 'compile' && this.coderRuntime.canJoinCloudDependencyPreparation()) return undefined;
+    if (dependencyBlock && item.action === 'compile' && this.coderRuntime.canJoinDependencyPreparation()) return undefined;
     return dependencyBlock;
   }
 
@@ -1793,10 +1790,6 @@ export class HeaderComponent implements OnInit, OnDestroy {
         break;
       case 'project-open':
         await this.openProject();
-
-        break;
-      case 'project-open-as-copy':
-        if (source === 'manual') await this.openProject(true);
 
         break;
       case 'project-add':
@@ -1913,18 +1906,7 @@ export class HeaderComponent implements OnInit, OnDestroy {
         }
 
         if (item.state === 'doing') return;
-
-        item.state = 'doing';
-
-        const upload = source === 'manual' ? this.uploaderService.uploadManual() : this.uploaderService.upload();
-
-        upload.then(result => {
-          item.state = result.state || 'done';
-        }).catch(err => {
-          // console.log("上传未完成: ", JSON.stringify(err));
-          item.state = this.resolveActionErrorState(err, ['result']);
-        });
-
+        void this.runToolbarUpload(item, source).catch(() => undefined);
         break;
       case 'connector-stop':
         // 停止操作仅属于 Linux/Python 远端运行，不进入 Arduino 上传流程。
@@ -2041,6 +2023,46 @@ export class HeaderComponent implements OnInit, OnDestroy {
     }
 
     return `${filePath}.svg`;
+  }
+
+  private async runToolbarUpload(item: IMenuItem, source: 'manual' | 'ai' | 'system'): Promise<unknown> {
+    const projectPath = this.projectService.currentProjectPath;
+    const projectCurrent = this.projectService.captureCurrentProjectGuard();
+    const settings = this.configService.getCompileSettingsKey();
+    const board = this.projectService.currentPackageData?.board;
+    const portInfo = this.serialService.currentPortInfo;
+    item.state = 'doing';
+    try {
+      const result = await (source === 'manual' ? this.uploaderService.uploadManual() : this.uploaderService.upload());
+      item.state = result.state || 'done';
+      return result;
+    } catch (error) {
+      item.state = this.resolveActionErrorState(error, ['result']);
+      const conflict = readSerialUploadConflict(error);
+      if (source === 'manual' && conflict && projectPath && projectCurrent()) {
+        const { port, owner } = conflict.serialPortConflict;
+        const target = { port, ...(owner ? { ownerName: owner.name, ownerPid: owner.pid } : {}) };
+        const current = () => projectCurrent() && this.serialService.currentPort === port
+          && this.configService.getCompileSettingsKey() === settings
+          && this.projectService.currentPackageData?.board === board;
+        this.operationFailures.report({
+          operation: 'firmware.upload',
+          title: this.translate.instant('BLOCKLY_EDITOR.UPLOAD.FAILED_TITLE'),
+          projectPath, target, stage: 'serial-port-open', error: conflict, exposeRetry: true,
+          retry: async () => {
+            const liveDevice = (await this.serialService.getSerialPorts()).find(entry => entry.name === port);
+            if (!current() || item.state === 'doing' || !liveDevice
+              || liveDevice.serialNumber !== portInfo?.serialNumber
+              || liveDevice.vendorId !== portInfo?.vendorId || liveDevice.productId !== portInfo?.productId
+              || liveDevice.pnpId !== portInfo?.pnpId) {
+              throw new Error(this.translate.instant('BLOCKLY_EDITOR.UPLOAD.SERIAL_RETRY_TARGET_CHANGED'));
+            }
+            return this.runToolbarUpload(item, 'manual');
+          },
+        });
+      }
+      throw error;
+    }
   }
 
   private stopLinuxBoardProject(button: IMenuItem): void {

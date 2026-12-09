@@ -63,6 +63,7 @@ import { GlobalServiceManager } from '../../services/bitmap-upload-bridge';
 import {
   projectDataRuntime,
   ProjectService,
+  hasBlocklyProjectLoadNotice,
   createEmptyProjectDebugConfigurationState,
   getProjectBreakpointMarkerState,
   ProjectBlockBreakpointIntent,
@@ -314,6 +315,7 @@ export class BlocklyComponent implements OnInit, AfterViewInit, OnDestroy {
   private generatedArtifactRetryToken = 0;
   private unregisterCodeViewerPublisher: (() => void) | null = null;
   private destroy$ = new Subject<void>();
+  private languageRefresh = Promise.resolve();
   private resizeObserver: ResizeObserver | null = null;
   private minimap: WorkspaceMinimap | null = null;
   private readonly codeGenerationEventTypes = new Set([
@@ -551,6 +553,7 @@ export class BlocklyComponent implements OnInit, AfterViewInit, OnDestroy {
       .subscribe((event) => {
         this.updateBlocklyLocale(event.lang);
         this.updateFlyoutPinButton();
+        this.queueWorkspaceLanguageRefresh(event.lang);
       });
 
     // 订阅配置重载，实时应用 Blockly 操作配置。
@@ -838,6 +841,10 @@ export class BlocklyComponent implements OnInit, AfterViewInit, OnDestroy {
       let isHandlingError = false;
       console.error = ((originalError) => {
         return (message, ...args) => {
+          if ([message, ...args].some(hasBlocklyProjectLoadNotice)) {
+            originalError.apply(console, [message, ...args]);
+            return;
+          }
           // 防止递归调用
           if (isHandlingError) {
             originalError.apply(console, [message, ...args]);
@@ -1538,6 +1545,40 @@ export class BlocklyComponent implements OnInit, AfterViewInit, OnDestroy {
     this.updateBlocklyLocale(currentLang);
   }
 
+  private queueWorkspaceLanguageRefresh(language: string): void {
+    const workspace = this.workspace;
+    const path = this.projectService.currentProjectPath;
+    if (!workspace || !path) return;
+
+    const sameActivation = this.projectService.captureProjectNavigationGuard();
+    const current = () => !this.destroy$.isStopped && this.workspace === workspace && sameActivation();
+    const canRefresh = () => current() && this.translateService.currentLang === language
+      && this.projectService.getBlocklyProjectLoadStatus(path).ready
+      && !this.projectService.isProjectTransitionInProgress(path)
+      && !this.projectService.hasBlocklyRuntimeRecovery(path);
+    const assertCurrent = () => {
+      if (!canRefresh()) throw new Error('The active Blockly project or language changed.');
+    };
+
+    this.languageRefresh = this.languageRefresh.then(async () => {
+      if (!canRefresh()) return;
+      const dirty = await this.blocklyService.readAfterWorkspaceEdit(() =>
+        canRefresh() ? this.projectService.hasUnsavedChanges() : Promise.resolve(false));
+      if (!canRefresh()) return;
+      if (dirty) {
+        const saved = await this.projectService.save(path);
+        if (!saved.success || saved.partial) return;
+      }
+      if (!canRefresh()) return;
+
+      // Library and native labels are resolved when blocks are created. Use the
+      // journaled runtime rebuild to refresh them within the current editor.
+      await this.projectService.ensureBlocklyLibraryRuntimeReady(path, assertCurrent);
+    }).catch(error => {
+      if (current()) console.warn('[Blockly] Could not refresh the workspace language:', error);
+    });
+  }
+
   /**
    * 更新 Blockly 的语言设置
    * @param lang 语言代码，如 'zh_cn', 'en' 等
@@ -2207,29 +2248,11 @@ export class BlocklyComponent implements OnInit, AfterViewInit, OnDestroy {
     setAudioFieldTranslator((key, params) => this.translateService.instant(key, params));
     this.generatorRuntime.refreshBlocklyMessageSnapshot();
     this.queueProjectBreakpointMarkerSync();
-
-    // 如果工作区已存在，刷新工具箱以应用新语言
-    if (this.workspace) {
+    if (this.workspace && !this.blocklyService.isWorkspaceEditInProgress()) {
       try {
-        // 刷新工具箱
         this.workspace.refreshToolboxSelection();
-
-        const wasEnabled = Blockly.Events.isEnabled();
-        try {
-          Blockly.Events.disable();
-          const blocks = this.workspace.getAllBlocks(false);
-          blocks.forEach((block: any) => {
-            if (block.rendered) {
-              block.initSvg();
-            }
-          });
-        } finally {
-          if (wasEnabled) Blockly.Events.enable();
-        }
-
-        this.workspace.render();
-      } catch (e) {
-        console.warn('刷新 Blockly 工作区语言时出错:', e);
+      } catch (error) {
+        console.warn('[Blockly] Could not refresh the toolbox locale:', error);
       }
     }
   }

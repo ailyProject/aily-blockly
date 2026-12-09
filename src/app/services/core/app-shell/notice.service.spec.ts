@@ -58,4 +58,27 @@ describe('通知日志关联', () => {
     expect((await logs.readPage({}, target?.streamId)).entries).toEqual([target!]);
     expect(logs.list).toEqual([coderEntry!]);
   });
+
+  it('keeps the diagnosis across project activation and uses new actions when the failure recurs', () => {
+    const first: NoticeOptions = { projectPath: '/linkbit', state: 'error', title: 'Install failed', detail: 'ETARGET',
+      onRetry: jasmine.createSpy('previous-session retry') };
+    notices.updateOwned('install', first);
+    notices.setWorkspaceNotice(first);
+    expect(notices.rememberProjectWarning('/linkbit', first)).toBeTrue();
+    notices.hideWorkspaceNotice(first);
+    notices.finishWarningDismissal(first);
+    notices.changeWorkspaceProject('/uno');
+    expect(notices.hasProjectWarning('/uno')).toBeFalse();
+    notices.reopenProjectWarning('/linkbit');
+    expect(notices.data.logTarget).toBe(first.logTarget);
+    expect(notices.data.onRetry).toBeUndefined();
+
+    const second = { ...first, onRetry: jasmine.createSpy('current-session retry') };
+    notices.updateOwned('install', second);
+    notices.setWorkspaceNotice(second);
+    notices.acknowledgeProjectSave('/linkbit');
+    expect(notices.data).toBeNull();
+    expect(notices.hasProjectWarning('/linkbit')).toBeFalse();
+    expect(logs.list.length).toBe(2);
+  });
 });
