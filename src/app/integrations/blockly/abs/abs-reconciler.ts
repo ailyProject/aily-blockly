@@ -25,6 +25,7 @@ import { copyAbsBlockForRebuild } from './abs-reconciled-block';
 import { indexAbsBlockActivity } from './abs-block-activity';
 import { inactiveAbsSyntax, samePreservedAbsCall } from './abs-native-preservation';
 import { assertAbsDeletionIntent } from './abs-deletion-intent';
+import { applyAbsVariableRenames, planAbsVariableRenames, refreshRenamedAbsVariableReferences } from './abs-variable-renames';
 
 export interface AbsReconcileOptions extends AbsSyntaxOptions {
   /** Share declaration integrity checks only inside a pure synchronous traversal. */
@@ -167,12 +168,17 @@ async function reconcileDraft(
   }
 
   const contracts = baseline.contracts;
+  let renames: ReturnType<typeof planAbsVariableRenames> = [];
   if (options.declaration) {
     const requestId = await absDeclarationRequestId(baseline.map.generation, editedAbs);
-    readDefinitions(() => prepareAbsDeclarationIntents(edited, candidate, node => {
-      const old = matches.get(node);
-      return old ? abiBlocks.get(originalIds.get(old)!) : undefined;
-    }, options.declaration!, requestId));
+    readDefinitions(() => {
+      renames = planAbsVariableRenames(baseline, editedAbs, edited, options.declaration!, sourceEdits, sourceEditOrigin);
+      applyAbsVariableRenames(candidate, renames);
+      prepareAbsDeclarationIntents(edited, candidate, node => {
+        const old = matches.get(node);
+        return old ? abiBlocks.get(originalIds.get(old)!) : undefined;
+      }, options.declaration!, requestId, new Map(renames.map(rename => [rename.ownerId, rename.name])));
+    });
   }
   for (const effect of nativeBinding?.modelDeclarations ?? []) {
     const owner = newEntries.find(({ node }) => node.start === effect.start && node.type === effect.blockType && !node.disabled)?.node;
@@ -320,9 +326,10 @@ async function reconcileDraft(
     return first!;
   };
   candidate.blocks.blocks = readDefinitions(() => edited.map(node => build(node, true)));
+  const afterIds = indexAbsAbi(candidate);
+  refreshRenamedAbsVariableReferences(afterIds.values(), contracts, renames);
   assertAbsProtectedBlocks(baseline.workspace, candidate);
   getAbsProcedureReferences(candidate, baseline.contracts.procedures);
-  const afterIds = indexAbsAbi(candidate);
   identity.assertReferencesPreserved(afterIds);
   const removed = [...abiBlocks.keys()].filter(id => !afterIds.has(id));
   if (options.requireDeletionEvidence) assertAbsDeletionIntent(baseline, editedAbs, removed, sourceEdits, sourceEditOrigin);
