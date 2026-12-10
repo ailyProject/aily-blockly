@@ -100,26 +100,39 @@ function verifyMsvcObjectBaseline(dumpbin, object, env) {
 }
 function compile(directory, headers) {
   const override = process.env.WINDOWS_CXX;
-  if (process.platform === 'win32' && (!override || /(?:^|[\\/])cl(?:\.exe)?$/i.test(override))) {
-    const env = msvcEnvironment(), compiler = override || onPath('cl.exe', env);
+  if (process.platform === 'win32' && (!override || /(?:^|[\\/])(?:clang-)?cl(?:\.exe)?$/i.test(override))) {
+    const env = msvcEnvironment();
+    // Use the VS-bundled Clang so its version matches the installed MSVC STL.
+    // The Windows SDK's wide string headers omit their AVX2 paths for Clang
+    // targeting baseline x64, even when MSVC would compile them under /arch:SSE2.
+    const bundledClang = !override && ['x64/bin', 'bin']
+      .map(bin => path.join(env.VCINSTALLDIR, 'Tools/Llvm', bin, 'clang-cl.exe'))
+      .find(candidate => fs.existsSync(candidate));
+    const compiler = override || bundledClang || onPath('cl.exe', env);
+    const clang = /(?:^|[\\/])clang-cl(?:\.exe)?$/i.test(compiler);
     for (const key of Object.keys(env)) {
-      if (/^(?:cl|_cl_)$/i.test(key)) delete env[key];
+      if (/^(?:cl|_cl_|CCC_OVERRIDE_OPTIONS)$/i.test(key)) delete env[key];
     }
-    // Keep this runtime usable on x64 PCs without AVX. MSVC's size optimization
-    // disables loop vectorization, and the STL switch disables vectorized string searches.
-    const common = ['/nologo', '/TP', '/std:c++17', '/arch:SSE2', '/O1', '/EHsc', '/MT', '/GS', '/guard:cf',
+    const target = clang
+      ? ['--no-default-config', '--target=x86_64-pc-windows-msvc', '/clang:-march=x86-64', '-fuse-ld=link']
+      : ['/arch:SSE2'];
+    const version = clang
+      ? execFileSync(compiler, ['--no-default-config', '--version'], { env, encoding: 'utf8', windowsHide: true }).split(/\r?\n/, 1)[0]
+      : env.VCToolsVersion;
+    if (clang) console.info(`[windows-process] ${version}`);
+    const common = [...target, '/nologo', '/TP', '/std:c++17', '/O1', '/EHsc', '/MT', '/GS', '/guard:cf',
       '/D_USE_STD_VECTOR_ALGORITHMS=0', '/DUNICODE', '/D_UNICODE', `/I${headers}`];
     const dumpbin = onPath('dumpbin.exe', env);
     for (const [source, output, dll] of [['job.cc', names[0], true], ['launcher.cc', names[1], false]]) {
       const object = path.join(directory, source + '.obj');
-      execFileSync(compiler, [...common, ...(dll ? ['/Bv', '/LD'] : []), `/Fo${object}`,
+      execFileSync(compiler, [...common, ...(!clang && dll ? ['/Bv'] : []), ...(dll ? ['/LD'] : []), `/Fo${object}`,
         path.join(nativeSource, source), '/link', '/Brepro', '/DYNAMICBASE', '/NXCOMPAT', '/HIGHENTROPYVA', '/GUARD:CF',
         `/OUT:${path.join(directory, output)}`, ...(dll ? [`/IMPLIB:${path.join(directory, 'job.lib')}`] : [])],
       { cwd: directory, env, stdio: 'inherit', windowsHide: true });
       verifyMsvcObjectBaseline(dumpbin, object, env);
     }
-    return { kind: 'msvc', compiler: path.basename(compiler), baseline: 'sse2',
-      ...(env.VCToolsVersion ? { version: env.VCToolsVersion } : {}) };
+    return { kind: clang ? 'clang-cl' : 'msvc', compiler: path.basename(compiler), baseline: 'sse2',
+      ...(version ? { version } : {}) };
   }
   const compiler = override || 'x86_64-w64-mingw32-g++';
   const common = ['-std=c++17', '-march=x86-64', '-O2', '-s', '-static', '-static-libgcc', '-static-libstdc++', '-Wl,--no-insert-timestamp'];
