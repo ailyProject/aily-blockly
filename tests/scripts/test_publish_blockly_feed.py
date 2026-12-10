@@ -1,10 +1,13 @@
 import base64
 import hashlib
+import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import yaml
 
@@ -20,7 +23,7 @@ class PublishBlocklyFeedTest(unittest.TestCase):
         self.public = self.root / "public"
         self.public.mkdir()
 
-    def release(self, version):
+    def release(self, version, revision=""):
         source = Path(tempfile.mkdtemp(dir=self.root))
         for manifest, names in (
             ("latest-cn.yml", [f"aily-blockly-CN-Setup-{version}.exe"]),
@@ -28,14 +31,14 @@ class PublishBlocklyFeedTest(unittest.TestCase):
         ):
             files = []
             for name in names:
-                data = name.encode()
+                data = (name + revision).encode()
                 (source / name).write_bytes(data)
                 files.append({"url": name, "size": len(data),
                               "sha512": base64.b64encode(hashlib.sha512(data).digest()).decode()})
             meta = {"version": version, "files": files, "path": files[0]["url"], "sha512": files[0]["sha512"]}
             (source / manifest).write_text(yaml.safe_dump(meta), encoding="utf-8")
         for name in ("CHANGELOG.md", "CHANGELOG_ZH.md"):
-            (source / name).write_text(f"{name} {version}", encoding="utf-8")
+            (source / name).write_text(f"{name} {version}{revision}", encoding="utf-8")
         return source, source.with_name(source.name + "-bundle")
 
     def command(self, operation, version, source, target, error=None):
@@ -54,8 +57,11 @@ class PublishBlocklyFeedTest(unittest.TestCase):
         self.command("prepare", "1.2.3", source, bundle, error="integrity")
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "The origin publishes on Linux")
-    def test_publish_and_retry_preserve_all_public_files(self):
+    def test_publish_rebuild_and_retry_replace_all_public_files(self):
         source, bundle = self.release("1.2.3")
+        self.command("prepare", "1.2.3", source, bundle)
+        self.command("publish", "1.2.3", bundle, self.public)
+        source, bundle = self.release("1.2.3", "-rebuilt")
         self.command("prepare", "1.2.3", source, bundle)
         for _ in range(2):
             self.command("publish", "1.2.3", bundle, self.public)
@@ -70,18 +76,35 @@ class PublishBlocklyFeedTest(unittest.TestCase):
         self.command("publish", "1.10.0", bundle, self.public)
         active = {p.name: p.read_bytes() for p in self.public.iterdir()}
 
-        for version, error in (("1.11.0", "integrity"), ("1.9.0", "downgrade"), ("1.10.0", "Conflicting")):
+        for version, error in (("1.11.0", "integrity"), ("1.9.0", "downgrade")):
             with self.subTest(version=version):
                 source, bundle = self.release(version)
-                if version == "1.10.0":
-                    with (source / "latest-mac-cn.yml").open("a", encoding="utf-8") as manifest:
-                        manifest.write("releaseDate: '2026-01-01'\n")
                 self.command("prepare", version, source, bundle)
                 if version == "1.11.0":
                     package = next(bundle.glob("*.zip"))
                     package.write_bytes(b"?" * package.stat().st_size)
                 self.command("publish", version, bundle, self.public, error=error)
                 self.assertEqual({p.name: p.read_bytes() for p in self.public.iterdir()}, active)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "The origin publishes on Linux")
+    def test_failed_manifest_switch_restores_previous_packages_and_metadata(self):
+        source, bundle = self.release("1.2.3")
+        self.command("prepare", "1.2.3", source, bundle)
+        self.command("publish", "1.2.3", bundle, self.public)
+        active = {p.name: p.read_bytes() for p in self.public.iterdir()}
+        source, bundle = self.release("1.2.3", "-rebuilt")
+        self.command("prepare", "1.2.3", source, bundle)
+        publish = runpy.run_path(str(SCRIPT))["publish"]
+        replace = os.replace
+
+        def fail_last_manifest(src, dst):
+            if src.name == "latest-mac.yml":
+                raise OSError("manifest switch failed")
+            replace(src, dst)
+
+        with patch("os.replace", fail_last_manifest), self.assertRaisesRegex(OSError, "manifest switch failed"):
+            publish("1.2.3", bundle, self.public)
+        self.assertEqual({p.name: p.read_bytes() for p in self.public.iterdir()}, active)
 
 
 if __name__ == "__main__":

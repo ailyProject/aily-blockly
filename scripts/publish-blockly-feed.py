@@ -126,35 +126,25 @@ def publish(version, stage, public):
     with (public / ".blockly-publish.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         target_version = version_key(version)
-        for name in metadata:
+        publish_order = (*packages, *metadata)
+        for name in publish_order:
             active = public / name
             require(not active.is_symlink() and (not active.exists() or active.is_file()),
                     f"Unexpected public path: {name}")
             if name in MANIFESTS and active.exists():
                 previous = current_version(active)
                 require(previous <= target_version, f"Refusing to downgrade {name}")
-                if previous == target_version:
-                    require(digest(active) == files[name][1], f"Conflicting same-version manifest: {name}")
-        for name in packages:
-            active = public / name
-            if active.exists() or active.is_symlink():
-                require(digest(active) == files[name][1], f"Existing package differs, publish a new version: {name}")
-        # Package URLs are immutable. A retry can reuse any files placed before interruption.
-        for name in packages:
-            if not (public / name).exists():
-                os.link(stage / name, public / name)
 
-        # Prepare all links before changing either public manifest. Revert metadata
-        # already replaced on a filesystem error. Old versioned packages remain reachable.
+        # Back up same-version packages as well as metadata before replacing any file.
         with tempfile.TemporaryDirectory(dir=stage) as temp:
             work = Path(temp)
             switched = []
-            for name in metadata:
+            for name in publish_order:
                 os.link(stage / name, work / name)
                 if (public / name).exists():
                     os.link(public / name, work / ("previous-" + name))
             try:
-                for name in metadata:
+                for name in publish_order:
                     os.replace(work / name, public / name)
                     switched.append(name)
             except OSError:

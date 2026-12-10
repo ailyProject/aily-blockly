@@ -766,7 +766,7 @@ jobs:
           path: feed/*.yml
           overwrite: true
           if-no-files-found: error
-      - name: Reject reused tags or older channel versions
+      - name: Resolve Blockly release and reject rollback
         id: release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -780,9 +780,14 @@ jobs:
           const marker = `<!-- blockly-run:${process.env.GITHUB_REPOSITORY}:${process.env.GITHUB_RUN_ID}:${process.env.GITHUB_SHA} -->`;
           const releases = require('./releases.json').flat();
           const existing = releases.find(release => release.tag_name === process.env.RELEASE_TAG);
-          const tagExists = require('./tags.json').some(ref => ref.ref === `refs/tags/${process.env.RELEASE_TAG}`);
-          if ((existing && !existing.body?.includes(marker)) || (tagExists && !existing)) {
-            throw new Error('Release tag belongs to another run; select a new version');
+          const tag = require('./tags.json').find(ref => ref.ref === `refs/tags/${process.env.RELEASE_TAG}`);
+          const stable = process.env.RELEASE_BRANCH === 'deploy';
+          const owner = existing?.body?.trimEnd().match(/<!-- blockly-run:([^:]+):\d+:[a-f0-9]{40} -->$/);
+          const canReplace = stable
+            ? existing?.prerelease === false && owner?.[1] === process.env.GITHUB_REPOSITORY
+            : existing?.prerelease && existing.body?.includes(marker);
+          if ((tag || existing) && !canReplace) {
+            throw new Error('Refusing to overwrite an unmanaged tag or a release from another channel or beta run');
           }
           for (const release of releases) {
             const previous = semver.valid(release.tag_name);
@@ -791,12 +796,20 @@ jobs:
               throw new Error(`Release must be newer than published ${release.tag_name}`);
             }
           }
+          if (stable && tag && tag.object.sha !== process.env.GITHUB_SHA) {
+            const { execFileSync } = require('node:child_process');
+            const compare = `repos/${process.env.GITHUB_REPOSITORY}/compare/${tag.object.sha}...${process.env.GITHUB_SHA}`;
+            if (tag.object.type !== 'commit' || execFileSync('gh', ['api', compare, '--jq', '.status'], { encoding: 'utf8' }).trim() !== 'ahead') {
+              throw new Error('Refusing to rewind or replace an unrelated Blockly tag');
+            }
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `previous_tag_sha=${tag.object.sha}\n`);
+          }
           fs.writeFileSync('release-body.md', `${fs.readFileSync('release/CHANGELOG.md', 'utf8')}\n\n${marker}\n`);
           fs.appendFileSync(process.env.GITHUB_OUTPUT, `published=${Boolean(existing && !existing.draft)}\nrelease_id=${existing?.id || ''}\n`);
           NODE
-      - name: Upload packages and changelogs to a draft
+      - name: Upload or replace Blockly release assets
         id: draft
-        if: steps.release.outputs.published != 'true'
+        if: github.ref_name == 'deploy' || steps.release.outputs.published != 'true'
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
@@ -810,9 +823,10 @@ jobs:
             ./release/CHANGELOG.md
             ./release/CHANGELOG_ZH.md
           fail_on_unmatched_files: true
-          draft: true
+          overwrite_files: true
+          draft: ${{ steps.release.outputs.published != 'true' }}
           prerelease: ${{ github.ref_name == 'beta' }}
-          make_latest: 'false'
+          make_latest: ${{ steps.release.outputs.published }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Verify complete Release assets before publication
@@ -853,6 +867,14 @@ jobs:
             }
           })();
           NODE
+      - name: Advance the verified Blockly release tag
+        if: steps.release.outputs.previous_tag_sha != ''
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          PREVIOUS_TAG_SHA: ${{ steps.release.outputs.previous_tag_sha }}
+        run: |
+          ref="refs/tags/$RELEASE_TAG"
+          git push --force-with-lease="$ref:$PREVIOUS_TAG_SHA" origin "$GITHUB_SHA:$ref"
 
   save-source-baseline:
     needs: [prepare, release, trigger-server-script]
@@ -916,6 +938,16 @@ jobs:
     if: github.ref_name == 'deploy'
     runs-on: ubuntu-latest
     steps:
+      - &check-current-release
+        name: Reject retries of superseded Blockly releases
+        if: github.run_attempt != '1'
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const { GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_SHA } = process.env;
+            const marker = `<!-- blockly-run:${GITHUB_REPOSITORY}:${GITHUB_RUN_ID}:${GITHUB_SHA} -->`;
+            const { data } = await github.rest.repos.getLatestRelease(context.repo);
+            if (!data.body?.trimEnd().endsWith(marker)) throw new Error('This Blockly release has been superseded');
       - name: Download Windows Global Artifact
         uses: actions/download-artifact@v4
         with:
@@ -964,6 +996,7 @@ jobs:
               echo "  上传: $filename"
               aws s3 cp "$file" "s3://${R2_BUCKET_NAME}/${R2_UPLOAD_PATH}/${filename}" \
                 --endpoint-url "$R2_ENDPOINT" \
+                --cache-control 'no-cache' \
                 --content-type "application/x-msdownload"
             done
           }
@@ -980,6 +1013,7 @@ jobs:
     if: github.ref_name == 'deploy'
     runs-on: ubuntu-latest
     steps:
+      - *check-current-release
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
@@ -1051,6 +1085,7 @@ jobs:
     if: github.ref_name == 'deploy'
     runs-on: ubuntu-latest
     steps:
+      - *check-current-release
       - name: Download macOS Global Artifact
         uses: actions/download-artifact@v4
         with:
@@ -1106,6 +1141,7 @@ jobs:
 
               aws s3 cp "$file" "s3://${R2_BUCKET_NAME}/${R2_UPLOAD_PATH}/${filename}" \
                 --endpoint-url "$R2_ENDPOINT" \
+                --cache-control 'no-cache' \
                 --content-type "$content_type"
             done
           }
@@ -1174,6 +1210,7 @@ jobs:
     env:
       RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
     steps:
+      - *check-current-release
       - uses: actions/checkout@v4
         with:
           persist-credentials: false

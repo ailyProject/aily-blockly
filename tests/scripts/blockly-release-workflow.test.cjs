@@ -56,31 +56,51 @@ test('only deploy/beta branches run, preserving package.json version formats', (
   }
 });
 
-function guard(releases = [], tags = [], env = {}) {
+function guard(releases = [], tags = [], env = {}, relation = 'ahead') {
   const written = {};
-  run('release', 'Reject reused tags or older channel versions', {
+  run('release', 'Resolve Blockly release and reject rollback', {
     './releases.json': [releases], './tags.json': tags,
+    'node:child_process': { execFileSync(command, args) {
+      assert.equal(command, 'gh');
+      assert.equal(args[1], `repos/source/repo/compare/${tags[0].object.sha}...${environment.GITHUB_SHA}`);
+      return relation;
+    } },
     'node:fs': {
       readFileSync: () => 'Archived changelog',
       writeFileSync: (name, value) => { written[name] = value; },
-      appendFileSync: (name, value) => { written[name] = value; },
+      appendFileSync: (name, value) => { written[name] = (written[name] || '') + value; },
     },
   }, env);
   return written;
 }
 
-test('same-run draft/public recovery is allowed, historical tags and newer channel releases are rejected', () => {
+test('deploy replaces a previous Blockly release and recovers its own draft or public release', () => {
   assert.match(guard().output, /published=false/);
   const own = { id: 7, tag_name: environment.RELEASE_TAG, body: marker, draft: true, prerelease: false };
-  const tags = [{ ref: `refs/tags/${environment.RELEASE_TAG}` }];
+  const tags = [{ ref: `refs/tags/${environment.RELEASE_TAG}`, object: { type: 'commit', sha: environment.GITHUB_SHA } }];
   const recovered = guard([own], tags);
   assert.match(recovered.output, /published=false\nrelease_id=7/);
   assert.equal(recovered['release-body.md'], `Archived changelog\n\n${marker}\n`);
   assert.match(guard([{ ...own, draft: false }], tags).output, /published=true\nrelease_id=7/);
-  assert.throws(() => guard([], tags), /another run/);
-  for (const draft of [true, false]) {
-    assert.throws(() => guard([{ ...own, body: marker.replace(':123:', ':124:'), draft }], tags), /another run/);
-  }
+  const previous = 'b'.repeat(40);
+  tags[0].object.sha = previous;
+  const existing = { ...own, draft: false, body: marker.replace(':123:', ':122:').replace(environment.GITHUB_SHA, previous) };
+  const replacement = guard([existing], tags);
+  assert.match(replacement.output, /published=true\nrelease_id=7/);
+  assert.ok(replacement.output.includes(`previous_tag_sha=${previous}\n`));
+  assert.equal(replacement['release-body.md'], recovered['release-body.md']);
+  assert.match(guard([{ ...existing, draft: true }]).output, /published=false\nrelease_id=7/);
+  assert.throws(() => guard([existing], tags, {}, 'behind'), /rewind/);
+  assert.throws(() => guard([existing, { ...existing, tag_name: 'v0.9.106' }], tags), /newer than published/);
+});
+
+test('unmanaged tags, channel changes, beta overwrites and older versions are rejected', () => {
+  const tags = [{ ref: `refs/tags/${environment.RELEASE_TAG}`, object: { type: 'commit', sha: environment.GITHUB_SHA } }];
+  const earlier = { id: 7, tag_name: environment.RELEASE_TAG, body: marker.replace(':123:', ':122:'), draft: false, prerelease: true };
+  assert.throws(() => guard([], tags), /unmanaged/);
+  assert.throws(() => guard([{ ...earlier, body: '', prerelease: false }], tags), /unmanaged/);
+  assert.throws(() => guard([earlier], tags), /unmanaged/);
+  assert.throws(() => guard([earlier], tags, { RELEASE_BRANCH: 'beta' }), /unmanaged/);
   for (const branch of ['deploy', 'beta']) {
     const newer = { tag_name: 'v0.9.106', draft: false, prerelease: branch === 'beta' };
     assert.throws(() => guard([newer], [], { RELEASE_BRANCH: branch }), /newer than published/);
@@ -114,7 +134,7 @@ async function finishRelease({ published = false, branch = 'deploy', alter = () 
   return updates;
 }
 
-test('six complete matching assets publish; retries of an already public Release never mutate it', async () => {
+test('only six complete matching assets pass verification, public releases need no publish PATCH', async () => {
   assert.deepEqual(await finishRelease(), [{ draft: false, prerelease: false, make_latest: 'true' }]);
   assert.deepEqual(await finishRelease({ branch: 'beta' }), [{ draft: false, prerelease: true, make_latest: 'false' }]);
   assert.deepEqual(await finishRelease({ published: true }), []);
@@ -123,6 +143,19 @@ test('six complete matching assets publish; retries of an already public Release
     await assert.rejects(finishRelease({ published: true, alter }), /Release asset/);
   }
   await assert.rejects(finishRelease({ extraPackage: true }), /exactly one/);
+});
+
+test('retrying an upload alone cannot restore files from a superseded release run', async () => {
+  const jobs = ['upload-windows-to-r2', 'upload-macos-to-r2', 'publish-update-metadata', 'trigger-server-script'];
+  const check = workflow.jobs[jobs[0]].steps[0];
+  for (const job of jobs) assert.equal(workflow.jobs[job].steps[0], check);
+  const verify = body => vm.runInNewContext(`(async () => { ${check.with.script} })()`, {
+    process: { env: environment },
+    context: { repo: { owner: 'source', repo: 'repo' } },
+    github: { rest: { repos: { getLatestRelease: async () => ({ data: { body } }) } } },
+  });
+  await verify(`Changelog\n\n${marker}\n`);
+  await assert.rejects(verify(marker.replace(':123:', ':124:')), /superseded/);
 });
 
 function saveBaseline({ previous = 'b'.repeat(40), relation = 'ahead', conflicts = [], next = previous, branch = 'deploy' } = {}) {
@@ -182,10 +215,16 @@ test('fixed logs precede release, artifacts can retry, and baseline waits for th
   assert.equal(workflow.jobs['prepare-release'].needs, 'prepare');
   assert.ok(!workflow.jobs['prepare-release'].steps.some(step => step.uses === 'actions/download-artifact@v4'));
   assert.ok(workflow.jobs.release.needs.includes('prepare-release'));
-  const draft = step('release', 'Upload packages and changelogs to a draft');
-  assert.equal(draft.if, "steps.release.outputs.published != 'true'");
-  assert.equal(draft.with.draft, true);
+  const draft = step('release', 'Upload or replace Blockly release assets');
+  assert.equal(draft.if, "github.ref_name == 'deploy' || steps.release.outputs.published != 'true'");
+  assert.equal(draft.with.overwrite_files, true);
+  assert.equal(draft.with.draft, "${{ steps.release.outputs.published != 'true' }}");
+  assert.equal(draft.with.make_latest, '${{ steps.release.outputs.published }}');
   assert.equal(draft.with['fail_on_unmatched_files'], true);
+  const move = step('release', 'Advance the verified Blockly release tag');
+  assert.equal(workflow.jobs.release.steps.at(-1), move);
+  assert.equal(move.if, "steps.release.outputs.previous_tag_sha != ''");
+  assert.match(move.run, /--force-with-lease="\$ref:\$PREVIOUS_TAG_SHA" origin "\$GITHUB_SHA:\$ref"/);
   assert.equal(step('release', 'Archive stable update manifests').if, "github.ref_name == 'deploy'");
   assert.equal(step('release', 'Archive stable update manifests').with.name, 'AilyBlockly-Manifests');
   assert.match(step('release', 'Collect stable update manifests').run,

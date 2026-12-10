@@ -70,10 +70,11 @@ test('preserves the existing upload object keys for empty and slash-bearing pref
   }
 });
 
-test('rejects different bytes for the same version and a newer version in any of the four feeds', t => {
+test('allows rebuilt manifests for the same version but never rolls back any of the four feeds', t => {
   const same = fixture(t);
-  same.remote.set(names[0], Buffer.from(`version: ${version}\nfiles: []\n# changed\n`));
-  assert.throws(same.run, /different bytes/);
+  same.remote.set(names[0], Buffer.from(`version: ${version}\nsha512: previous\n`));
+  same.run();
+  assert.equal(same.calls.length, 4);
   for (const name of names) {
     const newer = fixture(t);
     newer.remote.set(name, bytes('0.9.105'));

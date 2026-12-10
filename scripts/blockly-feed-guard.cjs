@@ -21,16 +21,15 @@ function manifestVersion(content, name) {
 
 function guardBlocklyFeed(directory, version) {
   if (typeof version !== 'string' || semver.valid(version) !== version) throw new Error('A complete SemVer release version is required');
-  const local = MANIFESTS.map(name => {
+  for (const name of MANIFESTS) {
     const content = fs.readFileSync(path.join(directory, name));
     if (manifestVersion(content, name) !== version) throw new Error(`Local manifest version mismatch: ${name}`);
-    return { name, content };
-  });
+  }
   const { R2_ACCOUNT_ID: account, R2_BUCKET_NAME: bucket, R2_UPLOAD_PATH: prefix = '', RUNNER_TEMP: runnerTemp } = process.env;
   if (!account || !bucket || !runnerTemp) throw new Error('R2_ACCOUNT_ID, R2_BUCKET_NAME and RUNNER_TEMP are required');
   const temporary = fs.mkdtempSync(path.join(path.resolve(runnerTemp), 'blockly-feed-guard-'));
   try {
-    for (const { name, content } of local) {
+    for (const name of MANIFESTS) {
       const downloaded = path.join(temporary, name);
       try {
         // Match s3://BUCKET/UPLOAD_PATH/NAME exactly, including empty or repeated slashes.
@@ -42,12 +41,8 @@ function guardBlocklyFeed(directory, version) {
         // AWS errors may contain command arguments or credential diagnostics.
         throw new Error(`Cannot read current R2 manifest: ${name}`);
       }
-      const remote = fs.readFileSync(downloaded);
-      const previous = manifestVersion(remote, name);
+      const previous = manifestVersion(fs.readFileSync(downloaded), name);
       if (semver.gt(previous, version)) throw new Error(`Refusing Blockly feed rollback: ${name} at ${previous}`);
-      if (semver.eq(previous, version) && !remote.equals(content)) {
-        throw new Error(`Refusing different bytes for existing Blockly version: ${name}`);
-      }
     }
   } finally {
     fs.rmSync(temporary, { recursive: true, force: true });
