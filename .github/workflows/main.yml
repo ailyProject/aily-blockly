@@ -1165,7 +1165,9 @@ jobs:
     name: Publish domestic Blockly feed
     needs: [prepare, publish-update-metadata]
     if: github.ref_name == 'deploy'
-    runs-on: ubuntu-latest
+    runs-on:
+      group: aily-release
+      labels: aily-release
     timeout-minutes: 65
     permissions:
       contents: read
@@ -1175,10 +1177,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Install domestic publication tools
+      - name: Check domestic publication tools
         run: |
-          sudo apt-get update
-          sudo apt-get install -y python3-yaml rsync sshpass
+          command -v ssh
+          command -v rsync
+          /usr/bin/python3 -c 'import yaml'
       - uses: actions/download-artifact@v4
         with:
           name: AilyBlockly-Windows-Package-cn

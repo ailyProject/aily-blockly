@@ -36,8 +36,16 @@ Host domestic-feed
   ServerAliveInterval 30
 EOF
 
+# Use OpenSSH for both remote commands and rsync, keeping stdin for Python.
+cat > "$ssh_dir/askpass" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$SSHPASS"
+EOF
+chmod 700 "$ssh_dir/askpass"
+export SSH_ASKPASS="$ssh_dir/askpass" SSH_ASKPASS_REQUIRE=force
+
 stage="$STAGING_ROOT/blockly-$GITHUB_RUN_ID"
-remote=(sshpass -e ssh -F "$ssh_dir/config" domestic-feed)
+remote=(ssh -F "$ssh_dir/config" domestic-feed)
 "${remote[@]}" python3 - "$STAGING_ROOT" "$PUBLIC_DIR" "$stage" <<'PY'
 from pathlib import Path
 import sys
@@ -51,6 +59,6 @@ if stage.is_symlink() or stage.resolve().parent != root:
     sys.exit("Unexpected staging destination")
 stage.mkdir(mode=0o700, exist_ok=True)
 PY
-rsync --checksum --partial-dir=.rsync-partial -r -e "sshpass -e ssh -F $ssh_dir/config" \
+rsync --stats --checksum --partial-dir=.rsync-partial -r -e "ssh -F $ssh_dir/config" \
   "$RUNNER_TEMP/blockly-bundle/" "domestic-feed:$stage/"
 "${remote[@]}" python3 - publish "$RELEASE_VERSION" "$stage" "$PUBLIC_DIR" < scripts/publish-blockly-feed.py
