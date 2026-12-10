@@ -559,7 +559,9 @@ jobs:
   sync-stable-feed:
     needs: [prepare, upload-stable-feed]
     if: needs.prepare.outputs.channel == 'stable'
-    runs-on: ubuntu-latest
+    runs-on:
+      group: aily-release
+      labels: aily-release
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4

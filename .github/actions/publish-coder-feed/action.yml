@@ -75,11 +75,9 @@ runs:
           if ((await getRun()).run_attempt !== run.run_attempt) throw new Error('Source run was retried during validation');
           core.setOutput('version', version);
 
-    - name: Install domestic publication tools
+    - name: Check domestic publication tools
       shell: bash
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y python3-paramiko python3-yaml
+      run: python3 -c 'import paramiko, yaml'
 
     - uses: actions/download-artifact@v4
       if: inputs.use-r2 != 'true'
@@ -98,7 +96,7 @@ runs:
       run: |
         mode=prepare
         if [[ "$USE_R2" == true ]]; then mode=fetch-r2; fi
-        /usr/bin/python3 scripts/publish-coder-feed.py "$mode" "$RELEASE_VERSION" "$RUNNER_TEMP/coder-input" "$RUNNER_TEMP/coder-bundle"
+        python3 scripts/publish-coder-feed.py "$mode" "$RELEASE_VERSION" "$RUNNER_TEMP/coder-input" "$RUNNER_TEMP/coder-bundle"
 
     - name: Upload and publish on the domestic server
       shell: bash
@@ -108,10 +106,10 @@ runs:
         FEED_USER: ${{ inputs.ssh-user }}
         SSHPASS: ${{ inputs.ssh-password }}
         FEED_KNOWN_HOSTS: ${{ inputs.known-hosts }}
-      run: /usr/bin/python3 scripts/upload-coder-feed.py "$RELEASE_VERSION" "$RUNNER_TEMP/coder-bundle"
+      run: python3 scripts/upload-coder-feed.py "$RELEASE_VERSION" "$RUNNER_TEMP/coder-bundle"
 
     - name: Verify public domestic Coder feed
       shell: bash
       env:
         RELEASE_VERSION: ${{ steps.source.outputs.version }}
-      run: /usr/bin/python3 scripts/verify-coder-feed.py "$RELEASE_VERSION" "$RUNNER_TEMP/coder-bundle" "$VERIFY_URL"
+      run: python3 scripts/verify-coder-feed.py "$RELEASE_VERSION" "$RUNNER_TEMP/coder-bundle" "$VERIFY_URL"

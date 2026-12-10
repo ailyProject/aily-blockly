@@ -263,7 +263,7 @@ test('artifacts support same-run retries and stable baselines wait for domestic 
   assert.equal(repair.if, "github.ref == 'refs/heads/deploy-coder'");
   const regular = workflow.jobs['sync-stable-feed'];
   for (const job of [regular, repair]) {
-    assert.equal(job['runs-on'], 'ubuntu-latest');
+    assert.deepEqual(job['runs-on'], { group: 'aily-release', labels: 'aily-release' });
     const publish = job.steps.at(-1);
     assert.equal(publish.uses, './.github/actions/publish-coder-feed');
     assert.equal(publish.env.PUBLIC_DIR, '${{ vars.DOMESTIC_FEED_PUBLIC_DIR }}');
