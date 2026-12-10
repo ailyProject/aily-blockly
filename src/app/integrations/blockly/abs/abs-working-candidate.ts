@@ -20,6 +20,8 @@ interface CandidateRecord {
   derivation: { kind: 'capture' } | { kind: 'fork' } | { kind: 'splices'; edits: ObjectRef } | { kind: 'replace'; mapping: 'unresolved' };
   intent: { anchorId: string };
 }
+type PublishedStore = Pick<AbsBaselineStore, 'loadIntent' | 'readDerivedAbi' | 'inspectCommittedAncestor' | 'readAcceptedAuthorInput'>
+  & Partial<Pick<AbsBaselineStore, 'readCommittedSnapshot' | 'inspectPending'>>;
 const object = (v: any): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v);
 const rawHash = (v: any): v is string => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v);
 const fail = (message: string): never => { throw new AbsSyncError('ABS_CANDIDATE_OBJECT_INVALID', message); };
@@ -90,7 +92,7 @@ export function composeCandidateSplices(base: string, batches: AbsSourceEdits, e
 /** Exact refs only. Workspace heads, paths, and matching bodies never select a
  * revision here. Session/branch admission belongs to the SDK before dispatch. */
 export async function readWorkingCandidate(ref: WorkingCandidateRef, port: AbsSyncStoragePort, scope: AbsIdentityMap['scope'], source: string,
-  originStore?: Pick<AbsBaselineStore, 'loadIntent' | 'readDerivedAbi' | 'inspectCommittedAncestor' | 'readAcceptedAuthorInput'>,
+  originStore?: PublishedStore,
   proveAcceptedInput: typeof acceptedInputEditProof = acceptedInputEditProof) {
   assertWorkingCandidateRef(ref);
   const read = (hash: string) => port.read(`history-objects/${hash}`);
@@ -139,13 +141,31 @@ export async function readWorkingCandidate(ref: WorkingCandidateRef, port: AbsSy
   await validateAbsProjection(baseline);
   const sourceState = splitAbsState(source).state, baseState = splitAbsState(baseAbs).state;
   const needsOrigin = sourceState !== null && sourceState !== baseState || chain.some(item => item.derivation.kind === 'replace');
-  const stateOrigin = needsOrigin ? await readPublishedStateOrigin(record.base.published, baseline, source, originStore) : undefined;
+  let publishedOrigin: ReturnType<typeof readPublishedStateOrigin> | undefined;
+  const getPublishedOrigin = () => publishedOrigin ??= readPublishedStateOrigin(record.base.published, baseline, source, originStore);
+  const stateOrigin = needsOrigin ? await getPublishedOrigin() : undefined;
   const readonlyStateOrigin = stateOrigin?.source;
   const allowedStates = [splitAbsState(baseAbs).state,
     ...(readonlyStateOrigin === undefined ? [] : [splitAbsState(readonlyStateOrigin).state])];
   let exact = true; const batches: AbsSourceEdits = [];
   let sourceEditOrigin: AbsSourceEditOrigin | undefined;
   let previous = baseAbs;
+  const restoreAccepted = async (body: string, fromCleanCapture: boolean) => {
+    const accepted = await getPublishedOrigin();
+    if (body === accepted?.acceptedInput && accepted.samePublishedIdentities) return proveAcceptedInput(baseline, body);
+    if (fromCleanCapture && record.base.published === null && baseState !== null && splitAbsState(body).state === null
+      && await matchesCanvasAcceptedInput(baseline, body, originStore)) return proveAcceptedInput(baseline, body);
+    return undefined;
+  };
+  const restore = (body: string, restored: ReturnType<typeof acceptedInputEditProof>) => {
+    exact = restored !== undefined;
+    batches.length = 0;
+    sourceEditOrigin = Array.isArray(restored) ? undefined : restored;
+    if (Array.isArray(restored) && restored.length) {
+      composeCandidateSplices(baseAbs, [restored], body);
+      batches.push(restored);
+    }
+  };
   // Bounded prefetch avoids retaining every full source body in a long chain.
   // The immutable records stay small; exact replay still checks every edge.
   for (let offset = 0; offset < chain.length; offset += 4) {
@@ -161,21 +181,20 @@ export async function readWorkingCandidate(ref: WorkingCandidateRef, port: AbsSy
         else {
           // A replacement can discard an untracked draft by restoring an exact
           // trusted source. No edit from the discarded prefix can carry intent.
-          const restored = body === baseAbs ? []
-            : body === stateOrigin?.acceptedInput && stateOrigin.samePublishedIdentities ? proveAcceptedInput(baseline, body) : undefined;
-          exact = restored !== undefined;
-          batches.length = 0;
-          sourceEditOrigin = Array.isArray(restored) ? undefined : restored;
-          if (Array.isArray(restored) && restored.length) {
-            composeCandidateSplices(baseAbs, [restored], body);
-            batches.push(restored);
-          }
+          restore(body, body === baseAbs ? [] : await restoreAccepted(body, previous === baseAbs && !batches.length));
         }
       }
       else {
         if (item.derivation?.kind !== 'splices') return fail('Invalid candidate ancestry derivation.');
         const edits = JSON.parse(await readCandidateObject(item.derivation.edits, read));
-        composeCandidateSplices(previous, [edits], body); batches.push(edits);
+        composeCandidateSplices(previous, [edits], body);
+        // Selecting the exact previously published author input can be recorded
+        // as a formatting splice. Re-anchor only the transition from the clean
+        // capture; later tracked edits still retain their own replacement intent.
+        const restored = previous === baseAbs && body !== baseAbs && !batches.length
+          ? await restoreAccepted(body, true) : undefined;
+        if (restored !== undefined) restore(body, restored);
+        else batches.push(edits);
       }
       previous = body;
     }
@@ -204,7 +223,7 @@ function readonlyStateReplacement(before: string, after: string, allowed: Array<
  * fresh export changes compatible runtime contracts. It never replaces the
  * frozen Working document or grants authority to arbitrary parent sources. */
 async function readPublishedStateOrigin(published: unknown, baseline: AbsProjection, source: string,
-  store?: Pick<AbsBaselineStore, 'loadIntent' | 'readDerivedAbi' | 'inspectCommittedAncestor' | 'readAcceptedAuthorInput'>): Promise<{
+  store?: PublishedStore): Promise<{
     source?: string; acceptedInput?: string; samePublishedIdentities?: boolean;
   } | undefined> {
   const state = splitAbsState(source).state, fresh = splitAbsState(baseline.abs).state;
@@ -225,10 +244,8 @@ async function readPublishedStateOrigin(published: unknown, baseline: AbsProject
   const accepted = await store.inspectCommittedAncestor(published['generation']);
   if (!accepted || accepted.projection.abs !== original.abs || accepted.abi !== abi) return undefined;
   const input = await store.readAcceptedAuthorInput(published['generation']);
-  const publishedIds = new Map(original.map.nodes.map(node => [node.astPath, node.blockId]));
   const provenance = input === null ? undefined : { acceptedInput: input,
-    samePublishedIdentities: publishedIds.size === baseline.map.nodes.length
-      && baseline.map.nodes.every(node => publishedIds.get(node.astPath) === node.blockId) };
+    samePublishedIdentities: samePublishedIds(original, baseline) };
   // Formatting provenance is independent of whether the candidate needs a
   // readonly-state exception (including a valid source with no state section).
   if (state === null || state === fresh || fresh === null) return provenance;
@@ -243,4 +260,29 @@ async function readPublishedStateOrigin(published: unknown, baseline: AbsProject
   if (absJson(oldState) !== absJson(freshState)) return provenance;
   assertAbsContractsCompatible(original.contracts, baseline.contracts, baseline.workspace);
   return { source: original.abs, ...provenance };
+}
+
+function samePublishedIds(published: AbsProjection, baseline: AbsProjection): boolean {
+  const ids = new Map(published.map.nodes.map(node => [node.astPath, node.blockId]));
+  return ids.size === baseline.map.nodes.length && baseline.map.nodes.every(node => ids.get(node.astPath) === node.blockId);
+}
+
+/** A canvas-only capture never reads the journal itself. When the first edit
+ * selects a saved program-only author, read the current committed evidence
+ * here without adopting its ABI or granting authority over read-only state. */
+async function matchesCanvasAcceptedInput(baseline: AbsProjection, input: string, store?: PublishedStore): Promise<boolean> {
+  if (!store?.readCommittedSnapshot || !store.inspectPending) return false;
+  try {
+    if (await store.inspectPending()) return false;
+    const committed = await store.readCommittedSnapshot();
+    if (!committed || committed.workspaceMode !== 'project-v1' || committed.abi === null
+      || committed.authorSource?.disposition !== 'accepted' || committed.authorSource.hash !== await hashAbsText(input)
+      || absJson(committed.projection.map.scope) !== absJson(baseline.map.scope)
+      || !samePublishedIds(committed.projection, baseline)
+      || await store.readAcceptedAuthorInput(committed.projection.map.generation) !== input) return false;
+    return !await store.inspectPending() && (await store.readCommittedSnapshot())?.pointerHash === committed.pointerHash;
+  } catch (error) {
+    if (error instanceof AbsSyncError && ['ABS_BASELINE_MISSING', 'ABS_BASELINE_CORRUPT', 'ABS_BASELINE_STALE', 'ABS_SCOPE_INVALID'].includes(error.code)) return false;
+    throw error;
+  }
 }
