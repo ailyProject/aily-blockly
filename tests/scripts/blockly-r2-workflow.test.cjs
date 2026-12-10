@@ -155,7 +155,7 @@ test('stable metadata precedes direct domestic publication of this run\'s signed
   assert.deepEqual(workflow.jobs[metadataJob].needs, ['prepare', 'upload-windows-to-r2', 'upload-macos-to-r2']);
   const sync = workflow.jobs['trigger-server-script'];
   assert.deepEqual(sync.needs, ['prepare', metadataJob]);
-  assert.deepEqual(sync['runs-on'], ['self-hosted', 'macOS', 'ARM64', 'ailydeMac-mini']);
+  assert.deepEqual(sync['runs-on'], { group: 'aily-release', labels: 'aily-release' });
   assert.equal(sync.env.RELEASE_VERSION, '${{ needs.prepare.outputs.version }}');
   const downloads = sync.steps.filter(step => step.uses === 'actions/download-artifact@v4');
   assert.deepEqual(downloads.map(step => step.with.name), [

@@ -36,7 +36,7 @@ Host domestic-feed
   ServerAliveInterval 30
 EOF
 
-# Use macOS OpenSSH for both remote commands and rsync, keeping stdin for Python.
+# Use OpenSSH for both remote commands and rsync, keeping stdin for Python.
 cat > "$ssh_dir/askpass" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$SSHPASS"

@@ -1165,7 +1165,9 @@ jobs:
     name: Publish domestic Blockly feed
     needs: [prepare, publish-update-metadata]
     if: github.ref_name == 'deploy'
-    runs-on: [self-hosted, macOS, ARM64, ailydeMac-mini]
+    runs-on:
+      group: aily-release
+      labels: aily-release
     timeout-minutes: 65
     permissions:
       contents: read
@@ -1175,9 +1177,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Install PyYAML for domestic package verification
+      - name: Check domestic publication tools
         run: |
-          /usr/bin/python3 -m pip install --only-binary=:all: --target "$RUNNER_TEMP/blockly-python" PyYAML==6.0.3
+          command -v ssh
+          command -v rsync
+          /usr/bin/python3 -c 'import yaml'
       - uses: actions/download-artifact@v4
         with:
           name: AilyBlockly-Windows-Package-cn
@@ -1195,8 +1199,6 @@ jobs:
           name: AilyBlockly-Manifests
           path: ${{ runner.temp }}/blockly-input
       - name: Verify domestic packages and prepare update manifests
-        env:
-          PYTHONPATH: ${{ runner.temp }}/blockly-python
         run: /usr/bin/python3 scripts/publish-blockly-feed.py prepare "$RELEASE_VERSION" "$RUNNER_TEMP/blockly-input" "$RUNNER_TEMP/blockly-bundle"
       - name: Upload and publish on the domestic server
         env:
