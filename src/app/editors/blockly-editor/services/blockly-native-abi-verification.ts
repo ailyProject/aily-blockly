@@ -16,6 +16,7 @@ import type { NativeCandidateProgress } from './blockly-native-progress';
 import { layoutAbsNewRoots } from '../../../integrations/blockly/abs/abs-new-root-layout';
 import { beginNativeFieldDependencies } from './blockly-native-field-dependencies';
 import { captureCustomFunctionRegistration } from './blockly-custom-function-contract';
+import { assertNativeOutputStable, type NativeGenerationEvidence } from './blockly-native-generation-evidence';
 
 /** Complete merged state, including dormant shadows and metadata, not the scratch tree. */
 export async function verifyNativeAbi(native: typeof Blockly, workspace: Blockly.Workspace,
@@ -74,18 +75,36 @@ export async function verifyNativeAbi(native: typeof Blockly, workspace: Blockly
     };
     if (request.uiPhase !== 'before-ui') await settleUi();
     let generatedState: ReturnType<typeof capture> | undefined;
-    const generate = () => uiTasks.withoutScheduling(() => {
+    const readOutput = (code: string) => uiTasks.withoutScheduling(() => ({
+      code, artifacts: captureArduinoGeneratedArtifacts(generator), projectMacros: captureGeneratorProjectEffects(generator, workspace),
+    }));
+    const generate = () => verifyNativeModelRegistrations(window, generator, request.modelDeclarations ?? [], workspace, () => {
       progress('generate');
       const code = generator.workspaceToCode(workspace);
       if (typeof code !== 'string') throw new Error('Native generator did not complete synchronously.');
-      const artifacts = captureArduinoGeneratedArtifacts(generator);
-      const projectMacros = captureGeneratorProjectEffects(generator, workspace);
-      assertClean(); generatedState = capture(); return { code, artifacts, deferredUi: deferredUi || uiTasks.hasPending, projectMacros };
+      const output = readOutput(code);
+      generatedState = capture();
+      return output;
     });
-    const generationEvidence = verifyNativeModelRegistrations(window, generator, request.modelDeclarations ?? [], workspace, generate);
+    const scheduled = uiTasks.scheduledCount;
+    const output = generate();
+    const generatedUi = uiTasks.scheduledCount !== scheduled;
+    const generationEvidence: NativeGenerationEvidence = { ...output, deferredUi: deferredUi || uiTasks.hasPending || generatedUi };
     progress('ui');
-    const settlesAfterGeneration = request.uiPhase !== 'before-ui' && uiTasks.hasPending;
+    let settlesAfterGeneration = request.uiPhase !== 'before-ui' && uiTasks.hasPending;
     if (request.uiPhase !== 'before-ui') await settleUi();
+    if (generatedUi) {
+      if (settlesAfterGeneration) assertNativeOutputStable(output, readOutput(output.code));
+      // Compare the same invocation in independent realms, with and without
+      // settlement. A callback can change future code through a closure alone.
+      generationEvidence.afterGenerationUi = generate();
+      settlesAfterGeneration = request.uiPhase !== 'before-ui' && uiTasks.hasPending;
+      if (settlesAfterGeneration) {
+        await settleUi();
+        const second = generationEvidence.afterGenerationUi;
+        assertNativeOutputStable(second, readOutput(second.code));
+      }
+    }
     assertClean();
     progress('readback');
     // Generation already captured a complete verified state. Only intervening
