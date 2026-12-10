@@ -1396,7 +1396,13 @@ export class ChildToolProcessService implements OnDestroy {
 
   private logError(config: ChildToolConfig, stage: string, details?: any): void {
     const serializedDetails = this.stringifyLogDetails(details);
-    console.error(`[child-tool:${config.id}] ${stage}`, serializedDetails);
+    const title = `[child-tool:${config.id}] ${stage}`;
+    // The Blockly editor turns console.error into a visible notice.
+    if (this.hostShuttingDown) {
+      console.info(title, serializedDetails);
+    } else {
+      console.error(title, serializedDetails);
+    }
     this.appendChildToolLog(config.id, `${stage} ${serializedDetails}`, 'ERROR');
   }
 
