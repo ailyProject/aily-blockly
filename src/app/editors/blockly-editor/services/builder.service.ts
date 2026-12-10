@@ -73,9 +73,16 @@ export class _BuilderService {
 
   private isolatedBuilds(): boolean { return window['builder']?.isolatedBuildExecutionVersion === 1; }
 
-  private async prepareExecution(config: any, workspace?: PreparedBlocklyCode['sourceWorkspace'], operation: 'compile' | 'preprocess' = 'compile'): Promise<any> {
-    this.projectService.assertActiveProjectDirectory?.(config.currentProjectPath);
-    return this.isolatedBuilds() ? window['builder'].prepareBuildExecution(config, workspace, operation) : config;
+  private async prepareExecution(config: any, workspace: PreparedBlocklyCode['sourceWorkspace'],
+    operation: 'compile' | 'preprocess', assertCurrent: () => void): Promise<any> {
+    const prepare = () => {
+      assertCurrent();
+      this.projectService.assertActiveProjectDirectory?.(config.currentProjectPath);
+      return this.isolatedBuilds() ? window['builder'].prepareBuildExecution(config, workspace, operation) : config;
+    };
+    return window['builder']?.sharedBuildExecutionVersion === 1
+      ? this.builderService.runSharedBuildPreparation(config.currentProjectPath, prepare)
+      : prepare();
   }
 
   private async abandonPreparedPreprocess({ currentProjectPath, execution, sourceCapture }: any): Promise<void> {
@@ -601,9 +608,10 @@ export class _BuilderService {
       const requestId = action.payload?.requestId as string | undefined;
       this.cancel(requestId);
     }, 'builder-compile-cancel');
-    this.actionService.listen('compile-reset', async (action) => {
+    this.actionService.listen('compile-reset', () => {
       this.passed = false;
       this.lastCode = "";
+      ++this.preprocessRunGeneration;
     }, 'builder-compile-reset');
 
     this.actionService.listen('preprocess-stop', async (action) => {
@@ -787,7 +795,12 @@ export class _BuilderService {
           return;
         }
 
-        // 构建配置对象
+        const assertCurrent = () => {
+          if (this.shouldCancelBackgroundPreprocess(runGeneration) || currentProjectPath !== this.projectService.currentProjectPath) {
+            throw new BlocklyCodePreparationInvalidatedError('Background preprocessing was superseded.');
+          }
+          assertFresh();
+        };
         const buildConfig = await this.prepareExecution({
           currentProjectPath,
           boardModule,
@@ -798,9 +811,9 @@ export class _BuilderService {
           za7Path: this.platformService.za7,
           devmode: this.configService.data.devmode || false,
           partitionFilePath: this.electronService.pathJoin(currentProjectPath, 'partitions.csv')
-        }, sourceWorkspace, 'preprocess');
+        }, sourceWorkspace, 'preprocess', assertCurrent);
         if (buildConfig.execution?.operation === 'preprocess') unstartedExecution = buildConfig;
-        assertFresh();
+        assertCurrent();
 
         const writeConfigStartedAt = Date.now();
         if (buildConfig.execution?.layout !== 'shared') {
@@ -1828,7 +1841,7 @@ export class _BuilderService {
             }
             const localConfig = { ...buildConfig, buildRequestId: requestId, executionRetryOf: previousLocalExecutionId };
             delete localConfig.isolatedCloudBuild;
-            const executionConfig = await this.prepareExecution(localConfig, sourceWorkspace);
+            const executionConfig = await this.prepareExecution(localConfig, sourceWorkspace, 'compile', assertCurrent);
             if (executionConfig.execution?.isolatedRecovery) {
               const message = '上一次编译的退出状态待确认，正在独立工作区重新编译。';
               this.appendCompileLog(message, 'INFO');
@@ -2772,7 +2785,7 @@ export class _BuilderService {
           currentProjectPath: project, boardModule, code, projectMacros, generatedArtifacts, buildRequestId: requestId,
           explicitPreprocess: true, appDataPath: window['path'].getAppDataPath(), za7Path: this.platformService.za7,
           devmode: this.configService.data.devmode || false,
-        }, sourceWorkspace, 'preprocess');
+        }, sourceWorkspace, 'preprocess', () => { assertCurrent(); assertFresh(); });
         assertCurrent();
         assertFresh();
         const file = await this.writeCompileRequest(owner.config);

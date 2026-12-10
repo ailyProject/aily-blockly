@@ -33,6 +33,7 @@ export class BuilderService {
 
   /** 编译流程结束（成功/失败/取消）后广播；订阅者用于刷新依赖产物路径的视图（如内嵌 Coder 的 main.hex）。 */
   readonly buildFinishedSubject = new Subject<BuildFinishedEvent>();
+  private readonly sharedBuildPreparations = new Map<string, Promise<void>>();
 
   constructor(
     @Inject(BUILD_ACTION_PORT)
@@ -50,6 +51,14 @@ export class BuilderService {
 
   private init(): void {
     this.projectService.boardChangeSubject.subscribe(() => {
+      const projectPath = this.projectService.currentProjectPath;
+      const shared = this.usesSharedBuildCache(projectPath);
+      if (shared) {
+        const isCurrent = this.projectService.captureCurrentProjectGuard();
+        void this.runSharedBuildPreparation(projectPath, async () => {
+          if (isCurrent()) await this.logBoardCacheClear(this.clearSharedBuildCache(projectPath, false));
+        });
+      }
       try {
         this.actionService.dispatch('compile-reset', {}, result => {
           console.log('编译器已重置:', result);
@@ -57,13 +66,28 @@ export class BuilderService {
       } catch (error) {
         console.warn('编译器重置失败:', error);
       }
-
-      this.clearCache(this.projectService.currentProjectPath).then(() => {
-        console.log('编译缓存已清除');
-      }).catch(err => {
-        console.warn('清除编译缓存时出错:', err);
-      });
+      if (!shared && projectPath) void this.logBoardCacheClear(this.clearCache(projectPath));
     });
+  }
+
+  private async logBoardCacheClear(clear: Promise<void>): Promise<void> {
+    try {
+      await clear;
+      console.log('编译缓存已清除');
+    } catch (error) {
+      console.warn('清除编译缓存时出错:', error);
+    }
+  }
+
+  /** Order board cache clears and request publication. Either can retire a pending shared build request. */
+  runSharedBuildPreparation<T>(projectPath: string, prepare: () => T | Promise<T>): Promise<T> {
+    const previous = this.sharedBuildPreparations.get(projectPath) ?? Promise.resolve();
+    const result = previous.then(prepare);
+    const tail = result.then(() => undefined, () => undefined).finally(() => {
+      if (this.sharedBuildPreparations.get(projectPath) === tail) this.sharedBuildPreparations.delete(projectPath);
+    });
+    this.sharedBuildPreparations.set(projectPath, tail);
+    return result;
   }
 
   /*
