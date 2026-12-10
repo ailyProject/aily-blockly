@@ -10,6 +10,7 @@ export interface DeviceActionFeedback {
 /** UI/editor/subapp coordination required by firmware upload. */
 export interface DeviceApplicationPort {
   beginUploadPreparation(title: string, text: string): { painted: Promise<void>; close(): void } | undefined;
+  publishUploadFailure(title: string, text: string, detail?: string): void;
   hasActionListener(listenerId: string): boolean;
   dispatchAction(
     type: string,
@@ -20,7 +21,7 @@ export interface DeviceApplicationPort {
   dispatchActionWithFeedback(type: string, payload: any, timeoutMs: number): Promise<DeviceActionFeedback>;
   sendToolSignal(signal: string, payload: Record<string, unknown>): void;
   handleSubappSignal(signal: string, payload: Record<string, unknown>): Promise<void> | null;
-  uploadFromBlocklyEditor(): Promise<any>;
+  uploadFromBlocklyEditor(signal?: AbortSignal): Promise<any>;
   cancelBlocklyEditorUpload(): void;
   getLinuxBoardSelectedTransport(): LinuxBoardConnector | null;
   syncAndRunLinuxBoardSource(

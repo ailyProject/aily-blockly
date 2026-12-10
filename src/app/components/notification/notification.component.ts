@@ -20,6 +20,7 @@ import { Subscription } from 'rxjs';
 export class NotificationComponent {
 
   @Input() workspaceOrigin?: HTMLElement;
+  @Input() trackWorkspaceNotice = false;
   @ViewChild('card', { static: true }) private card?: TemplateRef<{ onWorkspaceOverlay: boolean }>;
   protected workspaceOverlay?: OverlayRef;
 
@@ -66,6 +67,8 @@ export class NotificationComponent {
   }
 
   private showNotice(data: NoticeOptions): void {
+    // An update to the same notice during its exit animation must not reopen it.
+    if (this.willClose && this.presentation === data) return;
     if (this.closeTimer) clearTimeout(this.closeTimer);
     this.closeTimer = undefined;
     if (!this.data || this.willClose) this.animateEntrance = true;
@@ -75,6 +78,7 @@ export class NotificationComponent {
     const closable = data ? (data.closable ?? data.state !== 'doing') : true;
     this.isClosable = closable;
     this.presentation = data;
+    if (this.trackWorkspaceNotice) this.noticeService.setWorkspaceNotice(data);
     this.data = data ? { ...data, closable, showProgress: data.showProgress !== false,
       text: data.text ? this.cleanAnsi(data.text) : data.text } : data;
 
@@ -98,6 +102,7 @@ export class NotificationComponent {
 
   ngOnDestroy(): void {
     this.noticeSubscription?.unsubscribe();
+    if (this.trackWorkspaceNotice && this.presentation) this.noticeService.hideWorkspaceNotice(this.presentation);
     this.closeWorkspaceOverlay();
     if (this.animationFrameId !== undefined) {
       cancelAnimationFrame(this.animationFrameId);
@@ -138,11 +143,15 @@ export class NotificationComponent {
     overlay?.dispose();
   }
 
-  close() {
+  close(manual = false) {
     if (this.closeTimer) return;
     const closing = this.data;
     const presentation = this.presentation;
-    closing?.onClose?.();
+    const projectPath = presentation?.projectPath;
+    const keepWarning = !!(this.trackWorkspaceNotice && projectPath && (manual
+      ? this.noticeService.rememberProjectWarning(projectPath, presentation)
+      : this.noticeService.isRememberedWarning(projectPath, presentation)));
+    if (!keepWarning) closing?.onClose?.();
     if (this.data !== closing) return; // Owner dismissal may reveal another current notice.
     if (this.timer) clearTimeout(this.timer);
     this.willClose = true;
@@ -150,8 +159,13 @@ export class NotificationComponent {
       this.closeTimer = undefined;
       this.data = null;
       this.willClose = false;
+      this.presentation = undefined;
       this.cd.detectChanges();
-      if (presentation) this.noticeService.revealOwnedAfterClose(presentation);
+      if (presentation) {
+        if (this.trackWorkspaceNotice) this.noticeService.hideWorkspaceNotice(presentation);
+        if (keepWarning) this.noticeService.finishWarningDismissal(presentation);
+        else this.noticeService.revealOwnedAfterClose(presentation);
+      }
     }, 500);
   }
 

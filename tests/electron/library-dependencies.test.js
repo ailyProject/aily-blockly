@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { LibraryDependencies, runDependencyWorker } = require('../../electron/library-dependencies');
 const { LibraryDependencySessions } = require('../../electron/library-dependency-sessions');
-const { randomUUID } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 const { librarySubmission } = require('../../electron/library-environment-journal');
 const { rootAttachment, storageExecutor } = require('../../electron/project-file-lock-owner');
 
@@ -351,6 +351,72 @@ test('Coder transaction commits only at end; failed publication retains recovera
   await sessions.run('save', f.root);
   assert.equal(f.api.status(f.root).dirty, false);
   assert.ok(JSON.parse(f.read('package.json')).dependencies['test-c']);
+});
+
+test('Coder install receipt binds exact historic inputs and restores the npm tree from History objects', async t => {
+  const f = await fixture(t), sessions = new LibraryDependencySessions(f.api);
+  const hash = text => `sha256:${createHash('sha256').update(text).digest('hex')}`;
+  const manifestName = 'package.json', lockName = 'package-lock.json';
+  f.write(manifestName, { ...JSON.parse(f.read(manifestName)), type: 'coder', codeHash: 'prior' });
+  const readInputs = () => ({ [manifestName]: f.read(manifestName), [lockName]: f.read(lockName) });
+  const inputHashes = inputs => ({ package: hash(inputs[manifestName]), lock: hash(inputs[lockName]), npmrc: null,
+    shrinkwrap: null, yarn: null });
+  const begin = requestId => sessions.run('begin', f.root, { requireClean: true,
+    originalRequest: { requestId, historyTracking: 'coder-install' } });
+  const before = readInputs(), requestId = 'env1-' + randomUUID();
+  const { transaction } = await begin(requestId);
+  await sessions.run('mutate', f.root, { action: 'install', packages: ['test-c@file:local-libraries/c'] }, transaction);
+  const { dependencyEnvironment: receipt } = await sessions.run('end', f.root, undefined, transaction);
+  const after = readInputs();
+  assert.equal(receipt.requestId, requestId);
+  assert.equal(receipt.status, 'completed');
+  assert.equal(receipt.current, true);
+  assert.deepEqual(receipt.beforeHashes, inputHashes(before));
+  assert.deepEqual(receipt.hashes, inputHashes(after));
+  assert.notEqual(receipt.hashes.package, receipt.beforeHashes.package);
+  assert.ok(f.installed().includes('test-c'));
+  assert.equal(JSON.stringify(receipt).includes('file:local-libraries/c'), false);
+
+  const noop = await begin('env1-' + randomUUID());
+  const { dependencyEnvironment: same } = await sessions.run('end', f.root, undefined, noop.transaction);
+  assert.deepEqual(same.beforeHashes, same.hashes);
+
+  f.write(manifestName, { ...JSON.parse(after[manifestName]), codeHash: 'outside-install' });
+  const { environment: old } = await sessions.run('observeEnvironment', f.root, { requestId });
+  assert.equal(old.current, false);
+  assert.deepEqual(old.hashes, receipt.hashes, 'a later observation must not reassign live bytes to the original install');
+
+  function store(text) {
+    const contentHash = hash(text), digest = contentHash.slice(7);
+    const bucket = path.join(f.root, '.workspace-history', 'objects', digest.slice(0, 2));
+    fs.mkdirSync(bucket, { recursive: true });
+    fs.writeFileSync(path.join(bucket, `${digest}.blob`), text);
+    return contentHash;
+  }
+  const configureRequest = target => ({ operation: 'coder-history', requestId: 'env1-' + randomUUID(),
+    files: Object.fromEntries(Object.entries(readInputs()).map(([name, current]) =>
+      [name, { expectedHash: hash(current), contentHash: store(target[name]) }])) });
+  const undo = configureRequest(before);
+  await f.api.patch(f.root, { nickname: 'unsaved manual change' });
+  await assert.rejects(sessions.run('configure', f.root, undo), { code: 'LIBRARY_CHANGES_UNSAVED' });
+  assert.equal(f.api.status(f.root).manifest.nickname, 'unsaved manual change');
+  assert.equal(f.api.environment.find(f.root, undo.requestId), null);
+  await sessions.run('discard', f.root);
+
+  const { environment: undone } = await sessions.run('configure', f.root, undo);
+  assert.equal(undone.current, true);
+  assert.deepEqual(undone.hashes, inputHashes(before));
+  assert.deepEqual(readInputs(), before);
+  assert.equal(f.installed().includes('test-c'), false);
+
+  const { environment: redone } = await sessions.run('configure', f.root, configureRequest(after));
+  assert.equal(redone.current, true);
+  assert.deepEqual(readInputs(), after);
+  assert.ok(f.installed().includes('test-c'));
+
+  f.write(manifestName, { ...JSON.parse(after[manifestName]), type: 'blockly' });
+  f.write('project.abi', '{}');
+  await assert.rejects(sessions.run('configure', f.root, configureRequest(before)), { code: 'CODER_PROJECT_REQUIRED' });
 });
 
 test('Coder source preparation holds saves, and a failed operation restores the previous unsaved tree', async t => {

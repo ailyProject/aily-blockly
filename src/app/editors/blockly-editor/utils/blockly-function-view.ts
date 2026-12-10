@@ -17,14 +17,18 @@ export function isBlocklyFunctionViewBlockVisible(block: Blockly.BlockSvg): bool
   return block.getRootBlock().getSvgRoot()?.getAttribute(HIDDEN) !== 'true';
 }
 
+function procedureLabel(name: string | null | undefined): string {
+  return name ? `${name}()` : 'BLOCKLY_FUNCTION_VIEW.UNNAMED';
+}
+
 function functionLabel(block: Blockly.BlockSvg | null): string | undefined {
   if (!block) return undefined;
   const entry: Record<string, string> = { arduino_global: 'BLOCKLY_FUNCTION_VIEW.GLOBAL', arduino_setup: 'setup()', arduino_loop: 'loop()' };
   if (entry[block.type]) return entry[block.type];
   const procedure = block as Blockly.BlockSvg & { getProcedureDef?(): [string, string[], boolean]; isProcedureDef?(): boolean };
-  if (block.type === 'custom_function_def') return `${block.getFieldValue('FUNC_NAME') || '未命名函数'}()`;
-  if (typeof procedure.getProcedureDef === 'function') return `${procedure.getProcedureDef()[0] || '未命名函数'}()`;
-  if (procedure.isProcedureDef?.()) return `${block.getFieldValue('NAME') || '未命名函数'}()`;
+  if (block.type === 'custom_function_def') return procedureLabel(block.getFieldValue('FUNC_NAME'));
+  if (typeof procedure.getProcedureDef === 'function') return procedureLabel(procedure.getProcedureDef()[0]);
+  if (procedure.isProcedureDef?.()) return procedureLabel(block.getFieldValue('NAME'));
   return undefined;
 }
 

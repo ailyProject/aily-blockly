@@ -147,6 +147,45 @@ require(process.argv[1]);
   assert.equal(fs.readFileSync(f.receiptPath, 'utf8'), token);
 });
 
+for (const expected of [23, 1]) {
+  test(expected === 23 ? 'macOS retries a transient keeper startup probe'
+    : 'macOS confirms no build was admitted when the keeper startup probe fails', darwin, async t => {
+    const f = fixture(t);
+    const token = `AilyDarwinBuild-${randomUUID()}`;
+    const runner = require.resolve('../../child/scripts/darwin-managed-build-runner');
+    const injection = path.join(f.directory, 'probe-timeout.cjs');
+    const injected = path.join(f.directory, 'injected');
+    const output = path.join(f.directory, 'compiler-started');
+    fs.writeFileSync(injection, `
+      const childProcess = require('node:child_process');
+      const fs = require('node:fs');
+      const execute = childProcess.execFileSync;
+      let remaining = ${expected === 23 ? 1 : 3};
+      childProcess.execFileSync = (file, ...args) => {
+        if (process.argv[2] === 'keeper' && file === '/bin/ps' && remaining > 0) {
+          remaining--;
+          fs.appendFileSync(${JSON.stringify(injected)}, 'probe\\n');
+          throw Object.assign(new Error('Process snapshot timed out'), { code: 'ETIMEDOUT' });
+        }
+        return execute(file, ...args);
+      };
+    `);
+    const monitor = spawn(process.execPath, [runner, 'monitor', token, f.receiptPath], {
+      stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
+      env: { ...process.env, NODE_OPTIONS: `--require "${injection}"` },
+    });
+    f.stop(() => { if (monitor.connected) monitor.disconnect(); });
+    const closed = once(monitor, 'close');
+    const compiler = 'require("node:fs").writeFileSync(process.argv[1], "started"); process.exit(23)';
+    monitor.send({ file: process.execPath, args: ['-e', compiler, output] });
+    assert.deepEqual(await closed, [expected, null]);
+    assert.equal(fs.readFileSync(f.receiptPath, 'utf8'), token);
+    assert.equal(fs.existsSync(f.receiptPath + '.admitted'), expected === 23);
+    assert.equal(fs.existsSync(output), expected === 23);
+    assert.equal(fs.readFileSync(injected, 'utf8'), 'probe\n'.repeat(expected === 23 ? 1 : 3));
+  });
+}
+
 test('macOS command cancellation confirms the managed group before releasing the build workspace', darwin, async t => {
   const f = fixture(t);
   const project = fs.realpathSync(f.directory);

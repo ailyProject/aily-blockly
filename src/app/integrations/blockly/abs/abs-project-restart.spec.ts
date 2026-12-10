@@ -264,6 +264,75 @@ describe('same-project durable operation recovery', () => {
     await expectAsync(new AbsOperationJournal(port, project).begin({ kind: 'abs-apply', document: document('another'),
       disk: await original.next.store.captureDisk(), application: { requestId: original.requestId, validation: original.validation } }, () => {})).toBeRejected();
   });
+  async function interruptedHistorySave() {
+    const guard = () => {};
+    const attachment = { version: 1 as const, root: project, identity: { dev: '1', ino: '2', birthtimeNs: '3' } };
+    const executor = { version: 1 as const, hostPid: 101, storagePid: 102, instanceId: 'old', processIdentity: 'old', bootId: 'boot' };
+    port = { ...port, attachment, executor };
+    const saved = await save('previous saved'); await saved.commit();
+    const disk = await saved.store.captureDisk();
+    const request = { version: 2 as const, operation: 'history_restore' as const, requestId: 'pub2-cold-history-restore',
+      inputDigest: await hashAbsText('exact original history request') };
+    const original = await new AbsOperationJournal(port, project).beginDocumentSave({ request,
+      document: document('pre-navigation view'), disk }, guard);
+    expect(original.created).toBeTrue();
+    const reconnect = (exited: boolean) => ({ ...connect(), attachment,
+      executor: { ...executor, hostPid: 201, storagePid: 202, instanceId: 'new', processIdentity: 'new' },
+      observeExecutor: async (owner: typeof executor) => {
+        expect(owner).toEqual(executor);
+        return exited ? { version: 1 as const, state: 'exited' as const, reason: 'process-exited' as const }
+          : { version: 1 as const, state: 'active' as const, reason: 'process-matched' as const };
+      },
+    });
+    return { request, ref: original.ref, disk, guard, reconnect };
+  }
+  it('seals the original cold History request after view restoration without publishing its target', async () => {
+    const { request, ref, disk, guard, reconnect } = await interruptedHistorySave();
+    const observer = reconnect(true), journal = new AbsOperationJournal(observer, project);
+    const applications = new AbsApplicationJournal(observer, project);
+    expect(await journal.settleRestoredHistorySave(ref, guard)).toBeFalse();
+    expect((await recoverAbsProjectOperation(observer, project, guard))?.document).toEqual(document('pre-navigation view'));
+    await journal.restored(ref.operationId, guard);
+    expect((await applications.observeNativeSave(request, guard)).state).toBe('pending');
+
+    expect(await journal.settleRestoredHistorySave(ref, guard)).toBeTrue();
+    const terminal = { state: 'completed' as const, ref, current: false, result: jasmine.objectContaining({
+      publication: { status: 'NOT_COMMITTED' as const }, code: 'ABS_HISTORY_COLD_ROLLBACK', projectSaved: false,
+    }) };
+    expect(await applications.observeNativeSave(request, guard)).toEqual(terminal);
+    expect(await journal.settleRestoredHistorySave(ref, guard)).toBeFalse();
+    expect(await new AbsBaselineStore(observer, scope).captureDisk()).toEqual(disk);
+    expect(files.has(`recoveries/application-commit-${ref.operationId}.json`)).toBeFalse();
+
+    port = observer;
+    await (await save('later user edit')).commit();
+    expect(await applications.observeNativeSave(request, guard)).toEqual(terminal);
+  });
+  it('keeps a recovered History result pending for a live writer or changed original source', async () => {
+    const { request, ref, disk, guard, reconnect } = await interruptedHistorySave();
+    const observer = reconnect(false), journal = new AbsOperationJournal(observer, project);
+    await journal.restored(ref.operationId, guard);
+    expect(await journal.settleRestoredHistorySave(ref, guard)).toBeFalse();
+
+    const cold = reconnect(true), coldJournal = new AbsOperationJournal(cold, project);
+    files.set('project.abs', 'independent author draft');
+    expect(await coldJournal.settleRestoredHistorySave(ref, guard)).toBeFalse();
+    expect((await new AbsApplicationJournal(cold, project).observeNativeSave(request, guard)).state).toBe('pending');
+    expect(files.get('project.abs')).toBe('independent author draft');
+    files.set('project.abs', disk.abs!);
+    expect(await coldJournal.settleRestoredHistorySave(ref, guard)).toBeTrue();
+  });
+  it('seals restored History before advancing to the next save, without observing it first', async () => {
+    const { request, ref, disk, guard, reconnect } = await interruptedHistorySave();
+    const observer = reconnect(true), journal = new AbsOperationJournal(observer, project);
+    await journal.restored(ref.operationId, guard);
+    await journal.begin({ kind: 'document-save', document: document('next user save'), disk }, guard);
+    expect(await new AbsApplicationJournal(observer, project).observeNativeSave(request, guard)).toEqual({
+      state: 'completed', ref, current: false, result: jasmine.objectContaining({
+        publication: { status: 'NOT_COMMITTED' }, code: 'ABS_HISTORY_COLD_ROLLBACK',
+      }),
+    });
+  });
   it('seals the exact staged preimage only after cold native readback and original writer exit', async () => {
     const guard = () => {};
     const attachment = { version: 1 as const, root: project, identity: { dev: '1', ino: '2', birthtimeNs: '3' } };

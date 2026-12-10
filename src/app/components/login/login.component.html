@@ -105,19 +105,32 @@
                 </div>
                 } @else {
                 <header class="welcome-heading">
+                    @let welcomeAfter = 'LOGIN.WELCOME_AFTER' | translate;
+                    @let lastWordStart = welcomeAfter.lastIndexOf(' ') + 1;
                     <h1 id="login-welcome-title" class="welcome-title">
                         @if ('LOGIN.WELCOME_BEFORE' | translate; as welcomeBefore) {
                         <span>{{ welcomeBefore }}</span>
                         }
-                        <span class="title-brand">
-                            <img class="title-logo" [class.coder-logo]="coderProduct" [src]="logoSrc"
-                                [alt]="applicationName" draggable="false" />
-                            <img class="title-chevron" src="imgs/chevron-right.svg" alt="" aria-hidden="true"
-                                draggable="false" />
+                        <span class="title-brand" [class.has-suffix]="welcomeAfter">
+                            <span class="title-wordmark">
+                                <img class="title-logo" [class.coder-logo]="coderProduct" [src]="logoSrc"
+                                    [alt]="applicationName" draggable="false" />
+                                @if (welcomeAfter) {
+                                <span class="title-particle">{{ 'LOGIN.WELCOME_PARTICLE' | translate }}</span>
+                                }
+                            </span>
+                            @if (welcomeAfter) {
+                            <wbr />
+                            <span>{{ welcomeAfter.slice(0, lastWordStart) }}</span>
+                            }
+                            <span class="title-ending">
+                                @if (welcomeAfter) {
+                                <span class="title-last-word">{{ welcomeAfter.slice(lastWordStart) }}</span>
+                                }
+                                <img class="title-chevron" src="imgs/chevron-right.svg" alt="" aria-hidden="true"
+                                    draggable="false" />
+                            </span>
                         </span>
-                        @if ('LOGIN.WELCOME_AFTER' | translate; as welcomeAfter) {
-                        <span>{{ welcomeAfter }}</span>
-                        }
                     </h1>
                     <p>{{ 'LOGIN.HEADER' | translate }}</p>
                 </header>

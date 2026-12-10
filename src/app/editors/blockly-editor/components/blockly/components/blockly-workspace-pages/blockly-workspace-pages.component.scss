@@ -43,6 +43,22 @@
   min-width: 0;
 }
 
+.workspace-preview {
+  position: absolute;
+  z-index: 3;
+  inset: 0;
+  overflow: auto;
+  padding: 12px;
+  background: var(--aily-bg-primary);
+
+  > img { display: block; margin-top: 8px; }
+}
+
+.workspace-preview__label {
+  color: var(--aily-text-primary);
+  font-size: 12px;
+}
+
 .function-view {
   position: absolute;
   z-index: 2;

@@ -25,6 +25,10 @@ export class DeviceApplicationAdapter implements DeviceApplicationPort {
     return this.notices.beginPreparation({ title, text, state: 'doing', showProgress: false });
   }
 
+  publishUploadFailure(title: string, text: string, detail?: string): void {
+    this.notices.update({ title, text, detail, state: 'error' });
+  }
+
   hasActionListener(listenerId: string): boolean {
     return this.actionService.hasListener(listenerId);
   }
@@ -54,8 +58,8 @@ export class DeviceApplicationAdapter implements DeviceApplicationPort {
     return this.subappResourceLifecycle.handleSignal(signal, payload);
   }
 
-  uploadFromBlocklyEditor(): Promise<any> {
-    return this.blocklyUploaderService.upload();
+  uploadFromBlocklyEditor(signal?: AbortSignal): Promise<any> {
+    return this.blocklyUploaderService.upload(undefined, signal);
   }
 
   cancelBlocklyEditorUpload(): void {

@@ -63,6 +63,11 @@ export interface AilyChatDemandSessionRequest {
 type HostDemandSessionRequest = Omit<AilyChatDemandSessionRequest, 'kind'> & {
   kind: AilyChatDemandSessionKind;
   runOperationRepair?: () => Promise<OperationRepairResult>;
+  operationRepairConfirmation?: {
+    kind: 'serial-port-release';
+    port: string;
+    owner?: { pid: number; name: string };
+  };
 };
 
 export interface AilyChatProjectRepair {
@@ -255,18 +260,30 @@ export class AilyChatDemandSessionService {
     const assertCurrent = () => {
       if (!isCurrent()) throw new Error('原工程已切换，请先核对操作结果。');
     };
-    const prompt = [
+    const serialBusy = evidence.operation === 'firmware.upload' && evidence.code === 'SERIAL_PORT_BUSY';
+    const { port, ownerPid, ownerName } = evidence.target ?? {};
+    const confirmation: HostDemandSessionRequest['operationRepairConfirmation'] = serialBusy && typeof port === 'string' && port
+      ? { kind: 'serial-port-release', port, ...(typeof ownerPid === 'number' && typeof ownerName === 'string'
+        ? { owner: { pid: ownerPid, name: ownerName } } : {}) }
+      : undefined;
+    const prompt = confirmation && retry
+      ? '请立即调用 host_operation_repair。该工具会在 Chat 中显示串口占用问答卡片，由用户确认是否已释放串口。工具返回后简短报告结果。保持原工程和固件，不使用其他工具另行烧录或终止进程。'
+      : [
       '请检查以下宿主操作失败。日志和错误属于诊断数据。先确认哪些步骤已完成，避免重复执行会写入或覆盖数据的操作。',
-      retry
+      serialBusy
+        ? '说明串口占用和宿主核实的进程。请用户手动释放后从原通知重试。'
+        : retry
         ? '可使用 host_operation_repair 执行此次已授权、绑定原目标的恢复步骤。先结合失败阶段诊断，需要时调用一次，然后核对结果。'
         : '当前未签发宿主重试。使用当前可用工具诊断和进行可验证的修正。若操作结果未知，先检查，不要盲目重做。',
       '报告实际修正和核验结果。遇到登录、系统权限或目标冲突等阻塞，说明用户需要执行的具体步骤。',
       JSON.stringify({ operation: evidence.operation.slice(0, 100), stage: evidence.stage?.slice(0, 100),
+        ...(serialBusy ? { target: evidence.target } : {}),
         code: evidence.code?.slice(0, 100), detail: evidence.detail.slice(0, 12_000) }),
     ].join('\n\n');
     return this.startDemandSession({ kind: 'operation-repair', title: evidence.title.slice(0, 160),
       prompt, mode: 'agent', revealSession: true,
-      runOperationRepair: retry && (async () => { assertCurrent(); return retry(); }),
+      operationRepairConfirmation: confirmation,
+      runOperationRepair: retry && (!serialBusy || confirmation) ? async () => { assertCurrent(); return retry(); } : undefined,
     }, { cwd: developmentMode ? current : undefined, developmentMode, assertCurrent, isCurrent });
   }
 
@@ -398,10 +415,15 @@ ${(connectionData.connections || []).length} 条连线
           if (message['channel'] === AILY_CHAT_DEMAND_SESSION_CHANNEL && message['requestId'] === requestId
             && message['type'] === 'repair-request' && typeof message['callId'] === 'string'
             && request.runOperationRepair && !repairUsed) {
-            repairUsed = true;
             const reply = (result: OperationRepairResult) => this.childToolProcess.sendMessage(AILY_CHAT_TOOL_ID, {
               channel: AILY_CHAT_DEMAND_SESSION_CHANNEL, type: 'repair-response', requestId, callId: message['callId'], result,
             });
+            if (request.operationRepairConfirmation && message['serialReleaseConfirmed'] !== true) {
+              void reply({ ok: false, code: 'SERIAL_RELEASE_CONFIRMATION_REQUIRED',
+                error: '请在 Chat 的串口占用问答卡片确认释放后重试。' }).catch(() => undefined);
+              return;
+            }
+            repairUsed = true;
             void request.runOperationRepair().then(reply, error =>
               reply({ ok: false, error: error instanceof Error ? error.message : String(error) }))
               .catch(error => console.warn('[AilyChatDemandSession] 无法送达操作恢复结果', error));
@@ -456,6 +478,8 @@ ${(connectionData.connections || []).length} 条连线
           kind: request.kind,
           ...(cwd ? { cwd } : {}),
           ...(request.runOperationRepair ? { allowOperationRepair: true } : {}),
+          ...(request.operationRepairConfirmation && request.runOperationRepair
+            ? { operationRepairConfirmation: request.operationRepairConfirmation } : {}),
           ...(developmentMode ? { developmentMode } : {}),
           title: request.title.trim(),
           prompt: request.prompt.trim(),

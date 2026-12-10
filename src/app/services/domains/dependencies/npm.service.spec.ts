@@ -1,6 +1,9 @@
 import { NpmService } from './npm.service';
 import { fakeAsync, flushMicrotasks } from '@angular/core/testing';
 import { ProjectService } from '@domain/project/public-api';
+import { NoticeService } from '@core/app-shell/public-api';
+import { LogService } from '@core/platform/public-api';
+import { DependencyApplicationAdapter } from '../../../integrations/dependencies/dependency-application.adapter';
 
 function attachProjectDependencies(service: any, projectPath = '/tmp/project') {
   const lifecycle = (Object.create(ProjectService.prototype) as any).dependencyLifecycle;
@@ -213,6 +216,39 @@ describe('NpmService shared dependency operations', () => {
     expect(service.application.updateNotice).not.toHaveBeenCalled();
     expect(service.logService.update).not.toHaveBeenCalled();
   });
+
+  for (const superseded of [false, true]) {
+    it(`withdraws cancelled board progress before the installer returns${superseded ? ' while preserving the replacement card' : ''}`,
+      fakeAsync(() => {
+        const { lifecycle, session } = attachProjectDependencies(service);
+        const notices = new NoticeService(new LogService());
+        service.application = new DependencyApplicationAdapter({} as any, notices, {} as any);
+        service.getPlatformPathBases = async () => ({ sdkBase: '/sdk', compilersBase: '/compiler', toolsBase: '/tools' });
+        window['path'].isExists = () => false;
+        let finish: () => void;
+        const installer = new Promise<void>(resolve => { finish = resolve; });
+        service.cmdService.runAsyncChecked.and.returnValue(installer);
+        const completed = jasmine.createSpy('settled');
+        service.installBoardDependencies({ boardDependencies: { '@aily-project/sdk-esp32': '3.3.10' } }, false, true, session)
+          .catch(completed);
+        flushMicrotasks();
+        expect(service.cmdService.runAsyncChecked).toHaveBeenCalledTimes(1);
+        const output = service.cmdService.runAsyncChecked.calls.mostRecent().args[4].onOutput;
+        output({ type: 'stdout', data: 'Download progress: 23%\r' });
+        expect(notices.data).toEqual(jasmine.objectContaining({ state: 'doing' }));
+        const replacement = { title: 'New operation', state: 'doing' } as const;
+        if (superseded) notices.update(replacement);
+
+        lifecycle.cancel(session.projectPath);
+        expect(notices.data).toBe(superseded ? replacement : null);
+        expect(completed).not.toHaveBeenCalled();
+        output({ type: 'stdout', data: 'Download progress: 99%\r' });
+        finish!();
+        flushMicrotasks();
+        expect(completed).toHaveBeenCalledTimes(1);
+        expect(notices.data).toBe(superseded ? replacement : null);
+      }));
+  }
 
   it('keeps each dependency and version in separate progress log rows', () => {
     for (const [name, version] of [['@aily-project/sdk-esp32', '3.3.1'], ['@aily-project/sdk-esp32', '3.3.10'],
@@ -454,9 +490,34 @@ describe('NpmService Coder dependency sources', () => {
     expect(scheduled.map(item => item.delay)).toEqual([1000]);
     scheduled.forEach(item => item.callback());
     const notice = service.application.updateNotice.calls.mostRecent().args[0];
-    expect(notice).toEqual(jasmine.objectContaining({ state: 'error', detail: 'install failed', sendToLog: false }));
+    expect(notice).toEqual(jasmine.objectContaining({ state: 'error', detail: 'install failed', sendToLog: true }));
     notice.onRetry();
     expect(retry).toHaveBeenCalledTimes(1);
+  });
+
+  it('records a single bottom-log entry with the exact npm package and reason without HTTP metadata', async () => {
+    const service = createService(false);
+    const logs = new LogService();
+    const notice = new NoticeService(logs);
+    service.application.updateNotice.and.callFake(options => notice.update(options));
+    service.installedOk.and.resolveTo(false);
+    window['libraryDependencies'].reconcile.and.rejectWith(new Error([
+      "Error invoking remote method 'library-dependencies': Error: No matching version found for @aily-project/lib-gxepd2@1.6.10.",
+      'npm error code ETARGET',
+      'registry https://registry-user:registry-secret@registry.example/npm/private?token=url-secret',
+      'response headers:',
+      'Authorization: Bearer bearer-secret',
+      'Content-Type: application/private',
+      'Set-Cookie: cookie-secret',
+    ].join('\n')));
+    expect(await service.ensureProjectDependenciesInstalled('/tmp/blockly-template')).toBeFalse();
+    expect(logs.list.length).toBe(1);
+    expect(logs.list[0].detail).toBe([
+      'No matching version found for @aily-project/lib-gxepd2@1.6.10.',
+      'code ETARGET',
+      'registry https://registry.example',
+    ].join('\n'));
+    expect(notice.data.logTarget).toEqual(logs.list[0]);
   });
 
   it('invalidates delayed notices and retry callbacks when their project is cancelled', async () => {

@@ -63,6 +63,28 @@ describe('CmdService command lifecycle', () => {
     expect(kill).toHaveBeenCalledOnceWith('original');
   }));
 
+  it('keeps a stopped uploader subscribed until the original native tree is released', fakeAsync(() => {
+    let receive!: (event: any) => void;
+    const complete = jasmine.createSpy('complete');
+    const stopped = jasmine.createSpy('stopped');
+    const status = jasmine.createSpy('status').and.resolveTo({
+      streamId: 'upload', state: 'exited', code: 0, ownershipReleased: false,
+    });
+    const kill = jasmine.createSpy('kill').and.resolveTo({ success: true, ownershipReleased: false });
+    window['cmd'] = { kill, status, run: async () => ({ success: true }),
+      onData: (_id: string, listener: (event: any) => void) => { receive = listener; return () => {}; } };
+    const service = new CmdService({ update() {} } as any);
+    service.spawn('node', [], { streamId: 'upload', observeExit: true, requireOwnershipRelease: true }).subscribe({ complete });
+    void service.kill('upload', 12000, true).then(stopped);
+    receive({ type: 'close', streamId: 'upload', code: 0, ownershipReleased: false });
+    tick(1000);
+    expect(stopped).toHaveBeenCalledOnceWith(false);
+    expect(complete).not.toHaveBeenCalled();
+    status.and.resolveTo({ streamId: 'upload', state: 'exited', code: 0, ownershipReleased: true });
+    tick(500);
+    expect(complete).toHaveBeenCalledTimes(1);
+  }));
+
   it('retains the exact host admission refusal through its original stream', fakeAsync(() => {
     const run = jasmine.createSpy('run').and.resolveTo({ success: false, streamId: 'original',
       error: 'The previous cache owner is unverified.', code: 'BUILD_WORKSPACE_RECOVERY_REQUIRED', buildOutcome: 'not-started' });

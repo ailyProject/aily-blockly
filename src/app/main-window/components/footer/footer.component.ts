@@ -1,5 +1,5 @@
-import { Component, ChangeDetectorRef, OnDestroy } from '@angular/core';
-import { ActionState, UiService, ApplicationUpdateStatus, UpdateService } from '@core/app-shell/public-api';
+import { Component, ChangeDetectorRef, Input, OnDestroy } from '@angular/core';
+import { ActionState, UiService, ApplicationUpdateStatus, NoticeService, UpdateService } from '@core/app-shell/public-api';
 import { FOOTER_BTNS, IMenuItem } from '../../../configs/menu.config';
 import { NzToolTipModule } from 'ng-zorro-antd/tooltip';
 import { TranslateModule, TranslateService } from '@ngx-translate/core';
@@ -12,6 +12,8 @@ import { Subscription } from 'rxjs';
   styleUrl: './footer.component.scss'
 })
 export class FooterComponent implements OnDestroy {
+  @Input() projectPath = '';
+
   actionData: ActionState | null;
   timer;
 
@@ -28,6 +30,7 @@ export class FooterComponent implements OnDestroy {
     private cd: ChangeDetectorRef,
     private updateService: UpdateService,
     private translate: TranslateService,
+    private noticeService: NoticeService,
   ) {
     this.subscriptions.add(this.uiService.stateSubject.subscribe((state: ActionState) => {
       this.changeState(state);
@@ -48,6 +51,20 @@ export class FooterComponent implements OnDestroy {
     window['ipcRenderer']?.on?.('state-update', (event, state: ActionState) => {
       this.changeState(state);
     });
+  }
+
+  get showProjectWarning(): boolean {
+    return !this.noticeService.workspaceNotice() && this.noticeService.hasProjectWarning(this.projectPath);
+  }
+
+  get showActionStatus(): boolean {
+    if (!this.actionData) return false;
+    if (this.actionData.state !== 'error' && this.actionData.state !== 'warn') return true;
+    return !this.noticeService.workspaceNotice() && !this.showProjectWarning;
+  }
+
+  reopenProjectWarning(): void {
+    this.noticeService.reopenProjectWarning(this.projectPath);
   }
 
   changeState(e: ActionState) {

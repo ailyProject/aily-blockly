@@ -1,4 +1,5 @@
 import { of, Subject } from 'rxjs';
+import { fakeAsync, flushMicrotasks } from '@angular/core/testing';
 import { BuilderService } from './builder.service';
 
 describe('BuilderService Coder persistence', () => {
@@ -31,6 +32,10 @@ describe('BuilderService Coder persistence', () => {
       boardChangeSubject: new Subject<void>(),
       isAilyCodeProject: () => options.coder,
       isCloudBuild: () => options.cloud === true,
+      captureCurrentProjectGuard: () => {
+        const path = projectService.currentProjectPath;
+        return () => projectService.currentProjectPath === path;
+      },
     };
     const compileService = {
       canReuseCloudBuildForUpload: async () => {
@@ -67,7 +72,7 @@ describe('BuilderService Coder persistence', () => {
         },
       },
     );
-    return { service, events, operationEvents, compiledProjects };
+    return { service, projectService, events, operationEvents, compiledProjects };
   }
 
   it('saves the active Coder editor to disk before compiling from disk', async () => {
@@ -127,6 +132,54 @@ describe('BuilderService Coder persistence', () => {
       window['builder'] = original;
     }
   });
+
+  it('orders native publication with successive board cache clears and releases after a failed clear', fakeAsync(() => {
+    const { service, projectService } = createHarness({ coder: false });
+    const { currentProjectPath: project } = projectService;
+    const original = window['builder'];
+    let finishFirst!: () => void;
+    let failSecond!: (error: Error) => void;
+    const first = new Promise<void>(resolve => { finishFirst = resolve; });
+    const second = new Promise<void>((_, reject) => { failSecond = reject; });
+    const clear = jasmine.createSpy('clearSharedBuildCache').and.returnValues(first, second);
+    window['builder'] = { sharedBuildExecutionVersion: 1, clearSharedBuildCache: clear };
+    const legacyClear = spyOn(service, 'clearCache');
+    const warn = spyOn(console, 'warn');
+    let finishPreviousPreparation!: () => void;
+    const previousPreparation = new Promise<void>(resolve => { finishPreviousPreparation = resolve; });
+    const prepare = jasmine.createSpy('prepare');
+    const other = jasmine.createSpy('other');
+    try {
+      void service.runSharedBuildPreparation(project, () => previousPreparation);
+      flushMicrotasks();
+      projectService.boardChangeSubject.next();
+      projectService.boardChangeSubject.next();
+      projectService.isCloudBuild = () => true;
+      void service.runSharedBuildPreparation(project, prepare);
+      void service.runSharedBuildPreparation('/workspace/other', other);
+      flushMicrotasks();
+      expect(clear).not.toHaveBeenCalled();
+      expect(other).toHaveBeenCalledTimes(1);
+      expect(prepare).not.toHaveBeenCalled();
+
+      finishPreviousPreparation();
+      flushMicrotasks();
+      expect(clear).toHaveBeenCalledOnceWith(project, { preserveSketch: false });
+      finishFirst();
+      flushMicrotasks();
+      expect(clear).toHaveBeenCalledTimes(2);
+      expect(legacyClear).not.toHaveBeenCalled();
+      expect(prepare).not.toHaveBeenCalled();
+
+      const error = new Error('BUILD_WORKSPACE_BUSY');
+      failSecond(error);
+      flushMicrotasks();
+      expect(warn).toHaveBeenCalledWith('清除编译缓存时出错:', error);
+      expect(prepare).toHaveBeenCalledTimes(1);
+    } finally {
+      window['builder'] = original;
+    }
+  }));
 
   it('does not compile Coder source when persistence fails', async () => {
     const { service, events, operationEvents } = createHarness({ coder: true, saveSucceeds: false });

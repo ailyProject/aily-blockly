@@ -128,7 +128,9 @@ export class AbsGenerationToolsService {
           && (!Number.isSafeInteger(params['originalTargetPid']) || params['originalTargetPid'] < 1)) {
           throw new AbsSyncError('ABS_REQUEST_INVALID', 'Original executor PID must identify a positive process.');
         }
-        if (params['action'] === 'history_inspect') return { ...reply, ...await this.sync.inspectHistoryProgram() };
+        if (params['action'] === 'history_inspect') {
+          return { ...reply, ...await this.sync.inspectHistoryProgram(params['checkWorking'] === true) };
+        }
         if (params['action'] === 'restore_program_map') return { ...reply, ...await this.sync.restoreProgramMap(params['observation']) };
         if (params['action'] === 'reconcile_program') {
           const result = await this.sync.reconcileProgramDrift(params['observation']);

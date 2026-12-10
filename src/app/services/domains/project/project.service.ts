@@ -5,7 +5,7 @@ import { Injectable, Injector } from '@angular/core';
 import { ProjectLifecycleError, ProjectLifecycleGate, type ProjectLifecycleLease } from './project-lifecycle-gate';
 import { ProjectNavigationTransition, type ProjectViewReservation } from './project-navigation-transition';
 import { isProjectViewConflict, projectViewOpenError, type ProjectViewLockFailure } from './project-view-ownership';
-import { ProjectDependencyLifecycle, type ProjectDependencySession } from './project-dependency-lifecycle';
+import { ProjectDependencyLifecycle, type PlatformDependencyFailure, type ProjectDependencySession } from './project-dependency-lifecycle';
 import { BehaviorSubject, Subject, firstValueFrom } from 'rxjs';
 import { MetricsService } from '@core/metrics/public-api';
 import {
@@ -70,7 +70,7 @@ import {
 import { detectProjectMode, getProjectApplicationName, type ProjectMode } from './project-mode';
 import { deriveProjectPackageName } from './project-package-name';
 import { canonicalProjectJsonStringify } from './project-document-json';
-import { findReusableBlocklyBoardTemplate } from './blockly-project-template';
+import { correctLegacyNanoTemplateBoardName, findReusableBlocklyBoardTemplate } from './blockly-project-template';
 import { projectSaveOutcomeError, type ProjectSaveOutcome, type ProjectSaveAsOutcome, type ProjectRecoveryCopyOptions } from './project-save-outcome';
 import { isProjectConflictChoice, isProjectConflictOffer, isProjectConflictResolution,
   type ProjectConflictChoice, type ProjectConflictOffer, type ProjectConflictResolution } from './project-conflict';
@@ -199,6 +199,11 @@ export interface BlocklyProjectLoadStatus {
   error?: string;
 }
 
+/** A project load failure whose actionable notification is already visible. */
+export function hasBlocklyProjectLoadNotice(error: unknown): boolean {
+  return (error as { blocklyProjectLoadNotice?: unknown } | null)?.blocklyProjectLoadNotice === true;
+}
+
 @Injectable({
   providedIn: 'root',
 })
@@ -210,6 +215,8 @@ export class ProjectService {
   private get savedRecoveryTargets(): ProjectRecoveryTargets { return this.recoveryTargets ??= new ProjectRecoveryTargets(); }
 
   stateSubject = new BehaviorSubject<ProjectState>('default');
+  private readonly projectSaveCompleted = new Subject<string>();
+  readonly projectSaveCompleted$ = this.projectSaveCompleted.asObservable();
 
   // 开发板变更事件通知，只在变更时发出
   boardChangeSubject = new Subject<void>();
@@ -306,6 +313,11 @@ export class ProjectService {
     timer?: ReturnType<typeof setTimeout>; release: () => void;
   };
   private libraryRequestExpirations = new Map<string, number>();
+  private blocklyLibraryRepair?: {
+    projectPath: string;
+    apply: (action: 'install' | 'remove', packageSpec: string) => Promise<boolean>;
+  };
+  private activeBlocklyLibraryRepair?: { projectPath: string };
   private libraryMutation?: {
     projectPath: string; token: string; before: unknown;
     packages: string[]; removedPackages: string[];
@@ -326,8 +338,34 @@ export class ProjectService {
   }
 
   isLibraryMutationInProgress(projectPath = this.currentProjectPath): boolean {
-    return [this.pendingLibraryMutation, this.libraryMutation, this.libraryHistoryNavigation]
+    return [this.pendingLibraryMutation, this.libraryMutation, this.libraryHistoryNavigation, this.activeBlocklyLibraryRepair]
       .some(operation => operation && this.isSameProjectPath(projectPath, operation.projectPath));
+  }
+
+  bindBlocklyLibraryRepair(projectPath: string,
+    apply: (action: 'install' | 'remove', packageSpec: string) => Promise<boolean>): () => void {
+    const repair = { projectPath, apply };
+    this.blocklyLibraryRepair = repair;
+    return () => { if (this.blocklyLibraryRepair === repair) this.blocklyLibraryRepair = undefined; };
+  }
+
+  /** An isolated load can repair its dependency environment without a live canvas edit. */
+  async tryRepairBlocklyLibraries(action: 'install' | 'remove', packages: string[]): Promise<boolean> {
+    const repair = this.blocklyLibraryRepair;
+    const projectPath = this.currentProjectPath;
+    if (!repair || !this.isSameProjectPath(projectPath, repair.projectPath)) return false;
+    if (packages.length !== 1) throw new Error('请在工程恢复期间一次处理一个积木库。');
+    if (this.isProjectOpening || this.isProjectTransitionInProgress(projectPath)
+      || this.isLibraryMutationInProgress(projectPath) || this.application.hasActiveBlocklyBuildOrUpload(projectPath, true)) {
+      throw new ProjectLifecycleError('PROJECT_OPERATION_BUSY', '请等待当前项目或积木库操作完成。');
+    }
+    const lease = this.acquireProjectLifecycle([projectPath], undefined, false);
+    this.activeBlocklyLibraryRepair = { projectPath };
+    try { return await repair.apply(action, packages[0]); }
+    finally {
+      this.activeBlocklyLibraryRepair = undefined;
+      lease.release();
+    }
   }
 
   async beginLibraryMutation(packages: string[], _legacySavedHashes?: Record<string, string>, removedPackages: string[] = [],
@@ -1133,6 +1171,7 @@ export class ProjectService {
   private activeProjectViewReservation?: ProjectViewReservation;
   private activeProjectDirectory?: ProjectStorageAttachment;
   private projectNavigationIntentRevision = 0;
+  private coderSaveClosePending = false;
   private closedRestartSession?: { project: string; sessionId: string };
   private readonly projectLifecycle = new ProjectLifecycleGate();
   private dependencyLifecycleState?: ProjectDependencyLifecycle;
@@ -1142,7 +1181,7 @@ export class ProjectService {
   private boardSwitchNotice?: { projectPath: string; messageId: string };
   private loadingBlocklyProjectPath = '';
   private loadedBlocklyProjectPath = '';
-  private blocklyProjectLoadFailure: { path: string; error: string; code?: string } | null = null;
+  private blocklyProjectLoadFailure: { path: string; error: string; code?: string; blocklyProjectLoadNotice?: boolean } | null = null;
   private blocklyLibraryRuntimeRebuildTask: {
     path: string;
     runtimeSignature: string;
@@ -1239,7 +1278,7 @@ export class ProjectService {
     this.stateSubject.next('loaded');
   }
 
-  markBlocklyProjectLoadFailed(projectPath: string, error: string, code?: string): void {
+  markBlocklyProjectLoadFailed(projectPath: string, error: string, code?: string, blocklyProjectLoadNotice = false): void {
     if ((!this.isSameProjectPath(projectPath, this.currentProjectPath)
       && !this.isSameProjectPath(projectPath, this.loadingBlocklyProjectPath))
       || this.dependencyLifecycleState?.get(projectPath)?.signal.aborted) return;
@@ -1251,6 +1290,7 @@ export class ProjectService {
       path: projectPath,
       error: String(error || '未知项目加载错误'),
       code,
+      ...(blocklyProjectLoadNotice ? { blocklyProjectLoadNotice } : {}),
     };
     this.stateSubject.next('error');
   }
@@ -1487,9 +1527,10 @@ export class ProjectService {
     return this.dependencyLifecycle.isBusy(projectPath);
   }
 
-  setProjectDependencyResult(session: ProjectDependencySession, ready: boolean, cloudPreflightFailed = false): void {
+  setProjectDependencyResult(session: ProjectDependencySession, ready: boolean, cloudPreflightFailed = false,
+    platformFailure?: PlatformDependencyFailure): void {
     this.assertProjectDependencySession(session);
-    this.dependencyLifecycle.setResult(session, ready, cloudPreflightFailed);
+    this.dependencyLifecycle.setResult(session, ready, cloudPreflightFailed, platformFailure);
   }
 
   hasCoderCloudPreflightFailure(projectPath: string): boolean {
@@ -1503,6 +1544,11 @@ export class ProjectService {
     if (session && this.dependencyBackendKeys?.get(session) !== undefined
       && this.dependencyBackendKeys.get(session) !== this.getCompileBackendKey()) return 'idle';
     return this.dependencyLifecycle.getStatus(projectPath);
+  }
+
+  getProjectPlatformDependencyFailure(projectPath = this.currentProjectPath): PlatformDependencyFailure | undefined {
+    if (this.getProjectDependencyStatus(projectPath) !== 'error') return undefined;
+    return this.dependencyLifecycle.getPlatformFailure(projectPath);
   }
 
   getProjectDependencyBlockMessage(projectPath = this.currentProjectPath): string | undefined {
@@ -1623,6 +1669,7 @@ export class ProjectService {
           if (await this.projectOpen(projectPath, startupRestore ? { startupRestore } : {}))
             console.log('Successfully opened project from file association');
         } catch (error) {
+          if (hasBlocklyProjectLoadNotice(error)) return;
           console.error('Error opening project from file association:', error);
           this.message.error(this.translate.instant('PROJECT.CANNOT_OPEN_PROJECT') + error.message);
         }
@@ -1809,12 +1856,15 @@ export class ProjectService {
   private updateNewProjectPackageJson(
     projectPath: string,
     newProjectData: NewProjectData,
-    options?: { removeCloudId?: boolean; coderEntry?: string }
+    options?: { removeCloudId?: boolean; coderEntry?: string; boardPackage?: { name: string; path: string } }
   ) {
     const inputName = String(newProjectData.name ?? '').trim();
     const packageJson = JSON.parse(window['fs'].readFileSync(`${projectPath}/package.json`));
     packageJson.name = deriveProjectPackageName(inputName);
     packageJson.nickname = inputName;
+    if (options?.boardPackage) {
+      correctLegacyNanoTemplateBoardName(packageJson, options.boardPackage, window['path'], window['fs']);
+    }
     // Coder 使用 Arduino 模板；框架固定为 arduino，不沿用 Blockly 表单中的其他 devmode。
     if (!options?.coderEntry && newProjectData.devmode) {
       packageJson.devmode = newProjectData.devmode;
@@ -1941,6 +1991,7 @@ export class ProjectService {
       check();
       this.updateNewProjectPackageJson(projectPath, newProjectData, {
         coderEntry,
+        boardPackage: { name: boardPackageName, path: boardPackagePath },
       });
       ensureAilyCloudIgnoreFile(projectPath);
       if (isCoderTemplate) ensureCoderProjectFile(projectPath);
@@ -2161,6 +2212,7 @@ export class ProjectService {
       if ((beforeOpen && !await beforeOpen()) || !stillCurrent()) return false;
       return await this.projectOpen(selected);
     } catch (error) {
+      if (hasBlocklyProjectLoadNotice(error)) return false;
       const title = this.translate.instant('PROJECT.CANNOT_OPEN_PROJECT').trim();
       const failures = this.operationFailures;
       if (failures?.report) failures.report({ operation: 'project_open', title, error,
@@ -2174,10 +2226,10 @@ export class ProjectService {
     assertCurrent();
     if (await this.projectOpen(path, { reason: 'open', interactive: false, assertCopyCurrent: assertCurrent })) return;
     const status = this.getBlocklyProjectLoadStatus(path);
-    const failure = this.blocklyProjectLoadFailure;
+    const failure = this.isSameProjectPath(this.blocklyProjectLoadFailure?.path, path) ? this.blocklyProjectLoadFailure : null;
     throw Object.assign(new Error(status.error || '宿主未能激活已经落盘的项目目录。'),
-      { code: (failure && this.isSameProjectPath(failure.path, path) ? failure.code : undefined)
-        || 'PROJECT_COPIED_DIRECTORY_OPEN_INCOMPLETE' });
+      { code: failure?.code || 'PROJECT_COPIED_DIRECTORY_OPEN_INCOMPLETE',
+        ...(failure?.blocklyProjectLoadNotice ? { blocklyProjectLoadNotice: true } : {}) });
   }
 
   private async openProjectCopy(source: string, stillCurrent: () => boolean): Promise<boolean> {
@@ -3132,7 +3184,9 @@ export class ProjectService {
         }
         const status = this.getBlocklyProjectLoadStatus(projectPath);
         if (state === 'error' && status.error) {
-          finish(Object.assign(new Error(status.error), { code: this.blocklyProjectLoadFailure?.code }));
+          const failure = this.blocklyProjectLoadFailure;
+          finish(Object.assign(new Error(status.error), { code: failure?.code,
+            ...(failure?.blocklyProjectLoadNotice ? { blocklyProjectLoadNotice: true } : {}) }));
           return;
         }
         if (!status.ready) {
@@ -3247,6 +3301,7 @@ export class ProjectService {
     }
     const success = result['success'] === true || request.version === 2 && result['ok'] === true
       && result['projectSaved'] === true && result['partial'] !== true;
+    if (success && !background && result['partial'] !== true) this.projectSaveCompleted?.next(path);
     return { ...result, success, path, saveReceipt: response.saveReceipt };
   }
 
@@ -3345,6 +3400,7 @@ export class ProjectService {
         { code: 'PROJECT_CONFLICT_UNCONFIRMED' });
       if (!result.projectSaved || result.partial) throw projectSaveOutcomeError(result);
       this.stateSubject.next('saved');
+      this.projectSaveCompleted?.next(path);
       return result;
     } catch (error) {
       if (unchanged() && path === this.currentProjectPath) this.stateSubject.next('error');
@@ -3957,6 +4013,10 @@ export class ProjectService {
     return targetProjectPath;
   }
 
+  get isCoderSaveClosePending(): boolean {
+    return this.coderSaveClosePending;
+  }
+
   async close(options: { save?: boolean; lifecycleOwner?: symbol;
     onViewActivated?: (project: string | null, revision: number) => void | Promise<void> } = {}) {
     if (this.coderOperationsSubject.value.size) {
@@ -3988,6 +4048,20 @@ export class ProjectService {
     }
     try {
       const closingPaths = [...new Set([...paths, opening?.path].filter((path): path is string => !!path))];
+      const path = this.currentProjectPath;
+      const mode = options.save && path ? this.getProjectMode(path) : null;
+      const saveCoder = options.save === true && !!path && (mode === 'coder'
+        || this.coderProjects.some(project => this.isSameProjectPath(project.path, path)));
+      const retainedCoderPaths = saveCoder ? this.coderProjects.map(project => project.path)
+        .filter(project => !this.isSameProjectPath(project, path)) : [];
+      if (saveCoder) {
+        if (mode !== 'coder') throw new ProjectLifecycleError('PROJECT_SAVE_FAILED', '无法确认当前 Coder 项目类型，已保留编辑器。');
+        // Returning home disposes the retained editors too. Saving the active
+        // project grants no authority to write or discard the other buffers.
+        await this.assertCoderProjectsSaved(retainedCoderPaths);
+        // Keep the iframe mounted for save/status while blocking input until disposal.
+        this.coderSaveClosePending = true;
+      }
       // A child window may veto close. Keep the editor and dependency session
       // intact until all user-visible close decisions have succeeded.
       if (this.currentProjectPath && !(await this.application.closeConnectionGraphWindows())) {
@@ -4003,18 +4077,31 @@ export class ProjectService {
       }
       // Tool-triggered close must protect both the save and disposal, without
       // an await gap in which another project can become active.
-      const path = this.currentProjectPath;
-      if (options.save && path && this.getBlocklyProjectLoadStatus(path).ready) {
+      if (options.save && path && (saveCoder || this.getBlocklyProjectLoadStatus(path).ready)) {
         const saved = await this.save(path);
         if (!saved.success) throw new ProjectLifecycleError('PROJECT_SAVE_FAILED', `关闭项目前保存失败：${saved.error || '未知错误'}`);
       }
-      for (const project of closingPaths) {
-        if (this.isSameProjectPath(project, path) && this.getProjectMode(project) === 'blockly') {
-          if (!(await this.discardDepartingBlocklyProject(project, false, options.save === true ? undefined : 'discard'))) return false;
-        } else await this.discardLibraryChanges(project);
+      if (saveCoder) {
+        await this.assertCoderProjectsSaved([...retainedCoderPaths, path]);
+      } else {
+        for (const project of closingPaths) {
+          if (this.isSameProjectPath(project, path) && this.getProjectMode(project) === 'blockly') {
+            if (!(await this.discardDepartingBlocklyProject(project, false, options.save === true ? undefined : 'discard'))) return false;
+          } else await this.discardLibraryChanges(project);
+        }
       }
       return await this.closeInternal(closingPaths, options.onViewActivated);
-    } finally { lease.release(); }
+    } finally {
+      this.coderSaveClosePending = false;
+      lease.release();
+    }
+  }
+
+  private async assertCoderProjectsSaved(paths: readonly string[]): Promise<void> {
+    for (const path of paths) {
+      if (await this.application.hasSavedCoderProject(path).catch(() => false)) continue;
+      throw new ProjectLifecycleError('PROJECT_CLOSE_UNSAVED_CHANGES', `无法确认 Coder 项目已保存，请处理后重试：${path}`);
+    }
   }
 
   private async observeProjectCommandStop(
@@ -5145,11 +5232,13 @@ export class ProjectService {
         if (Array.isArray(value)) resolvedBoardJson[key] = JSON.parse(JSON.stringify(value));
       }
     }
-    const cdcEnabled = await this.isCdcOnBootEnabledForProject(resolvedBoardJson, undefined, cloudProfile === null ? null : readProfile);
+    const cdcEnabled = await this.isCdcOnBootEnabledForProject(
+      resolvedBoardJson, undefined, cloudProfile === null ? null : readProfile, { optionalSdk: true },
+    );
     if (!current() || settingsKey !== this.getCompileBackendKey()) {
       throw Object.assign(new Error('Board configuration was replaced.'), { code: 'PROJECT_DEPENDENCY_CANCELLED' });
     }
-    // 云目标暂不可用时仍允许打开和编辑工程；CDC 状态未知时保留开发板原始运行端口。
+    // SDK 或云目标暂未就绪时，保留板包原始运行端口。
     if (cdcEnabled !== undefined) this.application.applyCdcSerialPortOverrides(resolvedBoardJson, cdcEnabled);
     return resolvedBoardJson;
   }
@@ -5212,6 +5301,7 @@ export class ProjectService {
     rawBoardJson?: any,
     cdcOnBootOption?: string,
     readProfile: (() => Promise<CloudBoardProfile>) | null = () => this.getCloudBoardProfile(),
+    { optionalSdk = false }: { optionalSdk?: boolean } = {},
   ): Promise<boolean | undefined> {
     try {
       const boardJson = rawBoardJson ?? await this.getBoardJson();
@@ -5243,9 +5333,9 @@ export class ProjectService {
         return false;
       }
 
-      const rawBoardConfig = profile ? cloudBoardProperties(profile, boardName) : await this.getRawBoardsTxtConfig(boardName);
+      const rawBoardConfig = profile ? cloudBoardProperties(profile, boardName) : await this.getRawBoardsTxtConfig(boardName, optionalSdk);
       if (!rawBoardConfig) {
-        return false;
+        return optionalSdk ? undefined : false;
       }
 
       const cdcOnBootKey = `${boardName}.menu.CDCOnBoot.${option}.build.cdc_on_boot`;
@@ -6239,6 +6329,8 @@ export class ProjectService {
           // 不保留其他自定义配置
           // ...(currentPackageJson.projectConfig && { projectConfig: currentPackageJson.projectConfig }),
         };
+        correctLegacyNanoTemplateBoardName(newPackageJson,
+          { name: normalizedBoardInfo.name, path: boardPackagePath }, window['path'], window['fs']);
 
         if (isAilyCode) {
           // template_arduino 决定基础库；用户自装库继续保留，源码不随开发板切换被覆盖。

@@ -18,20 +18,23 @@ function fixture(capability = 'actual-main', currentFrame = true, rendererPid = 
   const operation = find(main, node => ts.isCallExpression(node) && node.expression.getText(main) === 'ipcMain.handle'
     && node.arguments[0]?.text === 'library-dependencies');
   assert.ok(operation);
-  const sender = { mainFrame: { osProcessId: rendererPid } }, sessions = new LibraryDependencySessions({});
+  let failureAuthority = () => [];
+  const sender = { mainFrame: { osProcessId: rendererPid } };
+  const sessions = new LibraryDependencySessions({ getBlocklyLibraryInstallFailures: project => failureAuthority(project) });
   sessions.readStatus = async (projectPath, reader) => ({ projectPath, reader });
   vm.runInNewContext(`${registration.getText(main)};\n${operation.getText(main)};`, {
     ipcMain: { handle: (channel, handler) => handlers.set(channel, handler) }, librarySessions: sessions,
     isCurrentMainRenderer: candidate => candidate === sender, process,
   });
   const reader = { version: 1, hostPid: process.pid, storagePid: 101, instanceId: 'original-renderer' };
-  const functions = ['readDependencyEnvironmentCapability', 'invokeDependencyEnvironmentMutation'].map(name => {
+  const functions = ['readDependencyEnvironmentCapability', 'invokeDependencyEnvironmentMutation',
+    'readBlocklyLibraryInstallFailures', 'withInstalledBlocklyBuildInputs'].map(name => {
     const found = find(preload, node => ts.isFunctionDeclaration(node) && node.name?.text === name); assert.ok(found); return found.getText(preload);
   });
   const bridge = find(preload, node => ts.isPropertyAssignment(node) && node.name.getText(preload) === 'libraryDependencies'
     && ts.isObjectLiteralExpression(node.initializer));
   const module = { exports: {} };
-  vm.runInNewContext(transformSync(`${functions.join('\n')}\nmodule.exports = ${bridge.initializer.getText(preload)};`,
+  vm.runInNewContext(transformSync(`${functions.join('\n')}\nmodule.exports = ${bridge.initializer.getText(preload)};\nmodule.exports.withInstalledBlocklyBuildInputs = withInstalledBlocklyBuildInputs;`,
     { loader: 'ts', format: 'cjs', target: 'es2022' }).code, { module, exports: module.exports, storageExecutor: () => reader, ipcRenderer: {
     invoke: async (channel, input) => {
       calls.push({ channel, operation: input?.operation });
@@ -41,11 +44,13 @@ function fixture(capability = 'actual-main', currentFrame = true, rendererPid = 
         return handlers.get(channel)({ sender, senderFrame: currentFrame ? sender.mainFrame : {} });
       }
       assert.equal(channel, 'library-dependencies');
-      if (input.operation === 'status') return handlers.get(channel)({ sender, senderFrame: currentFrame ? sender.mainFrame : {} }, input);
+      if (['status', 'getBlocklyLibraryInstallFailures'].includes(input.operation)) {
+        return handlers.get(channel)({ sender, senderFrame: currentFrame ? sender.mainFrame : {} }, input);
+      }
       return { ok: true, operation: input.operation };
     },
   } });
-  return { bridge: module.exports, calls, sessions, reader };
+  return { bridge: module.exports, calls, sessions, reader, setFailureAuthority: authority => { failureAuthority = authority; } };
 }
 test('real Main handler, not a preload constant, admits each requested environment write', async () => {
   const f = fixture();
@@ -80,4 +85,19 @@ test('library status forwards only the preload executor bound to the current Mai
   assert.equal((await original.bridge.status('owned-project')).reader, original.reader);
   assert.equal((await other.bridge.status('owned-project')).reader, undefined);
   await assert.rejects(child.bridge.status('owned-project'), /Library operations require the current main frame/);
+});
+
+test('the preload uses the same Main failure result for the editor and for native build admission', async () => {
+  const f = fixture();
+  const isolated = { name: '@aily-project/lib-example', spec: '1.0.0', installedManifestSha256: null };
+  f.setFailureAuthority(() => [{ ...isolated, message: 'version missing' }]);
+  const failures = await f.bridge.getBlocklyLibraryInstallFailures('owned-project');
+  assert.equal(failures[0].name, isolated.name);
+  const build = await f.bridge.withInstalledBlocklyBuildInputs({ currentProjectPath: 'owned-project',
+    isolatedBlocklyLibraryFailures: [{ ...isolated, name: '@aily-project/lib-untrusted' }] });
+  assert.deepEqual(JSON.parse(JSON.stringify(build.isolatedBlocklyLibraryFailures)), [isolated]);
+  f.setFailureAuthority(() => { throw Object.assign(new Error('dependency update in progress'), { code: 'LIBRARY_OPERATION_BUSY' }); });
+  await assert.rejects(f.bridge.getBlocklyLibraryInstallFailures('owned-project'), { code: 'LIBRARY_OPERATION_BUSY' });
+  await assert.rejects(f.bridge.withInstalledBlocklyBuildInputs({ currentProjectPath: 'owned-project' }),
+    { code: 'LIBRARY_OPERATION_BUSY' });
 });

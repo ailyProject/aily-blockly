@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import {findPackageJSON} from 'node:module'
@@ -31,6 +32,15 @@ export function wireHistoryLifecycle(sdk,project,manager,onNotice=()=>{}) {
   for(const event of ['session_start','before_agent_start','agent_settled','session_shutdown'])
     if(typeof handlers.get(event)!=='function')throw Error('Actual History lifecycle did not register '+event)
   return {history,handlers,context}
+}
+
+export async function admitHistoryWriter({history,handlers,context}) {
+  const toolCall=handlers.get('tool_call')
+  assert.equal(typeof toolCall,'function','Actual History lifecycle must register writer admission')
+  await handlers.get('before_agent_start')({},context)
+  const admission=await toolCall({toolName:'project_save',input:{}},context)
+  assert.notEqual(admission?.block,true,JSON.stringify(admission))
+  assert.equal(history.hasActiveTurn,true,'Real project writer admission must activate a History turn')
 }
 
 export function appendHistoryUserAnchor(manager) {

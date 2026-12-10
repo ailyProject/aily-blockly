@@ -76,6 +76,7 @@ export async function historyPublicationIdentity(project: string, request: AbsHi
   const { id, expected, base, candidate, environment } = request.history;
   const environmentIdentity = await historyEnvironmentIdentity(environment);
   return { version: 2, requestId: request.requestId, operation: 'history_restore',
+    ...(environmentIdentity?.localSources ? { historyEnvironmentDigest: await hashAbsText(absJson(environmentIdentity)) } : {}),
     inputDigest: await hashAbsText(absJson({ version: 1, project: projectKey,
       operation: 'history_restore', history: { id, expected, base: { hash: base.hash, bytes: base.bytes,
         ...(base.format ? { format: base.format } : {}) }, candidate,

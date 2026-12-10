@@ -41,7 +41,7 @@
         <app-code-editor-frame [projectPath]="project.path" [active]="isCoderTabActive(project.path)"
             [class.is-active]="isCoderTabActive(project.path)"
             [attr.aria-hidden]="!isCoderTabActive(project.path)"
-            [attr.inert]="isCoderTabActive(project.path) ? null : ''" />
+            [attr.inert]="isCoderTabActive(project.path) && !projectService.isCoderSaveClosePending ? null : ''" />
         }
     </div>
     <app-dev-tool></app-dev-tool>
