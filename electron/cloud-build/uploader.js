@@ -2,7 +2,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const { spawn } = require('node:child_process');
+const { spawnUploadProcess, settleUploadProcess } = require('./upload-process');
 const readline = require('node:readline');
 const protocol = require('./protocol');
 const childRoot = process.env.AILY_CHILD_PATH || path.resolve(__dirname, '..', '..', 'child');
@@ -105,14 +105,6 @@ function buildUploadCommand(record, request, runtimeRoot, artifactRoot = record.
   }
   throw protocol.error('UPLOAD_UNSUPPORTED', 'This cloud target has no supported local serial uploader.');
 }
-async function stopProcess(child) {
-  if (!child.pid || child.exitCode !== null) return;
-  if (process.platform === 'win32') await new Promise((resolve, reject) => {
-    const killer = spawn(path.join(process.env.SystemRoot, 'System32', 'taskkill.exe'), ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, shell: false, stdio: 'ignore' });
-    killer.once('error', reject); killer.once('close', code => code === 0 || child.exitCode !== null ? resolve() : reject(protocol.error('UPLOAD_STOP_FAILED', 'Uploader process tree could not be stopped.')));
-  });
-  else { try { process.kill(-child.pid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; } }
-}
 async function pulseDtr(port, signal) {
   if (signal.aborted) throw protocol.error('CANCELLED', 'Upload cancelled.');
   const { SerialPort } = require('serialport');
@@ -151,20 +143,15 @@ async function uploadCloudArtifact(record, request, { runtimeRoot, signal, onPro
       if (normalizeUploadExitCode(code, result?.signal, outputTail) !== 0) throw protocol.error('UPLOAD_FAILED', 'Uploader reported a fatal error or did not exit successfully.');
     }
     else {
-      const child = spawn(command.command, command.args, { shell: false, windowsHide: true, detached: process.platform !== 'win32', cwd: staging, stdio: ['ignore', 'pipe', 'pipe'] });
-      let stopping; const abort = () => { stopping ||= stopProcess(child); stopping.catch(() => {}); };
-      signal.addEventListener('abort', abort, { once: true }); if (signal.aborted) abort();
+      const child = spawnUploadProcess(command.command, command.args, { shell: false, windowsHide: true, detached: process.platform !== 'win32', cwd: staging, stdio: ['ignore', 'pipe', 'pipe'] });
       for (const stream of [child.stdout, child.stderr]) {
         const lines = readline.createInterface({ input: stream });
         stream.on('data', data => { outputTail = (outputTail + data.toString()).slice(-64 * 1024); });
         lines.on('line', log => { const match = log.match(/(\d+(?:\.\d+)?)\s*%/u); send({ log: log.slice(0, 8192), ...(match ? { progress: Math.min(99, Number(match[1])) } : {}) }); });
       }
-      try {
-        const { code, exitSignal } = await new Promise((resolve, reject) => { child.once('error', reject); child.once('close', (code, exitSignal) => resolve({ code, exitSignal })); });
-        if (stopping) await stopping;
-        if (signal.aborted) throw protocol.error('CANCELLED', 'Upload cancelled.');
-        if (normalizeUploadExitCode(code, exitSignal, outputTail) !== 0) throw protocol.error('UPLOAD_FAILED', `Uploader failed (exit code ${code}${exitSignal ? `, signal ${exitSignal}` : ''}).`);
-      } finally { signal.removeEventListener('abort', abort); }
+      const { code, exitSignal } = await settleUploadProcess(child, signal);
+      if (signal.aborted) throw protocol.error('CANCELLED', 'Upload cancelled.');
+      if (normalizeUploadExitCode(code, exitSignal, outputTail) !== 0) throw protocol.error('UPLOAD_FAILED', `Uploader failed (exit code ${code}${exitSignal ? `, signal ${exitSignal}` : ''}).`);
     }
     if (signal.aborted) throw protocol.error('CANCELLED', 'Upload cancelled.');
     send({ progress: 100 }); return { success: true, state: 'done', text: 'Upload complete.' };

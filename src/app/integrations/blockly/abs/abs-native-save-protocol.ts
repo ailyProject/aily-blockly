@@ -9,6 +9,7 @@ import type { AbsAcceptedSourceProof } from './abs-workspace-mode';
 
 export interface NativeSaveIdentity {
   version: 2; requestId: string; operation: ProjectPublicationOperation; inputDigest: string;
+  historyEnvironmentDigest?: string;
 }
 export interface NativeSaveOperationRef {
   operationId: string; request: NativeSaveIdentity; attachment: AbsProjectAttachment; executor: AbsStorageExecutor;
@@ -62,7 +63,8 @@ export function blockStatePublicationReference(request: AbsBlockStateUpdateReque
 export const nativeSaveError = (message: string, code = 'ABS_NATIVE_SAVE_OBSERVATION_INVALID') => new AbsSyncError(code, message);
 export function assertNativeSaveIdentity(value: NativeSaveIdentity): void {
   if (value?.version !== 2 || typeof value.requestId !== 'string' || !/^pub2-[A-Za-z0-9][A-Za-z0-9._:-]{0,121}$/.test(value.requestId)
-    || !['project_save', 'blocks_tidy', 'blocks_set_state', 'history_restore'].includes(value.operation) || !hash(value.inputDigest)) {
+    || !['project_save', 'blocks_tidy', 'blocks_set_state', 'history_restore'].includes(value.operation) || !hash(value.inputDigest)
+    || value.historyEnvironmentDigest !== undefined && (value.operation !== 'history_restore' || !hash(value.historyEnvironmentDigest))) {
     throw nativeSaveError('Native durable saves require version 2, a reserved pub2 request ID and the original input digest.', 'ABS_NATIVE_SAVE_REQUEST_INVALID');
   }
 }

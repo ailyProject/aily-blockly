@@ -70,46 +70,46 @@ describe('Coder dependency installation and recovery', () => {
     switchToCloud();
     expect(localSession.signal.aborted).toBeTrue();
     expect(project.getProjectDependencyStatus('/project')).toBe('idle');
-    expect(npm.hasPendingCloudDependencyPreparation('/project')).toBeFalse();
+    expect(npm.hasPendingCoderDependencyPreparation('/project')).toBeFalse();
 
     const signal = new AbortController().signal;
-    await npm.prepareCoderCloudBuildDependencies('/project', session, signal);
-    await npm.prepareCoderCloudBuildDependencies('/project', session, signal);
+    await npm.prepareCoderBuildDependencies('/project', session, signal);
+    await npm.prepareCoderBuildDependencies('/project', session, signal);
 
     expect(npm.installedOk).toHaveBeenCalledOnceWith('/project', session, jasmine.any(Object));
     expect(npm.ensureCloudLibrarySources).toHaveBeenCalledOnceWith('/project', session, undefined);
     expect(npm.installBoardDeps).toHaveBeenCalledOnceWith(session, { showSuccessNotice: false, prepareCloudSources: false });
     expect(npm.application.materializeCoderProjectLibraries).not.toHaveBeenCalled();
     expect(project.getProjectDependencyStatus('/project')).toBe('ready');
-    expect(npm.hasPendingCloudDependencyPreparation('/project')).toBeFalse();
+    expect(npm.hasPendingCoderDependencyPreparation('/project')).toBeFalse();
   });
 
-  it('joins an existing cloud installation and cancels only the waiting build', async () => {
-    switchToCloud();
+  for (const backend of ['cloud', 'local']) it(`joins existing ${backend} installation and cancels only the waiting build`, async () => {
+    if (backend === 'cloud') switchToCloud();
     let enterPlatform!: () => void;
     let finishPlatform!: () => void;
     const platformStarted = new Promise<void>(resolve => { enterPlatform = resolve; });
     const platform = new Promise<void>(resolve => { finishPlatform = resolve; });
     npm.installBoardDeps.and.callFake(() => { enterPlatform(); return platform; });
     const installation = npm.ensureProjectAndBoardDeps('/project', undefined, session);
-    expect(npm.hasPendingCloudDependencyPreparation('/project')).toBeTrue();
+    expect(npm.hasPendingCoderDependencyPreparation('/project')).toBeTrue();
     const stop = new AbortController();
-    const waiting = npm.prepareCoderCloudBuildDependencies('/project', session, stop.signal);
-    const otherBuild = npm.prepareCoderCloudBuildDependencies('/project', session, new AbortController().signal);
+    const waiting = npm.prepareCoderBuildDependencies('/project', session, stop.signal);
+    const otherBuild = npm.prepareCoderBuildDependencies('/project', session, new AbortController().signal);
     const cancelled = expectAsync(waiting).toBeRejectedWith(jasmine.objectContaining({ code: 'CANCELLED' }));
 
     await platformStarted;
     stop.abort();
     await cancelled;
     expect(session.signal.aborted).toBeFalse();
-    expect(npm.hasPendingCloudDependencyPreparation('/project')).toBeTrue();
+    expect(npm.hasPendingCoderDependencyPreparation('/project')).toBeTrue();
     finishPlatform();
     await expectAsync(installation).toBeResolvedTo(true);
     await expectAsync(otherBuild).toBeResolved();
 
     expect(npm.installBoardDeps).toHaveBeenCalledTimes(1);
     expect(project.getProjectDependencyStatus('/project')).toBe('ready');
-    expect(npm.hasPendingCloudDependencyPreparation('/project')).toBeFalse();
+    expect(npm.hasPendingCoderDependencyPreparation('/project')).toBeFalse();
   });
 
   it('cannot use preparation from the previous backend generation after settings change again', async () => {
@@ -120,7 +120,7 @@ describe('Coder dependency installation and recovery', () => {
     const platform = new Promise<void>(resolve => { finishPlatform = resolve; });
     npm.installBoardDeps.and.callFake(() => { enterPlatform(); return platform; });
     const cloudSession = session;
-    const waiting = npm.prepareCoderCloudBuildDependencies('/project', cloudSession, new AbortController().signal);
+    const waiting = npm.prepareCoderBuildDependencies('/project', cloudSession, new AbortController().signal);
     const obsolete = expectAsync(waiting).toBeRejectedWith(jasmine.objectContaining({ code: 'PROJECT_DEPENDENCY_CANCELLED' }));
 
     await platformStarted;
@@ -132,7 +132,7 @@ describe('Coder dependency installation and recovery', () => {
 
     expect(localSession).not.toBe(cloudSession);
     expect(cloudSession.signal.aborted).toBeTrue();
-    expect(npm.hasPendingCloudDependencyPreparation('/project')).toBeFalse();
+    expect(npm.hasPendingCoderDependencyPreparation('/project')).toBeFalse();
     expect(project.getProjectDependencyStatus('/project')).toBe('idle');
   });
 
@@ -182,7 +182,7 @@ describe('Coder dependency installation and recovery', () => {
     expect(project.hasCoderCloudPreflightFailure('/project')).toBeTrue();
     expect(canOfferLocalBuildFallback(unsupported)).toBeFalse();
 
-    await npm.prepareCoderCloudBuildDependencies('/project', session, new AbortController().signal);
+    await npm.prepareCoderBuildDependencies('/project', session, new AbortController().signal);
     expect(project.hasCoderCloudPreflightFailure('/project')).toBeTrue();
     expect(npm.installBoardDeps).toHaveBeenCalledTimes(1);
     project.getCloudBoardProfile.and.rejectWith(unsupported);
@@ -378,24 +378,20 @@ describe('Coder dependency installation and recovery', () => {
     expect(npm.application.updateNotice.calls.mostRecent().args[0].state).toBe('error');
   });
 
-  it('rejects unknown readiness and offers a complete retry before admitting execution', fakeAsync(() => {
-    let error: any;
-    npm.assertCoderDependenciesReady('/project').catch((value: any) => { error = value; });
-    flushMicrotasks();
-    expect(error.state).toBe('warn');
-    expect(lifecycle.getStatus('/project')).toBe('error');
-    expect(npm.cmdService.runAsync).not.toHaveBeenCalled();
-    const notice = npm.application.updateNotice.calls.mostRecent().args[0];
-    notice.onRetry(); notice.onRetry();
-    flushMicrotasks();
-    expect(npm.installBoardDeps).toHaveBeenCalledTimes(1);
+  it('leaves an idle session recoverable until the first local build prepares it', async () => {
+    await expectAsync(npm.assertCoderDependenciesReady('/project')).toBeRejectedWith(jasmine.objectContaining({
+      state: 'warn', code: 'CODER_DEPENDENCY_NOT_READY', fullStdErr: 'Coder dependency preparation status: idle.',
+    }));
+    expect(lifecycle.getStatus('/project')).toBe('idle');
+    expect(npm.application.updateNotice).not.toHaveBeenCalled();
+    expect(npm.installedOk).not.toHaveBeenCalled();
+
+    await npm.prepareCoderBuildDependencies('/project', session, new AbortController().signal);
+    expect(npm.installBoardDeps).toHaveBeenCalledOnceWith(session, { showSuccessNotice: false });
     expect(project.syncCurrentBoardConfig).toHaveBeenCalledOnceWith(session);
     expect(lifecycle.getStatus('/project')).toBe('ready');
-    error = undefined;
-    npm.assertCoderDependenciesReady('/project').catch((value: any) => { error = value; });
-    flushMicrotasks();
-    expect(error).toBeUndefined();
-  }));
+    await expectAsync(npm.assertCoderDependenciesReady('/project')).toBeResolved();
+  });
 
   for (const state of ['installing', 'error']) {
     it(`rejects execution during ${state} without overwriting the install notice`, async () => {
@@ -562,6 +558,58 @@ describe('Coder dependency installation and recovery', () => {
     await expectAsync(npm.installBoardDependencies({ boardDependencies: { '@aily-project/sdk-esp32': '3.3.1' } }, false, true, session))
       .toBeRejectedWithError('NPM.DEPENDENCY_INCOMPLETE');
     expect(npm.application.updateNotice.calls.allArgs().some(([notice]: any[]) => notice.state === 'done')).toBeFalse();
+  });
+
+  it('reports the unavailable pinned SDK and retries that same version before unlocking builds', async () => {
+    const name = '@aily-project/sdk-esp32';
+    const version = '1.0.0';
+    const files = new Set<string>();
+    window['path'].isExists = (file: string) => files.has(file);
+    const board = { boardDependencies: { [name]: version } };
+    npm.installBoardDeps.and.callFake(() => npm.installBoardDependencies(board, false, true, session));
+    npm.cmdService.runAsyncChecked.and.rejectWith(new Error(
+      `npm error code ETARGET\nnpm error notarget No matching version found for ${name}@${version}.`,
+    ));
+
+    await expectAsync(npm.ensureProjectAndBoardDeps('/project', undefined, session)).toBeResolvedTo(false);
+    expect(project.getProjectPlatformDependencyFailure('/project')).toEqual({
+      packageName: name, version, disposition: 'unavailable',
+    });
+    expect(project.getProjectPlatformDependencyFailure('/other')).toBeUndefined();
+    expect(npm.application.updateNotice.calls.mostRecent().args[0].detail).toContain(`${name}@${version}`);
+    expect(window['npm'].run).not.toHaveBeenCalled();
+    await expectAsync(npm.prepareLocalCompileBackend('/project', () => false, () => {}))
+      .toBeRejectedWith(jasmine.objectContaining({ buildOutcome: 'not-started',
+        details: { dependencyFailure: { packageName: name, version, disposition: 'unavailable' } } }));
+
+    npm.cmdService.runAsyncChecked.and.callFake(async () => {
+      ['/sdk/esp32_1.0.0', '/sdk/esp32_1.0.0/boards.txt', '/sdk/esp32_1.0.0/platform.txt']
+        .forEach(file => files.add(file));
+    });
+    await expectAsync(npm.ensureProjectAndBoardDeps('/project', undefined, session)).toBeResolvedTo(true);
+    expect(npm.cmdService.runAsyncChecked.calls.allArgs().map(([command]: [string]) => command)).toEqual([
+      'node "/child/scripts/install-versioned-platform-resource.js" "@aily-project/sdk-esp32" "1.0.0"',
+      'node "/child/scripts/install-versioned-platform-resource.js" "@aily-project/sdk-esp32" "1.0.0"',
+      'node "/child/scripts/install-versioned-platform-resource.js" "@aily-project/sdk-esp32" "1.0.0"',
+    ]);
+    expect(project.getProjectDependencyStatus('/project')).toBe('ready');
+    expect(project.getProjectPlatformDependencyFailure('/project')).toBeUndefined();
+  });
+
+  it('does not mistake a transport error or a different missing npm package for an unavailable SDK', async () => {
+    const name = '@aily-project/sdk-esp32';
+    const version = '1.0.0';
+    const board = { boardDependencies: { [name]: version } };
+    window['path'].isExists = () => false;
+    for (const [message, disposition] of [
+      ['npm error code ETIMEDOUT', 'retryable'],
+      ['npm error code ETARGET\nnpm error notarget No matching version found for transitive-package@1.0.0.', 'blocked'],
+    ]) {
+      npm.cmdService.runAsyncChecked.and.rejectWith(new Error(message));
+      await expectAsync(npm.installBoardDependencies(board, false, true, session)).toBeRejectedWith(jasmine.objectContaining({
+        details: { dependencyFailure: { packageName: name, version, disposition } },
+      }));
+    }
   });
 
   it('stages an incomplete pinned SDK without running postinstall in the shared npm prefix', async () => {

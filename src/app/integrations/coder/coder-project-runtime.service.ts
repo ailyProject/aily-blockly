@@ -6,7 +6,8 @@ import { NoticeService, WorkflowService } from '@core/app-shell/public-api';
 import { CmdService, LogService } from '@core/platform/public-api';
 import { ProjectService, CODER_BOARD_REQUIRED_MESSAGE, type CoderExecutionPort } from '@domain/project/public-api';
 import { BuilderService, CompileService, BUILD_APPLICATION_PORT } from '@domain/build/public-api';
-import { SerialService, UploaderService, DEVICE_APPLICATION_PORT, selectSerialPort } from '@domain/device/public-api';
+import { SerialService, UploaderService, DEVICE_APPLICATION_PORT, assertSerialRetryDevice,
+  selectSerialPort, throwIfUploadCancelled } from '@domain/device/public-api';
 import { NpmService, DEPENDENCY_APPLICATION_PORT } from '@domain/dependencies/public-api';
 import { BuildApplicationAdapter } from '../build/build-application.adapter';
 import { DeviceApplicationAdapter } from '../device/device-application.adapter';
@@ -90,10 +91,10 @@ export class CoderProjectRuntimeService implements CoderExecutionPort {
     return this.sessions.get(this.key(path))?.state || { build: 'default', upload: 'default' };
   }
 
-  canJoinCloudDependencyPreparation(path = this.projects.currentProjectPath): boolean {
+  canJoinDependencyPreparation(path = this.projects.currentProjectPath): boolean {
     if (!this.isActive(path) || this.projects.getProjectDependencyStatus(path) !== 'installing') return false;
     const session = this.sessions.get(this.key(path));
-    return session?.injector.get(NpmService).hasPendingCloudDependencyPreparation(path) === true;
+    return session?.injector.get(NpmService).hasPendingCoderDependencyPreparation(path) === true;
   }
 
   getSession(path: string): CoderProjectSession {
@@ -122,7 +123,7 @@ export class CoderProjectRuntimeService implements CoderExecutionPort {
     this.sessions.set(key, session);
     session.notice.stateSubject.subscribe(notice => {
       if (notice?.state === 'doing' && !notice.stop && session.busy === 'build'
-        && child.get(CompileService).isWaitingForCloudDependencies()) {
+        && child.get(CompileService).isWaitingForDependencies()) {
         const stop = () => {
           if (this.isActive(path) && session.busy === 'build' && session.state.notice?.stop === stop) this.cancel(path, 'build');
         };
@@ -171,20 +172,25 @@ export class CoderProjectRuntimeService implements CoderExecutionPort {
 
   private async run(path: string, kind: 'build' | 'upload',
     execute: (session: CoderProjectSession, cloudPreflightCurrent?: () => boolean) => Promise<any>,
-    { repairLocalDependencies = false, preprocessOnly = false, requestBoundFallback = false, joinCloudDependencyPreparation = false } = {}): Promise<any> {
+    { repairLocalDependencies = false, preprocessOnly = false, requestBoundFallback = false, explicitLocalBuild = false,
+      joinDependencyPreparation = false } = {}): Promise<any> {
     if (this.projects.isProjectTransitionInProgress(path)) throw new Error('工程配置正在更新，请完成后再编译或上传。');
     const dependencyBlock = this.projects.getProjectDependencyBlockMessage(path);
-    const joiningCloudPreparation = dependencyBlock && joinCloudDependencyPreparation && this.canJoinCloudDependencyPreparation(path);
-    const recoverCloudPreflight = dependencyBlock && requestBoundFallback && this.isActive(path)
+    const joiningPreparation = dependencyBlock && joinDependencyPreparation && this.canJoinDependencyPreparation(path);
+    const recoverCloudPreflight = dependencyBlock && (requestBoundFallback || explicitLocalBuild) && this.isActive(path)
       && this.projects.hasCoderCloudPreflightFailure(path);
-    if (dependencyBlock && !repairLocalDependencies && !recoverCloudPreflight && !joiningCloudPreparation) {
-      throw Object.assign(new Error(dependencyBlock), { state: 'warn' });
+    if (dependencyBlock && !repairLocalDependencies && !recoverCloudPreflight && !joiningPreparation) {
+      const dependencyFailure = this.projects.getProjectPlatformDependencyFailure(path);
+      throw Object.assign(new Error(dependencyBlock), { state: 'warn',
+        ...(explicitLocalBuild || dependencyFailure ? { buildOutcome: 'not-started' } : {}),
+        ...(dependencyFailure ? { code: 'CODER_PLATFORM_DEPENDENCY_FAILED',
+          details: { dependencyFailure } } : {}) });
     }
     const session = this.getSession(path);
     if (session.busy) throw new Error(`工程正在${session.busy === 'build' ? '编译' : '上传'}: ${path}`);
-    const prepareCloudPreflight = requestBoundFallback && joinCloudDependencyPreparation && this.isActive(path)
-      && (joiningCloudPreparation || (!dependencyBlock && this.projects.getProjectDependencyStatus(path) === 'idle'
-        && session.project.isCloudBuild(path)));
+    const prepareCloudPreflight = requestBoundFallback && joinDependencyPreparation && this.isActive(path)
+      && session.project.isCloudBuild(path)
+      && (joiningPreparation || (!dependencyBlock && this.projects.getProjectDependencyStatus(path) === 'idle'));
     // A settings change can leave the old dependency session in the registry until the new owner is requested.
     if (prepareCloudPreflight) session.project.getProjectDependencySession(path);
     const cloudPreflightCurrent = recoverCloudPreflight || prepareCloudPreflight ? this.projects.captureCurrentProjectGuard() : undefined;
@@ -227,7 +233,8 @@ export class CoderProjectRuntimeService implements CoderExecutionPort {
     const recordCloudFailure = options.localFallback?.recordCloudFailure;
     const requestBoundFallback = !!options.requestId && !options.preprocessOnly && !options.clearCache
       && !!(recordCloudFailure || options.localFallback?.local);
-    const joinCloudDependencyPreparation = !options.preprocessOnly && !options.clearCache && !options.localFallback?.local;
+    const explicitLocalBuild = options.backend === 'local';
+    const joinDependencyPreparation = !options.preprocessOnly && !options.clearCache && !options.localFallback?.local && !explicitLocalBuild;
     return this.run(path, 'build', async (session, cloudPreflightCurrent) => {
       const builder = session.injector.get(BuilderService);
       if (options.clearCache) await builder.clearBuildCache(path);
@@ -242,7 +249,7 @@ export class CoderProjectRuntimeService implements CoderExecutionPort {
           assertActiveProject();
         }),
       } });
-    }, { preprocessOnly: options.preprocessOnly, requestBoundFallback, joinCloudDependencyPreparation });
+    }, { preprocessOnly: options.preprocessOnly, requestBoundFallback, explicitLocalBuild, joinDependencyPreparation });
   }
 
   async resolvePort(path: string, requestedPort?: string) {
@@ -254,17 +261,21 @@ export class CoderProjectRuntimeService implements CoderExecutionPort {
     return { session, ports, selection };
   }
 
-  async upload(path: string, port?: string): Promise<any> {
+  async upload(path: string, port?: string, signal?: AbortSignal, serialRetryDevice?: unknown): Promise<any> {
+    throwIfUploadCancelled(signal);
     if (!await this.projects.ensureCoderBoardSelected(path)) {
       return { state: 'warn', text: CODER_BOARD_REQUIRED_MESSAGE, buildOutcome: 'not-started' };
     }
     return this.run(path, 'upload', async session => {
+      throwIfUploadCancelled(signal);
       if (this.isActive(path)) this.capturePort(session);
       const uploader = session.injector.get(UploaderService);
       let device = '';
       if (uploader.requiresLocalPort()) {
         const { selection } = await this.resolvePort(path, port);
+        throwIfUploadCancelled(signal);
         if (!selection.selected) throw new Error(selection.message);
+        assertSerialRetryDevice(serialRetryDevice, selection.selected);
         session.serial.currentPort = selection.selected.name;
         session.serial.currentPortInfo = { ...selection.selected };
         device = `${selection.selected.type || 'serial'}:${selection.selected.name}`;
@@ -275,7 +286,7 @@ export class CoderProjectRuntimeService implements CoderExecutionPort {
           this.serial.currentPortInfo = session.serial.currentPortInfo;
         }
       }
-      try { return await uploader.upload(); }
+      try { return signal ? await uploader.upload(path, port, undefined, undefined, signal) : await uploader.upload(); }
       finally { if (device) this.uploadDevices.delete(device); }
     });
   }

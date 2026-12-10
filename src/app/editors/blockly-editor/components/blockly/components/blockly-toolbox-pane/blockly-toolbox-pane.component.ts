@@ -900,7 +900,7 @@ export class BlocklyToolboxPaneComponent implements OnInit, AfterViewInit, OnDes
       return;
     }
 
-    if (this.blocklyService.isLibraryUsedByCurrentProject(libraryPath)) {
+    if (!item.libraryLoadFailed && this.blocklyService.isLibraryUsedByCurrentProject(libraryPath)) {
       this.message.warning(this.translate.instant('LIB_MANAGER.LIB_IN_USE'), { nzDuration: 5000 });
       return;
     }
@@ -914,14 +914,25 @@ export class BlocklyToolboxPaneComponent implements OnInit, AfterViewInit, OnDes
 
     try {
       this.message.loading(`${this.getLibraryDisplayName(item)} ${this.translate.instant('LIB_MANAGER.UNINSTALLING')}...`);
-      await this.projectService.changeLibraries('remove', [libraryName]);
-      if (current()) {
-        stage = 'runtime-rebuild';
-        retry = this.projectService.captureBlocklyLibraryRuntimeRetry(projectPath, current);
-        await this.projectService.rebuildBlocklyRuntimeAfterLibraryChange(projectPath);
+      // A read-only preview does not contain the complete document in live Blockly.
+      // The recovery entrypoint checks use against the original document first.
+      const repaired = item.libraryLoadFailed && await this.projectService.tryRepairBlocklyLibraries('remove', [libraryName]);
+      if (!repaired && current()) {
+        if (item.libraryLoadFailed && this.blocklyService.isLibraryUsedByCurrentProject(libraryPath)) {
+          const inUse = this.translate.instant('LIB_MANAGER.LIB_IN_USE');
+          this.message.warning(inUse, { nzDuration: 5000 });
+          if (workflowStarted) this.workflowService.finishInstall(false, inUse);
+          return;
+        }
+        await this.projectService.changeLibraries('remove', [libraryName]);
+        if (current()) {
+          stage = 'runtime-rebuild';
+          retry = this.projectService.captureBlocklyLibraryRuntimeRetry(projectPath, current);
+          await this.projectService.rebuildBlocklyRuntimeAfterLibraryChange(projectPath);
+        }
       }
 
-      this.message.success(`${this.getLibraryDisplayName(item)} ${this.translate.instant('LIB_MANAGER.UNINSTALLED')}`);
+      if (current()) this.message.success(`${this.getLibraryDisplayName(item)} ${this.translate.instant('LIB_MANAGER.UNINSTALLED')}`);
       if (workflowStarted) {
         this.workflowService.finishInstall(true);
       }

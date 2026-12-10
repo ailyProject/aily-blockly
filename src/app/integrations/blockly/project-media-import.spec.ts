@@ -1,4 +1,5 @@
-import { decodeProjectMedia, importProjectMedia, MediaImportRequest } from './project-media-import';
+import { decodeProjectMedia, decodeProjectU8g2Animation, importProjectMedia, MediaImportRequest } from './project-media-import';
+import type { U8g2AnimationDecodeRequest, U8g2AnimationDecodeResult } from '@domain/project/project-data/media/u8g2-animation';
 import { bindMediaImportTarget } from './project-media-target';
 import { readAbsSyntax } from './abs/abs-syntax';
 
@@ -30,6 +31,10 @@ describe('project media import asset boundary', () => {
     };
     const deps = { fs,
       decode: async (r: any) => ({ ...r, frames: [new Uint8Array([0xf8, 0, 0x07, 0xe0])] }),
+      decodeU8g2Animation: async (r: U8g2AnimationDecodeRequest): Promise<U8g2AnimationDecodeResult> => ({
+        ...r, schemaVersion: 1, encoding: 'xbm-lsb-row-v1', frames: [new Uint8Array([129])],
+        sourceName: r.fileName, sourceType: r.mimeType,
+      }),
       put: async (r: any) => { packed.push(r.value); return { $ailyData: { schemaVersion: 1, id: 'sha256:' + 'a'.repeat(64), logicalType: 'binary', codec: r.codec, storage: 'raw-v1', rawLength: r.value.length, storedLength: r.value.length } } as any; },
       assertCurrent: () => { if (!current) throw new Error('Project changed'); },
     };
@@ -113,6 +118,49 @@ describe('project media import asset boundary', () => {
     expect(block.parameters[0].token?.raw).toBe(result.absArgument);
     expect(f.packed[0]).toEqual(new Uint8Array([0, 0, 255, 1, 0, 0]));
   });
+  it('imports a registered OLED animation field as a reusable XBM frames reference', async () => {
+    const f = fixture();
+    f.files.set('/project/animation.gif', new Uint8Array([1, 2, 3]));
+    const blockType = 'screen_animation';
+    const definitions = {
+      types: [blockType], registered: () => true, assertCurrent: () => {},
+      get: () => ({ type: blockType, output: 'Animation', args0: [{ type: 'field_u8g2_animation', name: 'DATA',
+        width: 9, height: 1, fps: 6, maxFrames: 2, dither: true, threshold: 80 }] }),
+    };
+    f.deps.decode = async () => { throw new Error('TFT decoder was used for OLED animation'); };
+    f.deps.decodeU8g2Animation = async request => {
+      expect(request).toEqual(jasmine.objectContaining({ width: 9, height: 1, fps: 6, maxFrames: 2,
+        threshold: 80, dither: true, fit: 'contain', mimeType: 'image/gif' }));
+      return { ...request, schemaVersion: 1, encoding: 'xbm-lsb-row-v1',
+        frames: [new Uint8Array([129, 1]), new Uint8Array([2, 0])], sourceName: request.fileName, sourceType: request.mimeType };
+    };
+    const result = await importProjectMedia('/project', { source: 'animation.gif', target: { blockType } }, f.deps,
+      target => bindMediaImportTarget(target, definitions, () => {}));
+    expect(result.ok).toBeTrue();
+    if (!result.ok || result.kind !== 'u8g2_animation') return;
+    expect(result).toEqual(jasmine.objectContaining({ blockType, fieldName: 'DATA', fieldType: 'field_u8g2_animation', decodedBytes: 4 }));
+    expect(result.value).toEqual({ schemaVersion: 1, encoding: 'xbm-lsb-row-v1', width: 9, height: 1, fps: 6,
+      maxFrames: 2, dither: true, threshold: 80, frameCount: 2,
+      frames: jasmine.objectContaining({ $ailyData: jasmine.objectContaining({ codec: 'u8g2-xbm-frames-v1', rawLength: 4 }) }),
+      sourceName: 'animation.gif', sourceType: 'image/gif', sourcePath: result.sourcePath });
+    expect(f.packed[0]).toEqual(new Uint8Array([129, 1, 2, 0]));
+    expect(f.written).toEqual([`/project/${result.sourcePath}`]);
+    const [block] = readAbsSyntax(`# ABS Schema: 2\n${result.absExpression}`);
+    expect(block.type).toBe(blockType);
+    expect(block.parameters[0].token?.raw).toBe(result.absArgument);
+    expect(JSON.parse(result.absArgument)).toEqual(result.value);
+  });
+  it('rejects mismatched OLED frame data and invalid requests before preserving media', async () => {
+    const f = fixture();
+    const request: MediaImportRequest = { kind: 'u8g2_animation', source: '/input.png', width: 8, height: 1, maxFrames: 2 };
+    const decode = f.deps.decodeU8g2Animation;
+    f.deps.decodeU8g2Animation = async r => ({ ...await decode(r), frames: [new Uint8Array([0, 1])] });
+    for (const candidate of [{ ...request, height: 129 }, { ...request, maxFrames: 1801 }, { ...request, format: 'rgb565' as const }, request]) {
+      expect((await importProjectMedia('/project', candidate, f.deps)).ok).toBeFalse();
+    }
+    expect(f.written).toEqual([]);
+    expect(f.packed).toEqual([]);
+  });
   it('uses the native field defaults and contain mode for a TFT target and rejects an ambiguous target', async () => {
     const f = fixture();
     f.files.set('/project/image.png', new Uint8Array([1, 2, 3]));
@@ -162,6 +210,18 @@ describe('project media import asset boundary', () => {
     });
     expect(result.firstFrame).toEqual({ source: { width: 2, height: 1 }, content: { x: 0, y: 1, width: 2, height: 1 } });
     expect(result.frames).toEqual([new Uint8Array([0, 0, 0, 0, 0xf8, 0, 0xf8, 0, 0, 0, 0, 0])]);
+  });
+  it('contains a real worker frame while keeping the existing stretch default', async () => {
+    const pixels = await png(2, 1, context => {
+      context.fillStyle = '#fff';
+      context.fillRect(0, 0, 2, 1);
+    });
+    const request: U8g2AnimationDecodeRequest = { type: 'decode', requestId: 1, fileName: 'image.png', mimeType: 'image/png',
+      buffer: pixels.slice().buffer as ArrayBuffer, width: 2, height: 3, fps: 1, maxFrames: 1, dither: false, threshold: 127 };
+    const stretched = await decodeProjectU8g2Animation(request);
+    const contained = await decodeProjectU8g2Animation({ ...request, buffer: pixels.slice().buffer as ArrayBuffer, fit: 'contain' });
+    expect(stretched.frames).toEqual([new Uint8Array([3, 3, 3])]);
+    expect(contained.frames).toEqual([new Uint8Array([0, 3, 0])]);
   });
   it('rejects paths escaping or traversing links and stops if the resolved field goes stale', async () => {
     const f = fixture();

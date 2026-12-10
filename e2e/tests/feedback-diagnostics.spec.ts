@@ -43,7 +43,7 @@ const PRIVATE_USER_PATH = `C:\\Users\\${PRIVATE_OS_USERNAME}\\workspace\\src\\pa
 const REDACTED_USER_PATH = 'C:\\Users\\[USER]\\workspace\\src\\partitions.csv';
 const DIAGNOSTIC_TEXT_MAX_BYTES = 32 * 1024;
 const ISSUE_FOOTER = '> This issue was sent by the user using the built-in feedback function.';
-const EXPECTED_PAYLOAD_KEYS = ['contact', 'content', 'email', 'label', 'timestamp', 'title'];
+const EXPECTED_PAYLOAD_KEYS = ['contact', 'content', 'email', 'label', 'product', 'timestamp', 'title'];
 
 const feedbackCases: ReadonlyArray<{
   label: FeedbackLabel;
@@ -94,14 +94,23 @@ test.describe('反馈诊断正文', () => {
         environment: homeEnvironment(temporaryHome),
       });
       try {
-        const mainWindow = await getMainWindow(launched.app);
-        await mainWindow.waitForLoadState('domcontentloaded').catch(() => {});
         const capturedRequests: FeedbackRequestPayload[] = [];
 
-        await mainWindow.route('**/api/v1/feedback/submit', async (route) => {
+        // Install the mock before opening the form. Feedback submits from a
+        // separate BrowserWindow, so a route on the main page would miss it.
+        await launched.app.context().route(url => /\/api\/v1\/feedback\/submit\/?$/.test(url.pathname), async (route) => {
           const request = route.request();
+          const headers = {
+            'access-control-allow-origin': request.headers()['origin'] || '*',
+            'access-control-allow-methods': 'POST, OPTIONS',
+            'access-control-allow-headers': request.headers()['access-control-request-headers'] || 'content-type',
+          };
+          if (request.method() === 'OPTIONS') {
+            await route.fulfill({ status: 204, headers });
+            return;
+          }
           if (request.method() !== 'POST') {
-            await route.fulfill({ status: 204 });
+            await route.fulfill({ status: 405, headers });
             return;
           }
 
@@ -112,6 +121,7 @@ test.describe('反馈诊断正文', () => {
           capturedRequests.push(body as FeedbackRequestPayload);
           await route.fulfill({
             status: 200,
+            headers,
             contentType: 'application/json',
             body: JSON.stringify({
               status: 201,
@@ -121,6 +131,8 @@ test.describe('反馈诊断正文', () => {
           });
         });
 
+        const mainWindow = await getMainWindow(launched.app);
+        await mainWindow.waitForLoadState('domcontentloaded').catch(() => {});
         await dismissBlockingLoginDialog(mainWindow);
         await openBlocklyProject(mainWindow, projectPath);
         await expect(mainWindow.locator('app-blockly-editor')).toBeVisible();
@@ -133,7 +145,12 @@ test.describe('反馈诊断正文', () => {
 
         for (const [caseIndex, feedbackCase] of feedbackCases.entries()) {
           await openFeedbackDialog(mainWindow);
-          const dialog = mainWindow.locator('app-feedback-dialog');
+          const feedbackWindow = () => launched.app.windows().find((page) => (
+            page !== mainWindow && !page.isClosed() && /#\/feedback(?:[/?]|$)/.test(page.url())
+          ));
+          await expect.poll(() => Boolean(feedbackWindow()), { message: '反馈表单应打开在独立窗口中' }).toBe(true);
+          const window = feedbackWindow()!;
+          const dialog = window.locator('app-feedback-dialog');
           await expect(dialog).toBeVisible();
 
           const radios = dialog.locator('nz-radio-group input[type="radio"]');
@@ -161,10 +178,11 @@ test.describe('反馈诊断正文', () => {
 
           await dialog.locator('app-base-dialog .footer button').click();
           await expect.poll(() => capturedRequests.length).toBe(caseIndex + 1);
-          await expect(dialog).toHaveCount(0);
+          await expect.poll(() => window.isClosed(), { message: '提交成功后应关闭反馈窗口' }).toBe(true);
 
           const payload = capturedRequests[caseIndex];
           expect(payload).toBeDefined();
+          expect(payload['product']).toBe('blockly');
           expect(payload.label).toBe(feedbackCase.label);
           expect(payload.title).toBe(title);
           expect(payload.email).toBe(CONTACT_EMAIL);
@@ -186,6 +204,8 @@ test.describe('反馈诊断正文', () => {
           expectInOrder(content, [
             '## Issue Description',
             '## Environment',
+            '### aily Chat',
+            '### Window and Displays',
             '## Diagnostics',
             '\n\n---\n\n',
             ISSUE_FOOTER,
@@ -207,7 +227,7 @@ test.describe('反馈诊断正文', () => {
           expect(/^\| Account Status Code \| (?:000|110|101|100|null) \|$/m.test(content)).toBe(true);
 
           const actualDiagnosticHeadings = content.match(/^### .+$/gm) || [];
-          expect(actualDiagnosticHeadings).toEqual(feedbackCase.diagnosticHeadings);
+          expect(actualDiagnosticHeadings).toEqual(['### aily Chat', '### Window and Displays', ...feedbackCase.diagnosticHeadings]);
           expect(content).toContain('### Project Dependencies\n\n```json\n{}\n```');
           expect(content).not.toContain('Board Dependencies');
           expect(diagnosticCodeBlockByteLength(content)).toBeLessThanOrEqual(DIAGNOSTIC_TEXT_MAX_BYTES);

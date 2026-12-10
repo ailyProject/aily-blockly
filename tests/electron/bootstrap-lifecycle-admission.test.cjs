@@ -1,8 +1,11 @@
 'use strict';
 const assert = require('node:assert/strict');
 const test = require('node:test');
+const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
+const { rootAttachment } = require('../../electron/project-file-lock-owner');
 const {
   bridgeFixture,
   mainRouteFixture,
@@ -13,6 +16,52 @@ const snapshot = (sourceProject = null, rendererGeneration = 7) => ({
   version: 1,
   sourceProject,
   rendererGeneration,
+});
+
+test('Coder build, save and load status use the registered view for an equivalent physical path', async (t) => {
+  const workspace = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'coder-workspace-'));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  const physicalRoot = path.join(workspace, 'projects');
+  const physical = path.join(physicalRoot, 'Arduino QA');
+  const other = path.join(physicalRoot, 'not-open');
+  const alias = path.join(workspace, 'runtime-view');
+  const registered = path.join(alias, path.basename(physical));
+  fs.mkdirSync(physical, { recursive: true });
+  fs.mkdirSync(other);
+  fs.symlinkSync(physicalRoot, alias, 'junction');
+
+  const { bridge, domain, window } = bridgeFixture(registered, 7, {
+    observesAbsDisk: () => false, buildFallbackControl: Symbol('buildFallbackControl'),
+  });
+  domain.getProjectMode = () => 'coder';
+  domain.isProjectDependencyPreparationInProgress = project => project === registered;
+  domain.coderProjects = [{ path: registered }];
+  window.fs = { captureProjectAttachment: project => rootAttachment(fs.realpathSync.native(project)) };
+  const calls = [];
+  bridge.coderRuntime = {
+    getSession: project => {
+      assert.equal(project, registered);
+      return { editorReady: true, busy: false, project: { save: async requested => {
+        calls.push(['save', requested]);
+        return { success: true };
+      } } };
+    },
+    build: async project => { calls.push(['build', project]); return { text: 'compiled' }; },
+  };
+  const run = (operation, requested) => bridge.executeOperation({ operation, path: requested, params: {} });
+  const status = await run('project_load_status', physical);
+  assert.equal(status.ready, true);
+  assert.equal(status.project, registered);
+  assert.equal(status.dependenciesPreparing, true);
+  assert.equal((await run('project_build', physical)).project, registered);
+  assert.equal((await run('project_save', physical)).ok, true);
+  assert.equal((await run('project_build', other)).buildOutcome, 'not-started');
+  assert.equal((await run('project_load_status', other)).ready, false);
+
+  window.fs.captureProjectAttachment = () => { throw new Error('Identity unavailable'); };
+  assert.equal((await run('project_build', registered)).ok, true);
+  assert.equal((await run('project_build', physical)).buildOutcome, 'not-started');
+  assert.deepEqual(calls, [['build', registered], ['save', registered], ['build', registered]]);
 });
 
 function navigationFixture() {
@@ -665,5 +714,6 @@ for (const source of ['', '/active']) test(`stopping a create during linked envi
   }
   assert.deepEqual(touchedSource, source ? ['close-graph', source, 'retire'] : []);
   assert.equal(f.domain.currentProjectPath, nextProject);
+  assert.deepEqual([...locked], [nextProject]);
   assert.equal(f.domain.projectLifecycle.owners.size, 0);
 });

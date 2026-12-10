@@ -1,16 +1,18 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { cp, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
+import { cp, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { expect, getMainWindow, launchAilyElectron, openBlocklyProject, test } from '../fixtures/electron-app';
+import { expect, getMainWindow, launchAilyElectron, openBlocklyProject, readAilyHostOperation, test } from '../fixtures/electron-app';
 
 const SOURCE = process.env['AILY_E2E_PROJECT'];
+const AGENT_ROOT = process.env['AILY_E2E_AGENT_ROOT'];
 const hash = (text: string) => `sha256:${createHash('sha256').update(text).digest('hex')}`;
 
 for (const minimap of [true, false]) {
   test(`AI ABS publication refreshes the minimap and code preview (minimap=${minimap})`, async ({}, testInfo) => {
-    test.skip(!SOURCE, 'Set AILY_E2E_PROJECT to an installed Blockly project.');
-    const root = await mkdtemp(path.join(os.tmpdir(), 'aily-ai-minimap-'));
+    test.skip(!SOURCE || !AGENT_ROOT, 'Set AILY_E2E_PROJECT to an installed Blockly project and AILY_E2E_AGENT_ROOT to the built Agent source workspace.');
+    const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'aily-ai-minimap-')));
     const project = path.join(root, 'project');
     await cp(SOURCE!, project, { recursive: true, filter: source => ![
       '.git', '.aily', '.temp', '.build', '.log', '.workspace-history',
@@ -18,6 +20,7 @@ for (const minimap of [true, false]) {
     ].includes(path.basename(source)) });
     const launched = await launchAilyElectron({ config: { blockly: { minimap } } });
     const win = await getMainWindow(launched.app);
+    await win.addLocatorHandler(win.locator('app-login .login-close'), close => close.click());
     const errors: string[] = [];
     win.on('console', message => {
       if (/Minimap .*failed|Code generation error|Trying to end a gesture recursively/.test(message.text())) {
@@ -31,22 +34,8 @@ for (const minimap of [true, false]) {
         const realm = (document.querySelector('iframe[data-blockly-generator-runtime]') as HTMLIFrameElement).contentWindow as any;
         return realm.projectService.getBlocklyProjectLoadStatus(project).ready;
       }, project), {timeout: 60_000}).toBe(true);
-      const windowHandle = await launched.app.browserWindow(win);
-      const contentsId = await windowHandle.evaluate(window => window.webContents.id);
-      // The same host bridge used by Agent tools; receipts are issued by the real
-      // validate operation, and apply persists ABI/ABS before returning.
-      const operation = async (operation: string, params: Record<string, unknown>): Promise<any> => {
-        return launched.app.evaluate(({ ipcMain, webContents }, request) => new Promise((resolve, reject) => {
-          const channel = 'cli-bridge:blockly-live-operation:response';
-          const timer = setTimeout(() => { ipcMain.removeListener(channel, listener); reject(new Error(`Timed out: ${request.operation}`)); }, 40_000);
-          const listener = (_event: unknown, reply: any) => {
-            if (reply?.requestId !== request.requestId) return;
-            clearTimeout(timer); ipcMain.removeListener(channel, listener); resolve(reply);
-          };
-          ipcMain.on(channel, listener);
-          webContents.fromId(request.contentsId)!.send('cli-bridge:blockly-live-operation', request);
-        }), { contentsId, requestId: randomUUID(), path: project, operation, params });
-      };
+      const operation = (name: string, params: Record<string, unknown>) =>
+        readAilyHostOperation(launched.app, name, project, params, 45_000);
 
       const saved = await win.evaluate(async project => {
         const B = (window as any).Blockly, ws = (window as any).blocklyWorkspace;
@@ -82,14 +71,15 @@ for (const minimap of [true, false]) {
         const text = svg => Array.from(svg.querySelectorAll('text')).map((element: Element) => element.textContent).sort();
         const blocks = ws => ws.getAllBlocks(false).map(block => ({ id: block.id, type: block.type,
           text: text(block.getSvgRoot()), transform: block.getSvgRoot().getAttribute('transform') }));
-        const projection = mini?.dataset.minimapReady === 'true' ? blocks(main).map(block => {
+        const mainBlocks = blocks(main);
+        const projection = mini?.dataset['minimapReady'] === 'true' ? mainBlocks.map(block => {
           const root = Array.from(mini.querySelectorAll('[data-minimap-source]')).find(element =>
             element.getAttribute('data-minimap-source') === main.getBlockById(block.id).getRootBlock().getSvgRoot().id);
           const copies = root ? [root, ...root.querySelectorAll('[data-id]')].filter(element => element.tagName.toLowerCase() === 'g') : [];
           const copy = copies.find(element => element.getAttribute('data-id') === block.id);
           return { ...block, text: copy ? text(copy) : null, transform: copy?.getAttribute('transform') ?? null };
         }) : null;
-        return { main: blocks(main), mini: projection, duplicateModel: B.common.getAllWorkspaces().some(ws => ws.getInjectionDiv?.()?.closest('.blockly-minimap')), eventsEnabled: B.Events.isEnabled(),
+        return { main: mainBlocks, mini: projection, duplicateModel: B.common.getAllWorkspaces().some(ws => ws.getInjectionDiv?.()?.closest('.blockly-minimap')), eventsEnabled: B.Events.isEnabled(),
           mainNumber: main.getBlockById('minimap-number')?.getFieldValue('NUM') };
       });
       if (minimap) {
@@ -117,36 +107,41 @@ for (const minimap of [true, false]) {
       } else {
         expect((await snapshot()).mini).toBeNull();
       }
-      const exported = await operation('abs_projection', { version: 2, requestId: randomUUID(), initialize: true,
-        expectedAbiHash: hash(await readFile(path.join(project, 'project.abi'), 'utf8')) });
-      expect(exported.ok, JSON.stringify(exported)).toBe(true);
-      let source: string = exported.abs;
-      let base = exported.evidence.binding;
-      expect(source).toContain('1101');
-
       for (const [previous, next, addRoot] of [[1101, 2202, true], [2202, 4404, false]] as const) {
-        const start = source.indexOf(String(previous));
+        const exported = await operation('abs_recovery', { version: 2, requestId: randomUUID(), action: 'candidate_capture' });
+        const capture = { ...exported['capture'], sourceEncoding: exported['historySourceEncoding'] };
+        const source: string = capture.abs;
+        const stateMarker = source.indexOf('\n# @project-state:');
+        const programEnd = stateMarker < 0 ? source.length : stateMarker;
+        const program = source.slice(0, programEnd);
+        const start = program.indexOf(String(previous));
         expect(start).toBeGreaterThan(-1);
         const edits: Array<{ start: number; end: number; text: string }> = [
           { start, end: start + String(previous).length, text: String(next) },
         ];
-        if (addRoot) edits.push({ start: source.length, end: source.length, text: '\ntime_delay(math_number(3303))\n' });
+        if (addRoot) edits.push({ start: programEnd, end: programEnd, text: '\ntime_delay(math_number(3303))\n' });
         else {
-          const extra = /time_delay\(\s*math_number\((?:NUM=)?3303\)\s*\)/.exec(source);
-          expect(extra, source).not.toBeNull();
+          const extra = /time_delay\(\s*math_number\((?:NUM=)?3303\)\s*\)/.exec(program);
+          expect(extra, program).not.toBeNull();
           edits.push({ start: extra!.index, end: extra!.index + extra![0].length, text: '' });
         }
         edits.sort((a, b) => a.start - b.start);
         let candidate = source;
         for (const edit of [...edits].reverse()) candidate = candidate.slice(0, edit.start) + edit.text + candidate.slice(edit.end);
+        const prepared = spawnSync(process.execPath, [path.resolve(__dirname, '../fixtures/prepare-working-candidate.mjs'), AGENT_ROOT!, project], {
+          encoding: 'utf8', input: JSON.stringify({ capture, source: candidate, edits }), timeout: 20_000,
+        });
+        if (prepared.error) throw prepared.error;
+        expect(prepared.status, prepared.stderr).toBe(0);
+        const workingCandidate = JSON.parse(prepared.stdout);
         const requestId = randomUUID();
-        const validated = await operation('abs_validate', { version: 2, requestId, abs: candidate, base,
-          candidate: { hash: hash(candidate), bytes: Buffer.byteLength(candidate) }, sourceEdits: [edits] });
-        expect(validated.ok, JSON.stringify(validated)).toBe(true);
+        const validated = await operation('abs_validate', { version: 2, requestId, abs: candidate, workingCandidate,
+          candidate: { hash: hash(candidate), bytes: Buffer.byteLength(candidate) } });
+        expect(validated['receipt'].workingCandidate).toEqual(workingCandidate);
         const applied = await operation('abs_apply', { version: 2, requestId, abs: candidate,
-          validation: validated.receipt, chunk: true });
-        expect(applied.ok, JSON.stringify(applied)).toBe(true);
-        expect(applied.publication.status).toBe('COMMITTED');
+          workingCandidate, validation: validated['receipt'], chunk: true });
+        expect(applied['publication'].status).toBe('COMMITTED');
+        expect(applied['receipt'].workingCandidate).toEqual(workingCandidate);
 
         // Open an editor immediately after AI completion, while its minimap
         // refresh may still be pending; the refresh must not steal input focus.
@@ -179,14 +174,15 @@ for (const minimap of [true, false]) {
           (window as any).electronAPI.codeViewer.getState()))).toContain(`delay(${next})`);
         const saved = await readFile(path.join(project, 'project.abi'), 'utf8');
         expect(saved).toContain(String(next));
-        source = await readFile(path.join(project, 'project.abs'), 'utf8');
-        base = applied.evidence.binding;
+        const savedProgram = (await readFile(path.join(project, 'project.abs'), 'utf8')).split('\n# @project-state:')[0];
+        expect(savedProgram).toContain(String(next));
+        expect(savedProgram.includes('3303')).toBe(addRoot);
       }
       expect(errors).toEqual([]);
       await win.screenshot({ path: testInfo.outputPath(`ai-minimap-${minimap ? 'enabled' : 'disabled'}.png`) });
       await testInfo.attach('minimap-evidence', { contentType: 'application/json', body: JSON.stringify(await snapshot(), null, 2) });
     } catch (error) {
-      console.log('[minimap-state]', await win.evaluate(() => ({ focus: document.activeElement?.outerHTML,
+      console.log('[minimap-state]', await win.evaluate(() => ({ focus: document.activeElement?.outerHTML.slice(0, 240),
         workspaces: (window as any).Blockly?.common.getAllWorkspaces().map(ws => ({id: ws.id, blocks: ws.getAllBlocks(false).length,
           div: ws.getInjectionDiv?.()?.outerHTML.slice(0, 240)})) })).catch(() => null));
       await win.screenshot({ path: testInfo.outputPath('failure.png') }).catch(() => {});

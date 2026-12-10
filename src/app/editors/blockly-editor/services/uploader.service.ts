@@ -11,6 +11,12 @@ import {
   type FirmwareUploadOptions,
   type UploadRecoveryPolicy,
   getLinkUploadParam,
+  isSerialPortOpenBusy,
+  reportsFirmwareWrite,
+  serialUploadConflict,
+  throwIfUploadCancelled,
+  uploadCancellation,
+  UPLOAD_TIMEOUT,
 } from '@domain/device/public-api';
 
 import { NzMessageService } from "ng-zorro-antd/message";
@@ -103,7 +109,13 @@ export class _UploaderService {
   private cloudUploadFirmwarePath: string | null = null;
   // 覆盖编译、工具准备及本机烧录的整个云产物上传流程，取消前半程也必须等旧流程退出。
   private cloudUploadInProgress = false;
-  private uploadPromiseReject: any = null; // 保存 Promise 的 reject 函数
+  private activeUpload?: {
+    controller: AbortController;
+    started: boolean;
+    deadline?: ReturnType<typeof setTimeout>;
+    stopping?: Promise<unknown>;
+    cleanupUnconfirmed?: boolean;
+  };
   private initialized = false; // 防止重复初始化
 
   // 定义正则表达式，匹配常见的进度格式
@@ -147,8 +159,9 @@ export class _UploaderService {
 
     this.actionService.listen('upload-begin', async (action) => {
       try {
-        const result = action.payload?.preparedFirmware || action.payload?.reuseCloudFirmware || action.payload?.reuseExistingFirmware
-          ? await this.upload(action.payload) : await this.upload();
+        const prepared = action.payload?.preparedFirmware || action.payload?.reuseCloudFirmware || action.payload?.reuseExistingFirmware
+          ? action.payload : undefined;
+        const result = await this.upload(prepared, action.payload?.signal);
 
         return { success: true, result };
       } catch (msg) {
@@ -345,8 +358,9 @@ export class _UploaderService {
     this._builderService.isUploading = false;
   }
 
-  async upload(prepared?: FirmwareUploadRequest): Promise<UploadActionState> {
-    if (this.uploadInProgress || this.cloudUploadInProgress) {
+  async upload(prepared?: FirmwareUploadRequest, signal?: AbortSignal): Promise<UploadActionState> {
+    throwIfUploadCancelled(signal);
+    if (this.activeUpload || this.uploadInProgress || this.cloudUploadInProgress) {
       throw { state: 'warn', text: this.uploadT('BUSY_UPLOADING') };
     }
 
@@ -357,6 +371,10 @@ export class _UploaderService {
     this.streamId = null;
     this['shouldKillImmediately'] = false;
     this.uploadInProgress = true; // 立即设置为true，使取消功能生效
+    const active = { controller: new AbortController(), started: false } as NonNullable<_UploaderService['activeUpload']>;
+    this.activeUpload = active;
+    const forwardCancellation = () => this.cancel(signal?.reason);
+    signal?.addEventListener('abort', forwardCancellation, { once: true });
     let resourceRecovery: UploadRecoveryPolicy | undefined;
     let backendOperation: ReturnType<ProjectService['beginBuildBackendOperation']> | undefined;
     let cloudLocalUpload: any;
@@ -364,9 +382,6 @@ export class _UploaderService {
     let selectedFirmware: Pick<UploadActionState, 'firmwareBackend' | 'firmwareBuildRequestId'> | undefined;
 
     return new Promise<UploadActionState>(async (resolve, reject) => {
-      // 保存 reject 函数，以便 cancel() 方法可以立即中断
-      this.uploadPromiseReject = reject;
-      
       try {
         // 烧录全过程绑定项目、后端和依赖会话，切换项目或设置后不能继续烧录旧固件。
         const projectPath = this.projectService.currentProjectPath;
@@ -410,7 +425,6 @@ export class _UploaderService {
 
           // 尚未取得上传流程所有权，拒绝时立即撤销入口标记，避免本地模式后续上传被误判为重入。
           this.uploadInProgress = false;
-          this.uploadPromiseReject = null;
 
           this.message.warning(message);
           reject({ state: 'warn', text: message });
@@ -490,7 +504,6 @@ export class _UploaderService {
 
           this.handleUploadError(message, this.uploadT('FAILED_TITLE'));
 
-          this.uploadPromiseReject = null;
 
           reject({ state: 'error', text: message });
 
@@ -808,9 +821,9 @@ export class _UploaderService {
         if (cloud && !cloudLocalUpload) {
           assertContext();
 
+          this.startNativeUpload(active);
           const result = await this.uploadCloudResult(projectPath, capturedSerialPort, assertContext);
 
-          this.uploadPromiseReject = null;
 
           resolve(result);
 
@@ -831,12 +844,10 @@ export class _UploaderService {
 
             const result = await this.uploadByBle(buildPath, capturedPortInfo, boardJson?.name, sharedExecution);
 
-            this.uploadPromiseReject = null;
 
             resolve(result);
           } catch (error) {
             if (sharedExecution && error instanceof Error) throw error;
-            this.uploadPromiseReject = null;
 
             reject(error);
           }
@@ -848,12 +859,10 @@ export class _UploaderService {
           try {
             const result = await this.uploadByNetworkOta(buildPath, capturedPortInfo, boardJson?.name, sharedExecution);
 
-            this.uploadPromiseReject = null;
 
             resolve(result);
           } catch (error) {
             if (sharedExecution && error instanceof Error) throw error;
-            this.uploadPromiseReject = null;
 
             reject(error);
           }
@@ -983,6 +992,15 @@ export class _UploaderService {
         let lastProgress = 0;
         let errorText = '';
         let fullErrorText = '';
+        let firmwareWriteObserved = false;
+        const reportSerialOpenFailure = (detail: string) => {
+          if (this.cancelled || active.cleanupUnconfirmed || firmwareWriteObserved
+            || reportsFirmwareWrite(detail) || typeof capturedSerialPort !== 'string'
+            || (capturedPortInfo?.type && capturedPortInfo.type !== 'serial')
+            || !isSerialPortOpenBusy(detail, capturedSerialPort)) return;
+          const text = this.uploadT('SERIAL_PORT_BUSY', { port: capturedSerialPort });
+          return serialUploadConflict(capturedSerialPort, { status: 'unconfirmed' }, text, detail);
+        };
 
         this.uploadInProgress = true;
 
@@ -1060,20 +1078,21 @@ export class _UploaderService {
           return;
         }
 
+        this.streamId = cloudLocalUpload ? `cloud:${cloudLocalUpload.requestId}` : `firmware-upload-${crypto.randomUUID()}`;
+        this.startNativeUpload(active);
         (cloudLocalUpload ? this.createCloudLocalUploadStream(cloudLocalUpload.requestId, {
           serialPort: capturedSerialPort, portType: capturedPortInfo?.type || 'serial', portText: capturedPortInfo?.text || '',
           probeSerial: capturedPortInfo?.probeSerial || '', probeVidPid: capturedPortInfo?.probeVidPid || '', pnum,
         }) : this.cmdService.spawn(
           'node',
           [uploadScriptPath, configFilePath],
-          { shellProfile: false, cwd: currentProjectPath, projectPath, projectSessionId: dependencySession.projectSessionId,
+          { streamId: this.streamId, observeExit: true, requireOwnershipRelease: true,
+            shellProfile: false, cwd: currentProjectPath, projectPath, projectSessionId: dependencySession.projectSessionId,
             ...(sharedBuildWorkspace || (verifyLocalCoderBuild && !cloud)
               ? { buildWorkspace: sharedBuildWorkspace ?? currentProjectPath } : {}) },
           false,
         )).subscribe({
           next: async (output: CmdOutput) => {
-            this.streamId = output.streamId;
-
             if (output.type === 'close') {
               if (sharedBuildWorkspace) {
                 try { window['fs'].unlinkSync(configFilePath); }
@@ -1083,6 +1102,7 @@ export class _UploaderService {
 
               if (trailingLine) {
                 errorText = trailingLine;
+                firmwareWriteObserved ||= reportsFirmwareWrite(trailingLine);
 
                 if (this.isUploadErrorLine(trailingLine)) {
                   fullErrorText += trailingLine + '\n';
@@ -1125,17 +1145,6 @@ export class _UploaderService {
               return;
             }
             
-            // 如果已被取消且需要立即杀死，现在立即杀死进程
-            if (this.cancelled && this['shouldKillImmediately'] && this.streamId) {
-              console.log("取消标志已设置，立即杀死上传进程:", this.streamId);
-
-              if(!this.streamId.startsWith('cloud:'))this.cmdService.kill(this.streamId);
-
-              this['shouldKillImmediately'] = false;
-
-              return; // 不再处理任何数据
-            }
-            
             // 如果已被取消，不处理任何上传数据，直接返回
             if (this.cancelled) {
               console.log("上传已被取消，跳过数据处理");
@@ -1163,6 +1172,7 @@ export class _UploaderService {
 
                   if (trimmedLine) {
                     errorText = trimmedLine;
+                    firmwareWriteObserved ||= reportsFirmwareWrite(trimmedLine);
 
                     // 仅收集疑似错误输出作为诊断信息。烧录工具可能输出可恢复的
                     // failed/error 提示，是否失败应由最终退出码或进程错误决定。
@@ -1385,18 +1395,19 @@ export class _UploaderService {
 
             completeCommand();
             console.log("上传命令错误:", error);
+            if (error?.cleanupConfirmed === false) active.cleanupUnconfirmed = true;
 
             this.uploadInProgress = false; // 确保重置上传状态
             this._builderService.isUploading = false;
 
             const fullErrorMessage = (error?.error || error?.stack || error?.message || String(error)).toString();
-
-            this.handleUploadError(error.message || this.uploadT('PROCESS_ERROR'), this.uploadT('FAILED_TITLE'), fullErrorMessage);
+            const conflict = reportSerialOpenFailure([fullErrorText, bufferData, fullErrorMessage].filter(Boolean).join('\n'));
+            this.handleUploadError(conflict?.text || error.message || this.uploadT('PROCESS_ERROR'), this.uploadT('FAILED_TITLE'),
+              conflict?.detail || fullErrorMessage);
             this.workflowService.finishUpload(false, error.message || 'Upload error');
 
-            this.uploadPromiseReject = null;
 
-            reject({
+            reject(conflict ?? {
               state: 'error',
               text: error.message || this.uploadT('FAILED_TITLE'),
               ...(resourceRecovery ? { resourceRecovery } : {}),
@@ -1450,7 +1461,6 @@ export class _UploaderService {
 
               this.workflowService.finishUpload(false, 'Cancelled');
 
-              this.uploadPromiseReject = null;
 
               reject({
                 state: 'warn',
@@ -1464,20 +1474,17 @@ export class _UploaderService {
 
               this._builderService.isUploading = false;
 
-              const serialBusy = capturedSerialPort && (!capturedPortInfo?.type || capturedPortInfo.type === 'serial')
-                && /(?:could not|cannot|failed to|unable to) open[^\r\n]*(?:resource busy|\bEBUSY\b|already in use)/i.test(fullErrorText);
-              const summary = serialBusy ? this.uploadT('SERIAL_PORT_BUSY', { port: capturedSerialPort }) : undefined;
+              const conflict = reportSerialOpenFailure(fullErrorText);
+              const summary = conflict?.text;
               const failureText = summary || errorText || this.uploadT('PROCESS_ERROR');
               this.handleUploadError(summary || this.uploadT('PROCESS_ERROR'), this.uploadT('FAILED_TITLE'),
                 fullErrorText || failureText);
               this.workflowService.finishUpload(false, failureText);
 
-              this.uploadPromiseReject = null;
 
-              reject({
+              reject(conflict ?? {
                 state: 'error',
                 text: failureText,
-                ...(serialBusy ? { code: 'SERIAL_PORT_BUSY' } : {}),
                 ...(resourceRecovery ? { resourceRecovery } : {}),
               });
             } else if (this.uploadCompleted) {
@@ -1497,7 +1504,6 @@ export class _UploaderService {
 
               this.workflowService.finishUpload(true);
 
-              this.uploadPromiseReject = null;
 
               resolve({
                 state: 'done',
@@ -1522,7 +1528,6 @@ export class _UploaderService {
 
               this.workflowService.finishUpload(false, 'Upload incomplete');
 
-              this.uploadPromiseReject = null;
 
               reject({
                 state: 'error',
@@ -1540,15 +1545,14 @@ export class _UploaderService {
         this._builderService.isUploading = false; // 确保在异常情况下设置为false
 
         if (error?.code === 'PROJECT_REUSABLE_FIRMWARE_REQUIRED') {
-          this.uploadPromiseReject = null;
           reject({ state: 'error', text: error.message, code: error.code });
           return;
         }
 
         if (this.cancelled) {
           this.workflowService.finishUpload(false, 'Cancelled');
+          if (error?.cleanupConfirmed === false) active.cleanupUnconfirmed = true;
 
-          this.uploadPromiseReject = null;
 
           reject({ state: 'warn', text: this.uploadT('CANCELLED') });
 
@@ -1560,7 +1564,6 @@ export class _UploaderService {
         this.handleUploadError(error.message || this.uploadT('FAILED_TITLE'), this.uploadT('FAILED_TITLE'), fullErrorMessage);
         this.workflowService.finishUpload(false, error.message || 'Upload failed');
 
-        this.uploadPromiseReject = null;
 
         reject({
           state: 'error',
@@ -1569,7 +1572,22 @@ export class _UploaderService {
           ...(resourceRecovery ? { resourceRecovery } : {}),
         });
       }
-    }).then(result => selectedFirmware && result.state === 'done' ? { ...result, ...selectedFirmware } : result).finally(async () => {
+    }).then(result => {
+      if (active.controller.signal.aborted) throw uploadCancellation(active.controller.signal.reason, active.started);
+      return selectedFirmware && result.state === 'done' ? { ...result, ...selectedFirmware } : result;
+    }).catch(error => {
+      if (!active.controller.signal.aborted) throw error;
+      const failure = uploadCancellation(active.controller.signal.reason, active.started, !active.cleanupUnconfirmed);
+      this.noticeService.update({
+        title: failure.state === 'error' ? this.uploadT('FAILED_TITLE') : this.uploadT('CANCELLED'),
+        text: failure.text, state: failure.state, setTimeout: 55000, isCancellationNotice: true,
+      });
+      throw Object.assign(failure,
+        resourceRecovery ? { resourceRecovery } : {});
+    }).finally(async () => {
+      clearTimeout(active.deadline);
+      signal?.removeEventListener('abort', forwardCancellation);
+      await active.stopping;
       disposeCloudInvalidation?.();
 
       if (cloudLocalUpload) await window['cloudBuild'].finishArtifactUpload({ requestId: cloudLocalUpload.requestId }).catch(() => undefined);
@@ -1584,9 +1602,16 @@ export class _UploaderService {
         this.cloudUploadInProgress = false;
         this.uploadInProgress = false;
         this._builderService.isUploading = false;
-        this.uploadPromiseReject = null;
       }
+      this.activeUpload = undefined;
     });
+  }
+
+  private startNativeUpload(active: NonNullable<_UploaderService['activeUpload']>, deadline = 300000): void {
+    active.started = true;
+    active.deadline = setTimeout(() => {
+      if (this.activeUpload === active) this.cancel(UPLOAD_TIMEOUT);
+    }, deadline);
   }
 
   /** 由主进程选择烧录路径，仅安装所选路径使用的工具。 */
@@ -1966,11 +1991,18 @@ export class _UploaderService {
 
           return;
         }
+      const active = this.activeUpload;
+      const commandScope = { projectPath, projectSessionId };
+      if (active) {
+        this.streamId = cloudUploadId ? `cloud:${cloudUploadId}` : `firmware-upload-${crypto.randomUUID()}`;
+        this.startNativeUpload(active, Math.max(300000, Number(target.timeoutMs) || 0));
+        Object.assign(commandScope, { streamId: this.streamId, observeExit: true, requireOwnershipRelease: true });
+      }
       (cloudUploadId
         ? this.createCloudLocalUploadStream(cloudUploadId,{portType:'network-ota',networkTarget:target})
-        : this.cmdService.run(uploadCmd, currentProjectPath, false, false, { projectPath, projectSessionId })).subscribe({
+        : this.cmdService.run(uploadCmd, currentProjectPath, false, false, commandScope)).subscribe({
           next: (output: CmdOutput) => {
-            this.streamId = output.streamId;
+            if (!active) this.streamId = output.streamId;
 
             if (output.type === 'close') {
               processExitCode = output.code ?? (output.signal ? 1 : 0);
@@ -2385,7 +2417,25 @@ export class _UploaderService {
   /**
 * 取消当前上传过程
 */
-  cancel() {
+  cancel(reason?: unknown) {
+    const operation = this.activeUpload;
+    if (operation) {
+      if (operation.controller.signal.aborted) return;
+      operation.controller.abort(reason);
+      this.cancelled = true;
+      this.uploaderBleService.cancel();
+      if (this.workflowService.currentState === ProcessState.BUILDING) {
+        if (this.coderBuildActive) this.hostBuilderService.cancel();
+        else this._builderService.cancel();
+      }
+      const cloudRequest = this.activeCloudUploadId;
+      const streamId = this.streamId;
+      const stops: Promise<unknown>[] = [];
+      if (cloudRequest) stops.push(Promise.resolve().then(() => window['cloudBuild'].cancelUpload({ requestId: cloudRequest })));
+      if (streamId && !streamId.startsWith('cloud:')) stops.push(this.cmdService.kill(streamId, 12000, true));
+      operation.stopping = Promise.allSettled(stops);
+      return;
+    }
     if (!this.uploadInProgress) {
       return;
     }
@@ -2455,12 +2505,6 @@ export class _UploaderService {
     // 完成工作流状态
     this.workflowService.finishUpload(false, 'Cancelled by user');
     
-    // 立即 reject Promise，使按钮状态快速更新
-    if (this.uploadPromiseReject) {
-      this.uploadPromiseReject({ state: 'warn', text: this.uploadT('CANCELLED') });
-
-      this.uploadPromiseReject = null;
-    }
   }
 
   /**

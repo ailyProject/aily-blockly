@@ -1,7 +1,7 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
-const { spawn } = require('node:child_process');
+const { spawnUploadProcess, settleUploadProcess } = require('./upload-process');
 const protocol = require('./protocol');
 const { nativeSerialInvocation } = require('./cloud-native-upload');
 const childRoot = process.env.AILY_CHILD_PATH || path.resolve(__dirname, '..', '..', 'child');
@@ -89,7 +89,7 @@ function boardUploadConfig(record, request, staged, appDataPath) {
     uploadParam:value,use_1200bps_touch:!debuggerUpload && !!flags.use_1200bps_touch,
     wait_for_upload:!debuggerUpload && !!(flags.wait_for_upload_port||flags.wait_for_upload),restrictToolSearch:true};
 }
-async function runCloudUpload(record, request, {staged,workspace,appDataPath,signal,onOutput=()=>{},assertCurrent,markDelegated,launch=spawn}={}) {
+async function runCloudUpload(record, request, {staged,workspace,appDataPath,signal,onOutput=()=>{},assertCurrent,markDelegated,launch=spawnUploadProcess}={}) {
   verifyStagedUpload(record,staged); await assertCurrent(); signal.throwIfAborted();
   const portType=request.portType||'serial';
   if(staged.nativeUpload && staged.nativeUpload.transport!==portType){
@@ -111,25 +111,12 @@ async function runCloudUpload(record, request, {staged,workspace,appDataPath,sig
     invocation={command:localNodeExecutable(),args:[path.join(childRoot,networkUpload?'scripts/network-ota-upload.js':'scripts/upload.js'),configPath]};
   }
   markDelegated?.();
-  return new Promise((resolve,reject) => {
-    const child=launch(invocation.command,invocation.args,{
-      cwd:staged.buildPath,shell:false,windowsHide:true,detached:process.platform!=='win32',stdio:['ignore','pipe','pipe'],env:localNodeEnvironment() });
-    let stopping;
-    const stop=() => { stopping ||= (async()=> {
-      if(!child.pid || child.exitCode !== null)return;
-      if(process.platform==='win32') await new Promise((done,fail)=>{
-        const killer=spawn(path.join(process.env.SystemRoot,'System32/taskkill.exe'),['/PID',String(child.pid),'/T','/F'],{windowsHide:true,shell:false,stdio:'ignore'});
-        killer.once('error',error=>fail(Object.assign(error,{cleanupConfirmed:false})));killer.once('close',code=>code===0||child.exitCode!==null?done():fail(Object.assign(fault('UPLOAD_STOP_FAILED','Upload process tree could not be stopped.'),{cleanupConfirmed:false})));
-      });
-      else {try{process.kill(-child.pid,'SIGKILL');}catch(error){if(error.code!=='ESRCH')throw error;}}
-    })(); stopping.catch(()=>{}); };
-    signal.addEventListener('abort',stop,{once:true});if(signal.aborted)stop();
-    for(const type of ['stdout','stderr'])child[type]?.on('data',data=>onOutput({type,data:data.toString()}));
-    child.once('error',reject);child.once('close',async(code,exitSignal)=>{
-      signal.removeEventListener('abort',stop);
-      try{if(stopping)await stopping;onOutput({type:'close',code:code??1,signal:exitSignal||undefined});resolve({success:code===0&&!exitSignal&&!signal.aborted,code:code??1,signal:exitSignal});}catch(error){reject(error);}
-    });
-  });
+  const child=launch(invocation.command,invocation.args,{
+    cwd:staged.buildPath,shell:false,windowsHide:true,detached:process.platform!=='win32',stdio:['ignore','pipe','pipe'],env:localNodeEnvironment() });
+  for(const type of ['stdout','stderr'])child[type]?.on('data',data=>onOutput({type,data:data.toString()}));
+  const {code,exitSignal} = await settleUploadProcess(child, signal);
+  onOutput({type:'close',code:code??1,signal:exitSignal||undefined});
+  return {success:code===0&&!exitSignal&&!signal.aborted,code:code??1,signal:exitSignal};
 }
 function networkUploadConfig(record,request,staged){
   const target=request.networkTarget;

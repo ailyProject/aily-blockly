@@ -12,7 +12,8 @@ const { confirmBuildSource } = require(path.join(childRoot, 'scripts/build-sourc
 const { CloudBuildBroker } = require('./broker');
 const { uploadCloudArtifact } = require('./uploader');
 // 集中接收云编译 IPC，校验窗口身份并管理取消；烧录仍调用本机轻量工具。
-function registerCloudBuildHandlers({ ipcMain, getOwner, canReadGateway = () => false, getGatewaySettings, getAuth, querySource, getRuntimeRoot, backend, powerSaveBlocker, uploadArtifact = uploadCloudArtifact,
+function registerCloudBuildHandlers({ ipcMain, getOwner, canReadGateway = () => false, getGatewaySettings, getAuth, querySource, getBlocklyLibraryInstallFailures,
+  getRuntimeRoot, backend, powerSaveBlocker, uploadArtifact = uploadCloudArtifact,
   getRegion = () => process.env.AILY_REGION, buildFlavor = process.env.AILY_BUILD_FLAVOR,
   prepareCloudUpload = cloudRecipe.stageCloudRecipeUpload, runCloudUpload = uploadRuntime.runCloudUpload }) {
   const uploads = new Map();
@@ -48,7 +49,8 @@ function registerCloudBuildHandlers({ ipcMain, getOwner, canReadGateway = () => 
       try { powerSaveBlocker.stop(id); } catch { /* 清理异常不能覆盖编译或烧录结果。 */ }
     };
   };
-  const broker = new CloudBuildBroker({ getOwner, getGatewaySettings, getAuth, querySource, acquirePowerSaveBlocker, getAppDataPath: () => path.dirname(getRuntimeRoot()) });
+  const broker = new CloudBuildBroker({ getOwner, getGatewaySettings, getAuth, querySource, getBlocklyLibraryInstallFailures,
+    acquirePowerSaveBlocker, getAppDataPath: () => path.dirname(getRuntimeRoot()) });
   const isCloudSupported = () => {
     const region = getRegion();
     return typeof region === 'string' && !!region && region !== 'eu' && buildFlavor !== 'global';

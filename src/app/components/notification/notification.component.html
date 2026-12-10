@@ -60,10 +60,10 @@
             <button type="button" class="btn link switch-to-cloud" (click)="data.onSwitchToCloud()">{{ 'CLOUD_BUILD.SWITCH_TO_CLOUD' | translate }}</button>
             }
             @if (data.state=='doing'&& data.stop) {
-            <div class="btn link red" (click)="stop()">{{ 'NOTIFICATION.STOP' | translate }}</div>
+            <button type="button" class="btn link red" (click)="stop()">{{ 'NOTIFICATION.STOP' | translate }}</button>
             }
             @if (data.state=='error' && data.onRetry) {
-            <div class="btn link" (click)="onRetryClick()">{{ 'NOTIFICATION.RETRY' | translate }}</div>
+            <button type="button" class="btn link" (click)="onRetryClick()">{{ 'NOTIFICATION.RETRY' | translate }}</button>
             }
             @if (data.detail) {
             <div class="btn link" (click)="view()">{{ 'NOTIFICATION.VIEW_DETAIL' | translate }}</div>
@@ -74,7 +74,7 @@
         </div>
     </div>
     @if(isClosable){
-    <div class="close btn link ccenter" (click)="close()">
+    <div class="close btn link ccenter" (click)="close(true)">
         <i class="fa-light fa-xmark"></i>
     </div>
     }

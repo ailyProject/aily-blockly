@@ -8,6 +8,7 @@ import { BlocklyLibraryPackageService } from '@domain/dependencies/public-api';
 import { hashAbsText } from '../../integrations/blockly/abs/abs-identity-map';
 import { projectResourceGc } from './services/project-resource-gc.service';
 import { ProjectApplicationAdapter } from '../../integrations/project/project-application.adapter';
+import { NoticeService } from '@core/app-shell/public-api';
 
 describe('Blockly startup source and environment settlement', () => {
   it('keeps a host-activated view revision while the editor accepts its route', async () => {
@@ -94,6 +95,50 @@ describe('legacy native-procedure library validation', () => {
 });
 
 describe('failed Blockly open recovery', () => {
+  function dependencyFailureFixture() {
+    const projectPath = '/linkbit';
+    const component: any = Object.create(BlocklyEditorComponent.prototype);
+    const session = { signal: new AbortController().signal };
+    component.projectLoadSequence = 1;
+    component.projectService = {
+      currentProjectPath: projectPath, projectViewRevision: 2, isProjectOpening: false,
+      isProjectTransitionInProgress: jasmine.createSpy('transition').and.returnValue(false),
+      getBlocklyProjectLoadStatus: jasmine.createSpy('status').and.returnValue({ error: 'dependencies not ready' }),
+      projectOpen: jasmine.createSpy('projectOpen').and.resolveTo(true),
+      assertProjectDependencySession: jasmine.createSpy('assertProjectDependencySession'),
+      assertActiveProjectDirectory: jasmine.createSpy('assertActiveProjectDirectory'),
+    };
+    return { component, projectPath, session };
+  }
+
+  it('retries the failed project through the native reload and ignores duplicate clicks', async () => {
+    const { component, projectPath, session } = dependencyFailureFixture();
+    let finish!: (value: boolean) => void;
+    component.projectService.projectOpen.and.returnValue(new Promise<boolean>(resolve => { finish = resolve; }));
+    const retry = component.createDependencyLoadRetry(projectPath, session);
+    retry();
+    retry();
+    expect(component.projectService.assertProjectDependencySession).toHaveBeenCalledOnceWith(session);
+    expect(component.projectService.assertActiveProjectDirectory).toHaveBeenCalledOnceWith(projectPath);
+    expect(component.projectService.projectOpen).toHaveBeenCalledOnceWith(projectPath, { reason: 'reload', saveBeforeReload: false });
+    finish(true);
+    await Promise.resolve();
+  });
+
+  it('does not accept an old or newly busy retry action for the current project path', () => {
+    const { component, projectPath, session } = dependencyFailureFixture();
+    const retry = component.createDependencyLoadRetry(projectPath, session);
+    component.projectService.isProjectOpening = true;
+    retry();
+    component.projectService.isProjectOpening = false;
+    component.projectService.assertActiveProjectDirectory.and.throwError('directory replaced');
+    retry();
+    component.projectService.assertActiveProjectDirectory.and.stub();
+    component.projectService.projectViewRevision++;
+    retry();
+    expect(component.projectService.projectOpen).not.toHaveBeenCalled();
+  });
+
   for (const settingsChanged of [false, true]) for (const toolboxReady of [false, true]) {
     it(`${toolboxReady ? 'preserves a loaded toolbox' : 'disposes an unprepared runtime'} after ${settingsChanged ? 'compile settings change' : 'program load failure'}`, async () => {
       const route = new Subject<any>(); const board = new Subject<any>();
@@ -104,6 +149,7 @@ describe('failed Blockly open recovery', () => {
         projectService: { boardConfigUpdatedSubject: board, cloudBoardHydratedSubject: new Subject(), beginBlocklyProjectLoad() {},
           markBlocklyProjectLoadFailed: jasmine.createSpy('failed') },
         uiService: { updateFooterState: jasmine.createSpy('footer') },
+        noticeService: { update: jasmine.createSpy('notice') }, translate: { instant: (key: string) => key },
         message: { error: jasmine.createSpy('error') },
         localLibrarySyncService: { stop: jasmine.createSpy('stop') },
         clearProjectLoadedCodeRefreshTimer: jasmine.createSpy('clearRefresh'),
@@ -125,8 +171,10 @@ describe('failed Blockly open recovery', () => {
         await new Promise(resolve => setTimeout(resolve, 0));
         expect(component.loadedProjectPath).toBeUndefined();
         expect(component.projectService.markBlocklyProjectLoadFailed).toHaveBeenCalledWith('/failed',
-          jasmine.stringMatching(settingsChanged ? /Compile settings changed/ : /extraState/));
-        expect(component.uiService.updateFooterState).toHaveBeenCalledWith(jasmine.objectContaining({ state: 'error' }));
+          jasmine.stringMatching(settingsChanged ? /Compile settings changed/ : /extraState/), undefined, true);
+        expect(component.noticeService.update).toHaveBeenCalledOnceWith(jasmine.objectContaining({ state: 'error' }));
+        expect(component.message.error).not.toHaveBeenCalled();
+        expect(component.uiService.updateFooterState).toHaveBeenCalledWith({ owner: 'blockly-project-load', text: '' });
         if (toolboxReady) {
           expect(component.abortFailedProjectLoad).not.toHaveBeenCalled();
           expect(component.toolboxOnlyProjectPath).toBe('/failed');
@@ -137,6 +185,23 @@ describe('failed Blockly open recovery', () => {
       } finally { component.projectRouteSubscription.unsubscribe(); component.boardConfigUpdatedSubscription.unsubscribe(); }
     });
   }
+
+  it('retains an existing actionable dependency notice instead of replacing it or showing a top error', () => {
+    const component: any = Object.create(BlocklyEditorComponent.prototype);
+    Object.assign(component, {
+      noticeService: { update: jasmine.createSpy('notice') },
+      message: { error: jasmine.createSpy('toast') },
+      uiService: { updateFooterState: jasmine.createSpy('footer') },
+      projectService: { markBlocklyProjectLoadFailed: jasmine.createSpy('failed') },
+    });
+    const error = Object.assign(new Error('missing definitions'), { blocklyProjectLoadNotice: true });
+    component.reportProjectLoadFailure('/active', error);
+    expect(component.noticeService.update).not.toHaveBeenCalled();
+    expect(component.message.error).not.toHaveBeenCalled();
+    expect(component.uiService.updateFooterState).toHaveBeenCalledOnceWith({ owner: 'blockly-project-load', text: '' });
+    expect(component.projectService.markBlocklyProjectLoadFailed).toHaveBeenCalledOnceWith('/active',
+      jasmine.stringMatching(/missing definitions/), undefined, true);
+  });
 });
 
 describe('deep project ABI parser transport', () => {
@@ -535,4 +600,249 @@ describe('Blockly dependency preparation cancellation', () => {
       closed.complete();
     });
   }
+});
+
+it('closes automatic repair progress before prompting for a local source and settles board progress after recovery', async () => {
+  const component: any = Object.create(BlocklyEditorComponent.prototype);
+  const name = '@aily-project/lib-moved', missing = [{ name, version: 'file:./old-directory' }];
+  const notice = new NoticeService(null);
+  const previousHost = window['libraryDependencies'], previousBoard = window['boardConfig'];
+  let libraryReady = false;
+  const reconcile = jasmine.createSpy('reconcile').and.callFake(async () => {
+    expect(notice.data).toEqual(jasmine.objectContaining({ title: 'NPM.INSTALLING_TITLE', state: 'doing' }));
+    throw new Error('Original local library is unavailable');
+  });
+  window['libraryDependencies'] = { environmentVersion: 2, reconcile };
+  Object.assign(component, {
+    stopPackageJsonDependencyWatch() {}, clearProjectLoadedCodeRefreshTimer() {},
+    configService: { ensureLibraryListForProject: async () => {}, getApplicationName: () => 'isolated', getNpmRegistryForProject() {} },
+    electronService: { readFile: () => '{"name":"isolated"}', setTitle() {}, pathJoin: (...paths: string[]) => paths.join('/'), exists: () => false },
+    projectService: { discardLibraryChanges: async () => {}, addRecentlyProject() {}, loadBoardMenuConfig: async () => {},
+      resolveBoardConfigForRuntime: async () => ({}), isCloudBuild: () => false, markBlocklyProjectLoaded() {}, markBlocklyLibraryRuntimeReady() {} },
+    applyProjectPackageJson() {}, getDeclaredBlocklyLibraryDependencies: () => new Map([[name, missing[0].version]]),
+    isBlocklyLibraryPackageReady: () => libraryReady, getMissingDeclaredDependencies: () => [name],
+    isBlocklyLibraryPackageName: (value: string) => value === name, getMissingProjectLibraries: () => missing,
+    npmService: { installedOk: async () => false, getAllInstalledLibraries: async () => [], installBoardDeps: async () => {
+      notice.update({ title: 'NPM.DEPENDENCY_INSTALLING_TITLE', state: 'doing' });
+    } },
+    restoreMissingProjectLibraries: jasmine.createSpy('recover').and.callFake(async () => {
+      expect(notice.data).toBeNull();
+      libraryReady = true;
+      return true;
+    }),
+    loadInstalledBlocklyLibraries: async () => {},
+    blocklyService: { waitForWorkspace: async () => {}, withToolboxRefreshBatch: async work => work(), getMissingBlockDefinitions: () => [],
+      acquireWorkspaceEditLease: () => ({ assertCurrent() {}, release() {} }), loadProjectDocumentForOpen: async () => {} },
+    generatorRuntime: { updateContext() {}, markReady() {} }, uiService: { updateFooterState() {} },
+    noticeService: notice, translate: { instant: text => text }, waitForNextFrame: async () => {},
+    loadProjectAbiDocument: async () => ({ document: { pages: [] }, usedBoardTemplate: true }),
+    ngZone: { runOutsideAngular: work => work() }, _projectService: { rememberLoadedProject() {} },
+    scheduleProjectLoadedCodeRefresh() {}, promptLoginForAuthRequiredBoard: async () => {},
+    startPackageJsonDependencyWatch() {}, localLibrarySyncService: { start() {} }, checkBlocklyOnboarding() {},
+  });
+  spyOn(console, 'warn');
+  try {
+    await component.prepareProject('/isolated', { signal: new AbortController().signal }, () => {});
+    expect(reconcile).toHaveBeenCalledTimes(1);
+    expect(component.restoreMissingProjectLibraries).toHaveBeenCalledTimes(1);
+    expect(notice.data).toEqual(jasmine.objectContaining({ title: 'NPM.INSTALL_COMPLETE_TITLE', state: 'done', setTimeout: 3000 }));
+  } finally {
+    window['libraryDependencies'] = previousHost;
+    window['boardConfig'] = previousBoard;
+  }
+});
+
+describe('Blockly project load with isolated registry dependencies', () => {
+  const project = '/isolated-registry';
+  const working = '@aily-project/lib-working';
+  const missing = ['@aily-project/lib-first-missing', '@aily-project/lib-second-missing'];
+  const failures = missing.map(name => ({ name, spec: '1.0.0', message: `No matching version found for ${name}@1.0.0.` }));
+
+  function fixture(missingDefinitions: string[] = []) {
+    const component: any = Object.create(BlocklyEditorComponent.prototype);
+    const session = { signal: new AbortController().signal };
+    const callbacks = new Map<string, () => Promise<boolean>>();
+    const packageJson = { name: 'isolated-registry', dependencies: Object.fromEntries([working, ...missing].map(name => [name, '1.0.0'])),
+      ailyBlocklyUsedLibraries: { [missing[0]]: { blockTypes: ['missing_block'], version: '1.0.0' } } };
+    const installed = new Set([working]);
+    const remaining = new Set(missing);
+    let changeLibraries: (action: 'install' | 'remove', spec: string) => Promise<boolean>;
+    type Intent = { retry?: string; change?: { action: 'install' | 'remove'; package: string } };
+    const host = {
+      reconcileBlocklyLibraries: jasmine.createSpy('isolate').and.callFake(async (_path: string, { retry, change }: Intent = {}) => {
+        if (retry) {
+          installed.add(retry);
+          remaining.delete(retry);
+          return { failures: [] };
+        }
+        if (change) {
+          const [name, version] = change.package.slice(1).split('@');
+          const packageName = '@' + name;
+          if (change.action === 'remove') delete packageJson.dependencies[packageName];
+          else { packageJson.dependencies[packageName] = version; installed.add(packageName); }
+          remaining.delete(packageName);
+        }
+        return { failures: failures.filter(failure => remaining.has(failure.name)) };
+      }),
+    };
+    const workspace = {
+      waitForWorkspace: async () => {}, withToolboxRefreshBatch: async work => work(),
+      loadLibrary: jasmine.createSpy('loadLibrary').and.resolveTo(),
+      getMissingBlockDefinitions: () => missingDefinitions,
+      getProjectDocument: owner => {
+        if (!owner) throw new Error('The library repair must read the live canvas within its edit lease.');
+        return { pages: [] };
+      },
+      normalizeProjectAbi: value => value,
+      collectBlockTypesFromProjectDocument: () => ['controls_if', ...missingDefinitions],
+      getProjectUsedLibraryManifest: () => ({}),
+      setMissingLibraryInstallFailure: (name: string, _path: string, _message: string, callback: () => Promise<boolean>) => callbacks.set(name, callback),
+      clearMissingLibraryInstallFailure: (name: string) => callbacks.delete(name),
+      showMissingLibraryProjectPreview: jasmine.createSpy('show readonly preview'),
+      clearMissingLibraryProjectPreview: jasmine.createSpy('clear readonly preview'),
+      acquireWorkspaceEditLease: () => ({ assertCurrent() {}, release() {} }),
+      loadProjectDocumentForOpen: jasmine.createSpy('loadOriginal').and.resolveTo(),
+    };
+    let ready = false;
+    Object.assign(component, {
+      projectLoadSequence: 1, stopPackageJsonDependencyWatch() {}, clearProjectLoadedCodeRefreshTimer() {},
+      blocklyLibraryPackageService: { isLibraryPackageName: name => name.startsWith('@aily-project/lib-') },
+      configService: { ensureLibraryListForProject: async () => {}, getApplicationName: () => 'isolated', getNpmRegistryForProject() {} },
+      electronService: { readFile: () => JSON.stringify(packageJson), setTitle() {}, pathJoin: (...paths: string[]) => paths.join('/'), exists: () => true },
+      projectService: { currentProjectPath: project, projectViewRevision: 1, discardLibraryChanges: async () => {}, addRecentlyProject() {},
+        loadBoardMenuConfig: async () => {}, resolveBoardConfigForRuntime: async () => ({}), isCloudBuild: () => false,
+        markBlocklyProjectLoaded() { ready = true; }, markBlocklyLibraryRuntimeReady() {}, getBlocklyProjectLoadStatus: () => ({ ready }),
+        isProjectTransitionInProgress: () => false, assertActiveProjectDirectory() {}, assertProjectDependencySession() {},
+        beginBlocklyProjectLoad() {}, finishProjectDependencyPreparation() {}, getProjectDependencySession: () => session,
+        bindBlocklyLibraryRepair: (_project, apply) => { changeLibraries = apply; return () => {}; },
+        runProjectDependencyTask: async (_session, operation) => operation(),
+        projectOpen: jasmine.createSpy('reopen').and.resolveTo(true),
+      },
+      applyProjectPackageJson() {}, getDeclaredBlocklyLibraryDependencies: () => new Map(Object.entries(packageJson.dependencies)),
+      parseProjectAbiContent: async () => ({ pages: [] }),
+      isBlocklyLibraryPackageReady: (_path, name) => installed.has(name), isBlocklyLibraryLoaded: (_path, name) => installed.has(name),
+      getMissingProjectLibraries: () => failures.filter(({ name }) => !installed.has(name) && name in packageJson.dependencies),
+      restoreMissingProjectLibraries: jasmine.createSpy('original recovery dialog'),
+      npmService: { ensureProjectDependenciesInstalled: async (_path, options) => {
+        options.onProjectInstallFailure('No matching version found.', 'install'); return false;
+      }, invalidateCloudDependencyInventory() {}, getAllInstalledLibraries: async () => [working, ...missing].map(name => ({ name })), installBoardDeps: async () => {} },
+      blocklyService: workspace, noticeService: { update: jasmine.createSpy('notice') },
+      generatorRuntime: { updateContext() {}, markReady() {} }, uiService: { updateFooterState() {} },
+      translate: { instant: text => text }, waitForNextFrame: async () => {},
+      loadProjectAbiDocument: async () => ({ document: { pages: [] }, usedBoardTemplate: true }),
+      ngZone: { runOutsideAngular: work => work() }, _projectService: { rememberLoadedProject() {} },
+      scheduleProjectLoadedCodeRefresh() {}, promptLoginForAuthRequiredBoard: async () => {},
+      startPackageJsonDependencyWatch() {}, localLibrarySyncService: { start() {} }, checkBlocklyOnboarding() {},
+    });
+    return { component, session, callbacks, host, workspace, packageJson,
+      changeLibraries: (action: 'install' | 'remove', spec: string) => changeLibraries(action, spec) };
+  }
+
+  it('opens with two unused missing libraries and retries just the selected package in place', async () => {
+    const { component, session, callbacks, host, workspace } = fixture();
+    const previousHost = window['libraryDependencies'], previousBoard = window['boardConfig'];
+    window['libraryDependencies'] = host;
+    try {
+      await component.prepareProject(project, session, () => {});
+      expect(workspace.loadLibrary.calls.allArgs()).toEqual([[working, project]]);
+      expect(workspace.loadProjectDocumentForOpen).toHaveBeenCalledTimes(1);
+      expect(component.restoreMissingProjectLibraries).not.toHaveBeenCalled();
+      expect([...callbacks.keys()]).toEqual(missing);
+      expect(await callbacks.get(missing[0])!()).toBeTrue();
+      expect(host.reconcileBlocklyLibraries.calls.allArgs()).toEqual([[project, {}], [project, { retry: missing[0] }]]);
+      expect(workspace.loadLibrary).toHaveBeenCalledWith(missing[0], project);
+      expect([...callbacks.keys()]).toEqual([missing[1]]);
+      expect(component.projectService.projectOpen).not.toHaveBeenCalled();
+      component.projectService.projectViewRevision++;
+      expect(await callbacks.get(missing[1])!()).toBeFalse();
+      expect(host.reconcileBlocklyLibraries).toHaveBeenCalledTimes(2);
+    } finally {
+      window['libraryDependencies'] = previousHost;
+      window['boardConfig'] = previousBoard;
+    }
+  });
+
+  it('retains the healthy toolbox and refuses to publish a canvas with missing block definitions', async () => {
+    const { component, session, callbacks, host, workspace } = fixture(['missing_block']);
+    const previousHost = window['libraryDependencies'], previousBoard = window['boardConfig'];
+    window['libraryDependencies'] = host;
+    try {
+      await expectAsync(component.prepareProject(project, session, () => {})).toBeRejectedWithError(/积木定义缺失：missing_block/);
+      expect(workspace.loadLibrary.calls.allArgs()).toEqual([[working, project]]);
+      expect(workspace.loadProjectDocumentForOpen).not.toHaveBeenCalled();
+      expect([...callbacks.keys()]).toEqual(missing);
+      expect(component.projectService.getBlocklyProjectLoadStatus().ready).toBeFalse();
+    } finally {
+      window['libraryDependencies'] = previousHost;
+      window['boardConfig'] = previousBoard;
+    }
+  });
+
+  it('resumes the complete canvas after repairing the only used missing package while another remains unavailable', async () => {
+    const missingDefinitions = ['missing_block'];
+    const { component, session, callbacks, host, workspace } = fixture(missingDefinitions);
+    const previousHost = window['libraryDependencies'], previousBoard = window['boardConfig'];
+    window['libraryDependencies'] = host;
+    workspace.loadLibrary.and.callFake(async name => { if (name === missing[0]) missingDefinitions.length = 0; });
+    try {
+      await expectAsync(component.prepareProject(project, session, () => {})).toBeRejectedWithError(/积木定义缺失/);
+      expect(await callbacks.get(missing[0])!()).toBeTrue();
+      expect(workspace.loadProjectDocumentForOpen).toHaveBeenCalledTimes(1);
+      expect(component.projectService.getBlocklyProjectLoadStatus().ready).toBeTrue();
+      expect(component.projectService.projectOpen).not.toHaveBeenCalled();
+      expect([...callbacks.keys()]).toEqual([missing[1]]);
+    } finally {
+      window['libraryDependencies'] = previousHost;
+      window['boardConfig'] = previousBoard;
+    }
+  });
+
+  it('allows uninstalling an unused missing dependency and installing independent libraries while the saved canvas is protected', async () => {
+    const { component, session, callbacks, host, workspace, packageJson, changeLibraries } = fixture(['missing_block']);
+    const previousHost = window['libraryDependencies'], previousBoard = window['boardConfig'];
+    window['libraryDependencies'] = host;
+    try {
+      await expectAsync(component.prepareProject(project, session, () => {})).toBeRejectedWithError(/积木定义缺失/);
+      await expectAsync(changeLibraries('remove', missing[0])).toBeRejectedWith(jasmine.objectContaining({ code: 'LIBRARY_IN_USE' }));
+      expect(host.reconcileBlocklyLibraries).toHaveBeenCalledTimes(1);
+      expect(await changeLibraries('remove', missing[1])).toBeTrue();
+      expect(packageJson.dependencies[missing[1]]).toBeUndefined();
+      expect(callbacks.has(missing[1])).toBeFalse();
+      expect(await changeLibraries('install', '@aily-project/lib-added@2.0.0')).toBeTrue();
+      expect(workspace.loadLibrary).toHaveBeenCalledWith('@aily-project/lib-added', project, jasmine.any(Object));
+      expect(workspace.loadProjectDocumentForOpen).not.toHaveBeenCalled();
+      expect(component.projectService.getBlocklyProjectLoadStatus().ready).toBeFalse();
+    } finally {
+      window['libraryDependencies'] = previousHost;
+      window['boardConfig'] = previousBoard;
+    }
+  });
+
+  it('loads the preserved original program in place after a replacement version supplies its missing block definitions', async () => {
+    const missingDefinitions = ['missing_block'];
+    const { component, session, callbacks, host, workspace, packageJson, changeLibraries } = fixture(missingDefinitions);
+    const previousHost = window['libraryDependencies'], previousBoard = window['boardConfig'];
+    window['libraryDependencies'] = host;
+    workspace.loadLibrary.and.callFake(async name => { if (name === missing[0]) missingDefinitions.length = 0; });
+    let finishBoardPreparation: () => void;
+    const platformPreparation = new Promise<void>(resolve => { finishBoardPreparation = resolve; });
+    component.npmService.installBoardDeps = jasmine.createSpy('platform preparation').and.returnValue(platformPreparation);
+    try {
+      await expectAsync(component.prepareProject(project, session, () => {})).toBeRejectedWithError(/积木定义缺失/);
+      component.toolboxOnlyProjectPath = project;
+      expect(await changeLibraries('install', missing[0] + '@0.9.0')).toBeTrue();
+      expect(packageJson.dependencies[missing[0]]).toBe('0.9.0');
+      expect(workspace.loadProjectDocumentForOpen).toHaveBeenCalledTimes(1);
+      expect(component.projectService.getBlocklyProjectLoadStatus().ready).toBeTrue();
+      expect(component.projectService.projectOpen).not.toHaveBeenCalled();
+      expect([...callbacks.keys()]).toEqual([missing[1]]);
+      expect(component.npmService.installBoardDeps).toHaveBeenCalledOnceWith(session, { showSuccessNotice: false });
+      expect(await changeLibraries('remove', missing[1])).toBeTrue();
+      expect(callbacks.has(missing[1])).toBeFalse();
+    } finally {
+      finishBoardPreparation();
+      window['libraryDependencies'] = previousHost;
+      window['boardConfig'] = previousBoard;
+    }
+  });
 });

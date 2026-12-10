@@ -58,7 +58,8 @@ describe('Coder concurrent process integration', () => {
       getProjectMode: () => 'coder',
       isProjectTransitionInProgress: jasmine.createSpy('transition').and.returnValue(false),
       getProjectDependencyBlockMessage: jasmine.createSpy('dependencyBlock').and.returnValue(undefined),
-      getProjectDependencyStatus: jasmine.createSpy('dependencyStatus').and.returnValue('idle'),
+      getProjectPlatformDependencyFailure: jasmine.createSpy('platformFailure').and.returnValue(undefined),
+      getProjectDependencyStatus: jasmine.createSpy('dependencyStatus').and.returnValue('ready'),
       hasCoderCloudPreflightFailure: jasmine.createSpy('cloudPreflightFailure').and.returnValue(false),
       beginCoderOperation: () => () => {},
       ensureCoderBoardSelected: jasmine.createSpy('selectBoard').and.resolveTo(true),
@@ -73,6 +74,8 @@ describe('Coder concurrent process integration', () => {
           syncCurrentBoardConfig: async () => true,
           ensureCustomPartitionFile: async (_path: string, assertCurrent: () => void) => { assertCurrent(); return null; },
           getProjectDependencyBlockMessage: (path: string) => project.getProjectDependencyBlockMessage(path),
+          getProjectDependencyStatus: (path: string) => project.getProjectDependencyStatus(path),
+          isCloudBuild: () => false,
         });
         return contexts.get(path);
       },
@@ -105,6 +108,22 @@ describe('Coder concurrent process integration', () => {
   function started(command: typeof commands[number]): void { command.output.next({ type: 'stdout', data: 'running\n', streamId: command.id }); }
   function finish(command: typeof commands[number]): void { command.output.next({ type: 'close', code: 0, streamId: command.id }); command.output.complete(); }
 
+  it('reports the blocked pinned SDK without starting a build or granting a backend fallback', async () => {
+    const dependencyFailure = { packageName: '@aily-project/sdk-esp32', version: '1.0.0', disposition: 'unavailable' };
+    const builder = spyOn(runtime.getSession('/a').injector.get(BuilderService), 'build');
+    project.getProjectDependencyBlockMessage.and.returnValue('dependency failure');
+    project.getProjectPlatformDependencyFailure.and.returnValue(dependencyFailure);
+    const recordCloudFailure = jasmine.createSpy('record failure');
+
+    await expectAsync(runtime.build('/a', { requestId: 'ordinary', localFallback: { recordCloudFailure } }))
+      .toBeRejectedWith(jasmine.objectContaining({
+        code: 'CODER_PLATFORM_DEPENDENCY_FAILED', buildOutcome: 'not-started', details: { dependencyFailure },
+      }));
+    expect(project.getProjectPlatformDependencyFailure).toHaveBeenCalledOnceWith('/a');
+    expect(builder).not.toHaveBeenCalled();
+    expect(recordCloudFailure).not.toHaveBeenCalled();
+  });
+
   it('admits only the active Coder build with request-bound fallback controls after a cloud preflight failure', async () => {
     const builder = spyOn(runtime.getSession('/a').injector.get(BuilderService), 'build').and.resolveTo({ state: 'done' });
     const recording = { recordCloudFailure: jasmine.createSpy('record failure') };
@@ -127,6 +146,19 @@ describe('Coder concurrent process integration', () => {
     project.currentProjectPath = '/b';
     await expectAsync(activeSource()).toBeRejectedWithError(/active Coder project changed/);
     expect(sourceCurrent).toHaveBeenCalledTimes(1);
+  });
+
+  it('admits an explicit local build after cloud preflight fails, without joining an active dependency installation', async () => {
+    const builder = spyOn(runtime.getSession('/a').injector.get(BuilderService), 'build').and.resolveTo({ state: 'done' });
+    const options = { backend: 'local' as const, requestId: 'local-only', preprocessOnly: true };
+    project.getProjectDependencyBlockMessage.and.returnValue('dependency preparation is running');
+    await expectAsync(runtime.build('/a', options)).toBeRejectedWith(jasmine.objectContaining({ buildOutcome: 'not-started' }));
+    expect(builder).not.toHaveBeenCalled();
+
+    project.getProjectDependencyBlockMessage.and.returnValue('cloud preflight failed');
+    project.hasCoderCloudPreflightFailure.and.returnValue(true);
+    await runtime.build('/a', options);
+    expect(builder).toHaveBeenCalledOnceWith('/a', options);
   });
 
   for (const state of ['done', 'error']) it(`owns the project while a notification retries locally and reports ${state}`, async () => {
@@ -186,16 +218,17 @@ describe('Coder concurrent process integration', () => {
   });
 
   it('admits only an explicit build to join the active Coder cloud dependency preparation', async () => {
-    const { injector } = runtime.getSession('/a');
-    const pending = spyOn(injector.get(NpmService), 'hasPendingCloudDependencyPreparation').and.returnValue(false);
+    const { injector, project: context } = runtime.getSession('/a');
+    spyOn(context, 'isCloudBuild').and.returnValue(true);
+    const pending = spyOn(injector.get(NpmService), 'hasPendingCoderDependencyPreparation').and.returnValue(false);
     const builder = spyOn(injector.get(BuilderService), 'build').and.resolveTo({ state: 'done' });
     project.getProjectDependencyStatus.and.returnValue('installing');
     project.getProjectDependencyBlockMessage.and.returnValue('installing dependencies');
 
     await expectAsync(runtime.build('/a')).toBeRejectedWithError('installing dependencies');
     pending.and.returnValue(true);
-    expect(runtime.canJoinCloudDependencyPreparation()).toBeTrue();
-    expect(runtime.canJoinCloudDependencyPreparation('/b')).toBeFalse();
+    expect(runtime.canJoinDependencyPreparation()).toBeTrue();
+    expect(runtime.canJoinDependencyPreparation('/b')).toBeFalse();
     await expectAsync(runtime.build('/a', { preprocessOnly: true })).toBeRejectedWithError('installing dependencies');
     await expectAsync(runtime.build('/a', { clearCache: true })).toBeRejectedWithError('installing dependencies');
     await expectAsync(runtime.build('/a', { localFallback: { local: {
@@ -223,9 +256,23 @@ describe('Coder concurrent process integration', () => {
     expect(builder).toHaveBeenCalledTimes(1);
   });
 
+  it('lets an explicit local compile join the active project preparation without granting cloud fallback', async () => {
+    const { injector } = runtime.getSession('/a');
+    const builder = spyOn(injector.get(BuilderService), 'build').and.resolveTo({ state: 'done' });
+    spyOn(injector.get(NpmService), 'hasPendingCoderDependencyPreparation').and.returnValue(true);
+    project.getProjectDependencyStatus.and.returnValue('installing');
+    project.getProjectDependencyBlockMessage.and.returnValue('installing dependencies');
+    const options = { requestId: 'local-first', localFallback: { recordCloudFailure: jasmine.createSpy('recordCloudFailure') } };
+
+    await expectAsync(runtime.build('/a', options)).toBeResolvedTo({ state: 'done' });
+    expect(builder.calls.mostRecent().args[1]).toBe(options);
+    await expectAsync(runtime.upload('/a', '/dev/A')).toBeRejectedWithError('installing dependencies');
+  });
+
   it('binds an idle cloud build fallback to the current project after obtaining its dependency session', async () => {
     const session = runtime.getSession('/a');
     session.project.isCloudBuild = () => true;
+    project.getProjectDependencyStatus.and.returnValue('idle');
     const dependencySession = spyOn(session.project, 'getProjectDependencySession').and.callThrough();
     const capture = spyOn(project, 'captureCurrentProjectGuard').and.callThrough();
     const builder = spyOn(session.injector.get(BuilderService), 'build').and.resolveTo({ state: 'done' });
@@ -258,7 +305,7 @@ describe('Coder concurrent process integration', () => {
   it('keeps the active build stoppable when cloud dependency progress replaces its notice', async () => {
     const session = runtime.getSession('/a');
     const compiler = session.injector.get(CompileService);
-    const waiting = spyOn(compiler, 'isWaitingForCloudDependencies').and.returnValue(false);
+    const waiting = spyOn(compiler, 'isWaitingForDependencies').and.returnValue(false);
     const cancel = spyOn(compiler, 'cancel');
     let started!: () => void;
     let finish!: (value: { state: string }) => void;

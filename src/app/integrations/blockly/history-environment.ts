@@ -5,9 +5,14 @@ export interface HistoryEnvironmentFile {
   expectedHash: string | null;
   content: string | null;
 }
+export interface HistoryLocalSourceReference extends HistoryEnvironmentReferenceFile {
+  expectedMode: number | null;
+  mode: number | null;
+}
 export interface HistoryEnvironmentPlan {
   version: 1;
   requestId: string;
+  localSources?: Record<string, HistoryLocalSourceReference>;
   files: {
     'package.json': HistoryEnvironmentFile & { content: string };
     'package-lock.json'?: HistoryEnvironmentFile;
@@ -24,6 +29,7 @@ export type HistoryEnvironmentFileInput = HistoryEnvironmentFile | HistoryEnviro
 export interface HistoryEnvironmentInput {
   version: 1;
   requestId: string;
+  localSources?: Record<string, HistoryLocalSourceReference>;
   files: {
     'package.json': (HistoryEnvironmentFile & { content: string }) | (HistoryEnvironmentReferenceFile & { contentHash: string });
     'package-lock.json'?: HistoryEnvironmentFileInput;
@@ -35,6 +41,7 @@ export interface HistoryEnvironmentInput {
 export interface HistoryEnvironmentReferencePlan {
   version: 1;
   requestId: string;
+  localSources?: Record<string, HistoryLocalSourceReference>;
   files: {
     'package.json': HistoryEnvironmentReferenceFile & { contentHash: string };
     'package-lock.json'?: HistoryEnvironmentReferenceFile;
@@ -45,11 +52,37 @@ export interface HistoryEnvironmentReferencePlan {
 }
 
 const invalid = (): never => {
-  throw new AbsSyncError('ABS_HISTORY_ENVIRONMENT_INVALID', 'History environment inputs must bind only the exact project dependency files.');
+  throw new AbsSyncError('ABS_HISTORY_ENVIRONMENT_INVALID', 'History environment inputs must identify exact project dependency files and local library sources.');
 };
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 const sourceHash = (value: unknown): value is string => typeof value === 'string' && value.length === 71 && /^sha256:[0-9a-f]{64}$/.test(value);
 const environmentNames = ['package.json', 'package-lock.json', '.npmrc', 'npm-shrinkwrap.json', 'yarn.lock'];
+const environmentFields = ['version', 'requestId', 'files', 'localSources'];
+const mode = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 0o777;
+const unsafeSourceSegment = /[\x00-\x1f<>:"\\|?*]|[. ]$|^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i;
+
+function readLocalSources(value: unknown): Record<string, HistoryLocalSourceReference> | undefined {
+  if (value === undefined) return undefined;
+  if (!record(value) || !Object.keys(value).length || Object.keys(value).length > 4096) return invalid();
+  const entries: Array<[string, HistoryLocalSourceReference]> = [];
+  for (const [name, file] of Object.entries(value)) {
+    const parts = name.split('/');
+    if (parts.length < 4 || parts.length > 64 || name.length > 4096
+      || parts[0] !== 'local-libraries' || parts[1] !== '@aily-project'
+      || !/^lib-[A-Za-z0-9][A-Za-z0-9._-]*$/.test(parts[2])
+      || parts.slice(2).some(part => !part || part.length > 255 || unsafeSourceSegment.test(part)
+        || ['.aily', '.git', 'node_modules'].includes(part.toLowerCase()))
+      || !record(file) || Object.keys(file).length !== 4
+      || (file['expectedHash'] === null ? file['expectedMode'] !== null : !sourceHash(file['expectedHash']) || !mode(file['expectedMode']))
+      || (file['contentHash'] === null ? file['mode'] !== null : !sourceHash(file['contentHash']) || !mode(file['mode']))) return invalid();
+    entries.push([name, {
+      expectedHash: file['expectedHash'] as string | null, contentHash: file['contentHash'] as string | null,
+      expectedMode: file['expectedMode'] as number | null, mode: file['mode'] as number | null,
+    }]);
+  }
+  return Object.fromEntries(entries);
+}
+
 function readContent(name: string, field: unknown): HistoryEnvironmentFile {
   if (!record(field) || Object.keys(field).length !== 2 || !Object.hasOwn(field, 'content') || !Object.hasOwn(field, 'expectedHash')
     || Object.keys(field).some(key => !['expectedHash', 'content'].includes(key))
@@ -70,14 +103,16 @@ export function readHistoryEnvironment(value: unknown): HistoryEnvironmentPlan |
   if (value === undefined) return undefined;
   if (!record(value) || value['version'] !== 1
     || typeof value['requestId'] !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value['requestId'])
-    || Object.keys(value).some(key => !['version', 'requestId', 'files'].includes(key)) || !record(value['files'])) invalid();
+    || Object.keys(value).some(key => !environmentFields.includes(key)) || !record(value['files'])) invalid();
   const input = value['files'] as Record<string, unknown>;
   if (!Object.hasOwn(input, 'package.json') || Object.keys(input).some(key => !environmentNames.includes(key))) invalid();
   const files: Record<string, HistoryEnvironmentFile> = {};
   for (const [name, field] of Object.entries(input)) {
     files[name] = readContent(name, field);
   }
-  return { version: 1, requestId: value['requestId'] as string, files: files as HistoryEnvironmentPlan['files'] };
+  const localSources = readLocalSources(value['localSources']);
+  return { version: 1, requestId: value['requestId'] as string, files: files as HistoryEnvironmentPlan['files'],
+    ...(localSources ? { localSources } : {}) };
 }
 
 /** Wire descriptors name the existing project History objects, never paths.
@@ -86,7 +121,7 @@ export function readHistoryEnvironmentInput(value: unknown): HistoryEnvironmentI
   if (value === undefined) return undefined;
   if (!record(value) || value['version'] !== 1 || typeof value['requestId'] !== 'string'
     || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value['requestId'])
-    || Object.keys(value).some(key => !['version', 'requestId', 'files'].includes(key)) || !record(value['files'])) invalid();
+    || Object.keys(value).some(key => !environmentFields.includes(key)) || !record(value['files'])) invalid();
   const input = value['files'] as Record<string, unknown>;
   if (!Object.hasOwn(input, 'package.json') || Object.keys(input).some(key => !environmentNames.includes(key))) invalid();
   const files: Record<string, HistoryEnvironmentFileInput> = {};
@@ -103,7 +138,9 @@ export function readHistoryEnvironmentInput(value: unknown): HistoryEnvironmentI
       files[name] = { expectedHash: field['expectedHash'] as string | null, contentHash: field['contentHash'] as string | null };
     }
   }
-  return { version: 1, requestId: value['requestId'] as string, files: files as HistoryEnvironmentInput['files'] };
+  const localSources = readLocalSources(value['localSources']);
+  return { version: 1, requestId: value['requestId'] as string, files: files as HistoryEnvironmentInput['files'],
+    ...(localSources ? { localSources } : {}) };
 }
 
 /** Hydration happens only for publication, under the original coordinator lock.
@@ -126,7 +163,7 @@ export async function hydrateHistoryEnvironment(input: HistoryEnvironmentInput |
     }
     files[name] = { expectedHash: field.expectedHash, content };
   }
-  return readHistoryEnvironment({ version: parsed.version, requestId: parsed.requestId, files });
+  return readHistoryEnvironment({ ...parsed, files });
 }
 
 export async function historyEnvironmentIdentity(input: HistoryEnvironmentInput | undefined): Promise<HistoryEnvironmentReferencePlan | undefined> {
@@ -137,5 +174,5 @@ export async function historyEnvironmentIdentity(input: HistoryEnvironmentInput 
     expectedHash: field.expectedHash,
     contentHash: 'contentHash' in field ? field.contentHash : field.content === null ? null : await hashAbsText(field.content),
   };
-  return { version: parsed.version, requestId: parsed.requestId, files: files as HistoryEnvironmentReferencePlan['files'] };
+  return { ...parsed, files: files as HistoryEnvironmentReferencePlan['files'] };
 }

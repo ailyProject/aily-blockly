@@ -23,6 +23,7 @@ import { BlocklyDeclarativeBlockCatalog } from '../../../editors/blockly-editor/
 import { NATIVE_CANDIDATE_LIMITS } from '../../../editors/blockly-editor/services/blockly-native-budget';
 import { AbsGenerationToolsService } from './abs-generation-tools.service';
 import { absWorkspaceProtocol } from './abs-workspace-protocol';
+import { mergeAbsHistoryDocument } from './abs-history-document';
 import { inspectEnvironmentSuccessor } from '../environment-settlement';
 import { BlocklyEditorAutomationAdapter } from '../blockly-editor-automation.adapter';
 import { BlocklyGeneratorRuntimeService } from '../../../editors/blockly-editor/services/blockly-generator-runtime.service';
@@ -650,11 +651,11 @@ describe('v2 actual workspace generation coordinator', () => {
     } finally { window['libraryDependencies'] = previous; }
   });
 
-  it('R2 History object transport preserves GUI edits through undo redo and observes completed IDs without reading objects', async () => {
+  it('R2 History object transport allows viewport changes through undo redo and observes completed IDs without reading objects', async () => {
     const savedA = await service.exportGeneration({ save: true }), sourceA = disk.get('project.abs')!;
     roots().setFieldValue('after', 'TEXT');
     const savedB = await service.exportGeneration({ save: true }), sourceB = disk.get('project.abs')!;
-    editor.mutateOtherPage();
+    editor.setViewState({ scale: 1.25, scrollX: 75, scrollY: 0 });
     const working = editor.captureProjectSnapshot().document;
     const makeRequest = async (base: string, target: string, expected: any) => {
       const baseHash = await hashAbsText(base), targetHash = await hashAbsText(target);
@@ -684,12 +685,11 @@ describe('v2 actual workspace generation coordinator', () => {
     expect(gate.blocked).toBeFalse();
   });
 
-  it('R2 imports a full ABI History target on another page while preserving a later unrelated edit', async () => {
+  it('R2 imports a full ABI History target on another page from the original program', async () => {
     const saved = await service.exportGeneration({ save: true });
     const base = absJson(JSON.parse(disk.get('project.abi')!));
     const target = JSON.parse(base);
     target.activePageId = 'other'; target.openedPageIds = ['main', 'other'];
-    editor.mutateOtherPage();
     const working = editor.captureProjectSnapshot().document;
     const source = absJson(target);
     const result = await service.publishHistoryProgram({ version: 2, requestId: `pub2-${crypto.randomUUID()}`,
@@ -703,6 +703,101 @@ describe('v2 actual workspace generation coordinator', () => {
     expect(JSON.parse(disk.get('project.abi')!)).toEqual(actual);
     expect(result.result!['evidence'].binding.scope.pageId).toBe('other');
     expect(gate.blocked).toBeFalse();
+  });
+
+  for (const change of ['working', 'saved', 'author'] as const) {
+    it('R2 blocks History before changing the program when the original ' + change + ' source changed', async () => {
+      await service.exportGeneration({ save: true });
+      const source = disk.get('project.abs')!;
+      roots().setFieldValue('after', 'TEXT');
+      let saved = await service.exportGeneration({ save: true });
+      const base = disk.get('project.abs')!;
+      if (change === 'author') {
+        disk.set('project.abs', base.replace('TEXT="after"', 'TEXT="manual"'));
+        expect(disk.get('project.abs')).not.toBe(base);
+      } else {
+        editor.mutateOtherPage();
+        if (change === 'saved') saved = await service.exportGeneration({ save: true });
+      }
+      const before = [...disk], working = editor.captureProjectSnapshot().document;
+      const load = spyOn(editor, 'loadProjectDocumentSettled').and.callThrough();
+      const result = await service.publishHistoryProgram({ version: 2, requestId: 'pub2-' + crypto.randomUUID(),
+        history: { id: 'guarded-history-transition', expected: saved.evidence!.binding,
+          base: { source: base, hash: await hashAbsText(base), bytes: new TextEncoder().encode(base).byteLength },
+          candidate: { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength }, source } });
+      expect(result.saveReceipt.state).toBe('completed');
+      expect(result.result!['publication'].status).toBe('NOT_COMMITTED');
+      expect(result.result!['code']).toBe('ABS_HISTORY_PROGRAM_CHANGED');
+      expect(load).not.toHaveBeenCalled();
+      expectProgramFilesUnchanged(before);
+      expect(editor.captureProjectSnapshot().document).toEqual(working);
+    });
+  }
+
+  it('History keeps Working root positions and zoom without blocking removal of a moved root', () => {
+    const base = editor.captureProjectSnapshot().document;
+    base.pages[0].content.blocks.blocks.push({ id: 'standalone', type: 'math_number', x: 70, y: 80 });
+    const working = structuredClone(base), target = structuredClone(base);
+    working.pages[0].content.blocks.blocks[0].x = 95;
+    working.pages[0].content.blocks.blocks[1].x = 155;
+    working.pages[0].viewState = { scale: 1.5, scrollX: 20, scrollY: 10 };
+    const roots = target.pages[0].content.blocks.blocks;
+    roots[0].x = 120;
+    roots.pop();
+    const result = mergeAbsHistoryDocument(base, working, target);
+    expect(result.pages[0].content.blocks.blocks).toEqual([{ ...roots[0], x: 95 }]);
+    expect(result.pages[0].viewState).toEqual(working.pages[0].viewState);
+  });
+
+  it('settles a failed local library History request before restoring its previous runtime', async () => {
+    await service.exportGeneration({ save: true });
+    const source = disk.get('project.abs')!;
+    roots().setFieldValue('after', 'TEXT');
+    const saved = await service.exportGeneration({ save: true }), base = disk.get('project.abs')!;
+    const requestId = 'pub2-' + crypto.randomUUID(), events: string[] = [];
+    const sourceReference = async (text: string) => ({ hash: await hashAbsText(text), bytes: new TextEncoder().encode(text).byteLength });
+    const request = { version: 2, requestId, history: { id: 'local-library-history', expected: saved.evidence!.binding,
+      base: { ...await sourceReference(base), source: base }, candidate: await sourceReference(source), source,
+      environment: { version: 1, requestId, files: { 'package.json': { expectedHash: null, content: '{}' } },
+        localSources: { 'local-libraries/@aily-project/lib-test/blocks.js': {
+          expectedHash: null, expectedMode: null, contentHash: await hashAbsText('library'), mode: 0o644,
+        } } },
+    } };
+    let pending: any[] = [];
+    const previous = window['libraryDependencies'];
+    window['libraryDependencies'] = {
+      environmentVersion: 2,
+      pendingEnvironment: async () => pending,
+      settleLinkedEnvironment: async (_path, value) => {
+        expect(value.programRef).toEqual(pending[0].programRef);
+        expect(value.observation.result.publication.status).toBe('NOT_COMMITTED');
+        expect(roots().getFieldValue('TEXT')).toBe('after');
+        events.push('rolled back'); pending = [];
+      },
+    };
+    const applyEnvironment = spyOn(project, 'restoreHistoryEnvironment').and.callFake(async (_input, target, lease, guard, ref) => {
+      expect(ref.request.historyEnvironmentDigest).toMatch(/^sha256:[a-f0-9]{64}$/);
+      pending = [{ requestId, programRef: ref }];
+      await editor.loadProjectDocumentSettled(target, lease, guard);
+      expect(roots().getFieldValue('TEXT')).toBe('before');
+      throw Object.assign(new Error('runtime readback failed'), { code: 'LIBRARY_ENVIRONMENT_UNCERTAIN' });
+    });
+    spyOn(project, 'restoreRolledBackHistoryRuntime').and.callFake(async (_document, lease, guard, original) => {
+      lease.assertCurrent(); guard();
+      expect(original).toBe(requestId);
+      expect(pending).toEqual([]);
+      events.push('runtime restored');
+    });
+    try {
+      const result = await service.publishHistoryProgram(request);
+      expect(result.saveReceipt.state).toBe('completed');
+      expect(result.result!['publication'].status).toBe('NOT_COMMITTED');
+      expect(result.result!['code']).withContext(JSON.stringify(result.result)).toBe('LIBRARY_ENVIRONMENT_UNCERTAIN');
+      expect(events).toEqual(['rolled back', 'runtime restored']);
+      expect(disk.get('project.abs')).toBe(base);
+      await service.publishHistoryProgram(request);
+      expect(applyEnvironment).toHaveBeenCalledTimes(1);
+    } finally { window['libraryDependencies'] = previous; }
   });
 
   it('R2 retains a committed state result when only the terminal append fails, without quarantining the verified canvas', async () => {
@@ -5799,7 +5894,7 @@ describe('v2 actual workspace generation coordinator', () => {
       disk.set(key, recordText); expect(await store.readAcceptedAuthorInput(generation)).toBe(f.source);
       expect(gate.busy).toBeFalse();
     });
-    it('S3 History preserves both clean and dirty author bytes while only the accepted Working follows undo redo', async () => {
+    it('S3 History preserves a verified author and blocks redo after a later manual draft change', async () => {
       await baseline(); select();
       const first: any = await project.save(scope.projectKey), sourceA = (await service.inspectHistoryProgram()).abs;
       roots().setFieldValue('clean author C', 'TEXT');
@@ -5822,11 +5917,19 @@ describe('v2 actual workspace generation coordinator', () => {
       const acceptedA = (await service.inspectHistoryProgram()).abs;
       expect(acceptedA).toContain('TEXT="before"'); expect(acceptedA).not.toBe(sourceC);
       const authorD = sourceC + '\n# later independent dirty D'; disk.set('project.abs', authorD);
+      const rejected = await tools.execute('abs_recovery', await request(sourceA, sourceC, restored.result.evidence.binding)) as any;
+      expect(rejected.result.publication.status).toBe('NOT_COMMITTED');
+      expect(rejected.result.code).toBe('ABS_HISTORY_PROGRAM_CHANGED');
+      expect(roots().getFieldValue('TEXT')).toBe('before');
+      expect(disk.get('project.abs')).toBe(authorD);
+      expect((await service.inspectHistoryProgram()).evidence.binding).toEqual(restored.result.evidence.binding);
+
+      disk.set('project.abs', sourceC);
       const redo = await request(sourceA, sourceC, restored.result.evidence.binding);
       const reapplied: any = await tools.execute('abs_recovery', redo);
       expect(reapplied.ok).toBeTrue(); expect(roots().getFieldValue('TEXT')).toBe('clean author C');
-      expect(disk.get('project.abs')).toBe(authorD); expect(reapplied.result.publication.absMirrored).toBeFalse();
-      expect(reapplied.result.acceptedSource.authorSource.hash).toBe(await hashAbsText(authorD));
+      expect(disk.get('project.abs')).toBe(sourceC); expect(reapplied.result.publication.absMirrored).toBeTrue();
+      expect(reapplied.result.acceptedSource.authorSource.hash).toBe(await hashAbsText(sourceC));
       expect(reapplied.result.evidence.binding.generation).not.toBe(first.evidence.binding.generation);
       expect(gate.busy).toBeFalse();
     });
@@ -5963,7 +6066,55 @@ describe('v2 actual workspace generation coordinator', () => {
       expect(disk.get('history-workspace.json')).toBe('{');
       expect(gate.busy).toBeFalse();
     });
-    it('S3 publishes full History undo redo in the original Working while retaining the dirty author and observing exact IDs', async () => {
+    it('checks the live program for draft-only History without writing any native state', async () => {
+      await baseline(); select(); await project.save(scope.projectKey);
+      const tools = new AbsGenerationToolsService(service);
+      const request = { version: 2, requestId: crypto.randomUUID(), action: 'history_inspect' };
+      const before = [...disk];
+
+      roots().moveBy(20, 30);
+      const moved = roots().getRelativeToSurfaceXY();
+      const layout: any = await tools.execute('abs_recovery', { ...request, checkWorking: true });
+      expect(layout).toEqual(jasmine.objectContaining({ ok: true, workingProgramChecked: true }));
+      expect(layout.acceptedSource.binding).toEqual(layout.evidence.binding);
+
+      roots().setFieldValue('unsaved program', 'TEXT');
+      const ordinary: any = await tools.execute('abs_recovery', request);
+      expect(ordinary.ok).toBeTrue();
+      expect(ordinary.workingProgramChecked).toBeUndefined();
+      const checked: any = await tools.execute('abs_recovery', { ...request, checkWorking: true });
+      expect(checked).toEqual(jasmine.objectContaining({ ok: false, code: 'ABS_HISTORY_PROGRAM_CHANGED' }));
+      expect(checked.workingProgramChecked).toBeUndefined();
+      const malformed: any = await tools.execute('abs_recovery', { ...request, checkWorking: 'true' });
+      expect(malformed.code).toBe('ABS_REQUEST_INVALID');
+      expect(roots().getFieldValue('TEXT')).toBe('unsaved program');
+      expect(roots().getRelativeToSurfaceXY()).toEqual(moved);
+      expect([...disk]).toEqual(before);
+      expect(gate.busy).toBeFalse();
+    });
+    it('refuses draft-only History inspection if the canvas program changes during a read', async () => {
+      await baseline(); select(); await project.save(scope.projectKey);
+      const before = [...disk], read = port.read;
+      let changed = false;
+      spyOn(port, 'read').and.callFake(async key => {
+        const result = await read(key);
+        if (!changed && key === 'committed.json') {
+          changed = true;
+          roots().setFieldValue('concurrent program edit', 'TEXT');
+        }
+        return result;
+      });
+      const tools = new AbsGenerationToolsService(service);
+      const checked: any = await tools.execute('abs_recovery', {
+        version: 2, requestId: crypto.randomUUID(), action: 'history_inspect', checkWorking: true,
+      });
+      expect(checked).toEqual(jasmine.objectContaining({ ok: false, code: 'ABS_HISTORY_PROGRAM_CHANGED' }));
+      expect(checked.workingProgramChecked).toBeUndefined();
+      expect(roots().getFieldValue('TEXT')).toBe('concurrent program edit');
+      expect([...disk]).toEqual(before);
+      expect(gate.busy).toBeFalse();
+    });
+    it('S3 rejects an edited author, then publishes full History undo redo once the original source is restored', async () => {
       await baseline(); select();
       const previousRecord = [...disk].find(([key]) => key.startsWith('baselines/'))!;
       const migrated = await service.inspectHistoryProgram();
@@ -5987,11 +6138,20 @@ describe('v2 actual workspace generation coordinator', () => {
           candidate: { hash: await hashAbsText(target), bytes: new TextEncoder().encode(target).byteLength }, source: target },
       });
       const load = spyOn(editor, 'loadProjectDocumentSettled').and.callThrough();
+      const blocked = await request(sourceB, sourceA, second.evidence.binding);
+      const rejected: any = await tools.execute('abs_recovery', blocked);
+      expect(rejected.result.publication.status).toBe('NOT_COMMITTED');
+      expect(rejected.result.code).toBe('ABS_HISTORY_PROGRAM_CHANGED');
+      expect(disk.get('project.abs')).toBe(draft);
+      expect(roots().getFieldValue('TEXT')).toBe('after history edit');
+      expect(load).not.toHaveBeenCalled();
+
+      disk.set('project.abs', sourceB);
       const undo = await request(sourceB, sourceA, second.evidence.binding);
       const restored: any = await tools.execute('abs_recovery', undo);
       expect(restored.ok).toBeTrue(); expect(restored.saveReceipt.state).toBe('completed');
       expect(restored.result.publication.status).toBe('COMMITTED'); expect(roots().getFieldValue('TEXT')).toBe('before');
-      expect(disk.get('project.abs')).toBe(draft); expect(restored.result.acceptedSource.authorSource.pending).toBeTrue();
+      expect(disk.get('project.abs')).toBe(sourceB); expect(restored.result.acceptedSource.authorSource.pending).toBeTrue();
       expect(restored.result.acceptedSource.binding).toEqual(restored.result.evidence.binding);
       expect(restored.result.publication.absMirrored).toBeFalse();
       const before = [...disk], generation = restored.result.evidence.binding.generation;
@@ -6003,7 +6163,7 @@ describe('v2 actual workspace generation coordinator', () => {
       const redo = await request(sourceA, sourceB, restored.result.evidence.binding);
       const reapplied: any = await tools.execute('abs_recovery', redo);
       expect(reapplied.ok).toBeTrue(); expect(roots().getFieldValue('TEXT')).toBe('after history edit');
-      expect(reapplied.result.publication.status).toBe('COMMITTED'); expect(disk.get('project.abs')).toBe(draft);
+      expect(reapplied.result.publication.status).toBe('COMMITTED'); expect(disk.get('project.abs')).toBe(sourceB);
       expect(reapplied.result.acceptedSource.authorSource.pending).toBeTrue();
       expect(first.evidence.binding.generation).not.toBe(reapplied.result.evidence.binding.generation);
       expect(gate.busy).toBeFalse();

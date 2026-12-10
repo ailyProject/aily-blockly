@@ -3,6 +3,10 @@
 let checkpointDisconnect;
 async function run(request) {
   const path = require('node:path');
+  const { createHash } = require('node:crypto');
+  const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+  const hiddenLockPath = 'node_modules/.package-lock.json';
+  let writtenHiddenLock;
   const checkpoint = async (locations, writes) => {
     if (!request.environmentCheckpoint) return;
     const token = require('node:crypto').randomUUID();
@@ -25,10 +29,13 @@ async function run(request) {
     const promises = require('node:fs/promises'), write = promises.writeFile;
     promises.writeFile = async (file, bytes, ...args) => {
       const relative = typeof file === 'string' ? path.relative(process.cwd(), path.resolve(file)).replace(/\\/g, '/') : '';
-      if (['package.json', 'package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock', 'node_modules/.package-lock.json'].includes(relative)) {
+      if (['package.json', 'package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock', hiddenLockPath].includes(relative)) {
         const content = Buffer.isBuffer(bytes) ? bytes.toString('utf8') : typeof bytes === 'string' ? bytes : null;
         if (content === null) throw new Error('Unsupported managed dependency input encoding');
         await checkpoint([], { [relative]: content });
+        const result = await write.call(promises, file, bytes, ...args);
+        if (relative === hiddenLockPath) writtenHiddenLock = hash(bytes);
+        return result;
       }
       return write.call(promises, file, bytes, ...args);
     };
@@ -39,20 +46,48 @@ async function run(request) {
     const manifest = request.manifest;
     const dependencies = Object.assign({}, ...['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'].map(field => manifest[field]));
     const libraries = collectLibraryPackages(dependencies, process.cwd());
-    const expansions = libraries.filter(library => !fs.existsSync(path.join(library.packagePath, 'src')) && fs.existsSync(path.join(library.packagePath, 'src.7z')));
+    // History binds the canonical files exactly. The compiler can read
+    // src.7z in its own build workspace without expanding it through the link.
+    const realpath = fs.realpathSync.native || fs.realpathSync;
+    const canonical = new Set((request.historyCanonicalSources ?? []).map(relative => path.resolve(process.cwd(), relative)));
+    const expansions = libraries.filter(({ packagePath }) => !fs.existsSync(path.join(packagePath, 'src'))
+      && fs.existsSync(path.join(packagePath, 'src.7z')) && (!canonical.size || !canonical.has(realpath(packagePath))));
+    const expandable = new Set(expansions.map(library => library.packagePath));
     if (expansions.length) await checkpoint(expansions.map(library => path.posix.join('node_modules', library.packageName)));
     for (const library of libraries) {
       const source = path.join(library.packagePath, 'src');
       const archive = path.join(library.packagePath, 'src.7z');
-      if (!fs.existsSync(source) && fs.existsSync(archive)) {
-        try { extractLibrarySourceArchive(request.extractor, archive, source); }
-        catch (error) { throw new Error(`库 ${library.packageName} 解压失败: ${error.message}`); }
-      }
-      if (fs.existsSync(source)) {
-        if (!fs.statSync(source).isDirectory() || !fs.readdirSync(source).length) {
-          throw new Error(`库 ${library.packageName} 的 src 目录不完整`);
+      try {
+        if (!fs.existsSync(source) && expandable.has(library.packagePath)) {
+          try { extractLibrarySourceArchive(request.extractor, archive, source); }
+          catch (error) { throw new Error(`库 ${library.packageName} 解压失败: ${error.message}`); }
         }
-        createLibrarySourceFingerprint(source);
+        if (fs.existsSync(source)) {
+          if (!fs.statSync(source).isDirectory() || !fs.readdirSync(source).length) {
+            throw new Error(`库 ${library.packageName} 的 src 目录不完整`);
+          }
+          createLibrarySourceFingerprint(source);
+        }
+      } catch (error) {
+        if (request.isolatableSources?.includes(library.packageName)) error.sourceLibrary = library.packageName;
+        throw error;
+      }
+    }
+    // Source extraction changes package-directory mtimes after npm reify.
+    // Without renewing this exact hidden lock, Arborist discards the registry
+    // integrity of just-installed packages and offers to unpack them again.
+    // Canonical package-lock.json is unaffected.
+    if (expansions.length && request.hiddenLockSha256) {
+      const stat = fs.lstatSync(hiddenLockPath, { throwIfNoEntry: false });
+      if (stat?.isFile() && stat.nlink === 1 && !fs.lstatSync('node_modules').isSymbolicLink()) {
+        const fd = fs.openSync(hiddenLockPath, fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW || 0));
+        try {
+          const bound = fs.fstatSync(fd);
+          if (bound.dev === stat.dev && bound.ino === stat.ino && hash(fs.readFileSync(fd)) === request.hiddenLockSha256) {
+            const latestExpansion = Math.max(...expansions.map(library => fs.statSync(library.packagePath).mtimeMs));
+            fs.futimesSync(fd, bound.atime, new Date(Math.max(Date.now(), Math.ceil(latestExpansion))));
+          }
+        } finally { fs.closeSync(fd); }
       }
     }
     return { manifest };
@@ -72,7 +107,7 @@ async function run(request) {
     await npm.load();
     const additions = new Map((request.add || []).map(spec => [npa(spec).name, spec]));
     for (const spec of request.install || []) additions.set(npa(spec).name, spec);
-    const options = { ...npm.flatOptions, ...request.options, path: process.cwd(),
+    let options = { ...npm.flatOptions, ...request.options, path: process.cwd(),
       global: false, workspaces: false, audit: false, fund: false,
       ...(request.reconcileOnly ? { forceActual: true } : {}),
       add: [...additions.values()], rm: (request.remove || []).filter(name => !additions.has(name)), save: request.save === true,
@@ -81,13 +116,20 @@ async function run(request) {
       // lifecycle scripts cannot participate in that promise; source expansion
       // remains the explicit, checkpointed materializeSources operation above.
       ...(request.environmentCheckpoint ? { ignoreScripts: true } : {}) };
-    const arb = new Arborist(options);
+    let arb = new Arborist(options);
+    let isolation;
+    if (request.isolateBlocklyLibraries) {
+      if (!request.environmentCheckpoint) throw new Error('Blockly library isolation requires a managed checkpoint.');
+      isolation = await planBlocklyLibraryIsolation(Arborist, npa, options, request.isolateBlocklyLibraries);
+      ({ arb, options } = isolation);
+    }
     if (request.environmentCheckpoint) {
-      const actual = await arb.loadActual({ forceActual: true });
+      const actual = await arb.loadActual({ forceActual: !isolation });
       const ideal = await arb.buildIdealTree(options);
       const identity = node => JSON.stringify([node.version, node.resolved, node.integrity,
         node.isLink, node.realpath, node.package?.dependencies, node.package?.optionalDependencies]);
       const locations = new Set();
+      const retained = isolation?.retaining.length ? retainedInstallLocations(actual, isolation.retaining) : new Set();
       const retainBins = node => {
         const bins = typeof node?.package?.bin === 'string' ? [node.name.split('/').pop()] : Object.keys(node?.package?.bin || {});
         for (const name of bins) for (const suffix of process.platform === 'win32' ? ['', '.cmd', '.ps1'] : ['']) {
@@ -97,8 +139,14 @@ async function run(request) {
       for (const [location, node] of actual.inventory) {
         if (!location || !location.startsWith('node_modules/')) continue;
         const target = ideal.inventory.get(location);
-        if (request.reconcileOnly && node.extraneous || !target || identity(node) !== identity(target)
-          || additions.has(node.name)) { locations.add(location); retainBins(node); retainBins(target); }
+        if (request.reconcileOnly && node.extraneous || !target || identity(node) !== identity(target) || additions.has(node.name)) {
+          if (retained.has(location)) {
+            throw new Error(`单独处理 ${isolation.target} 会修改已安装依赖 ${node.name}。请检查依赖后重新打开项目。`);
+          }
+          locations.add(location);
+          retainBins(node);
+          retainBins(target);
+        }
       }
       for (const [location, node] of ideal.inventory) {
         // Inventory.has() takes a Node; a location string always misses.
@@ -108,9 +156,18 @@ async function run(request) {
     }
     // Without a root lockfile, plain reify can retain packages recorded by the
     // hidden lockfile after an interrupted edit. A clean reopen must prune them.
-    if (request.reconcileOnly) await arb.prune(options);
-    else await arb.reify(options);
+    const installTarget = arb.idealTree;
+    try {
+      if (request.reconcileOnly) await arb.prune(options);
+      else await arb.reify(options);
+    } catch (error) {
+      if (isolation && dependencyCanFailIndependently(error)) {
+        error.sourceLibrary = failedInstallCandidate(error, installTarget, isolation.candidates);
+      }
+      throw error;
+    }
     const tree = arb.actualTree || arb.idealTree;
+    if (isolation) verifyIsolatedInstall(tree, isolation, options.rm);
     const manifest = JSON.parse(JSON.stringify(tree.package));
     delete manifest._id;
     if (!request.save) for (const name of additions.keys()) {
@@ -129,8 +186,133 @@ async function run(request) {
         if (spec && node?.version && npa.resolve(name, spec).registry) manifest[field][name] = node.version;
       }
     }
-    return { manifest };
+    return { manifest, ...(isolation ? { failures: isolation.failures, isolationCandidates: isolation.candidates, writtenHiddenLock } : {}) };
   } finally { npm.unload(); }
+}
+
+const isolatedLibraryName = /^@aily-project(?:-linux)?\/lib-(?!core-)[a-z\d][a-z\d._-]*$/;
+const isolationDependencyFields = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'];
+const knownDependencyFailures = new Set(['ETARGET', 'ENOVERSIONS', 'E404', 'E403', 'E401', 'ERESOLVE', 'EBADPLATFORM', 'EINTEGRITY', 'TAR_BAD_ARCHIVE',
+  'ENOENT', 'ENOTCACHED', 'ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'E500', 'E502', 'E503', 'E504']);
+
+function dependencyCanFailIndependently(error) {
+  return knownDependencyFailures.has(error?.code) || knownDependencyFailures.has(error?.cause?.code);
+}
+
+function failedInstallCandidate(error, ideal, candidates) {
+  const path = require('node:path');
+  const pkgid = typeof error.pkgid === 'string' ? error.pkgid.match(/^(@[a-z0-9._-]+\/[a-z0-9._-]+)@/i)?.[1] : undefined;
+  if (candidates.includes(pkgid)) return pkgid;
+  const url = error.uri || error.url;
+  const matches = candidates.filter(name => {
+    const node = ideal?.edgesOut.get(name)?.to;
+    if (!node) return false;
+    if (typeof url === 'string' && node.resolved === url) return true;
+    if (typeof error.path !== 'string' || !path.isAbsolute(error.path)) return false;
+    const relative = path.relative(node.path, error.path);
+    return !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep);
+  });
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+function verifyIsolatedInstall(tree, { candidates, required }, omitted) {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const expected = new Set([...required, ...candidates].filter(name => !omitted.includes(name)));
+  for (const name of expected) {
+    const edge = tree.edgesOut.get(name);
+    if (edge?.valid && edge.to) {
+      const file = path.join(edge.to.path, 'package.json');
+      if (fs.existsSync(file)) {
+        const actual = JSON.parse(fs.readFileSync(file, 'utf8'));
+        if (actual.name === edge.to.package.name && actual.version === edge.to.version) continue;
+      }
+    }
+    const error = new Error(`Validated install did not produce ${name}${edge?.spec ? '@' + edge.spec : ''}.`);
+    if (candidates.includes(name)) error.sourceLibrary = name;
+    throw error;
+  }
+}
+
+function retainedInstallLocations(tree, names) {
+  const visited = new Set();
+  const pending = names.map(name => tree.edgesOut.get(name)?.to).filter(Boolean);
+  while (pending.length) {
+    const node = pending.pop();
+    if (visited.has(node)) continue;
+    visited.add(node);
+    for (const edge of node.edgesOut.values()) if (edge.valid && edge.to) pending.push(edge.to);
+  }
+  return new Set([...visited].map(node => node.location));
+}
+
+async function planBlocklyLibraryIsolation(Arborist, npa, originalOptions, selection) {
+  const fs = require('node:fs');
+  const manifest = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+  const declarations = Object.assign({}, ...isolationDependencyFields.map(field => manifest[field]));
+  const required = Object.keys({ ...manifest.dependencies, ...manifest.devDependencies });
+  const candidates = Object.keys(declarations).filter(name => typeof declarations[name] === 'string'
+    && isolatedLibraryName.test(name) && ['version', 'range', 'tag'].includes(npa.resolve(name, declarations[name], process.cwd()).type)
+    && isolationDependencyFields.every(field => manifest[field]?.[name] === undefined || manifest[field][name] === declarations[name]));
+  const retry = selection.retry;
+  if (retry && !candidates.includes(retry)) throw new Error('This Blockly library is no longer a declared registry dependency.');
+  const unavailable = new Map(selection.unavailable || []);
+  if ([...unavailable.keys()].some(name => !candidates.includes(name))) throw new Error('Cannot isolate a required project dependency.');
+  const failures = [];
+  const optional = new Set(candidates);
+  const actual = await new Arborist(originalOptions).loadActual({ forceActual: true });
+  const healthy = candidates.filter(name => {
+    const edge = actual.edgesOut.get(name);
+    return !unavailable.has(name) && !!edge?.valid && !!edge.to && !edge.to.isLink;
+  });
+  const probe = async names => {
+    const options = { ...originalOptions, rm: [...names], save: false };
+    const arb = new Arborist(options);
+    const tree = await arb.buildIdealTree(options);
+    // An omitted root may still be reachable through a healthy-looking library
+    // or the board. A proven broken package must never re-enter by that route.
+    for (const node of tree.inventory.values()) {
+      if (node.location && unavailable.has(node.name)) {
+        throw Object.assign(new Error(`${node.name}: ${unavailable.get(node.name)}`), { code: 'ETARGET' });
+      }
+    }
+    return { arb, options };
+  };
+  if (selection.change) {
+    const { action, name, spec } = selection.change;
+    if (action === 'install') {
+      const installation = npa(spec);
+      if (installation.name !== name || !['version', 'range', 'tag'].includes(installation.type)
+        || (Object.hasOwn(declarations, name) && !candidates.includes(name))) {
+        throw new Error('The selected Blockly library must use a registry version.');
+      }
+      if (!candidates.includes(name)) candidates.push(name);
+    }
+    const omitted = selection.omitted || [];
+    if (omitted.some(name => !candidates.includes(name))) throw new Error('Cannot omit a required project dependency.');
+    const plan = await probe(action === 'remove' ? [...omitted, name] : omitted);
+    return { ...plan, failures, candidates, required, target: name,
+      retaining: [...required, ...healthy].filter(item => item !== name && !omitted.includes(item)) };
+  }
+  // A single-package retry keeps the existing healthy roots and leaves the
+  // remaining missing roots untouched. The first attempt tries every root.
+  const protectedRoots = retry ? healthy.filter(name => name !== retry) : [];
+  for (const name of protectedRoots) optional.delete(name);
+  let plan = await probe(optional);
+  for (const name of retry ? [retry] : [...healthy, ...candidates.filter(name => !healthy.includes(name))]) {
+    optional.delete(name);
+    try {
+      const message = unavailable.get(name);
+      if (message) throw Object.assign(new Error(message), { code: 'ETARGET' });
+      plan = await probe(optional);
+    } catch (error) {
+      if (!dependencyCanFailIndependently(error)) throw error;
+      optional.add(name);
+      failures.push({ name, spec: declarations[name], message: error.message });
+    }
+  }
+  return { ...plan, failures, candidates, required, target: retry,
+    retaining: retry ? [...required.filter(name => name !== retry), ...protectedRoots] : [] };
 }
 
 /** Read actual manifests rather than trusting node_modules' cached lockfile.
@@ -179,7 +361,7 @@ if (require.main === module || process.env.AILY_LIBRARY_WORKER === '1') {
     error => {
       if (checkpointDisconnect) process.removeListener('disconnect', checkpointDisconnect);
       process.exitCode = 1;
-      process.send({ ok: false, error: error.message }, () => process.disconnect());
+      process.send({ ok: false, error: error.message, sourceLibrary: error.sourceLibrary }, () => process.disconnect());
     },
   ));
 }

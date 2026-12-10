@@ -262,9 +262,13 @@ test.describe('Blockly v13 extended regression', () => {
         ws.zoomCenter(1);
         const zoomed = ws.scale;
         ws.zoomCenter(-1);
+        const blocks = ws.getAllBlocks(false);
+        const mounted = blocks.filter((block: any) => block.getSvgRoot()?.isConnected);
+        const detached = blocks.find((block: any) => !block.getSvgRoot()?.isConnected);
         return {renderer: ws.options.renderer, scale, zoomed, restoredScale: ws.scale,
-          code: realm.Arduino.workspaceToCode(ws), count: ws.getAllBlocks(false).length,
-          invalidBounds: ws.getAllBlocks(false).filter((block: any) => {
+          code: realm.Arduino.workspaceToCode(ws), count: blocks.length,
+          mountedCount: mounted.length, detachedId: detached?.id,
+          invalidBounds: mounted.filter((block: any) => {
             const box = block.getSvgRoot().getBBox();
             return !Number.isFinite(box.width) || box.width <= 0 || !Number.isFinite(box.height) || box.height <= 0;
           }).map((block: any) => block.type)};
@@ -274,8 +278,20 @@ test.describe('Blockly v13 extended regression', () => {
       expect(result.restoredScale).toBeCloseTo(result.scale, 8);
       expect(result.code).toBe(before.code);
       expect(result.count).toBe(before.count);
+      expect(result.mountedCount).toBeGreaterThan(0);
       expect(result.invalidBounds).toEqual([]);
       await win.screenshot({path: testInfo.outputPath(`${renderer}-workspace.png`)});
+      if (result.detachedId) {
+        // Viewport rendering detaches offscreen SVGs. Bringing one into view must render it.
+        await win.evaluate(id => (window as any).blocklyWorkspace.centerOnBlock(id, false), result.detachedId);
+        await expect.poll(() => win.evaluate(id => {
+          const svg = (window as any).blocklyWorkspace.getBlockById(id)?.getSvgRoot();
+          if (!svg?.isConnected) return false;
+          const bounds = svg.getBBox();
+          return Number.isFinite(bounds.width) && bounds.width > 0
+            && Number.isFinite(bounds.height) && bounds.height > 0;
+        }, result.detachedId)).toBe(true);
+      }
     }
     expect(errors).toEqual([]);
   });

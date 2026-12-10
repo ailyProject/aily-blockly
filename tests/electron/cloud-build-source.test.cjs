@@ -58,6 +58,53 @@ function fixture(t) {
   return f;
 }
 
+test('cloud omits only host-attested failed Blockly roots and invalidates the old identity on repair', async t => {
+  const f = fixture(t);
+  const manifestPath = path.join(f.root, 'package.json');
+  const good = '@aily-project/lib-good', absent = '@aily-project/lib-absent', stale = '@aily-project/lib-stale';
+  const manifest = JSON.parse(fs.readFileSync(manifestPath));
+  Object.assign(manifest.dependencies, { [good]: '1.0.0', [absent]: '2.0.0', [stale]: '2.0.0' });
+  const oldStale = Buffer.from(JSON.stringify({ name: stale, version: '1.0.0' }));
+  const installed = name => path.join(f.root, 'node_modules', name);
+  for (const [name, bytes] of [[good, Buffer.from(JSON.stringify({ name: good, version: '1.0.0' }))], [stale, oldStale]]) {
+    fs.mkdirSync(path.join(installed(name), 'src'), { recursive: true });
+    fs.writeFileSync(path.join(installed(name), 'package.json'), bytes);
+    fs.writeFileSync(path.join(installed(name), 'src', 'library.h'), `// ${name}`);
+  }
+  const savedBytes = JSON.stringify(manifest);
+  fs.writeFileSync(manifestPath, savedBytes);
+  f.capture();
+  const failures = [
+    { name: absent, spec: '2.0.0', installedManifestSha256: null },
+    { name: stale, spec: '2.0.0', installedManifestSha256: protocol.sha256(oldStale) },
+  ];
+  // An untrusted config cannot authorize any root to be dropped.
+  assert.throws(() => captureSnapshot({ ...f.config, isolatedBlocklyLibraryFailures: failures }, f.profile),
+    { code: 'LIBRARY_SOURCE_UNAVAILABLE' });
+  f.broker.getBlocklyLibraryInstallFailures = project => {
+    assert.equal(project, f.root);
+    return failures;
+  };
+  const built = await f.run();
+  assert.equal(built.success, true);
+  const projected = f.snapshot.files.find(file => file.path === 'aily-input/project.json');
+  assert.deepEqual(JSON.parse(Buffer.from(projected.dataBase64, 'base64')).dependencies,
+    { [f.config.boardModule]: '1.0.0', [good]: '1.0.0' });
+  assert.deepEqual(f.snapshot.libraries.map(({ name }) => name), [good]);
+  assert.equal(fs.readFileSync(manifestPath, 'utf8'), savedBytes);
+
+  // An installation concurrent with the old failure report must fail closed.
+  fs.writeFileSync(path.join(installed(stale), 'package.json'), JSON.stringify({ name: stale, version: '2.0.0' }));
+  assert.throws(() => captureIdentity(f.config, f.profile, { getBlocklyLibraryInstallFailures: () => failures }),
+    { code: 'BUILD_SOURCE_STALE' });
+  f.broker.getBlocklyLibraryInstallFailures = () => failures.slice(0, 1);
+  assert.equal(await f.broker.reusable(f.sender, f.config), false);
+  fs.writeFileSync(path.join(installed(good), 'package.json'), JSON.stringify({ name: good, version: '1.0.0',
+    dependencies: { [absent]: '2.0.0' } }));
+  assert.throws(() => captureSnapshot(f.config, f.profile, { getBlocklyLibraryInstallFailures: () => failures.slice(0, 1) }),
+    { code: 'LIBRARY_SOURCE_UNAVAILABLE' });
+});
+
 test('isolated Blockly cloud snapshots use captured generator inputs without publishing them to the project', t => {
   const f = fixture(t);
   const manifestPath = path.join(f.root, 'package.json');

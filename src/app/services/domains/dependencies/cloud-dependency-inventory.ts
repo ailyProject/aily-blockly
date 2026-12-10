@@ -10,6 +10,12 @@ export interface CloudDependencyInventory {
   readonly libraries: readonly CloudDependencyPackage[];
 }
 
+export interface IsolatedBlocklyLibraryFailure {
+  readonly name: string;
+  readonly spec: string;
+  readonly installedManifestSha256: string | null;
+}
+
 interface InventoryApis {
   path: {
     resolve(value: string): string;
@@ -24,6 +30,7 @@ interface InventoryApis {
     existsSync(file: string): boolean;
   };
   assertCurrent: () => void;
+  isolatedBlocklyLibraryFailures?: readonly IsolatedBlocklyLibraryFailure[];
 }
 
 const MANAGED_PREFIX = /^@aily-project(?:-coder|-linux)?\/(?:lib|board|coder)-/;
@@ -38,7 +45,7 @@ const isCloudLibraryPackageName = (value: string) => /^@aily-project(?:-coder|-l
  * 独立保留此模块，使 npm 安装流程与依赖解析规则分离，便于复用及验证。
  */
 export async function scanCloudDependencyInventory(
-  projectPath: string, { path, fs, assertCurrent }: InventoryApis,
+  projectPath: string, { path, fs, assertCurrent, isolatedBlocklyLibraryFailures = [] }: InventoryApis,
 ): Promise<CloudDependencyInventory> {
   const root = path.resolve(projectPath);
   const inside = (base: string, candidate: string) => {
@@ -82,7 +89,12 @@ export async function scanCloudDependencyInventory(
   const rootReal = await fs.realpathAsync(root);
   assertCurrent();
   const manifest = await readManifest(root);
+  const isolatedSpecs = new Map(manifest.type === 'coder' ? [] :
+    isolatedBlocklyLibraryFailures.filter(({ name }) => isCloudLibraryPackageName(name)).map(({ name, spec }) => [name, spec]));
   const pending = [...new Map([...declarations(manifest.dependencies), ...declarations(manifest.devDependencies)])]
+    // Only the root's exact unavailable declarations were isolated. Native
+    // libraries that still require a dependency must resolve it normally.
+    .filter(([name, version]) => isolatedSpecs.get(name) !== version)
     .map(([name, version]) => ({ name, version, from: root }));
   const checked = new Set<string>();
   const packagesByRoot = new Map<string, { manifest?: any; requirements: Array<{ name: string; version: string }> }>();

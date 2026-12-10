@@ -14,8 +14,11 @@ test.describe('Blockly v13 production renderer contracts', () => {
     projectPath = path.join(tempRoot, 'project');
     await cp(PROJECT_PATH!, projectPath, {recursive: true});
   });
-  test.afterEach(async ({electronApp}) => {
+  test.afterEach(async ({electronApp}, testInfo) => {
     const win = await getMainWindow(electronApp);
+    if (testInfo.status !== testInfo.expectedStatus) {
+      await win.screenshot({path: testInfo.outputPath('failure.png')}).catch(() => {});
+    }
     await win.evaluate(() => { window.location.hash = '#/main/guide'; }).catch(() => {});
     await expect(win.locator('app-blockly-editor')).toHaveCount(0);
     // Finish this isolated app's background dependency/preprocess jobs before
@@ -168,6 +171,7 @@ test.describe('Blockly v13 production renderer contracts', () => {
 
   test('keeps the minimap synchronized and pans the main workspace', async ({electronApp}, testInfo) => {
     const win = await getMainWindow(electronApp);
+    await win.addLocatorHandler(win.locator('app-login .login-close'), button => button.click());
     const errors: string[] = [];
     win.on('pageerror', error => errors.push(error.message));
     await openBlocklyProject(win, projectPath);
@@ -183,7 +187,8 @@ test.describe('Blockly v13 production renderer contracts', () => {
     await expect(win.locator('app-blockly-editor')).toHaveCount(0);
     await openBlocklyProject(win, projectPath);
     await ready();
-    await expect(win.locator('.blockly-minimap')).toBeVisible();
+    const minimap = win.locator('.blockly-minimap');
+    await expect(minimap).toBeVisible();
     const count = await win.evaluate(async () => {
       const realm = (document.querySelector('iframe[data-blockly-generator-runtime]') as HTMLIFrameElement).contentWindow as any;
       const ws = (window as any).blocklyWorkspace;
@@ -205,15 +210,21 @@ test.describe('Blockly v13 production renderer contracts', () => {
     await expect.poll(readMirror).toMatchObject({count, values: expect.arrayContaining([8193]), duplicateWorkspaces: 0});
     await win.evaluate(() => (window as any).blocklyWorkspace.getBlockById('minimap_probe').setFieldValue(8194, 'NUM'));
     await expect.poll(readMirror).toMatchObject({count, values: expect.arrayContaining([8194])});
-    const before = await win.evaluate(() => ({x: (window as any).blocklyWorkspace.scrollX, y: (window as any).blocklyWorkspace.scrollY}));
-    const bounds = await win.locator('.blockly-minimap').boundingBox();
+    const readScroll = () => win.evaluate(() => ({x: (window as any).blocklyWorkspace.scrollX, y: (window as any).blocklyWorkspace.scrollY}));
+    const before = await readScroll();
+    const bounds = await minimap.boundingBox();
     if (!bounds) throw new Error('Minimap has no rendered bounds');
-    await win.mouse.click(bounds.x + bounds.width * 0.8, bounds.y + bounds.height * 0.8);
-    await expect.poll(() => win.evaluate(() => ({x: (window as any).blocklyWorkspace.scrollX, y: (window as any).blocklyWorkspace.scrollY}))).not.toEqual(before);
-    const clicked = await win.evaluate(() => (window as any).blocklyWorkspace.scrollY);
-    await win.locator('.blockly-minimap').press('ArrowDown');
-    await expect.poll(() => win.evaluate(() => (window as any).blocklyWorkspace.scrollY)).not.toBe(clicked);
-    await expect(win.locator('.blockly-minimap .blockly-focus-region')).toHaveAttribute('width', /[0-9]/);
+    // Locator actionability waits until the loading overlay stops intercepting the pointer.
+    await minimap.click({position: {x: bounds.width * 0.8, y: bounds.height * 0.8}});
+    await expect.poll(async () => (await readScroll()).y).toBeLessThan(before.y);
+    const clicked = await readScroll();
+    // The mouse just panned down; the reverse direction has room to scroll.
+    await minimap.press('ArrowUp');
+    await expect.poll(async () => (await readScroll()).y).toBeGreaterThan(clicked.y);
+    await expect(minimap.locator('.blockly-focus-region')).toHaveAttribute('width', /[0-9]/);
+    await testInfo.attach('minimap-scroll', {contentType: 'application/json', body: JSON.stringify({
+      before, clicked, keyboard: await readScroll(),
+    }, null, 2)});
     await win.screenshot({path: testInfo.outputPath('minimap-pan.png')});
     await win.evaluate(() => (window as any).blocklyWorkspace.getBlockById('minimap_probe').dispose(false));
     await expect.poll(readMirror).toMatchObject({count: count - 1});

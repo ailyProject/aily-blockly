@@ -239,12 +239,16 @@ test('a source development host launches the selected compatible Chat link witho
   const manifestPath = path.join(candidate.source, 'package.json');
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   fs.writeFileSync(manifestPath, JSON.stringify({ ...manifest, ailySubapp: { compatibility } }));
+  writeRunnablePackage(path.join(candidate.source, 'dist', ID), '0.1.53');
   const development = await versions.publishCandidate(f.rootDir, entry, candidate, { installMode: 'development' });
   versions.activate(f.rootDir, entry, development, { mode: 'pinned' });
 
   const launch = await f.manager.prepareLaunch({ id: ID });
   launch.release();
   assert.equal(launch.config.version, entry.version);
+  assert.equal(launch.config.packagePath, development.packagePath);
+  const unlock = await launch.lockForDispatch();
+  unlock();
   assert.deepEqual(launch.config.blocklyChatFingerprint, { development: true });
   assert.equal(f.downloads.length, 0);
   const releaseHost = createSubappManager({ ...f.managerOptions, allowBlocklyChatDevelopment: false });

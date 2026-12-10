@@ -6,7 +6,7 @@ const { randomUUID, createHash } = require('node:crypto');
 const { isWindowsSharingError, retryDeferredWindowsFile } = require('./atomic-replace');
 const { directory, json, write, locked, readOptional, storage, requestPath, findRequest, updateRequest,
     storeForExecution, retainOutcome } = require('./build-execution-storage');
-const { collectLibraryPackages } = require('./library-packages');
+const { collectLibraryPackages, projectBlocklyLibraryDependencies } = require('./library-packages');
 const { generatorInputDigest } = require('./blockly-upload-state');
 const { captureBuildSource, isGeneratedBuildHeader, mergeGeneratorInputs } = require('./build-source-capture');
 const { buildSnapshotReceipt } = require('./build-snapshot-receipt');
@@ -197,6 +197,7 @@ function pruneTerminalPreprocessInputs(projectPath, shared = false) {
 function snapshot(config, target, copy, { compilerInputsOnly = false, retainedAbi, generator, generatedHeaders = config.generatedArtifacts !== undefined } = {}) {
     const root = fs.realpathSync(config.currentProjectPath), manifest = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
     delete manifest.codeHash; delete manifest.buildInfo;
+    manifest.dependencies = projectBlocklyLibraryDependencies(manifest.dependencies, root, config.isolatedBlocklyLibraryFailures);
     if (compilerInputsOnly) mergeGeneratorInputs(manifest, config);
     const inputs = [], active = new Set();
     let bytes = 0, count = 0;
@@ -347,6 +348,8 @@ function prepareBuildExecution(config, workspace, operation = 'compile', { share
     }
     const folder = directory(store.parent, id), configFilePath = path.join(folder, 'config.json');
     const record = { ...execution, status: 'prepared', sourceCapture: prepared.sourceCapture,
+        ...(shared && config.isolatedBlocklyLibraryFailures?.length
+            ? { isolatedBlocklyLibraryFailures: config.isolatedBlocklyLibraryFailures } : {}),
         ...(shared ? { boardModule: config.boardModule, generator, generatedHeaders: config.generatedArtifacts !== undefined, compilerInputDigest, configDigest: hash(JSON.stringify(prepared)),
             ...(savedDocumentHash ? { savedDocumentHash } : {}) } : {}) };
     let previousPending, published = false;
@@ -752,7 +755,8 @@ function completedExecution(projectPath) {
     if (record.layout === SHARED && process.platform === 'darwin' && requiresIsolatedBuildRecovery(root)) return null;
     // A directory or exit code alone is never a firmware receipt.
     const upload = require('./blockly-upload-state');
-    const config = store.cache ? { currentProjectPath: root, execution: record, boardModule: record.boardModule }
+    const config = store.cache ? { currentProjectPath: root, execution: record, boardModule: record.boardModule,
+        ...(record.isolatedBlocklyLibraryFailures ? { isolatedBlocklyLibraryFailures: record.isolatedBlocklyLibraryFailures } : {}) }
         : json(path.join(folder, 'config.json'), configurationLimit);
     if (store.cache ? !SHA256.test(record.generator) || record.storage !== 'cache'
         : record.layout === SHARED && record.configDigest !== hash(JSON.stringify(config))) return null;

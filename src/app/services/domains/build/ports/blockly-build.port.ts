@@ -11,6 +11,7 @@ export interface BlocklyBuildInput {
   requestId?: string;
   preprocessOnly?: boolean;
   clearCache?: boolean;
+  backend?: 'local';
   localFallback?: BuildLocalFallbackControl;
 }
 

@@ -7,7 +7,7 @@ const WRAPPER = '"__AILY_SDK__/tools/flasher.exe"';
 const WRAPPED_ESPTOOL = WRAPPER + ' --esptool ' + ESPTOOL + ' --build-dir "__AILY_BUILD__"';
 const BOOT_APP_SDK_PATH = 'tools/partitions/boot_app0.bin';
 const BOOTLOADER_OFFSETS = new Map([
-  ['esp32', 0x1000], ['esp32s2', 0x1000], ['esp32s3', 0], ['esp32c3', 0], ['esp32c6', 0],
+  ['esp32', 0x1000], ['esp32s2', 0x1000], ['esp32s3', 0], ['esp32c3', 0], ['esp32c6', 0], ['esp32s31', 0x2000],
 ]);
 const MCU_BY_BOARD_ID = new Map([['XIAO_ESP32S3', 'esp32s3']]);
 const SERIAL_OPTIONS = new RegExp([
@@ -28,12 +28,21 @@ function flashSegments(manifest, recipe, options, wrapped) {
   const references = manifest.flashPlan.segments;
   const app = references[0];
   const sketchName = /^([A-Za-z0-9][A-Za-z0-9_.-]{0,127})\.bin$/u.exec(app?.path)?.[1];
-  if (!sketchName || references.length !== 3) return null;
+  if (!sketchName) return null;
 
   const bootApp = recipe.sdkAssets.find(asset => asset.sdkPath === BOOT_APP_SDK_PATH && asset.kind === 'static');
   const wrapper = recipe.sdkAssets.find(asset => asset.sdkPath === 'tools/flasher.exe' && asset.kind === 'executable');
   if (recipe.sdkAssets.length !== Number(wrapped) + Number(Boolean(bootApp))
       || (wrapped && !matchingArtifact(manifest, wrapper, 'upload-resources/tools/flasher.exe', 'upload-resource'))) return null;
+
+  if (references.length !== 3) {
+    // ESP32-S31 also publishes these signed build outputs. Its serial recipe
+    // uses the SDK boot_app0 resource and never writes the other outputs.
+    const auxiliary = ['boot_app0.bin', sketchName + '.merged.bin', sketchName + '.elf'];
+    if (options.chip !== 'esp32s31' || !bootApp || references.length !== 3 + auxiliary.length
+        || !auxiliary.every(file => matchingArtifact(manifest,
+          references.find(segment => segment.path === file), file, 'auxiliary'))) return null;
+  }
 
   const expected = [
     { offset: BOOTLOADER_OFFSETS.get(options.chip), file: sketchName + '.bootloader.bin', role: 'auxiliary' },

@@ -1,3 +1,7 @@
+#if defined(__AVX__) || defined(__AVX2__) || defined(__AVX512F__)
+#error The Aily Windows process runtime must build for x64 without AVX.
+#endif
+
 #include <windows.h>
 #include <shellapi.h>
 #include <io.h>

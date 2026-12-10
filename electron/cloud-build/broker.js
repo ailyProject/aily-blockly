@@ -227,6 +227,7 @@ class CloudBuildBroker {
     this.fetch = options.fetch || globalThis.fetch;
     this.getOwner = options.getOwner || (() => ({ generation: 1 }));
     this.querySource = options.querySource;
+    this.getBlocklyLibraryInstallFailures = options.getBlocklyLibraryInstallFailures;
     this.getAppDataPath = options.getAppDataPath || (() => process.env.AILY_APPDATA_PATH);
     this.acquirePowerSaveBlocker = options.acquirePowerSaveBlocker;
     this.pollIntervalMs = options.pollIntervalMs || 3000;
@@ -637,7 +638,9 @@ class CloudBuildBroker {
     if (record.snapshot) {
       const identityStarted = performance.now();
       let identity;
-      try { identity = ciResources.overlaySnapshot(captureIdentity(config, record.profile), record.ciPreparation, { identityOnly: true, limits: record.inputLimits }); }
+      try { identity = ciResources.overlaySnapshot(captureIdentity(config, record.profile, {
+        getBlocklyLibraryInstallFailures: this.getBlocklyLibraryInstallFailures,
+      }), record.ciPreparation, { identityOnly: true, limits: record.inputLimits }); }
       finally { if (record.inputMetrics) record.inputMetrics.identityMs += performance.now() - identityStarted; }
       if (identity.inputDigest !== record.snapshot.inputDigest) throw staleSource('inputs', 'Project source, libraries, macros or board options changed.');
     }
@@ -751,7 +754,8 @@ class CloudBuildBroker {
       this.progress(record, { stage: 'capturing', progress: 0 });
       const captureStarted = performance.now();
       let captured;
-      try { captured = captureSnapshot(record.config, record.profile, { limits: record.inputLimits, onEncode: metrics => {
+      try { captured = captureSnapshot(record.config, record.profile, { limits: record.inputLimits,
+        getBlocklyLibraryInstallFailures: this.getBlocklyLibraryInstallFailures, onEncode: metrics => {
         record.inputMetrics.encodingMs += metrics.durationMs; record.inputMetrics.encodedFiles++;
       } }); }
       finally { record.inputMetrics.captureMs += performance.now() - captureStarted; }
@@ -891,7 +895,8 @@ class CloudBuildBroker {
               && record.profile.capabilities?.ciPreparedResourcesV1 === true) {
             await this.assertCurrent(record);
             await this.ensureCITool(record);
-            const raw = captureSnapshot(record.config, record.profile, { limits: record.inputLimits });
+            const raw = captureSnapshot(record.config, record.profile, { limits: record.inputLimits,
+              getBlocklyLibraryInstallFailures: this.getBlocklyLibraryInstallFailures });
             const prepared = await ciResources.prepare(record.config, raw, record.profile, {
               appDataPath: this.getAppDataPath(), signal: record.controller.signal, limits: record.inputLimits,
               linkedNumberPlayback: true, assertCurrent: () => this.assertCurrent(record),
@@ -1370,7 +1375,9 @@ class CloudBuildBroker {
       releaseArtifact = this.protectArtifact(record);
       if (!await this.reusable(sender, record.config)) throw protocol.error('BUILD_SOURCE_STALE', 'Cloud artifact is not current.');
       const workspace = record.uploadWorkspace;
-      const identity = ciResources.overlaySnapshot(captureIdentity(record.config, record.profile), record.ciPreparation, { identityOnly: true, limits: record.inputLimits });
+      const identity = ciResources.overlaySnapshot(captureIdentity(record.config, record.profile, {
+        getBlocklyLibraryInstallFailures: this.getBlocklyLibraryInstallFailures,
+      }), record.ciPreparation, { identityOnly: true, limits: record.inputLimits });
       let released = false;
       return { record, identity, assertCurrent: () => this.assertCurrent(record, record.config, workspace), markDelegated: () => workspaceLease.markDelegated(), release: () => {
         if (released) return; released = true;

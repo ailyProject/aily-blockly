@@ -2,6 +2,7 @@ import { Injectable } from '@angular/core';
 import { ActionService, OperationFailureNoticeService } from '@core/app-shell/public-api';
 import { ProjectService, type ProjectCopySnapshot } from '@domain/project/public-api';
 import { CoderBuildInfoService } from '@domain/build/public-api';
+import { coderSourceFailure, runCoderSourceRequest, type CoderSourceEdit, type CoderSourceRequest, type CoderSourceResult } from './code-editor-pro-source';
 
 export interface CodeEditorProPersistenceBridge {
   saveAll(): Promise<{ ok: boolean; message?: string; dirtyBefore?: number; dirtyAfter?: number }>;
@@ -9,6 +10,7 @@ export interface CodeEditorProPersistenceBridge {
   captureCopy?(): Promise<{ token: string; files: Array<{ path: string; bytes: Uint8Array }> }>;
   checkCopy?(token: string): Promise<void>;
   completeCopy?(token: string): Promise<void>;
+  source?(request: CoderSourceRequest): Promise<CoderSourceResult>;
 }
 
 type CoderSaveStage = 'editor-connection' | 'editor-buffer' | 'library-dependencies' | 'code-hash';
@@ -81,6 +83,20 @@ export class CodeEditorProProjectService {
 
   unregisterPersistenceBridge(path: string, bridge: CodeEditorProPersistenceBridge): void {
     if (this.persistenceBridges.get(this.key(path))?.bridge === bridge) this.persistenceBridges.delete(this.key(path));
+  }
+
+  async source(path: string, input: { file: string; edit?: CoderSourceEdit }, assertCurrent: () => void): Promise<CoderSourceResult> {
+    const key = this.key(path), entry = this.persistenceBridges.get(key), native = window['fs'];
+    if (typeof native?.captureCoderSourceVersion !== 'function' || typeof native.withCoderSourceWrite !== 'function')
+      return coderSourceFailure('CODER_SOURCE_UNSUPPORTED', 'The current Coder host cannot validate source files.');
+    if (!entry?.bridge.source)
+      return coderSourceFailure('CODER_SOURCE_EDITOR_UNAVAILABLE', 'The current Coder editor is not connected.');
+    const current = () => {
+      assertCurrent();
+      if (this.persistenceBridges.get(key) !== entry)
+        throw Object.assign(new Error('The Coder editor changed during the source request.'), { code: 'CODER_SOURCE_TARGET_UNCONFIRMED' });
+    };
+    return runCoderSourceRequest(entry.path, input, current, request => entry.bridge.source!(request), native);
   }
 
   async saveAll(requestedPath = this.projectService.currentProjectPath): Promise<{ ok: true }> {

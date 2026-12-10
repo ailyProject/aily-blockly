@@ -25,6 +25,10 @@ function readBuilderCapabilities(command, launch = spawnSync) {
                         && c.verifiedLocalArchiveCache.cliOption === '--verified-local-archive-cache',
                     projectLibraryPaths: c.projectLibraryPaths?.schemaVersion === 1
                         && c.projectLibraryPaths.cliOption === '--project-library-path',
+                    projectSketchSources: c.projectSketchSources?.schemaVersion === 1
+                        && c.projectSketchSources.cliOption === '--sketch-source-root',
+                    esp32BoardPartitions: c.esp32BoardPartitions?.schemaVersion === 1
+                        && c.esp32BoardPartitions.buildProperty === 'aily.partitions.board',
                 };
             }
         }

@@ -1,12 +1,12 @@
 import { CommonModule } from '@angular/common';
-import { Component, ElementRef, EventEmitter, Input, Output, ViewChild } from '@angular/core';
+import { Component, ElementRef, EventEmitter, Input, Output, ViewChild, inject } from '@angular/core';
 import { NzButtonModule } from 'ng-zorro-antd/button';
 import { NzDropDownModule } from 'ng-zorro-antd/dropdown';
 import { NzMenuModule } from 'ng-zorro-antd/menu';
 import { NzTabsModule } from 'ng-zorro-antd/tabs';
 import { TranslateModule } from '@ngx-translate/core';
 import { CdkMenuModule } from '@angular/cdk/menu';
-import { BlocklyPageSnapshot } from '../../../../services/blockly.service';
+import { BlocklyPageSnapshot, BlocklyService } from '../../../../services/blockly.service';
 import { BlocklyFunctionViewState, emptyBlocklyFunctionView } from '../../../../utils/blockly-function-view';
 
 @Component({
@@ -24,6 +24,7 @@ import { BlocklyFunctionViewState, emptyBlocklyFunctionView } from '../../../../
   styleUrl: './blockly-workspace-pages.component.scss',
 })
 export class BlocklyWorkspacePagesComponent {
+  readonly missingLibraryProjectPreview$ = inject(BlocklyService).missingLibraryProjectPreview$;
   @Input() pages: BlocklyPageSnapshot[] = [];
   @Input() closedPages: BlocklyPageSnapshot[] = [];
   @Input() activePageId = '';

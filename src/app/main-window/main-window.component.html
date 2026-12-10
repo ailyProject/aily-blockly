@@ -7,7 +7,7 @@
           <!-- <ngx-simplebar [options]="options"> -->
             <router-outlet ailyRoutedContent></router-outlet>
           <!-- </ngx-simplebar> -->
-          <app-notification [workspaceOrigin]="workspaceNoticeOrigin"></app-notification>
+          <app-notification [workspaceOrigin]="workspaceNoticeOrigin" [trackWorkspaceNotice]="true"></app-notification>
         </div>
         @if (showBbox) {
         <div nz-resizable class="resizable-box" [style.height.px]="bottomHeight" [nzMaxHeight]="600" [nzMinHeight]="50"
@@ -100,7 +100,7 @@
       }
     </div>
   </div>
-  <app-footer></app-footer>
+  <app-footer [projectPath]="workspaceProjectPath"></app-footer>
 </div>
 
 <app-coder-subapp-install-notice></app-coder-subapp-install-notice>
