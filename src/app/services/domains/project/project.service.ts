@@ -70,7 +70,7 @@ import {
 import { detectProjectMode, getProjectApplicationName, type ProjectMode } from './project-mode';
 import { deriveProjectPackageName } from './project-package-name';
 import { canonicalProjectJsonStringify } from './project-document-json';
-import { findReusableBlocklyBoardTemplate } from './blockly-project-template';
+import { correctLegacyNanoTemplateBoardName, findReusableBlocklyBoardTemplate } from './blockly-project-template';
 import { projectSaveOutcomeError, type ProjectSaveOutcome, type ProjectSaveAsOutcome, type ProjectRecoveryCopyOptions } from './project-save-outcome';
 import { isProjectConflictChoice, isProjectConflictOffer, isProjectConflictResolution,
   type ProjectConflictChoice, type ProjectConflictOffer, type ProjectConflictResolution } from './project-conflict';
@@ -1856,12 +1856,15 @@ export class ProjectService {
   private updateNewProjectPackageJson(
     projectPath: string,
     newProjectData: NewProjectData,
-    options?: { removeCloudId?: boolean; coderEntry?: string }
+    options?: { removeCloudId?: boolean; coderEntry?: string; boardPackage?: { name: string; path: string } }
   ) {
     const inputName = String(newProjectData.name ?? '').trim();
     const packageJson = JSON.parse(window['fs'].readFileSync(`${projectPath}/package.json`));
     packageJson.name = deriveProjectPackageName(inputName);
     packageJson.nickname = inputName;
+    if (options?.boardPackage) {
+      correctLegacyNanoTemplateBoardName(packageJson, options.boardPackage, window['path'], window['fs']);
+    }
     // Coder 使用 Arduino 模板；框架固定为 arduino，不沿用 Blockly 表单中的其他 devmode。
     if (!options?.coderEntry && newProjectData.devmode) {
       packageJson.devmode = newProjectData.devmode;
@@ -1988,6 +1991,7 @@ export class ProjectService {
       check();
       this.updateNewProjectPackageJson(projectPath, newProjectData, {
         coderEntry,
+        boardPackage: { name: boardPackageName, path: boardPackagePath },
       });
       ensureAilyCloudIgnoreFile(projectPath);
       if (isCoderTemplate) ensureCoderProjectFile(projectPath);
@@ -6325,6 +6329,8 @@ export class ProjectService {
           // 不保留其他自定义配置
           // ...(currentPackageJson.projectConfig && { projectConfig: currentPackageJson.projectConfig }),
         };
+        correctLegacyNanoTemplateBoardName(newPackageJson,
+          { name: normalizedBoardInfo.name, path: boardPackagePath }, window['path'], window['fs']);
 
         if (isAilyCode) {
           // template_arduino 决定基础库；用户自装库继续保留，源码不随开发板切换被覆盖。

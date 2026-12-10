@@ -139,7 +139,9 @@ async function withSharedBuildAdmission(projectPath, { signal, assertCurrent, be
       const observeOnly = operation === 'preprocess' || operation === 'upload' || previous.execution.operation === 'upload';
       if (!observeOnly) beforeStop?.(previous);
       if (!await require('./owned-process').stopManagedBuild(previous.proof, bootId, { observeOnly })) {
-        throw fault('BUILD_WORKSPACE_RECOVERY_REQUIRED', 'Could not verify that the original build process tree has stopped.');
+        const message = 'Could not verify that the original build process tree has stopped.';
+        const recovery = process.platform === 'darwin' ? ' If this persists, restart macOS and rebuild.' : '';
+        throw fault('BUILD_WORKSPACE_RECOVERY_REQUIRED', message + recovery);
       }
       guard.assertHeld();
       if (!source('build-workspace-lease.js').releaseManagedBuildWorkspace(project, previous.supervisor)) {
