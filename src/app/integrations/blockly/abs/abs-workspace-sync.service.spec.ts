@@ -9,6 +9,7 @@ import { AbsBaselineStore, AbsSyncStoragePort, AbsSyncStorageAccess, absBaseline
 import { AbsOperationJournal } from './abs-operation-journal';
 import { readWorkingCandidate } from './abs-working-candidate';
 import { acceptedInputEditProof } from './abs-accepted-input-edits';
+import type { AbsSourceEdit } from './abs-edit-provenance';
 import { absJson, createAbsProjection, hashAbsText, indexAbsSyntax } from './abs-identity-map';
 import { parseAbsSyntax } from './abs-syntax';
 import { normalizeAbsSerializedWorkspace } from './abs-serialized-workspace';
@@ -241,7 +242,7 @@ describe('v2 actual workspace generation coordinator', () => {
   });
 
   const retainWorkingCandidate = async (capture: any, source: string,
-    authored?: { source: string; edits: Array<{ start: number; end: number; text: string }>; replacements?: string[] }) => {
+    authored?: { source: string; edits: AbsSourceEdit[]; replacements?: string[]; trackedAuthorRestore?: boolean }) => {
     const put = async (text: string) => {
       const hash = (await hashAbsText(text)).slice(7); disk.set(`history-objects/${hash}`, text);
       return { hash, bytes: new TextEncoder().encode(text).byteLength };
@@ -254,11 +255,17 @@ describe('v2 actual workspace generation coordinator', () => {
       scope: capture.scope, base, source: base.abs, derivation: { kind: 'capture' }, intent: { anchorId: 'user-entry-1' } };
     let origin = { version: 1 as const, id, revisionHash: (await put(absJson(original))).hash };
     if (authored && (authored.source !== capture.abs || authored.replacements?.length)) {
-      for (const replacement of [...(authored.replacements ?? []), authored.source]) {
+      for (const replacement of authored.replacements ?? []) {
         const revision = absJson({ ...original, parent: origin, source: await put(replacement),
           derivation: { kind: 'replace', mapping: 'unresolved' } });
         origin = { ...origin, revisionHash: (await put(revision)).hash };
       }
+      const previous = authored.replacements?.at(-1) ?? capture.abs;
+      const derivation = authored.trackedAuthorRestore
+        ? { kind: 'splices', edits: await put(absJson([{ start: 0, end: previous.length, text: authored.source }])) }
+        : { kind: 'replace', mapping: 'unresolved' };
+      const revision = absJson({ ...original, parent: origin, source: await put(authored.source), derivation });
+      origin = { ...origin, revisionHash: (await put(revision)).hash };
     }
     const initial = authored?.source ?? capture.abs;
     const start = initial.indexOf('TEXT="before"');
@@ -5473,6 +5480,24 @@ describe('v2 actual workspace generation coordinator', () => {
 
   describe('project-v1 author tree', () => {
     const select = () => disk.set('workspace-mode.json', absJson({ version: 1, mode: 'project-v1' }));
+    const validateTrackedAuthorEdits = async (capture: Awaited<ReturnType<typeof service.captureWorkingCandidate>>, author: string,
+      edits: AbsSourceEdit[], trackedAuthorRestore?: boolean) => {
+      let source = author;
+      for (const edit of [...edits].reverse()) source = source.slice(0, edit.start) + edit.text + source.slice(edit.end);
+      const workingCandidate = await retainWorkingCandidate(capture, source, { source: author, edits, trackedAuthorRestore });
+      disk.set('project.abs', source);
+      const bound = await service.bindWorkingCandidate(source, { version: 2, requestId: crypto.randomUUID(), workingCandidate,
+        candidate: { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength },
+      } as any);
+      return { source, validation: await service.validateGeneration(source, bound) };
+    };
+    const applyTrackedAuthorEdit = async (capture: Awaited<ReturnType<typeof service.captureWorkingCandidate>>, author: string,
+      edit: AbsSourceEdit, trackedAuthorRestore?: boolean) => {
+      const { source, validation } = await validateTrackedAuthorEdits(capture, author, [edit], trackedAuthorRestore);
+      const result = await service.applyGeneration(source, validation.base.generation, {}, validation);
+      expect(result.publication.status).toBe('COMMITTED');
+      return source;
+    };
     for (const checkpoint of ['clean restored', 'dirty restored', 'pending'] as const) {
       it(`saves the latest canvas with a missing projection only when its runtime checkpoint is safe (${checkpoint})`, async () => {
         select();
@@ -5763,20 +5788,8 @@ describe('v2 actual workspace generation coordinator', () => {
         `,
       });
       await baseline(); select();
-      const applyTracked = async (capture: Awaited<ReturnType<typeof service.captureWorkingCandidate>>, original: string,
-        edit: { start: number; end: number; text: string }) => {
-        const source = original.slice(0, edit.start) + edit.text + original.slice(edit.end);
-        const workingCandidate = await retainWorkingCandidate(capture, source, { source: original, edits: [edit] });
-        disk.set('project.abs', source);
-        const request = await service.bindWorkingCandidate(source, { version: 2, requestId: crypto.randomUUID(), workingCandidate,
-          candidate: { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength } } as any);
-        const validation = await service.validateGeneration(source, request);
-        const result = await service.applyGeneration(source, validation.base.generation, {}, validation);
-        expect(result.publication.status).toBe('COMMITTED');
-        return source;
-      };
       const initial = await service.captureWorkingCandidate(), state = initial.abs.indexOf('\n# @project-state:');
-      const author = await applyTracked(initial, initial.abs, { start: state, end: state, text: '\nabs_author_conditional()\n    @ELSE:\nabs_author_settings(115200)\n' });
+      const author = await applyTrackedAuthorEdit(initial, initial.abs, { start: state, end: state, text: '\nabs_author_conditional()\n    @ELSE:\nabs_author_settings(115200)\n' });
       const established = editor.workspace.getBlocksByType(type, false)[0];
       expect(established.saveExtraState()).toEqual({ hasElse: true });
       const successor = await service.captureWorkingCandidate();
@@ -5792,13 +5805,108 @@ describe('v2 actual workspace generation coordinator', () => {
         expect(acceptedInputEditProof(committed, changed)).toBeUndefined();
       }
       const replaced = /math_number\([^)]*\)/.exec(author)!;
-      const edited = await applyTracked(successor, author, {
+      const edited = await applyTrackedAuthorEdit(successor, author, {
         start: replaced.index, end: replaced.index + replaced[0].length, text: 'abs_author_value()',
       });
       expect(disk.get('project.abs')).toBe(edited);
       expect(roots().getInputTargetBlock('VALUE').type).toBe('abs_author_value');
       expect(editor.workspace.getBlockById(established.id)?.saveExtraState()).toEqual({ hasElse: true });
       expect(gate.busy).toBeFalse();
+    });
+    it('continues a saved author edit after restoring equivalent comments and checkbox syntax with a full splice', async () => {
+      renderWorkspace();
+      const replay = enableNative();
+      const settings = { type: 'abs_author_checkbox', message0: '%1', args0: [
+        { type: 'field_checkbox', name: 'FLAG', checked: true },
+      ] };
+      const repeated = { type: 'abs_author_close', message0: 'close', previousStatement: null, nextStatement: null };
+      for (const definition of [settings, repeated]) declare(definition);
+      replay.steps.push({ kind: 'definitions', definitions: [settings, repeated] }, {
+        kind: 'script', label: 'accepted author comments and checkbox', source: `
+          Arduino.forBlock.abs_author_checkbox = () => '';
+          Arduino.forBlock.abs_author_close = () => '';
+        `,
+      });
+      await baseline(); select();
+      const initial = await service.captureWorkingCandidate();
+      const state = initial.abs.indexOf('\n# @project-state:');
+      const comment = 'Close storage in the SET branch';
+      const text = `\nabs_author_checkbox("TRUE")\nabs_author_close() @comment:${JSON.stringify(comment)}\nabs_author_close()\n`;
+      const author = await applyTrackedAuthorEdit(initial, initial.abs, { start: state, end: state, text });
+      const capture = await service.captureWorkingCandidate();
+      const store = new AbsBaselineStore(port, scope);
+      const committed = (await store.inspectCommittedAncestor(capture.published!.generation))!.projection;
+      expect(capture.authorSource?.text).toBe(author);
+      expect(splitAbsState(capture.abs).program).not.toContain('@comment:');
+      expect(splitAbsState(capture.abs).program).toMatch(/abs_author_checkbox\((FLAG=)?true\)/);
+      expect(acceptedInputEditProof(committed, author)).toBeDefined();
+      for (const changed of [author.replace(comment, 'Changed note'),
+        author.replace('abs_author_close()\n', 'abs_author_close() @comment:"New note"\n'),
+        author.replace('"TRUE"', '"FALSE"')]) {
+        expect(changed).not.toBe(author);
+        expect(acceptedInputEditProof(committed, changed)).toBeUndefined();
+      }
+      const blocks = editor.workspace.getBlocksByType(repeated.type, false);
+      expect(blocks.length).toBe(2);
+      const notes = blocks.map(block => ({ id: block.id, comment: block.getCommentText() }));
+      expect(notes.map(entry => entry.comment ?? '').sort()).toEqual(['', comment]);
+      const old = 'TEXT="before"', start = author.indexOf(old);
+      const edited = await applyTrackedAuthorEdit(capture, author,
+        { start, end: start + old.length, text: 'TEXT="a longer name"' }, true);
+      expect(disk.get('project.abs')).toBe(edited);
+      expect(disk.get('project.abi')).toContain('a longer name');
+      expect(roots().getFieldValue('TEXT')).toBe('a longer name');
+      for (const note of notes) expect(editor.workspace.getBlockById(note.id)?.getCommentText()).toBe(note.comment);
+    });
+    it('keeps model and block IDs when a saved ordinary declaration and all of its references are renamed together', async () => {
+      enableNativeDeclarations();
+      const original = editor.captureProjectSnapshot().document;
+      editor.loadProjectDocument({ ...original, openedPageIds: ['main'], pages: original.pages.slice(0, 1) });
+      await baseline(); select();
+      const initial = await service.captureWorkingCandidate();
+      const start = initial.abs.indexOf('\n# @project-state:');
+      const text = [
+        '', 'native_model_owner()',
+        '    native_commit_shape(B, variables_get($counter), "first")',
+        '    ' + nativeDeclaration,
+        '    native_commit_shape(B, variables_get($counter), "second")',
+        '    native_model_declare("spare", math_number(8), int)', '',
+      ].join('\n');
+      const firstAuthor = await applyTrackedAuthorEdit(initial, initial.abs, { start, end: start, text });
+      const capture = await service.captureWorkingCandidate();
+      expect(capture.authorSource?.text).toBe(firstAuthor);
+      const author = capture.abs;
+      const oldModelId = editor.workspace.getVariableMap().getVariable('counter', '').getId();
+      const spareModelId = editor.workspace.getVariableMap().getVariable('spare', '').getId();
+      const blockIds = () => editor.workspace.getAllBlocks(false).map(block => block.id).sort();
+      const references = editor.workspace.getBlocksByType('variables_get', false).map(block => block.id);
+      expect(references.length).toBe(2);
+      const ids = blockIds(), savedAbi = disk.get('project.abi')!, before = absJson(nativeState());
+      const program = splitAbsState(author).program;
+      const edits = (name: string) => [...program.matchAll(/\bcounter\b/g)]
+        .map(match => ({ start: match.index!, end: match.index! + match[0].length, text: name }));
+      expect(edits('counterValue').length).toBe(3);
+      await expectAsync(service.applyGeneration(program.replaceAll('counter', 'counterValue'),
+        capture.published!.generation)).toBeRejected();
+      for (const invalid of [edits('spare'), edits('counterValue').slice(0, -1)]) {
+        await expectAsync(validateTrackedAuthorEdits(capture, author, invalid))
+          .toBeRejectedWith(jasmine.objectContaining({ code: 'ABS_DECLARATION_RENAME_REQUIRES_HOST' }));
+        expect(disk.get('project.abi')).toBe(savedAbi);
+        expect(absJson(nativeState())).toBe(before);
+      }
+      const { source, validation } = await validateTrackedAuthorEdits(capture, author, edits('counterValue'));
+      expect(disk.get('project.abi')).toBe(savedAbi);
+      expect(absJson(nativeState())).toBe(before);
+      const result = await service.applyGeneration(source, validation.base.generation, {}, validation);
+      expect(result.publication.status).toBe('COMMITTED');
+      expect(disk.get('project.abs')).toBe(source);
+      editor.restoreProjectWorkspaceSnapshot(JSON.parse(disk.get('project.abi')!));
+      const variables = editor.workspace.getVariableMap();
+      expect(variables.getVariableById(oldModelId)).toEqual(jasmine.objectContaining({ name: 'counterValue', type: '' }));
+      expect(variables.getVariableById(spareModelId)).toEqual(jasmine.objectContaining({ name: 'spare', type: '' }));
+      expect(variables.getVariable('counter', '')).toBeNull();
+      expect(blockIds()).toEqual(ids);
+      for (const id of references) expect(editor.workspace.getBlockById(id)?.getFieldValue('VAR')).toBe(oldModelId);
     });
     it('tracks deletions across accepted aliases, inherited protection and restored author source', async () => {
       const replay = enableNative(), type = 'abs_alias_owner';
@@ -5847,21 +5955,31 @@ describe('v2 actual workspace generation coordinator', () => {
       };
       const deletion = removeAlias(author), changedDeletion = removeAlias(changed);
       expect(deletion.source).toBe(changedDeletion.source);
-      for (const [base, candidate] of [[{ ...capture, published: null }, deletion], [capture, changedDeletion]] as const) {
-        const ref = await retainWorkingCandidate(base, candidate.source, candidate.trace);
-        expect((await readWorkingCandidate(ref, port, scope, candidate.source, store)).sourceEditOrigin).toBeUndefined();
-        await expectAsync(service.validateGeneration(candidate.source, await request(candidate.source, ref)))
-          .toBeRejectedWith(jasmine.objectContaining({ code: 'ABS_DELETION_INTENT_REQUIRED' }));
-      }
+      const changedRef = await retainWorkingCandidate(capture, changedDeletion.source, changedDeletion.trace);
+      expect((await readWorkingCandidate(changedRef, port, scope, changedDeletion.source, store)).sourceEditOrigin).toBeUndefined();
+      await expectAsync(service.validateGeneration(changedDeletion.source, await request(changedDeletion.source, changedRef)))
+        .toBeRejectedWith(jasmine.objectContaining({ code: 'ABS_DELETION_INTENT_REQUIRED' }));
       const ref = await retainWorkingCandidate(capture, deletion.source, deletion.trace);
       const fixed = await readWorkingCandidate(ref, port, scope, deletion.source, store);
       expect(fixed.sourceEditOrigin?.source).toBe(author);
       expect(fixed.sourceEdits).toBeDefined();
+      const canvasCapture = await service.captureWorkingCandidate([], true);
+      expect(canvasCapture.published).toBeNull();
+      const canvasRef = await retainWorkingCandidate(canvasCapture, deletion.source, { ...deletion.trace, trackedAuthorRestore: true });
+      const pending = disk.get('committed.json')!;
+      disk.set('prepared.json', pending);
+      expect(await store.inspectPending()).not.toBeNull();
+      expect((await readWorkingCandidate(canvasRef, port, scope, deletion.source, store)).sourceEditOrigin).toBeUndefined();
+      expect(disk.get('prepared.json')).toBe(pending);
+      disk.delete('prepared.json');
+      const recovered = await readWorkingCandidate(canvasRef, port, scope, deletion.source, store);
+      expect(recovered.sourceEditOrigin).toEqual(fixed.sourceEditOrigin);
+      expect(recovered.sourceEdits).toEqual(fixed.sourceEdits);
       const restoredRef = await retainWorkingCandidate(capture, deletion.source, { ...deletion.trace, replacements: [deletion.source] });
       const restored = await readWorkingCandidate(restoredRef, port, scope, deletion.source, store);
       expect(restored.sourceEditOrigin).toEqual(fixed.sourceEditOrigin);
       expect(restored.sourceEdits).toEqual(fixed.sourceEdits);
-      await apply(deletion.source, restoredRef);
+      await apply(deletion.source, canvasRef);
       expect(editor.workspace.getBlockById(byPath[0].blockId)).toBeNull();
       expect(editor.workspace.getBlockById(retained)?.getInputTargetBlock('VALUE')?.id).toBe(child);
       expect(roots().isDeletable()).toBeFalse();

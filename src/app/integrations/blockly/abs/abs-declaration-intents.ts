@@ -30,7 +30,7 @@ export function captureAbsVariableDeclarations(snapshot: DeclarativeBlockSnapsho
 /** Plan all declarations before resolving any reference. No native objects, I/O or generator execution. */
 export function prepareAbsDeclarationIntents(
   roots: AbsSyntaxNode[], workspace: AbsAbiWorkspace, previous: (node: AbsSyntaxNode) => AbsAbiBlock | undefined,
-  describe: (type: string) => VariableDeclarationContract | undefined, requestId: string,
+  describe: (type: string) => VariableDeclarationContract | undefined, requestId: string, renamed?: ReadonlyMap<string, string>,
 ): void {
   const entries = indexAbsSyntax(roots), byPath = new Map(entries.map(entry => [entry.path, entry]));
   const declarations = new Set<string>(), additions: AbsVariableCreation[] = [];
@@ -51,7 +51,7 @@ export function prepareAbsDeclarationIntents(
     if (nameProblem) throw new AbsSyncError('ABS_DECLARATION_INVALID',
       'A new ordinary declaration requires a non-keyword C++ identifier (Unicode letters are supported).', node, [],
       { blockType: node.type, field: effect.nameField, phase: 'declaration-planning', reason: nameProblem });
-    if (before && name !== before.fields?.[effect.nameField]) {
+    if (before && name !== before.fields?.[effect.nameField] && renamed?.get(before.id) !== name) {
       fail('ABS_DECLARATION_RENAME_REQUIRES_HOST', 'Changing a declaration name requires an explicit model rename, not another model.');
     }
     // Only direct statements in the proven global owner are covered, including its next chain.

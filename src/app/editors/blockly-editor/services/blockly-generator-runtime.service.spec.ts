@@ -101,6 +101,33 @@ describe('BlocklyGeneratorRuntimeService', () => {
     } finally { workspace?.dispose(); container.remove(); }
   });
 
+  it('fingerprints the package bytes before adapting the legacy variable toolbox lookup', async () => {
+    activateRuntime();
+    const source = [
+      'function registerVariableToBlockly() {}',
+      'function addVariableToToolbox(item) { return item.getContents && item.getContents().some(c => c.type === "variable_define"); }',
+      'function renameVariableInBlockly() {}',
+      'function isBlockConnected() {}',
+      'window.ENTRY_BLOCK_TYPES = ["arduino_setup", "arduino_loop"];',
+      'Arduino.forBlock.variable_define = () => "";',
+    ].join('\n');
+    // Attest this fixture only if the runtime hashes the untouched package bytes.
+    const digest = spyOn(crypto.subtle, 'digest').and.callFake(async (_algorithm, bytes) => {
+      if (new TextDecoder().decode(bytes) !== source) return new ArrayBuffer(32);
+      const audited = '649a4ad7fb764dba056225b26f1a3fe3d25d96caad1fb2cbc9a3541825623450';
+      return Uint8Array.from(audited.match(/../g)!, value => parseInt(value, 16)).buffer;
+    });
+    const loaded = service.loadGenerator('/project/node_modules/@aily-project/lib-core-variables/generator.js', source);
+    await loaded.contractsReady;
+    expect(digest).toHaveBeenCalledOnceWith('SHA-256', new TextEncoder().encode(source));
+    expect(service.captureNativeReplay().steps.some(step => step.kind === 'script' && step.source.includes('Array.isArray'))).toBeTrue();
+    expect(service.invokeGlobal('addVariableToToolbox', { getContents: () => 'VARIABLE' })).toBeFalse();
+    const snapshot = new BlocklyDeclarativeBlockCatalog().capture(Blockly.Blocks);
+    expect(snapshot.variableDeclarations?.get('variable_define')).toEqual({
+      nameField: 'VAR', nativeType: '', owner: { type: 'arduino_global', input: 'ARDUINO_GLOBAL' },
+    });
+  });
+
   for (const chunk of [false, true]) it('settles project-owned dropdown tasks across an entire load; chunk=' + chunk, async () => {
     const container = document.createElement('div'); document.body.appendChild(container);
     const workspace = Blockly.inject(container, { toolbox: null });

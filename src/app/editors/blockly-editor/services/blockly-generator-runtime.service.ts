@@ -326,7 +326,10 @@ export class BlocklyGeneratorRuntimeService {
       return this.describeLoadedGenerator(session, filePath, []);
     }
 
-    source = normalizeLegacyVariableToolboxSource(filePath, source);
+    // Audit the package bytes; the host's compatibility rewrite is part of the
+    // trusted loader. Registration still checks the executed handler and helpers.
+    const packageSource = source;
+    source = normalizeLegacyVariableToolboxSource(filePath, packageSource);
     activeProjectGeneratorRevision++;
     session.replay.append({ kind: 'script', label: filePath, source });
     const previousTextHandler = session.generator.forBlock['text'];
@@ -386,7 +389,7 @@ export class BlocklyGeneratorRuntimeService {
     }
     if (session.context.mode === 'arduino') result.contractsReady = Promise.all([
       registerCustomFunctionContract(source, session.realmWindow, Blockly.Blocks, session, () => this.session === session && session.active),
-      registerVariableDeclarationContract(source, session.realmWindow, session.generator, Blockly.Blocks, session, () => this.session === session && session.active),
+      registerVariableDeclarationContract(packageSource, session.realmWindow, session.generator, Blockly.Blocks, session, () => this.session === session && session.active),
     ]).then(() => undefined);
     return result;
   }
