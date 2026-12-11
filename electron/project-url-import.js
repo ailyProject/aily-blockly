@@ -9,6 +9,21 @@ const { importProjectPackage } = require('./project-package-import');
 const MAX_ARCHIVE_SIZE = 100 * 1024 * 1024;
 const loopbackHosts = ['127.0.0.1', 'localhost', '[::1]'];
 
+function resolveProjectImportRoot(value, { documents, home, pathApi = path }) {
+  const configured = String(value || '').trim();
+  if (!configured) return pathApi.join(documents, 'aily-project');
+
+  // Only the portable templates use both separator styles. Preserve literal custom paths.
+  const documentsPrefix = configured.match(/^%HOMEPATH%[\\/]Documents(?=$|[\\/])/i);
+  if (documentsPrefix) {
+    return pathApi.join(documents, ...configured.slice(documentsPrefix[0].length).split(/[\\/]+/));
+  }
+  if (/^~(?=$|[\\/])/.test(configured)) {
+    return pathApi.join(home, ...configured.slice(1).split(/[\\/]+/));
+  }
+  return configured;
+}
+
 function downloadUrl(value) {
   let url;
   try { url = new URL(value); } catch { throw new Error('工程包下载链接无效。'); }
@@ -81,4 +96,4 @@ async function importProjectUrl({ url, product, projectRoot, sevenZipPath, tempR
   }
 }
 
-module.exports = { parseProjectImportUrl, importProjectUrl };
+module.exports = { parseProjectImportUrl, resolveProjectImportRoot, importProjectUrl };

@@ -4,7 +4,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const { parseProjectImportUrl, importProjectUrl } = require('../../electron/project-url-import');
+const { parseProjectImportUrl, resolveProjectImportRoot, importProjectUrl } = require('../../electron/project-url-import');
+const { project_path: defaultProjectRoot } = require('../../electron/config/config.json');
 
 const sevenZipPath = process.env.AILY_7ZA_PATH;
 const needs7z = { skip: !sevenZipPath };
@@ -31,7 +32,7 @@ function fixture(t, product = 'blockly') {
   const archivePath = path.join(root, 'source.7z');
   execFileSync(sevenZipPath, ['a', '-t7z', archivePath, '.'], { cwd: source, windowsHide: true, stdio: 'ignore' });
   const bytes = fs.readFileSync(archivePath);
-  const projectRoot = path.join(root, 'projects');
+  const projectRoot = path.join(root, 'aily-project');
   fs.mkdirSync(path.join(projectRoot, 'existing'), { recursive: true });
   fs.writeFileSync(path.join(projectRoot, 'existing', 'keep'), 'existing project');
   return { root, source, manifest, archivePath, bytes,
@@ -61,6 +62,22 @@ test('both products and aliases accept one full URL and decode its query exactly
   }
 });
 
+test('the default project root uses the host separator on macOS and Windows', () => {
+  const home = '/Users/test';
+  const documents = '/Users/test/Documents';
+  const mac = { home, documents, pathApi: path.posix };
+  const windows = { home: 'C:\\Users\\test', documents: 'D:\\文档', pathApi: path.win32 };
+
+  assert.equal(resolveProjectImportRoot(defaultProjectRoot, mac), `${documents}/aily-project`);
+  assert.equal(resolveProjectImportRoot(defaultProjectRoot, windows), 'D:\\文档\\aily-project');
+  assert.equal(resolveProjectImportRoot('%HOMEPATH%/Documents/aily-project', windows), 'D:\\文档\\aily-project');
+  assert.equal(resolveProjectImportRoot('  ', mac), `${documents}/aily-project`);
+  assert.equal(resolveProjectImportRoot('~\\Projects/aily', mac), `${home}/Projects/aily`);
+  assert.equal(resolveProjectImportRoot('~/Projects/aily', windows), 'C:\\Users\\test\\Projects\\aily');
+  assert.equal(resolveProjectImportRoot('/Volumes/Work/Aily\\Projects', mac), '/Volumes/Work/Aily\\Projects');
+  assert.equal(resolveProjectImportRoot('\\\\server\\share\\Aily Projects', windows), '\\\\server\\share\\Aily Projects');
+});
+
 test('rejects unsupported URLs, credentials, duplicate parameters and snapshotId protocol input', () => {
   const entry = value => `abis://project/import?url=${encodeURIComponent(value)}`;
   for (const value of ['file:///project.7z', 'javascript:alert(1)', 'http://downloads.example/project.7z',
@@ -83,8 +100,10 @@ test('HTTPS packages including Hub-shaped URLs import anonymously in either edit
   for (const product of ['blockly', 'coder']) {
     current = fixture(t, product);
     if (product === 'coder') current.options.url = hubShapedUrl;
-    const result = await importProjectUrl(current.options);
-    assert.equal(path.dirname(result), current.options.projectRoot);
+    const projectRoot = resolveProjectImportRoot(defaultProjectRoot, { documents: current.root, home: current.root });
+    assert.equal(projectRoot, current.options.projectRoot);
+    const result = await importProjectUrl({ ...current.options, projectRoot });
+    assert.equal(path.dirname(result), projectRoot);
     assert.match(path.basename(result), /^hub_[a-f0-9]{8}$/);
     const manifest = JSON.parse(fs.readFileSync(path.join(result, 'package.json'), 'utf8'));
     assert.equal(manifest.type, product);
