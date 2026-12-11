@@ -55,7 +55,10 @@
   <div class="right-box ccenter">
     @if (hubHomeUrl) {
     <a class="item project-hub" [href]="hubHomeUrl" (click)="openHubHome($event)">
-      <div><img class="project-hub-logo" src="brands/aily-project-mark.svg" alt=""> aily Project</div>
+      <div>
+        <img class="project-hub-logo" src="brands/aily-project-mark.svg" alt=""> aily Project
+        <span>{{'MENU.PROJECT_HUB' | translate}}</span>
+      </div>
       <div>{{'GUIDE.PROJECT_HUB_DESC' | translate}}</div>
       <div class="arrow" aria-hidden="true"><i class="fa-regular fa-angle-right"></i></div>
     </a>
