@@ -438,16 +438,18 @@ export class BlocklyLiveOperationBridgeService {
           message: error instanceof Error ? error.message : String(error) };
       }
     }
+
     const explicitBuildBackend = (payload.operation === 'project_build' || payload.operation === 'project_build_status')
       && Object.hasOwn(payload.params || {}, 'backend');
     if (explicitBuildBackend && (payload.operation !== 'project_build' || payload.params?.['backend'] !== 'local'
       || !Object.hasOwn(payload.params || {}, 'buildRequest')
       || Object.hasOwn(payload.params || {}, 'local_fallback_from_request_id')
-      || Object.hasOwn(payload.params || {}, 'simulation')
+      || payload.params?.['simulation'] !== undefined
       || payload.params?.['preprocess_only'] === true && payload.params?.['clear_cache'] === true)) {
       return { ok: false, operation: payload.operation, buildOutcome: 'not-started', code: 'BUILD_BACKEND_INVALID',
-        message: 'A local backend requires a new build receipt and cannot be combined with simulation, fallback, or preprocessing with cache clearing.' };
+        message: 'A local backend requires a new hardware build receipt. It cannot be combined with simulation, fallback, or preprocessing with cache clearing.' };
     }
+
     if (payload.operation === 'project_build_status'
       || payload.operation === 'project_build' && Object.hasOwn(payload.params || {}, 'buildRequest')) {
       const project = payload.path || this.projectService.currentProjectPath;
@@ -478,7 +480,11 @@ export class BlocklyLiveOperationBridgeService {
         delete params['local_fallback_from_request_id'];
 
         params['buildLogRequestId'] = request.requestId;
-        const signature = JSON.stringify([params['preprocess_only'] === true, params['clear_cache'] === true, params['simulation'] ?? null, fromRequestId, params['backend']]);
+
+        // Keep existing hardware and simulation receipt keys when no backend override is requested.
+        const signature = JSON.stringify([params['preprocess_only'] === true, params['clear_cache'] === true, params['simulation'] ?? null,
+          fromRequestId, ...(explicitBuildBackend ? [params['backend']] : [])]);
+
         return await receipts.start(project, request, signature, control => {
           if (control.local) params[buildFallbackControl] = control;
           else if (!explicitBuildBackend && params['preprocess_only'] !== true && params['simulation'] === undefined) {

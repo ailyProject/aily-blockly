@@ -130,6 +130,7 @@ function bridgeFixture(sourceProject = '', generation = 7, testPorts = {}) {
   domain.viewRevision = 0;
   domain.currentProjectPath = sourceProject;
   domain.currentProjectPathSubject = { next: project => { domain.currentProjectPath = project; } };
+  domain.projectOpeningChangedSubject = { next() {} };
   domain.publishCoderWorkspaceContext = () => {};
   domain.publishCoderOperations = () => {};
   domain.projectLifecycle = new ProjectLifecycleGate();

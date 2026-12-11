@@ -254,7 +254,7 @@ export class CompileService {
             await this.npmService.prepareCoderBuildDependencies(root, dependencySession, signal);
             signal.throwIfAborted();
             return this.checkCompileDependencies(root, false);
-          });
+          }, options.signal);
           if (blocked) return blocked;
         } catch (error) {
           const { code, message } = error as { code?: string; message?: string };
@@ -483,10 +483,12 @@ export class CompileService {
     } finally { if (this.activeBuildLog === capture) this.activeBuildLog = undefined; }
   }
 
-  private async waitForDependencies<T>(isCurrent: () => boolean, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  private async waitForDependencies<T>(isCurrent: () => boolean, work: (signal: AbortSignal) => Promise<T>,
+    requestSignal?: AbortSignal): Promise<T> {
     if (this.dependencyWait) throw new Error('A build is already waiting for dependency preparation.');
     const wait = new AbortController();
     this.dependencyWait = wait;
+    const signal = requestSignal ? AbortSignal.any([wait.signal, requestSignal]) : wait.signal;
     const abortIfSuperseded = () => {
       if (!isCurrent()) wait.abort(Object.assign(buildSourceStale('project', 'Build project or settings changed during dependency preparation.'),
         { buildOutcome: 'not-started' }));
@@ -494,10 +496,10 @@ export class CompileService {
     const settings = this.configService.configReloaded$?.subscribe(abortIfSuperseded);
     try {
       abortIfSuperseded();
-      wait.signal.throwIfAborted();
-      const result = await work(wait.signal);
+      signal.throwIfAborted();
+      const result = await work(signal);
       abortIfSuperseded();
-      wait.signal.throwIfAborted();
+      signal.throwIfAborted();
       return result;
     } catch (error) {
       if ((error as { code?: string })?.code === 'PROJECT_DEPENDENCY_CANCELLED') {
