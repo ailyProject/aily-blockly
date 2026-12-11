@@ -1,0 +1,6 @@
+# The Windows runtime manifest hashes these inputs byte-for-byte.
+/electron/native/windows-process/*.cc text eol=lf
+/scripts/build-windows-process-runtime.cjs text eol=lf
+/electron/native/windows-process/x64/runtime.json text eol=lf
+/electron/native/windows-process/x64/*.node binary
+/electron/native/windows-process/x64/*.exe binary

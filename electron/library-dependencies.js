@@ -229,7 +229,9 @@ class LibraryDependencies {
       let result;
       try {
         if (request.localSource) this.prepareLocalSource(root, request, assertCurrent);
-        result = await this.run(root, { ...plan, options: request.options }, control);
+        const failures = this.blocklyLibraryFailures.get(root);
+        result = await this.run(root, { ...plan, options: request.options,
+          ...(failures ? { verifyBlocklyLibraries: failures.entries.map(({ name }) => name) } : {}) }, control);
         control?.assertActive();
         assertCurrent();
         if (!sameLibraryInput(original, fs.readFileSync(path.join(root, 'package.json'), 'utf8'))) throw conflict();
@@ -250,8 +252,12 @@ class LibraryDependencies {
       }
       if (request.localSources) manifest.ailyLocalLibrarySources = { ...manifest.ailyLocalLibrarySources, ...request.localSources };
       const prior = this.states.get(root);
-      this.states.set(root, { base: prior?.base || disk, manifest, options: request.options || prior?.options, metadata: prior?.metadata || {} });
-      if (fields.every(field => same(manifest[field] || {}, disk[field] || {}))
+      const verified = result.verifiedBlocklyLibraryManifests;
+      const blocklyLibraryCheck = verified ? { fingerprint: blocklyLibraryFailureFingerprint(manifest), verified } : undefined;
+      this.states.set(root, { base: prior?.base || disk, manifest, options: request.options || prior?.options, metadata: prior?.metadata || {},
+        ...(blocklyLibraryCheck ? { blocklyLibraryCheck } : {}) });
+      // Even an unchanged pin needs to publish its lock when reify recovered a missing package.
+      if (!Object.keys(verified || {}).length && fields.every(field => same(manifest[field] || {}, disk[field] || {}))
         && same(manifest.ailyLocalLibrarySources, disk.ailyLocalLibrarySources) && !Object.keys(prior?.metadata || {}).length) this.states.delete(root);
       return this.status(root);
     }));
@@ -410,6 +416,27 @@ class LibraryDependencies {
       }
     } catch { /* Reject a project whose previous partial dependency state can no longer be verified. */ }
     throw fault('LIBRARY_DEPENDENCY_INPUT_CHANGED', '积木库依赖已变化，请重新打开项目确认依赖后再编译。');
+  }
+
+  refreshBlocklyLibraryFailures(root, manifest, check) {
+    const recorded = this.blocklyLibraryFailures.get(root);
+    if (!recorded || !check || manifest.type === 'coder') return;
+    const fingerprint = blocklyLibraryFailureFingerprint(manifest);
+    if (check.fingerprint !== fingerprint) return;
+    try {
+      if (recorded.attachment !== blocklyLibraryProjectAttachment(root)) return;
+      const declarations = deps(manifest);
+      const entries = [];
+      for (const entry of recorded.entries) {
+        if (!Object.hasOwn(declarations, entry.name)) continue;
+        const stamp = installedManifestStamp(root, entry.name);
+        if (stamp !== null && stamp === check.verified[entry.name]) continue;
+        if (declarations[entry.name] !== entry.spec || stamp !== entry.stamp) return;
+        entries.push(entry);
+      }
+      if (entries.length) this.blocklyLibraryFailures.set(root, { ...recorded, fingerprint, entries });
+      else this.blocklyLibraryFailures.delete(root);
+    } catch { /* Preserve the last report if the committed installation cannot be verified. */ }
   }
 
   reconcileBlocklyLibraries(project, request = {}) {
@@ -604,7 +631,7 @@ class LibraryDependencies {
       }
       // npm owns lockfile creation and resolution. Library transactions call
       // this after source preparation, independently of saving editor content.
-      if (prepareSources) await this.prepareSources(root, assertCurrent, control);
+      if (prepareSources || state.blocklyLibraryCheck) await this.prepareSources(root, assertCurrent, control);
       let publication;
       control?.assertActive();
       onPublish();
@@ -634,6 +661,7 @@ class LibraryDependencies {
       this.states.delete(root);
       this.locals.save(root);
       this.environment.complete(root, assertCurrent);
+      this.refreshBlocklyLibraryFailures(root, saved, state.blocklyLibraryCheck);
       return this.status(root);
   }
 

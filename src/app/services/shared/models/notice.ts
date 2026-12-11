@@ -15,6 +15,9 @@ export interface NoticeLogTarget {
 export interface NoticeOptions {
   /** The project that owns this notice, when known by the producer. */
   projectPath?: string;
+  /** A successful retry may retire only the matching earlier project failure. */
+  failureKind?: 'compile' | 'libraries';
+  failedLibraries?: readonly string[];
   title?: string;
   text?: string;
   state?: string;

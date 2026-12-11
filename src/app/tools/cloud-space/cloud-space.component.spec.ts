@@ -4,7 +4,120 @@ import { detectProjectMode, projectDataRuntime } from '@domain/project/public-ap
 import { CloudSpaceComponent } from './cloud-space.component';
 import { AbsBaselineStore, absBaselineKey } from '../../integrations/blockly/abs/abs-baseline-store';
 import { absJson, createAbsProjection, hashAbsText } from '../../integrations/blockly/abs/abs-identity-map';
+import { CloudProjectOpenError } from './services/cloud-project-open.service';
 import { projectCloudIdentity, writeCloudSyncState } from './services/cloud-sync-state';
+
+describe('CloudSpace opening state', () => {
+  let component: CloudSpaceComponent, open: jasmine.Spy, message: { error: jasmine.Spy };
+  beforeEach(() => {
+    open = jasmine.createSpy('open');
+    message = { error: jasmine.createSpy('error') };
+    component = new CloudSpaceComponent({} as any, {} as any, {} as any, {} as any,
+      message as any, {} as any, {} as any, {} as any, {} as any, { open } as any,
+      {} as any, {} as any, {} as any);
+  });
+
+  for (const outcome of ['success', 'error']) {
+    it(`suppresses duplicate opens and clears pending state on ${outcome}`, async () => {
+      let settle: () => void;
+      const error = new Error('open failed');
+      open.and.returnValue(new Promise<void>((resolve, reject) => {
+        settle = () => outcome === 'success' ? resolve() : reject(error);
+      }));
+      const item = { id: '42' };
+
+      const pending = component.openInNewTab(item);
+      expect(component.openingProjectIds.has(item.id)).toBeTrue();
+      await component.openInNewTab(item);
+      expect(open).toHaveBeenCalledOnceWith('42', false, undefined, jasmine.any(Function));
+
+      settle();
+      await pending;
+      expect(component.openingProjectIds.has(item.id)).toBeFalse();
+      if (outcome === 'error') expect(message.error).toHaveBeenCalledOnceWith(error.message);
+      else expect(message.error).not.toHaveBeenCalled();
+    });
+  }
+
+  it('forwards a downloaded project activation failure to the operation notice', async () => {
+    const report = jasmine.createSpy('report');
+    component['operationFailures'] = { report } as any;
+    const failure = {
+      operation: 'cloud_project_open', title: '云项目已下载，打开未完成', error: new Error('router unavailable'),
+      projectPath: '/projects/copied', stage: 'open-downloaded-project', retry: jasmine.createSpy('retry').and.resolveTo(),
+    };
+    open.and.rejectWith(new CloudProjectOpenError(failure));
+
+    await component.openInNewTab({ id: '42' });
+
+    expect(report).toHaveBeenCalledOnceWith(failure);
+    expect(message.error).not.toHaveBeenCalled();
+  });
+
+  it('invalidates the previous open when a new project is selected or the view is destroyed', async () => {
+    let settle: () => void;
+    open.and.returnValue(new Promise<void>(resolve => { settle = resolve; }));
+    const first = component.openInNewTab({ id: 'old' });
+    const firstIsCurrent = open.calls.mostRecent().args[3];
+    expect(firstIsCurrent()).toBeTrue();
+    const second = component.openInNewTab({ id: 'new' });
+    const secondIsCurrent = open.calls.mostRecent().args[3];
+    expect(firstIsCurrent()).toBeFalse();
+    expect(secondIsCurrent()).toBeTrue();
+    component.ngOnDestroy();
+    expect(secondIsCurrent()).toBeFalse();
+    settle();
+    await Promise.all([first, second]);
+  });
+});
+
+describe('CloudSpace Hub publishing', () => {
+  let component: any;
+  const ownProject = { id: 17, uuid: 'cloud & project', owner_id: 'author', category: 'blockly', is_published: false };
+
+  beforeEach(() => {
+    component = Object.create(CloudSpaceComponent.prototype);
+    component.isStudent = false;
+    component.authService = { userInfo: { id: 'author' } };
+    component.electronService = { openUrl: jasmine.createSpy('openUrl') };
+    component.hubNavigation = { open: jasmine.createSpy('open').and.resolveTo() };
+    component.cloudService = {
+      publishProject: jasmine.createSpy('publish'),
+      unpublishProject: jasmine.createSpy('unpublish').and.returnValue(of({ status: 200 })),
+    };
+  });
+
+  it('offers Hub only for the signed-in non-student owner of a supported cloud project', () => {
+    expect(component.canPublishToHub(ownProject)).toBeTrue();
+    expect(component.canPublishToHub({ ...ownProject, category: 'coder' })).toBeTrue();
+    for (const item of [
+      { ...ownProject, owner_id: 'other' },
+      { ...ownProject, student: { active: true } },
+      { ...ownProject, uuid: undefined },
+      { ...ownProject, category: 'other' },
+    ]) {
+      expect(component.canPublishToHub(item)).toBeFalse();
+      component.publishToHub(item);
+    }
+    component.isStudent = true;
+    component.publishToHub(ownProject);
+    component.isStudent = false;
+    component.authService.userInfo = null;
+    component.publishToHub(ownProject);
+    expect(component.hubNavigation.open).not.toHaveBeenCalled();
+  });
+
+  it('hands the encoded cloud UUID to Hub account navigation without changing publication state', () => {
+    const item = { ...ownProject };
+    component.publishToHub(item);
+    expect(component.hubNavigation.open).toHaveBeenCalledOnceWith('/publish?cloudProject=cloud%20%26%20project');
+    expect(component.electronService.openUrl).not.toHaveBeenCalled();
+    expect(component.cloudService.publishProject).not.toHaveBeenCalled();
+    expect(component.cloudService.unpublishProject).not.toHaveBeenCalled();
+    expect(item).toEqual(ownProject);
+  });
+
+});
 
 describe('CloudSpace project packaging and sync mode isolation', () => {
   const root = '/aily Projects/demo';
@@ -84,9 +197,6 @@ describe('CloudSpace project packaging and sync mode isolation', () => {
     spyOn(component, 'cloudSyncReceiptsEnabled').and.returnValue(true);
     component.message = { error: jasmine.createSpy('error'), success: jasmine.createSpy('success'),
       warning: jasmine.createSpy('warning'), info: jasmine.createSpy('info') };
-    component.openingProjectIds = new Set();
-    component.incompleteOpens = new Map();
-    component.openIntent = 0;
     component.authService = { currentUser: { id: 'local-user' } };
     component.configService = { isCoderProduct: () => false };
     component.getCloudProjects = jasmine.createSpy('projects').and.resolveTo();
@@ -112,10 +222,6 @@ describe('CloudSpace project packaging and sync mode isolation', () => {
     component.projectService = {
       currentProjectPath: root,
       captureCurrentProjectGuard: () => () => component.projectService.currentProjectPath === root,
-      openImportedDirectory: async (path: string, assertCurrent: () => void) => {
-        assertCurrent();
-        if (!await component.projectService.projectOpen(path)) throw new Error('open failed');
-      },
       hasUnsavedChanges: async () => false,
       save: jasmine.createSpy('save').and.resolveTo({ success: true }),
       getPackageJson: async () => JSON.parse(files.get(`${root}/package.json`)!),
@@ -129,7 +235,6 @@ describe('CloudSpace project packaging and sync mode isolation', () => {
       observeSyncRequest: jasmine.createSpy('observe').and.callFake(requestId =>
         of({ status: 200, data: { request_id: requestId, state: 'unconfirmed' } })),
       syncProject: jasmine.createSpy('sync').and.callFake(request => from(committed(request))),
-      cleanupExtractedFiles: jasmine.createSpy('cleanup'),
     };
     writeCloudSyncState(root, { version: 1, identity: projectCloudIdentity(root), scope,
       binding: { cloudId: 'existing-id', archiveSha256: baseline } });
@@ -208,87 +313,6 @@ describe('CloudSpace project packaging and sync mode isolation', () => {
     expect(packedEntries).toContain('build/previous.bin');
     expect(files.has(`${root}/.ailyignore`)).toBeFalse();
   });
-
-  it('opens a downloaded Coder project through the same guarded archive import as the project plaza', async () => {
-    const cloudItem = { id: 1865, category: 'coder', name: 'cloud-demo', nickname: 'Cloud Demo', tags: '[]' };
-    const extracted = '/tmp/cloud/extracted';
-    component.cloudService.openProjectArchive = jasmine.createSpy('download').and.returnValue(of({ path: extracted, archiveSha256: baseline }));
-    component.openingProjectIds = new Set();
-    component.platformService.getPlatformSeparator = () => '/';
-    component.projectService.projectRootPath = '/projects';
-    const importProject = jasmine.createSpy('importProjectDirectory').and.returnValue(root);
-    component.projectService.importProjectDirectory = importProject;
-    component.projectService.projectOpen = jasmine.createSpy('open').and.resolveTo(true);
-    component.electronService.writeFile = (file, content) => files.set(file, content);
-
-    await component.openInNewTab(cloudItem);
-
-    const [origin, target, unwrap] = importProject.calls.mostRecent().args;
-    expect(origin).toBe(extracted);
-    expect(target).toMatch(/^\/projects\/cloud-demo_\d{6}$/);
-    expect(unwrap).toBeTrue();
-    expect(component.projectService.projectOpen).toHaveBeenCalledOnceWith(root);
-    expect(component.openingProjectIds.size).toBe(0);
-    expect(JSON.parse(files.get(`${root}/package.json`)!).cloudId).toBe(cloudItem.id);
-    expect(component.message.error).not.toHaveBeenCalled();
-  });
-
-  it('preserves the clean Blockly private-cloud open path', async () => {
-    const cloudItem = { id: 10, category: 'blockly', name: 'blockly-demo' };
-    const extracted = '/tmp/cloud/extracted';
-    window['fs'].readDirSync = () => [{ name: 'package.json', _isFile: true }];
-    component.cloudService.openProjectArchive = jasmine.createSpy('download').and.returnValue(of({ path: extracted, archiveSha256: baseline }));
-    component.configService = { isCoderProduct: () => false };
-    component.openingProjectIds = new Set();
-    component.platformService.getPlatformSeparator = () => '/';
-    component.projectService.projectRootPath = '/projects';
-    component.projectService.importProjectDirectory = jasmine.createSpy('importProjectDirectory');
-    component.projectService.projectOpen = jasmine.createSpy('open').and.resolveTo(true);
-    component.crossPlatformCmdService = { copyItem: jasmine.createSpy('copy').and.callFake(async (_source, target) => {
-      directories.add(target);
-      files.set(`${target}/package.json`, '{}');
-    }) };
-    component.electronService.writeFile = (file, content) => files.set(file, content);
-
-    await component.openInNewTab(cloudItem);
-
-    const [origin, target] = component.crossPlatformCmdService.copyItem.calls.mostRecent().args;
-    expect(origin).toBe(extracted);
-    expect(target).toMatch(/^\/projects\/blockly-demo_\d{6}$/);
-    expect(component.projectService.importProjectDirectory).not.toHaveBeenCalled();
-    expect(component.projectService.projectOpen).toHaveBeenCalledOnceWith(target);
-    expect(JSON.parse(files.get(`${target}/package.json`)!).cloudId).toBe(cloudItem.id);
-    expect(component.message.error).not.toHaveBeenCalled();
-  });
-
-  for (const archive of ['root project with history', 'wrapped project']) {
-    it(`uses the history-isolating import for a Blockly private-cloud ${archive}`, async () => {
-      const cloudItem = { id: 12, category: 'blockly', name: 'legacy-blockly', nickname: 'Legacy project' };
-      const extracted = '/tmp/cloud/extracted';
-      window['fs'].readDirSync = () => archive === 'wrapped project'
-        ? [{ name: 'project-folder', _isFile: false }]
-        : [{ name: 'package.json', _isFile: true }, { name: '.workspace-history', _isFile: false }];
-      component.cloudService.openProjectArchive = jasmine.createSpy('download').and.returnValue(of({ path: extracted, archiveSha256: baseline }));
-      component.configService = { isCoderProduct: () => false };
-      component.openingProjectIds = new Set();
-      component.platformService.getPlatformSeparator = () => '/';
-      component.projectService.projectRootPath = '/projects';
-      component.projectService.importProjectDirectory = jasmine.createSpy('importProjectDirectory').and.returnValue(root);
-      component.projectService.projectOpen = jasmine.createSpy('open').and.resolveTo(true);
-      component.crossPlatformCmdService = { copyItem: jasmine.createSpy('copy') };
-      component.electronService.writeFile = (file, content) => files.set(file, content);
-      useBlockly();
-
-      await component.openInNewTab(cloudItem);
-
-      expect(component.projectService.importProjectDirectory).toHaveBeenCalledOnceWith(extracted,
-        jasmine.stringMatching(/^\/projects\/legacy-blockly_\d{6}$/), true);
-      expect(component.crossPlatformCmdService.copyItem).not.toHaveBeenCalled();
-      expect(component.projectService.projectOpen).toHaveBeenCalledOnceWith(root);
-      expect(JSON.parse(files.get(`${root}/package.json`)!).cloudId).toBe(cloudItem.id);
-      expect(component.message.error).not.toHaveBeenCalled();
-    });
-  }
 
   it('treats a manifest-declared Coder project with a leftover invalid ABI as Coder', async () => {
     files.set(`${root}/project.abi`, 'invalid leftover');
@@ -488,6 +512,50 @@ describe('CloudSpace project packaging and sync mode isolation', () => {
     expect(archiveCommand).not.toHaveBeenCalled();
     expect(component.cloudService.syncProject).not.toHaveBeenCalled();
     expect(component.isSyncing).toBeFalse();
+  });
+
+  it('syncs an existing Blockly cloud project without a local cloud baseline', async () => {
+    component.cloudSyncReceiptsEnabled.and.callThrough();
+    component.cloudService.syncProject.and.returnValue(of({ status: 200, data: { id: 2057 } }));
+    useBlockly();
+    files.set(`${root}/package.json`, '{"name":"demo","cloudId":2057}');
+    await component.syncToCloud();
+    expect(component.projectService.save).toHaveBeenCalledOnceWith(root);
+    expect(component.cloudService.syncProject).toHaveBeenCalledOnceWith({
+      pid: 2057, projectData: { name: 'demo', cloudId: 2057 },
+      archive: jasmine.stringMatching(/^\/tmp\/aily-cloud-legacy-[a-f0-9-]+\/project\.7z$/), category: 'blockly',
+    });
+    expect(window['fs'].readFileSync).not.toHaveBeenCalledWith(`${root}/.aily/cloud-sync.json`, 'utf8');
+    expect(component.message.error).not.toHaveBeenCalled();
+  });
+
+  it('aborts a sign-out while packaging', async () => {
+    component.cloudSyncReceiptsEnabled.and.callThrough();
+    let packed: string;
+    spyOn(component, 'packageProject').and.callFake(async (_projectPath, { archivePath }) => {
+      packed = archivePath;
+      files.set(archivePath, 'archive');
+      component.authService.currentUser = null;
+      return archivePath;
+    });
+    await component.syncToCloud();
+    expect(component.cloudService.syncProject).not.toHaveBeenCalled();
+    expect(packed).toBeDefined();
+    expect(files.has(packed)).toBeFalse();
+  });
+
+  it('updates the cloud ID after syncing without reading or writing legacy cloud baseline metadata', async () => {
+    component.cloudSyncReceiptsEnabled.and.callThrough();
+    const legacyBaseline = '{"cloudId":"old-project","accountId":"old-account","archiveSha256":"obsolete"}';
+    files.set(`${root}/.aily/cloud-sync.json`, legacyBaseline);
+    component.cloudService.syncProject.and.returnValue(of({ status: 200, data: { id: 'updated-id' } }));
+    await component.syncToCloud();
+    expect(component.message.success).toHaveBeenCalledOnceWith('同步成功');
+    expect(JSON.parse(files.get(`${root}/package.json`)!).cloudId).toBe('updated-id');
+    expect(files.get(`${root}/.aily/cloud-sync.json`)).toBe(legacyBaseline);
+    expect(window['fs'].readFileSync).not.toHaveBeenCalledWith(`${root}/.aily/cloud-sync.json`, 'utf8');
+    expect(window['fs'].writeFileSync).not.toHaveBeenCalledWith(`${root}/.aily/cloud-sync.json`, jasmine.anything());
+    expect(component.message.error).not.toHaveBeenCalled();
   });
 
   it('does not upload another project metadata when the active project changes while packing', async () => {
@@ -787,51 +855,6 @@ describe('CloudSpace project packaging and sync mode isolation', () => {
     expect(component.message.error).toHaveBeenCalledWith(jasmine.stringMatching(/本地工程在确认期间已修改/));
   });
 
-  it('does not open an older deferred download and reuses the newer copy after open fails', async () => {
-    const first = new Subject();
-    const second = { id: 'new', category: 'coder', name: 'latest' };
-    component.cloudService.openProjectArchive = jasmine.createSpy('download').and.callFake(id => id === 'old' ? first :
-      of({ path: '/tmp/latest', archiveSha256: baseline }));
-    component.platformService.getPlatformSeparator = () => '/';
-    component.projectService.projectRootPath = '/projects';
-    component.projectService.importProjectDirectory = jasmine.createSpy('import').and.returnValue(root);
-    component.projectService.projectOpen = jasmine.createSpy('open').and.resolveTo(false);
-
-    const deferred = component.openInNewTab({ id: 'old', category: 'coder', name: 'older' });
-    await component.openInNewTab(second);
-    first.next({ path: '/tmp/older', archiveSha256: baseline });
-    await deferred;
-    expect(component.projectService.importProjectDirectory).toHaveBeenCalledTimes(1);
-    expect(component.cloudService.cleanupExtractedFiles).toHaveBeenCalledWith('/tmp/older');
-    component.projectService.projectOpen.and.resolveTo(true);
-    await component.openInNewTab(second);
-    expect(component.projectService.importProjectDirectory).toHaveBeenCalledTimes(1);
-    expect(component.cloudService.openProjectArchive).toHaveBeenCalledTimes(2);
-    expect(component.projectService.projectOpen.calls.allArgs()).toEqual([[root], [root]]);
-  });
-
-  it('continues opening the original downloaded directory without another download or manifest write', async () => {
-    const item = { id: 'copied', category: 'coder', name: 'copy' };
-    component.cloudService.openProjectArchive = jasmine.createSpy('download').and.returnValue(of({ path: '/tmp/archive', archiveSha256: baseline }));
-    component.platformService.getPlatformSeparator = () => '/';
-    component.projectService.projectRootPath = '/projects';
-    component.projectService.importProjectDirectory = jasmine.createSpy('import').and.returnValue(root);
-    component.projectService.projectOpen = jasmine.createSpy('open').and.rejectWith(new Error('router unavailable'));
-    component.projectService.captureProjectNavigationGuard = () => () => true;
-    component.operationFailures = { report: jasmine.createSpy('report') };
-
-    await component.openInNewTab(item);
-    const failure = component.operationFailures.report.calls.mostRecent().args[0];
-    expect(failure).toEqual(jasmine.objectContaining({ projectPath: root, stage: 'open-downloaded-project', retry: jasmine.any(Function) }));
-    const manifest = `${root}/package.json`;
-    const local = JSON.parse(files.get(manifest)!);
-    files.set(manifest, JSON.stringify({ ...local, nickname: 'local edits' }));
-    component.projectService.projectOpen.and.resolveTo(true);
-    await failure.retry();
-    expect(component.cloudService.openProjectArchive).toHaveBeenCalledTimes(1);
-    expect(component.projectService.importProjectDirectory).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(files.get(manifest)!).nickname).toBe('local edits');
-  });
 });
 
 describe('CloudSpace education access', () => {
@@ -857,7 +880,7 @@ describe('CloudSpace education access', () => {
     component = new CloudSpaceComponent({} as any, cloud, project, {} as any,
       { error: jasmine.createSpy('error'), info: jasmine.createSpy('info') } as any, { userInfo$: user } as any, modal,
       { readFile: () => JSON.stringify(project.currentPackageData) } as any,
-      {} as any, {} as any, { instant: () => '发布状态更新失败' } as any, { getDefaultProjectImageSrc: () => '/default.png' } as any);
+      {} as any, {} as any, { instant: () => '发布状态更新失败' } as any, { getDefaultProjectImageSrc: () => '/default.png' } as any, {} as any);
   });
 
   afterEach(() => component.ngOnDestroy());

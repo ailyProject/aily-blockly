@@ -17,7 +17,9 @@ import type { MediaImportTarget } from '../project-media-target';
 export class AbsGenerationToolsService {
   constructor(private readonly sync: AbsWorkspaceSyncService) {}
 
-  capabilities(input: Record<string, any>) { return this.sync.describeCapabilities(input); }
+  capabilities(input: Record<string, any>) {
+    return Object.hasOwn(input, 'blockId') ? this.sync.describeBlockInstance(input) : this.sync.describeCapabilities(input);
+  }
   configuredCapabilities(input: Record<string, unknown>, signal?: AbortSignal) { return this.sync.describeConfiguredCapabilities(input, signal); }
   captureMediaImportTarget(target: MediaImportTarget) { return this.sync.captureMediaImportTarget(target); }
   observeApplication(requestId: string) { return this.sync.observeApplication(requestId); }

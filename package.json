@@ -1,7 +1,7 @@
 {
   "name": "aily-blockly",
   "productName": "aily blockly",
-  "version": "0.9.119",
+  "version": "0.9.121",
   "author": "coloz",
   "description": "aily blockly",
   "main": "electron/main.js",
@@ -156,7 +156,8 @@
     }
   },
   "scripts": {
-    "prepare:windows-process": "node scripts/build-windows-process-runtime.cjs",
+    "prepare:windows-process": "node scripts/build-windows-process-runtime.cjs --verify",
+    "rebuild:windows-process": "node scripts/build-windows-process-runtime.cjs --rebuild",
     "ng": "node scripts/run-angular.cjs",
     "start": "node scripts/run-angular.cjs serve",
     "watch": "node scripts/run-angular.cjs build --watch --configuration development",

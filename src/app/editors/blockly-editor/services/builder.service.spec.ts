@@ -188,6 +188,7 @@ describe('BuilderService background preprocess ownership', () => {
 
   function queuedBuilder() {
     const service = Object.create(_BuilderService.prototype) as any;
+    service.noticeService = { update: jasmine.createSpy('preparationNotice') };
     service.metrics = { record: () => {} };
     service.configService = { getCompileBackend: () => 'local', getCompileSettingsKey: () => 'local', data: {} };
     service.projectService = { captureCurrentProjectGuard: () => () => true, beginBuildBackendOperation: () => ({ release() {} }), currentProjectPath: 'D:/owned', currentPackageData: {}, getBuildPath: async () => '' };

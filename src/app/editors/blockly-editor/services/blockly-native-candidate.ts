@@ -24,7 +24,8 @@ export async function evaluateNativeCandidate(request: NativeCandidateRequest, o
     return evaluateNativeCandidatePass({ ...detached, verify: { ...detached.verify!, uiPhase } }, { ...options, timeoutMs: remaining });
   };
   // Library handlers may keep counters on the generator, in closures or globals.
-  // Each pass replays into its own realm and generates once; no guessed reset list.
+  // Compare matching invocations across independent realms, including a second
+  // generation only when the generator itself scheduled deferred work.
   const before = await pass('before-ui');
   if (!before.generationEvidence) throw new Error('Native generation evidence is missing.');
   let result = before;

@@ -1,3 +1,4 @@
+import { inspectBlockInstance } from './abs-block-instance';
 import { absMapJson } from './abs-map-json';
 import { AbsBackgroundComputation } from './abs-background';
 import { splitAbsState, decodeAbsState } from './abs-full-state';
@@ -930,6 +931,13 @@ export class AbsWorkspaceSyncService {
         };
       } catch (error) { lease.release(); throw error; }
     });
+  }
+
+  describeBlockInstance(input: Record<string, unknown>) {
+    const context = this.context();
+    const instance = inspectBlockInstance(context.workspace, input, type => this.editor.blockTypeToLibMap.get(type)?.name ?? 'host');
+    context.assertCurrent();
+    return { version: 1, scope: context.scope, runtimeRevision: context.runtimeRevision, blocks: [], instance };
   }
 
   /** Synchronous runtime-scoped advice. No lease, persistence, generation or callback probing. */

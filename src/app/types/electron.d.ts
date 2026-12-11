@@ -100,6 +100,20 @@ declare global {
         decryptStringFromBase64: (encryptedBase64: string) => string;
       };
       ipcRenderer: any;
+      hubDesktop?: {
+        begin: (request: string, hubOrigin: string) => Promise<boolean>;
+        cancel: (request: string) => Promise<void>;
+        relay: (request: string, state: string, code: string) => Promise<boolean>;
+        onAuthorize: (callback: (data: {
+          request: string;
+          state: string;
+          code_challenge: string;
+          redirect_uri: string;
+          sourceApiUrl: string;
+          returnUrl: string;
+          relay_uri?: string;
+        }) => void) => () => void;
+      };
       path: any;
       platform: any;
       /** 系统文件管理器高亮（如访达、资源管理器） */
