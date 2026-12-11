@@ -1137,6 +1137,16 @@ contextBridge.exposeInMainWorld("electronAPI", {
     setZoomFactor: (factor) => webFrame.setZoomFactor(factor),
     getZoomFactor: () => webFrame.getZoomFactor()
   },
+  hubDesktop: {
+    begin: (request, hubOrigin) => ipcRenderer.invoke('hub-desktop-begin', request, hubOrigin),
+    cancel: request => ipcRenderer.invoke('hub-desktop-cancel', request),
+    relay: (request, state, code) => ipcRenderer.invoke('hub-desktop-relay', request, state, code),
+    onAuthorize: callback => {
+      const listener = (_event, data) => callback(data);
+      ipcRenderer.on('hub-desktop-authorize', listener);
+      return () => ipcRenderer.removeListener('hub-desktop-authorize', listener);
+    },
+  },
   // GitHub OAuth API (简化版，只处理协议回调)
   oauth: {
     onCallback: (callback) => {

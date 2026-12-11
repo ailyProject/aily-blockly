@@ -1383,6 +1383,7 @@ export class _BuilderService {
 
     this.noticeService.update({
       projectPath: this.projectService?.currentProjectPath,
+      failureKind: 'compile',
       title: this.t('FAILED_TITLE'),
       text: this.messageWithDuration(cleanErrorMessage, buildDuration),
       state: 'error',
@@ -1422,6 +1423,8 @@ export class _BuilderService {
     requestId ??= crypto.randomUUID();
     let cloudBuild = this.isCloudBuild();
     const requestedProjectPath = this.projectService.currentProjectPath;
+    const dismissFailure = this.noticeService?.captureFailureResolution?.(requestedProjectPath, 'compile');
+    const successTimeout = preparation.source === 'ai' ? 3000 : 600000;
     if ((preparation.projectPath !== undefined && preparation.projectPath !== requestedProjectPath)
       || (preparation.clearCache && !preparation.projectPath)) {
       throw Object.assign(new Error('The requested Blockly build project is no longer active.'), { buildOutcome: 'not-started' });
@@ -1475,6 +1478,7 @@ export class _BuilderService {
           throw Object.assign(buildSourceStale('project', 'Build project changed.'), { buildOutcome: 'not-started' });
         }
         const result = await this.generateAndWritePythonEntry();
+        if (projectCurrent()) dismissFailure?.();
         this.workflowService.finishBuild(true);
         return result;
       } catch (error) {
@@ -1833,7 +1837,8 @@ export class _BuilderService {
                 this.cloudBuildUsesIsolatedWorkspace = isolatedCloudBuild;
                 this.buildCompleted = true;
                 this.buildPromiseReject = null;
-                this.safeUpdateNotice({ title: this.t('COMPLETE_TITLE'), text: state.text, state: 'done', progress: 100, setTimeout: 600000 });
+                dismissFailure?.();
+                this.safeUpdateNotice({ title: this.t('COMPLETE_TITLE'), text: state.text, state: 'done', progress: 100, setTimeout: successTimeout });
                 this.workflowService.finishBuild(true);
                 resolve(state);
                 return;
@@ -2175,7 +2180,8 @@ export class _BuilderService {
                       const displayTextWithTime = this.messageWithDuration(displayText, buildDuration);
 
                       // 安全更新UI
-                      this.safeUpdateNotice({ title: completeTitle, text: displayTextWithTime, state: 'done', setTimeout: 600000 });
+                      dismissFailure?.();
+                      this.safeUpdateNotice({ title: completeTitle, text: displayTextWithTime, state: 'done', setTimeout: successTimeout });
 
                       this.passed = true;
 

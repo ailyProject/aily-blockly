@@ -1,6 +1,6 @@
 import { Injectable, NgZone } from '@angular/core';
 import { LogService } from '@core/platform/public-api';
-import { NoticeService } from './notice.service';
+import { NoticeService, type NoticeOptions } from './notice.service';
 
 export interface OperationFailure {
   operation: string;
@@ -36,6 +36,7 @@ interface OperationFailureRecord {
   evidence: OperationFailureEvidence;
   retry?: () => Promise<unknown>;
   retrying?: boolean;
+  notice?: NoticeOptions;
 }
 
 const MAX_DETAIL = 12_000;
@@ -132,7 +133,7 @@ export class OperationFailureNoticeService {
     };
 
     const logTarget = sendToMain ? { ...log, streamId: this.log.ownStreamId } : this.log.update(log);
-    this.notice.updateOwned(owner, {
+    record.notice = {
       projectPath: evidence.projectPath,
       title: evidence.title, text: evidence.message, detail: evidence.detail, state: 'error',
       logTarget, sendToLog: false, onAiProcess: handle,
@@ -142,17 +143,18 @@ export class OperationFailureNoticeService {
         this.failures.delete(owner);
         this.notice.clearOwned(owner);
       },
-    });
+    };
+    this.notice.updateOwned(owner, record.notice);
   }
 
   resolve(operation: string, stage: string, target: NonNullable<OperationFailure['target']>): void {
     const fields = Object.entries(target);
     if (!fields.length) return;
-    for (const [owner, { evidence }] of this.failures) {
+    for (const [owner, { evidence, notice }] of this.failures) {
       if (evidence.operation !== operation || evidence.stage !== stage ||
         !fields.every(([key, value]) => evidence.target?.[key] === value)) continue;
       this.failures.delete(owner);
-      this.notice.clearOwned(owner);
+      if (notice) this.notice.tryDismissResolved(notice);
     }
   }
 
@@ -178,7 +180,7 @@ export class OperationFailureNoticeService {
       this.log.update({ title: 'AI 修复', detail: '宿主已完成原操作的恢复步骤。', state: 'done' });
       if (this.failures.get(owner) === record) {
         this.failures.delete(owner);
-        this.notice.clearOwned(owner);
+        if (record.notice) this.notice.tryDismissResolved(record.notice);
       }
       return { ok: true };
     } catch (error) {

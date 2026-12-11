@@ -21,6 +21,7 @@ const {
 } = require("electron");
 
 const { isWin32, isDarwin, isLinux } = require("./platform");
+const { createCloudProjectOpenQueue, parseCloudProjectOpen } = require('./cloud-project-protocol');
 const { inspectMacosLaunchLocation, showMacosInstallGuide } = require("./macos-launch-location");
 const { createWindowStateController } = require('./window-state');
 const windowStateController = createWindowStateController({ screen });
@@ -144,6 +145,152 @@ app.commandLine.appendSwitch('disable-gpu-shader-disk-cache');
 app.commandLine.appendSwitch('disk-cache-size', '104857600');
 const PROTOCOLS = getProductAuthConfig(getBuildProduct()).protocols;
 const isSupportedProtocolUrl = url => isProductProtocolUrl(getBuildProduct(), url);
+
+// Hub desktop handoffs are local, short-lived and independent of Console/OAuth.
+const hubDesktopRequests = new Map();
+const hubDesktopWebOrigins = new Set(['https://hub.aily.pro', 'https://hub.yiyu.pro']);
+const hubDesktopRelayPath = '/api/v1/hub/auth/desktop/relay';
+
+function isHubDesktopProtocol(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === `${getProductAuthConfig(getBuildProduct()).protocol}:`
+      && url.hostname === 'auth' && url.pathname === '/hub';
+  } catch { return false; }
+}
+
+function parseHubDesktopProtocol(value) {
+  if (!isHubDesktopProtocol(value)) throw new Error('Invalid Hub handoff');
+  const url = new URL(value);
+  const keys = ['request', 'state', 'code_challenge', 'redirect_uri', 'sourceApiUrl', 'returnUrl'];
+  if (url.searchParams.has('relay_uri')) {
+    const rawRelay = url.searchParams.get('relay_uri');
+    const relay = new URL(rawRelay);
+    if (relay.protocol !== 'https:' || rawRelay !== relay.origin + hubDesktopRelayPath) throw new Error('Invalid Hub handoff');
+    keys.push('relay_uri');
+  }
+  if (url.username || url.password || url.port || url.hash || value.length > 8192
+      || [...url.searchParams.keys()].length !== keys.length
+      || keys.some(key => url.searchParams.getAll(key).length !== 1)
+      || !/^[A-Za-z0-9_-]{43}$/.test(url.searchParams.get('request'))) throw new Error('Invalid Hub handoff');
+  return Object.fromEntries(keys.map(key => [key, url.searchParams.get(key)]));
+}
+
+function hubDesktopPipe(request) {
+  const name = `aily-hub-${getBuildProduct()}-${request}`;
+  if (process.platform === 'win32') return `\\\\.\\pipe\\${name}`;
+  const id = require('node:crypto').createHash('sha256').update(name).digest('hex').slice(0, 32);
+  return path.join(os.tmpdir(), `ah-${id}`);
+}
+
+function forwardHubDesktopAuthorization(value) {
+  return new Promise((resolve, reject) => {
+    let request;
+    try { request = parseHubDesktopProtocol(value).request; } catch (error) { reject(error); return; }
+    const socket = require('node:net').createConnection(hubDesktopPipe(request));
+    let reply = '';
+    const fail = () => { socket.destroy(); reject(new Error('Hub handoff unavailable')); };
+    socket.on('error', fail);
+    socket.setTimeout(2000, fail);
+    socket.once('connect', () => socket.write(`${value}\n`));
+    socket.on('data', chunk => { reply += chunk.toString('utf8'); if (reply.length > 16) fail(); });
+    socket.once('end', () => {
+      socket.destroy();
+      if (reply === 'ok\n') resolve(); else fail();
+    });
+  });
+}
+
+async function beginHubDesktopRequest(event, request, hubOrigin) {
+  const sender = event.sender, frame = event.senderFrame;
+  if (typeof request !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(request) || frame !== sender.mainFrame
+      || !hubDesktopWebOrigins.has(hubOrigin) || sender.isDestroyed() || !BrowserWindow.fromWebContents(sender)
+      || hubDesktopRequests.has(request)
+      || [...hubDesktopRequests.values()].some(entry => entry.sender === sender)) return false;
+  const pipe = hubDesktopPipe(request);
+  const entry = { sender, expiresAt: Date.now() + 120000, close: null, relay: null };
+  const navigated = (_event, _url, _inPlace, isMainFrame) => { if (isMainFrame) entry.close(); };
+  const server = require('node:net').createServer(socket => {
+    let input = '', handled = false;
+    socket.on('error', () => {});
+    socket.setTimeout(2000, () => socket.destroy());
+    socket.on('data', chunk => {
+      if (handled) return;
+      input += chunk.toString('utf8');
+      if (Buffer.byteLength(input) > 8192) { socket.destroy(); return; }
+      if (!input.includes('\n')) return;
+      handled = true;
+      try {
+        const data = parseHubDesktopProtocol(input.slice(0, input.indexOf('\n')));
+        if (data.request !== request || hubDesktopRequests.get(request) !== entry || entry.relay
+            || Date.now() >= entry.expiresAt || sender.isDestroyed() || sender.mainFrame !== frame) throw new Error();
+        if (data.relay_uri) {
+          if (data.relay_uri !== hubOrigin + hubDesktopRelayPath
+              && data.relay_uri !== 'https://hubapi.aily.pro' + hubDesktopRelayPath) throw new Error();
+          entry.relay = { uri: data.relay_uri, state: data.state, frame };
+          server.close();
+        } else {
+          entry.close();
+        }
+        frame.send('hub-desktop-authorize', data);
+        socket.end('ok\n');
+      } catch { socket.end('stale\n'); }
+    });
+  });
+  const timer = setTimeout(() => entry.close(), 120000);
+  timer.unref();
+  entry.close = () => {
+    if (hubDesktopRequests.get(request) !== entry) return;
+    hubDesktopRequests.delete(request);
+    clearTimeout(timer);
+    sender.removeListener('destroyed', entry.close);
+    sender.removeListener('did-start-navigation', navigated);
+    if (server.listening) server.close();
+  };
+  hubDesktopRequests.set(request, entry);
+  sender.once('destroyed', entry.close);
+  sender.on('did-start-navigation', navigated);
+  try {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(pipe, () => {
+        if (hubDesktopRequests.get(request) !== entry) { server.close(); reject(new Error()); return; }
+        try {
+          if (process.platform !== 'win32') fs.chmodSync(pipe, 0o600);
+          resolve();
+        } catch { reject(new Error('Hub handoff unavailable')); }
+      });
+    });
+    server.on('error', () => entry.close());
+    return true;
+  } catch { entry.close(); return false; }
+}
+
+async function relayHubDesktopCode(event, request, state, code) {
+  const entry = hubDesktopRequests.get(request);
+  if (!entry?.relay || !isCurrentMainRenderer(event.sender) || event.sender !== entry.sender
+      || event.senderFrame !== entry.relay.frame || event.senderFrame !== event.sender.mainFrame
+      || Date.now() >= entry.expiresAt || state !== entry.relay.state
+      || typeof code !== 'string' || !code || code.length > 1024) return false;
+  entry.close();
+  const response = await fetch(entry.relay.uri, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ request, state, code }),
+    credentials: 'omit',
+    redirect: 'error',
+    signal: AbortSignal.timeout(15_000),
+  });
+  await response.body?.cancel();
+  return response.ok;
+}
+
+// A protocol-launched process only forwards to an already registered local owner.
+const hubDesktopLaunch = process.argv.find(isHubDesktopProtocol);
+if (hubDesktopLaunch) {
+  forwardHubDesktopAuthorization(hubDesktopLaunch).then(() => app.exit(0), () => app.exit(1));
+  return;
+}
 
 // 历史通知只转发给发起进程，不分配新 profile 或创建空窗口。
 const { isNotificationActivationUrl, forwardNotificationActivation } = require('./notification-activation');
@@ -441,10 +588,13 @@ for (const protocol of repairBootstrap ? [] : PROTOCOLS) {
 let pendingFileToOpen = null;
 const startupProjectOpen = require('./project-open-path').createProjectStartupOpen();
 let projectOpenRendererReady = false;
+const pendingProjectImports = [];
+let projectImportRunning = false;
 ipcMain.on('project-open-ready', (event) => {
   if (mainWindow && event.sender === mainWindow.webContents) {
     projectOpenRendererReady = true;
     if (pendingFileToOpen) void updateMainWindowWithPendingData();
+    void processPendingProjectImports();
     if (repairBootstrap && !repairBootstrapStarted) {
       repairBootstrapStarted = true;
       void requestMainWindow('cli-bridge:blockly-live-operation', 'cli-bridge:blockly-live-operation:response',
@@ -540,12 +690,32 @@ function handleCommandLineArgs(argv, cwd = process.cwd()) {
 // 在应用启动时处理命令行参数
 handleCommandLineArgs(process.argv);
 
+function protocolLogValue(value) {
+  if (typeof value === 'string' && /^(abis|acis|ailyblockly|ailycoder):\/\/auth\/hub(?:[?#]|$)/i.test(value)) return '[Hub desktop handoff]';
+  // Download URLs may contain signed query parameters; keep them out of application logs.
+  return typeof value === 'string' && /^(abis|acis|ailyblockly|ailycoder):\/\/project\/import(?:[?#]|$)/i.test(value)
+    ? '[project import]' : value;
+}
+
+const cloudProjectOpenQueue = createCloudProjectOpenQueue(
+  () => isCurrentRendererGenerationReady(),
+  request => mainWindow.webContents.send('open-cloud-project', request),
+);
+
 function handleProtocol(url) {
-  console.log('收到协议链接:', url);
+  console.log('收到协议链接:', protocolLogValue(url));
 
   try {
     const urlObj = new URL(url);
     if (!isSupportedProtocolUrl(url)) return;
+    if (cloudProjectOpenQueue.receive(url, getBuildProduct())) {
+      if (mainWindow) {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.show();
+        mainWindow.focus();
+      }
+      return;
+    }
 
     // 自定义协议URL中，hostname 可能包含路径的第一部分
     // 例如 abis://auth/callback 或 acis://auth/callback 中，hostname='auth', pathname='/callback'
@@ -553,6 +723,18 @@ function handleProtocol(url) {
     let fullPath = urlObj.pathname;
     if (urlObj.hostname && urlObj.hostname !== '') {
       fullPath = '/' + urlObj.hostname + urlObj.pathname;
+    }
+
+    if (fullPath === '/project/import') {
+      const archiveUrl = require('./project-url-import').parseProjectImportUrl(url, getBuildProduct());
+      if (!pendingProjectImports.includes(archiveUrl)) pendingProjectImports.push(archiveUrl);
+      void processPendingProjectImports();
+      return;
+    }
+
+    if (fullPath === '/auth/hub') {
+      void forwardHubDesktopAuthorization(url).catch(() => console.warn('Hub desktop handoff unavailable'));
+      return;
     }
 
     // 检查是否是OAuth回调（使用完整路径）
@@ -691,6 +873,32 @@ function handleProtocol(url) {
     console.error('解析协议链接失败:', error);
     // dialog.showErrorBox('协议错误', `无法解析协议链接: ${url}`);
   }
+}
+
+async function processPendingProjectImports() {
+  if (projectImportRunning || !projectOpenRendererReady) return;
+  projectImportRunning = true;
+  try {
+    while (pendingProjectImports.length && projectOpenRendererReady) {
+      const archiveUrl = pendingProjectImports[0];
+      try {
+        let projectRoot = String(process.env.AILY_PROJECT_PATH || '').trim();
+        if (!projectRoot) projectRoot = path.join(app.getPath('documents'), 'aily-project');
+        projectRoot = projectRoot.replace(/^%HOMEPATH%[\\/]Documents(?=$|[\\/])/i, () => app.getPath('documents'))
+          .replace(/^~(?=$|[\\/])/, () => os.homedir());
+        const directory = await require('./project-url-import').importProjectUrl({
+          url: archiveUrl, product: getBuildProduct(),
+          projectRoot, sevenZipPath: process.env.AILY_7ZA_PATH,
+        });
+        pendingFileToOpen = directory;
+        await updateMainWindowWithPendingData();
+      } catch (error) {
+        await dialog.showMessageBox({ type: 'error', title: '工程导入失败', message: error.message });
+      } finally {
+        pendingProjectImports.shift();
+      }
+    }
+  } finally { projectImportRunning = false; }
 }
 
 // ipc handlers模块
@@ -1906,6 +2114,7 @@ ipcMain.on('renderer-ready', (event, payload = {}) => {
   }
 
   // 检查是否有待处理的示例列表打开请求
+  cloudProjectOpenQueue.flush();
   if (global.pendingExampleListOpen) {
     console.log('发送待处理的示例列表请求');
     mainWindow.webContents.send('open-example-list', global.pendingExampleListOpen);
@@ -3256,12 +3465,12 @@ if (shouldUseMultiInstance()) {
 
   // 监听second-instance事件，用于处理协议链接
   app.on('second-instance', (event, commandLine, workingDirectory) => {
-    console.log('收到second-instance事件，命令行参数:', commandLine);
+    console.log('收到second-instance事件，命令行参数:', commandLine.map(protocolLogValue));
 
     // 查找协议链接
     const protocolUrl = commandLine.find(isSupportedProtocolUrl);
     if (protocolUrl) {
-      console.log('在second-instance中处理协议链接:', protocolUrl);
+      console.log('在second-instance中处理协议链接:', protocolLogValue(protocolUrl));
 
       // 检查是否是示例相关的URL，如果是则忽略（由新实例处理）
       try {
@@ -3317,7 +3526,7 @@ if (shouldUseMultiInstance()) {
       // 查找协议链接
       const protocolUrl = commandLine.find(isSupportedProtocolUrl);
       if (protocolUrl) {
-        console.log('在second-instance中处理协议链接:', protocolUrl);
+        console.log('在second-instance中处理协议链接:', protocolLogValue(protocolUrl));
         handleProtocol(protocolUrl);
       } else {
         // 处理其他类型的启动参数（如.abi文件、路由参数等）
@@ -3436,6 +3645,17 @@ app.on("ready", async () => {
         fullPath = '/' + urlObj.hostname + urlObj.pathname;
       }
 
+      // The existing instance handles project imports; forwarding must not create another copy/window.
+      if (fullPath === '/project/open' && !gotTheLock && parseCloudProjectOpen(protocolUrl, getBuildProduct())) {
+        app.quit();
+        return;
+      }
+      if (fullPath === '/project/import' && !gotTheLock) {
+        require('./project-url-import').parseProjectImportUrl(protocolUrl, getBuildProduct());
+        app.quit();
+        return;
+      }
+
       // OAuth 回调：无需创建窗口，直接转发给已运行的实例后退出
       if (fullPath === '/auth/callback') {
         console.log('检测到 OAuth 回调协议启动，跳过窗口创建，直接转发处理');
@@ -3470,7 +3690,7 @@ app.on("ready", async () => {
   }
 
   if (protocolUrl) {
-    console.log('应用启动时检测到协议参数:', protocolUrl);
+    console.log('应用启动时检测到协议参数:', protocolLogValue(protocolUrl));
     // 延迟处理协议，确保窗口创建完成
     setTimeout(() => {
       handleProtocol(protocolUrl);
@@ -3733,7 +3953,7 @@ app.on('open-file', (event, filePath) => {
 // macOS下处理协议链接
 app.on('open-url', (event, url) => {
   event.preventDefault();
-  console.log('macOS open-url:', url);
+  console.log('macOS open-url:', protocolLogValue(url));
   handleProtocol(url);
 });
 
@@ -4256,6 +4476,16 @@ ipcMain.on("host-auth-state-changed", (event, data = {}) => {
 });
 
 ipcMain.handle("host-auth-state-get", () => ({ ...hostAuthState }));
+
+ipcMain.handle('hub-desktop-begin', (event, request, hubOrigin) => beginHubDesktopRequest(event, request, hubOrigin));
+ipcMain.handle('hub-desktop-relay', (event, request, state, code) => relayHubDesktopCode(event, request, state, code));
+ipcMain.handle('hub-desktop-cancel', (event, request) => {
+  const entry = hubDesktopRequests.get(request);
+  if (entry?.sender === event.sender) entry.close();
+});
+app.on('will-quit', () => {
+  for (const entry of hubDesktopRequests.values()) entry.close();
+});
 
 // OAuth状态管理的IPC处理器
 ipcMain.handle("oauth-register-state", (event, state) => {

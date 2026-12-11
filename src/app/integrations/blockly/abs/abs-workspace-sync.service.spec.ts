@@ -2611,6 +2611,29 @@ describe('v2 actual workspace generation coordinator', () => {
     expect(service.describeCapabilities({ version: 1, type: 'abs_declared_text' }).scope.pageId).toBe('other');
   });
 
+  it('reads only the selected live instance, its menu and direct connections without publishing', () => {
+    const w = editor.workspace;
+    const first = w.newBlock('math_arithmetic', 'first');
+    const second = w.newBlock('math_arithmetic', 'second');
+    second.setFieldValue('MINUS', 'OP');
+    const child = w.newBlock('math_number', 'number');
+    first.getInput('A').connection.connect(child.outputConnection);
+    const before = Blockly.serialization.workspaces.save(w);
+    const inspect = (blockId: string) => service.describeBlockInstance({ version: 1, blockId }).instance;
+    const op = (id: string) => inspect(id)!.inputs.flatMap(i => i.fields).find(f => f.name === 'OP')!;
+    expect(op('first').value).toBe('ADD');
+    expect(op('second').value).toBe('MINUS');
+    expect((op('first') as any).options.map(o => o[1])).toContain('MULTIPLY');
+    expect(inspect('first')!.inputs.find(i => i.name === 'A')!.targetId).toBe('number');
+    expect(inspect('number')!.parentId).toBe('first');
+    expect(Blockly.serialization.workspaces.save(w)).toEqual(before);
+    expect(disk.size).toBe(0);
+    second.dispose(false);
+    expect(inspect('second')).toBeNull();
+    expect(() => service.describeBlockInstance({ version: 1, blockId: 'first', type: 'math_arithmetic' })).toThrow();
+    expect(() => service.describeBlockInstance({ version: 1, blockId: ' ' })).toThrow();
+  });
+
   it('offers native validation only with a current complete replay, without probing blocks', () => {
     const replay = enableNative(), probe = spyOn(Blockly.Workspace.prototype, 'newBlock').and.callThrough();
     const describe = () => service.describeCapabilities({ version: 1, type: 'native_commit_shape' }).blocks[0];

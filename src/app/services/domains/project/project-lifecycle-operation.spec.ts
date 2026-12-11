@@ -1,3 +1,4 @@
+import { NoticeService } from '@core/app-shell/public-api';
 import { BehaviorSubject } from 'rxjs';
 import { ProjectService } from './project.service';
 import { ProjectLifecycleGate } from './project-lifecycle-gate';
@@ -405,4 +406,53 @@ describe('project lifecycle admission across sessions', () => {
       expect(service.isProjectTransitionInProgress('/a')).toBeFalse();
     });
   }
+});
+
+describe('AI library runtime recovery notice', () => {
+  const project = '/counter', first = '@aily-project/lib-one', second = '@aily-project/lib-two';
+  function fixture() {
+    const notices = new NoticeService({} as any);
+    const error = { state: 'error', projectPath: project, failureKind: 'libraries' as const,
+      failedLibraries: [first, second], detail: 'install failed', sendToLog: false };
+    notices.update(error);
+    const bridge: any = Object.create(BlocklyLiveOperationBridgeService.prototype);
+    const runtime = { active: true, loadedLibraries: [first], toolboxLibraries: [first], failedLibraries: [second] };
+    Object.assign(bridge, { notices, blocklyEditor: { getLibraryRuntimeSnapshot: () => runtime },
+      projectService: { currentProjectPath: project, getBlocklyProjectLoadStatus: () => ({ ready: true }),
+        ensureBlocklyLibraryRuntimeReady: async () => {} } });
+    return { notices, error, runtime, sync: (packages: string[]) => bridge.executeLibraryRuntimeSync({ packages }) };
+  }
+
+  it('retains a partially restored warning and retires it only after all named packages are ready', async () => {
+    const { notices, error, runtime, sync } = fixture();
+    notices.setWorkspaceNotice(error);
+    notices.rememberProjectWarning(project, error);
+    notices.finishWarningDismissal(error);
+    expect((await sync([first])).ok).toBeTrue();
+    expect(notices.hasProjectWarning(project)).toBeTrue();
+    expect((await sync([second])).ok).toBeFalse();
+    expect(notices.hasProjectWarning(project)).toBeTrue();
+    runtime.loadedLibraries.push(second);
+    runtime.toolboxLibraries.push(second);
+    runtime.failedLibraries.length = 0;
+    const busy = { state: 'doing', title: 'AI' };
+    notices.updateOwned('chat', busy);
+    expect((await sync([second])).ok).toBeTrue();
+    expect(notices.data).toBe(busy);
+    expect(notices.hasProjectWarning(project)).toBeFalse();
+  });
+
+  it('returns successful runtime sync and allows the next operation if dismissal throws', async () => {
+    const { notices, runtime, sync } = fixture();
+    runtime.loadedLibraries.push(second);
+    runtime.toolboxLibraries.push(second);
+    runtime.failedLibraries.length = 0;
+    const clear = spyOn(notices, 'clear').and.throwError('panel already destroyed');
+    expect((await sync([first, second])).ready).toBeTrue();
+    expect(clear).toHaveBeenCalledTimes(1);
+    notices.update({ state: 'doing', title: 'next' });
+    expect((await sync([first])).ok).toBeTrue();
+    expect(notices.data.title).toBe('next');
+    expect(clear).toHaveBeenCalledTimes(1);
+  });
 });

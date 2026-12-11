@@ -1129,6 +1129,19 @@ export class ConfigService {
     return url.endsWith('/') ? url.slice(0, -1) : url;
   }
 
+  getOfficialHubHomeUrl(): string {
+    return this.normalizeBuildFlavor(this.data?.build_flavor) === 'global'
+      ? 'https://hub.aily.pro/'
+      : 'https://hub.yiyu.pro/';
+  }
+
+  getHubWebUrl(path = ''): string {
+    const hubOrigin = new URL(this.getOfficialHubHomeUrl()).origin;
+    const hubUrl = new URL(`${hubOrigin}${path}`);
+    hubUrl.searchParams.set('app', this.isCoderProduct() ? 'ailycoder' : 'ailyblockly');
+    return hubUrl.toString();
+  }
+
 
   /**
    * 获取所有可用区域列表
@@ -2162,6 +2175,7 @@ interface AppConfig {
       api_server: string;
       web?: string;
       ucenter_web?: string;
+      hub_web?: string;
       tool_web: string;
       npm_registry: string;
       npm_registry_linux?: string;

@@ -95,6 +95,41 @@ export class NoticeService {
     return true;
   }
 
+  /** Capture identity before work starts. A later error, even with the same
+   * title or owner, must not be dismissed by an older completion. */
+  captureFailureResolution(projectPath: string, kind: NonNullable<NoticeOptions['failureKind']>) {
+    const originals = new Set([this.data, this.projectWarnings().get(projectPath)?.notice]
+      .filter((notice): notice is NoticeOptions => !!notice && notice.projectPath === projectPath
+        && notice.state === 'error' && notice.failureKind === kind));
+    return (resolvedLibraries?: ReadonlySet<string>) => {
+      for (const notice of originals) {
+        if (resolvedLibraries && (!notice.failedLibraries?.length ||
+          !notice.failedLibraries.every(name => resolvedLibraries.has(name)))) continue;
+        this.tryDismissResolved(notice);
+      }
+    };
+  }
+
+  /** Presentation cleanup cannot change an already confirmed operation result.
+   * Do not call onClose, which can cancel work or release an unrelated owner. */
+  tryDismissResolved(notice: NoticeOptions): void {
+    if (!notice || notice.state !== 'error') return;
+    try {
+      const path = notice.projectPath;
+      if (path && this.isRememberedWarning(path, notice)) {
+        const warnings = new Map(this.projectWarnings());
+        warnings.delete(path);
+        this.projectWarnings.set(warnings);
+      }
+      for (const [owner, candidate] of this.ownedNotices) {
+        if (candidate === notice) this.ownedNotices.delete(owner);
+      }
+      if (this.data === notice) this.clear();
+    } catch (error) {
+      console.warn('[NoticeService] Failed to dismiss a resolved notification', error);
+    }
+  }
+
   setWorkspaceNotice(notice: NoticeOptions | null): void {
     this.visibleWorkspaceNotice.set(notice);
   }
