@@ -512,25 +512,30 @@ function referencedVersions(rootDir, entry) {
   return protectedVersions;
 }
 
-function collectObsoleteVersions(rootDir, entry) {
+function listPreparedReleases(rootDir, entry) {
   const parent = storeRoot(rootDir, entry, { optional: true });
   if (!parent) return [];
-  const protectedVersions = referencedVersions(rootDir, entry);
   const releases = [];
   for (const item of fs.readdirSync(parent, { withFileTypes: true })) {
     if (!item.isDirectory() || semver.valid(item.name) !== item.name) continue;
     try {
       const prepared = readPrepared(rootDir, { ...entry, version: item.name });
       if (prepared && ['portable', 'legacy-npm'].includes(prepared.installMode)) {
-        releases.push({ version: prepared.version, directory: prepared.project });
+        releases.push(prepared);
       }
     } catch {
       // An unverifiable directory does not belong to the release inventory.
     }
   }
-  return releases.sort((a, b) => semver.rcompare(a.version, b.version))
+  return releases.sort((a, b) => semver.rcompare(a.version, b.version));
+}
+
+function collectObsoleteVersions(rootDir, entry) {
+  const protectedVersions = referencedVersions(rootDir, entry);
+  return listPreparedReleases(rootDir, entry)
     .slice(RETAINED_RELEASES)
-    .filter(item => !protectedVersions.has(item.version));
+    .filter(item => !protectedVersions.has(item.version))
+    .map(item => ({ version: item.version, directory: item.project }));
 }
 
 function readSelection(rootDir, entry, validatePrepared = () => {}) {
@@ -675,6 +680,7 @@ module.exports = {
   finishUninstall,
   isManuallyUninstalled,
   isUninstalling,
+  listPreparedReleases,
   markManuallyUninstalled,
   publishCandidate,
   readActiveManifest,

@@ -297,6 +297,66 @@ test('Blockly uses a verified newer prepared Chat only when idle and keeps it pi
   assert.equal(fs.readFileSync(activePath, 'utf8'), active);
 });
 
+test('Blockly cold launch selects the highest verified local release across catalog versions', async t => {
+  const currentVersion = '0.1.98';
+  const current = compatibleChatArchive(currentVersion);
+  const f = fixture(t, { version: currentVersion, archive: current.archive });
+  await f.manager.install({ id: ID });
+  const activePath = versions.activePath(f.rootDir, f.entry);
+  const active = fs.readFileSync(activePath, 'utf8');
+  const release = (version, options) => {
+    const artifact = compatibleChatArchive(version, options);
+    return { ...artifact, entry: catalogEntry(version, artifact.archive) };
+  };
+  const older = release('0.1.99');
+  const latest = release('0.1.100');
+  const tampered = release('0.1.101', { tampered: true });
+  const releases = [older, latest, tampered];
+  const archives = new Map(releases.map(({ entry, archive }) => [entry.dist.tarball, archive]));
+  let target = f.entry;
+  const downloader = createSubappManager({
+    ...f.managerOptions,
+    fetchImpl: async () => ({ ok: true, text: async () => JSON.stringify({ [ID]: target }) }),
+    downloadFile: async (url, destination) => fs.writeFileSync(destination, archives.get(url)),
+  });
+  for (const { entry } of releases) {
+    target = entry;
+    await downloader.list({ refresh: true });
+    await downloader.downloadUpdate({ id: ID });
+    assert.equal(versions.readPrepared(f.rootDir, entry).version, entry.version);
+  }
+  const unavailable = release('0.1.102');
+  const rebuilt = release(latest.entry.version, { ui: 'rebuilt registry release' });
+  const scenarios = [
+    ['catalog still names the installed release', f.entry, latest],
+    ['catalog names the tampered release', tampered.entry, latest],
+    ['catalog names a newer release that has not been downloaded', unavailable.entry, latest],
+    ['catalog gives a different integrity for the prepared release', rebuilt.entry, older],
+  ];
+  for (const [description, entry, expected] of scenarios) {
+    await t.test(description, async () => {
+      fs.writeFileSync(path.join(f.rootDir, 'subapp-index.json'), JSON.stringify({ [ID]: entry }));
+      let networkRequests = 0;
+      const host = createSubappManager({
+        ...f.managerOptions,
+        requireBlocklyChatCompatibility: true,
+        fetchImpl: async () => { networkRequests++; throw new Error('offline'); },
+        runNpm: async () => { networkRequests++; throw new Error('offline'); },
+        downloadFile: async () => { networkRequests++; throw new Error('offline'); },
+      });
+      const launch = await host.prepareLaunch({ id: ID });
+      const unlock = await launch.lockForDispatch();
+      unlock();
+      launch.release();
+      assert.equal(launch.config.packagePath, versions.readPrepared(f.rootDir, expected.entry).packagePath);
+      assert.equal(launch.config.version, expected.entry.version);
+      assert.deepEqual(launch.config.blocklyChatFingerprint, expected.fingerprint);
+      assert.equal(networkRequests, 0);
+      assert.equal(fs.readFileSync(activePath, 'utf8'), active);
+    });
+  }
+});
+
 test('Blockly advances a compatible fallback after ordinary background staging without touching the shared selector', async t => {
   const version = '0.1.53';
   const f = fixture(t, { version });
