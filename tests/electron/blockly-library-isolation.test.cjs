@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const { createHash } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const http = require('node:http');
@@ -14,7 +14,7 @@ const healthy = '@aily-project/lib-isolation-healthy';
 const missing = '@aily-project/lib-isolation-first';
 const unavailable = '@aily-project/lib-isolation-second';
 
-async function fixture(t, dependencies) {
+async function fixture(t, dependencies, optionalDependencies) {
   const parent = path.resolve('tests/test-results/blockly-library-isolation');
   fs.mkdirSync(parent, { recursive: true });
   const directory = fs.mkdtempSync(path.join(parent, 'case-'));
@@ -55,11 +55,11 @@ async function fixture(t, dependencies) {
   });
   const options = { registry, '@aily-project:registry': registry, preferOnline: true, fetchRetries: 0, cache: path.join(directory, 'npm-cache') };
   const sessions = new LibraryDependencySessions(new LibraryDependencies());
+  const manifest = { name: 'blockly-library-isolation', version: '1.0.0', dependencies,
+    ...(optionalDependencies ? { optionalDependencies } : {}) };
   const sources = {
-    'package.json': JSON.stringify({ name: 'blockly-library-isolation', version: '1.0.0', dependencies }, null, 4) + '\n',
-    'package-lock.json': JSON.stringify({ name: 'blockly-library-isolation', version: '1.0.0', lockfileVersion: 3, packages: {
-      '': { name: 'blockly-library-isolation', version: '1.0.0', dependencies },
-    } }) + '\n',
+    'package.json': JSON.stringify(manifest, null, 4) + '\n',
+    'package-lock.json': JSON.stringify({ name: manifest.name, version: manifest.version, lockfileVersion: 3, packages: { '': manifest } }) + '\n',
     'project.abi': '{"blocks":{"languageVersion":0,"blocks":[]}}\n',
     'project.abs': '// leave source untouched\n',
   };
@@ -92,6 +92,11 @@ async function fixture(t, dependencies) {
     reconcile: () => sessions.run('reconcile', root, { options }),
     isolate: (retry) => sessions.run('reconcileBlocklyLibraries', root, { options, ...(retry ? { retry } : {}) }),
     change: (change) => sessions.run('reconcileBlocklyLibraries', root, { options, change }),
+    mutate: async (action, packages) => {
+      const requestId = `env1-${randomUUID()}`;
+      await sessions.run('mutate', root, { action, packages, options, requestId, expiresAt: Date.now() + 90_000 });
+      return sessions.run('observeEnvironment', root, { requestId });
+    },
     failures: () => sessions.run('getBlocklyLibraryInstallFailures', root),
     read: (file) => fs.readFileSync(path.join(root, file)),
     installed: (name) => fs.existsSync(path.join(root, 'node_modules', name, 'fixture.txt')),
@@ -136,6 +141,54 @@ test('real npm keeps independent cold dependencies and retries just the chosen p
   assert.deepEqual(await f.failures(), []);
   assert.ok(f.installed(unavailable));
   f.assertPreserved();
+});
+
+test('an ordinary multi-library publish makes a recovered project buildable in the same host', async t => {
+  const f = await fixture(t, { [board]: '1.0.0', [missing]: '1.2.0' });
+  await f.publish(board, '1.0.0');
+  await f.publish(missing, '1.0.0');
+  await f.publish(missing, '0.9.0', undefined, { badSource: true });
+  await f.publish(healthy, '1.0.0', undefined, { withSource: true });
+  await assert.rejects(f.reconcile(), /No matching version/);
+  const isolated = await f.isolate();
+  const abi = f.read('project.abi'), abs = f.read('project.abs');
+
+  await assert.rejects(f.mutate('install', [`${missing}@9.0.0`, healthy]), /No matching version/);
+  await assert.rejects(f.mutate('install', [`${missing}@0.9.0`, healthy]), /解压失败/);
+  assert.deepEqual(await f.failures(), isolated.failures.map(failure => ({ ...failure, installedManifestSha256: null })));
+  f.assertPreserved();
+
+  const result = await f.mutate('install', [`${missing}@1.0.0`, healthy]);
+  assert.equal(result.environment.status, 'completed');
+  assert.equal(result.environment.current, true);
+  assert.deepEqual(await f.failures(), []);
+  assert.equal(JSON.parse(f.read('package.json')).dependencies[missing], '1.0.0');
+  assert.equal(JSON.parse(f.read('package-lock.json')).packages[`node_modules/${missing}`].version, '1.0.0');
+  assert.ok(f.installed(missing));
+  assert.ok(fs.existsSync(path.join(f.root, 'node_modules', healthy, 'src', 'fixture.h')));
+  assert.deepEqual(f.read('project.abi'), abi);
+  assert.deepEqual(f.read('project.abs'), abs);
+});
+
+test('an ordinary same-pin recovery retains a still unavailable optional library until removal', async t => {
+  const f = await fixture(t, { [board]: '1.0.0', [missing]: '1.2.0' }, { [unavailable]: '1.2.0' });
+  await f.publish(board, '1.0.0');
+  await f.publish(missing, '1.0.0');
+  const isolated = await f.isolate();
+  assert.deepEqual(isolated.failures.map(({ name }) => name), [missing, unavailable]);
+
+  await f.publish(missing, '1.2.0');
+  const recovered = await f.mutate('install', [`${missing}@1.2.0`]);
+  assert.equal(recovered.environment.current, true);
+  assert.equal(JSON.parse(f.read('package.json')).dependencies[missing], '1.2.0');
+  assert.equal(JSON.parse(f.read('package-lock.json')).packages[`node_modules/${missing}`].version, '1.2.0');
+  assert.deepEqual((await f.failures()).map(({ name }) => name), [unavailable]);
+  assert.equal(f.installed(unavailable), false);
+
+  const removed = await f.mutate('remove', [unavailable]);
+  assert.equal(removed.environment.current, true);
+  assert.equal(JSON.parse(f.read('package.json')).optionalDependencies?.[unavailable], undefined);
+  assert.deepEqual(await f.failures(), []);
 });
 
 test('removes one isolated failure and installs healthy libraries while another saved version is unavailable', async t => {

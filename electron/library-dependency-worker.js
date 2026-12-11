@@ -186,7 +186,15 @@ async function run(request) {
         if (spec && node?.version && npa.resolve(name, spec).registry) manifest[field][name] = node.version;
       }
     }
-    return { manifest, ...(isolation ? { failures: isolation.failures, isolationCandidates: isolation.candidates, writtenHiddenLock } : {}) };
+    const verifiedBlocklyLibraryManifests = {};
+    for (const name of request.verifyBlocklyLibraries || []) {
+      try {
+        const bytes = installedRootManifest(tree, name);
+        if (bytes) verifiedBlocklyLibraryManifests[name] = `sha256:${hash(bytes)}`;
+      } catch { /* No usable package manifest to confirm. */ }
+    }
+    return { manifest, ...(request.verifyBlocklyLibraries ? { verifiedBlocklyLibraryManifests } : {}),
+      ...(isolation ? { failures: isolation.failures, isolationCandidates: isolation.candidates, writtenHiddenLock } : {}) };
   } finally { npm.unload(); }
 }
 
@@ -215,19 +223,23 @@ function failedInstallCandidate(error, ideal, candidates) {
   return matches.length === 1 ? matches[0] : undefined;
 }
 
-function verifyIsolatedInstall(tree, { candidates, required }, omitted) {
+function installedRootManifest(tree, name) {
   const fs = require('node:fs');
   const path = require('node:path');
+  const edge = tree.edgesOut.get(name);
+  if (!edge?.valid || !edge.to) return null;
+  const file = path.join(edge.to.path, 'package.json');
+  if (!fs.existsSync(file)) return null;
+  const bytes = fs.readFileSync(file);
+  const actual = JSON.parse(bytes.toString('utf8'));
+  return actual.name === edge.to.package.name && actual.version === edge.to.version ? bytes : null;
+}
+
+function verifyIsolatedInstall(tree, { candidates, required }, omitted) {
   const expected = new Set([...required, ...candidates].filter(name => !omitted.includes(name)));
   for (const name of expected) {
+    if (installedRootManifest(tree, name)) continue;
     const edge = tree.edgesOut.get(name);
-    if (edge?.valid && edge.to) {
-      const file = path.join(edge.to.path, 'package.json');
-      if (fs.existsSync(file)) {
-        const actual = JSON.parse(fs.readFileSync(file, 'utf8'));
-        if (actual.name === edge.to.package.name && actual.version === edge.to.version) continue;
-      }
-    }
     const error = new Error(`Validated install did not produce ${name}${edge?.spec ? '@' + edge.spec : ''}.`);
     if (candidates.includes(name)) error.sourceLibrary = name;
     throw error;

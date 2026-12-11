@@ -368,18 +368,23 @@ describe('native deferred UI effect boundary', () => {
     expect(() => tasks.drain(() => { try { tasks.set(() => {}); } catch {} return 'state'; })).toThrow();
   });
 
-  for (const scenario of ['code', 'artifact', 'generation-timer'])
+  for (const scenario of ['code', 'artifact', 'generation-label', 'generation-code', 'generation-artifact', 'generation-transient-artifact', 'generation-field'])
   it('checks generated code and artifacts as well as serialized state: ' + scenario, async () => {
-    const effect = scenario === 'generation-timer' ? 'try { setTimeout(() => {}, 0); } catch {}' : 'marker = 2';
-    const duringGenerator = effect.includes('setTimeout');
+    const duringGenerator = scenario.startsWith('generation-');
+    const effect = scenario === 'generation-label' ? "block.setTooltip('ready')" :
+      scenario === 'generation-field' ? "block.setFieldValue('2', 'COUNT')" : 'marker = 2';
+    const artifact = scenario.endsWith('artifact');
     const input: NativeCandidateRequest = { blocks: [], steps: [{ kind: 'context', mode: 'arduino' }, {
       kind: 'script', label: 'ui-code-effect', source: `
-        let marker = 1;
-        Blockly.Blocks.ui_code_effect = { init() { this.appendDummyInput(); ${duringGenerator ? '' : `setTimeout(() => { ${effect}; }, 0);`} } };
-        Arduino.forBlock.ui_code_effect = () => { ${duringGenerator ? effect : ''}; Arduino.addSetup('marker', ${scenario === 'artifact' ? '"constant"' : 'String(marker)'} + ';'); return ''; };
-        ${scenario === 'artifact' ? `Arduino.getGeneratedArtifacts = () => [{fileName:'variables_marker-12345678.h',content:String(marker),sourceTag:'marker'}];` : ''}
+        let marker = 1, calls = 0;
+        Blockly.Blocks.ui_code_effect = { init() { this.appendDummyInput().appendField(new Blockly.FieldNumber(1), 'COUNT'); ${duringGenerator ? '' : 'setTimeout(() => { marker = 2; }, 0);'} } };
+        Arduino.forBlock.ui_code_effect = (block) => { ${scenario === 'generation-transient-artifact' ? 'marker = 1;' : ''}
+          ${duringGenerator ? `setTimeout(() => { ${effect}; }, 50);` : ''} Arduino.addSetup('marker', (++calls) + ':' + ${artifact ? '"constant"' : 'String(marker)'} + ';'); return ''; };
+        ${artifact ? `Arduino.getGeneratedArtifacts = () => [{fileName:'variables_marker-12345678.h',content:String(marker),sourceTag:'marker'}];` : ''}
       `,
-    }], verify: { state: { blocks: { blocks: [{ id: 'owner', type: 'ui_code_effect', x: 0, y: 0 }] } }, contracts: { fields: { owner: {} } } } };
-    await expectAsync(evaluateNativeCandidate(input, { assertCurrent() {} })).toBeRejectedWithError(duringGenerator ? /timers during generation/ : /changed generated code/);
+    }], verify: { state: { blocks: { blocks: [{ id: 'owner', type: 'ui_code_effect', fields: { COUNT: 1 }, x: 0, y: 0 }] } }, contracts: { fields: { owner: {} } } } };
+    const result = evaluateNativeCandidate(input, { assertCurrent() {} });
+    if (scenario === 'generation-label') await expectAsync(result).toBeResolved();
+    else await expectAsync(result).toBeRejectedWithError(scenario === 'generation-field' ? /changed persisted state/ : /changed generated code/);
   });
 });
