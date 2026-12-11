@@ -1,7 +1,7 @@
 {
   "name": "aily-blockly",
   "productName": "aily blockly",
-  "version": "0.9.120",
+  "version": "0.9.121",
   "author": "coloz",
   "description": "aily blockly",
   "main": "electron/main.js",
