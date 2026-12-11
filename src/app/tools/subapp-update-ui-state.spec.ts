@@ -1,6 +1,7 @@
 import { AppStoreComponent } from './app-store/app-store.component';
 import { ChildToolHostComponent } from './child-tool-host/child-tool-host.component';
 import { ChildToolProcessService } from '@integration/subapps/public-api';
+import { getChildToolConfigs, replaceChildToolConfigs } from '../configs/tool.config';
 
 describe('subapp prepared update UI state', () => {
   const preparedSubapp = {
@@ -12,6 +13,11 @@ describe('subapp prepared update UI state', () => {
       targetVersion: '0.1.33',
       ready: true,
     },
+  };
+  const newerChatConfig = {
+    id: 'aily-chat', catalogId: 'aily-chat', titleKey: 'AILY_CHAT.NAME', namespace: 'AILY_CHAT', version: '0.1.34',
+    env: { AILY_SUBAPP_SOURCE: 'blockly-compatibility' },
+    blocklyChatFingerprint: { inputHash: '1'.repeat(64), outputHash: '2'.repeat(64) },
   };
 
   it('shows restart in App Store only while an old version is open', () => {
@@ -46,6 +52,84 @@ describe('subapp prepared update UI state', () => {
     host.childVersion = '0.1.32';
     host.hostStatus = 'closed';
     expect(host.isSubappRestartRequired).toBeFalse();
+  });
+
+  it('shows a restart only for targets newer than the verified local Blockly Chat', () => {
+    const host = Object.create(ChildToolHostComponent.prototype) as any;
+    const store = Object.create(AppStoreComponent.prototype) as any;
+    host.subappRestartRequired = false;
+    host.hostStatus = 'ready';
+    host.childVersion = newerChatConfig.version;
+    host.resolvedToolId = newerChatConfig.id;
+    host.config = newerChatConfig;
+    const item = { id: 'aily-chat', toolId: 'aily-chat', ...preparedSubapp };
+    host.subappManager = { state: { apps: [item] } };
+    store.activeSubappVersions = new Map();
+    store.childToolProcess = {
+      getRuntimeSnapshot: () => ({ running: true, hostInfo: { runtimeConfig: host.config } }),
+    };
+    store.childHostRegistry = { getStatus: () => ({ version: host.childVersion }) };
+    store.uiService = { isToolOpen: () => true };
+    const app = { id: 'aily-chat', subapp: item };
+
+    host.syncSubappRestartRequirement();
+    expect(host.isSubappRestartRequired).toBeFalse();
+    expect(store.isSubappRestartRequired(app)).toBeFalse();
+
+    item.availableVersion = '0.1.35';
+    host.syncSubappRestartRequirement();
+    expect(host.isSubappRestartRequired).toBeTrue();
+    expect(store.isSubappRestartRequired(app)).toBeTrue();
+
+    item.availableVersion = '0.1.32';
+    item.updateStatus = { state: 'current', targetVersion: '0.1.32', ready: false };
+    host.syncSubappRestartRequirement();
+    expect(host.isSubappRestartRequired).toBeFalse();
+    expect(store.isSubappRestartRequired(app)).toBeFalse();
+
+    host.config = { ...newerChatConfig, blocklyChatFingerprint: { development: true } };
+    host.syncSubappRestartRequirement();
+    expect(host.isSubappRestartRequired).toBeTrue();
+    expect(store.isSubappRestartRequired(app)).toBeTrue();
+  });
+
+  it('restarts verified local Blockly Chat without trying to install an older prepared release', async () => {
+    const host = Object.create(ChildToolHostComponent.prototype) as any;
+    const store = Object.create(AppStoreComponent.prototype) as any;
+    host.hostStatus = 'ready';
+    host.childVersion = newerChatConfig.version;
+    host.resolvedToolId = newerChatConfig.id;
+    host.config = newerChatConfig;
+    const item = { id: 'aily-chat', toolId: 'aily-chat', ...preparedSubapp };
+    const subappManager = {
+      state: { apps: [item] },
+      installUpdate: jasmine.createSpy('installUpdate').and.resolveTo(undefined),
+      refresh: jasmine.createSpy('refresh').and.resolveTo(undefined),
+    };
+    host.subappManager = subappManager;
+    host.notifyChildBeforeClose = jasmine.createSpy('notifyChildBeforeClose').and.resolveTo(true);
+    host.destroyPenpalConnection = jasmine.createSpy('destroyPenpalConnection');
+    host.startServer = jasmine.createSpy('startServer').and.callFake(async () => { host.hostStatus = 'ready'; });
+    store.cdr = { markForCheck: () => {} };
+    store.subappManager = subappManager;
+    store.refreshSubappActiveVersion = jasmine.createSpy('refreshSubappActiveVersion').and.resolveTo(undefined);
+    store.childToolProcess = { getRuntimeSnapshot: () => ({ hostInfo: { runtimeConfig: host.config } }) };
+    store.mainUiAutomation = { controlChildApp: () => host.performRestart() };
+    store.message = { success: jasmine.createSpy('success') };
+    store.translate = { instant: (key: string) => key };
+    store.reportSubappFailure = jasmine.createSpy('reportSubappFailure');
+    const previousConfigs = Object.values(getChildToolConfigs());
+    replaceChildToolConfigs([newerChatConfig]);
+    try {
+      await expectAsync(store.restartSubapp({ id: 'aily-chat', subapp: { ...item, catalogId: 'aily-chat' } })).toBeResolved();
+    } finally {
+      replaceChildToolConfigs(previousConfigs);
+    }
+
+    expect(host.startServer).toHaveBeenCalledOnceWith(true);
+    expect(subappManager.installUpdate).not.toHaveBeenCalled();
+    expect(store.reportSubappFailure).not.toHaveBeenCalled();
+    expect(store.message.success).toHaveBeenCalledOnceWith('APP_STORE.RESTART_SUCCESS');
   });
 
   it('does not activate a prepared update before an immediate old-version acquire', async () => {
