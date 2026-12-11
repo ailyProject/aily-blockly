@@ -56,7 +56,9 @@
     @if (hubHomeUrl) {
     <a class="item project-hub" [href]="hubHomeUrl" (click)="openHubHome($event)">
       <div>
-        <img class="project-hub-logo" src="brands/aily-project-mark.svg" alt=""> aily Project {{'MENU.PROJECT_HUB' | translate}}
+        <svg class="project-hub-wordmark" viewBox="0 0 1677 343" role="img" aria-label="aily Project" focusable="false">
+          <use href="brands/aily-project-wordmark.svg#wordmark" />
+        </svg> {{'MENU.PROJECT_HUB' | translate}}
       </div>
       <div>{{'GUIDE.PROJECT_HUB_DESC' | translate}}</div>
       <div class="arrow" aria-hidden="true"><i class="fa-regular fa-angle-right"></i></div>

@@ -234,14 +234,11 @@
     outline-offset: 2px;
   }
 
-  .project-hub-logo {
+  .project-hub-wordmark {
+    width: auto;
     height: 16px;
     margin-top: -5px;
-    filter: brightness(0) invert(1) opacity(0.78);
-
-    :host-context([data-theme="light"]) & {
-      filter: grayscale(1) brightness(0.75);
-    }
+    vertical-align: middle;
   }
 }
 
