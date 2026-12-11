@@ -882,11 +882,11 @@ async function processPendingProjectImports() {
     while (pendingProjectImports.length && projectOpenRendererReady) {
       const archiveUrl = pendingProjectImports[0];
       try {
-        let projectRoot = String(process.env.AILY_PROJECT_PATH || '').trim();
-        if (!projectRoot) projectRoot = path.join(app.getPath('documents'), 'aily-project');
-        projectRoot = projectRoot.replace(/^%HOMEPATH%[\\/]Documents(?=$|[\\/])/i, () => app.getPath('documents'))
-          .replace(/^~(?=$|[\\/])/, () => os.homedir());
-        const directory = await require('./project-url-import').importProjectUrl({
+        const { resolveProjectImportRoot, importProjectUrl } = require('./project-url-import');
+        const projectRoot = resolveProjectImportRoot(process.env.AILY_PROJECT_PATH, {
+          documents: app.getPath('documents'), home: os.homedir(),
+        });
+        const directory = await importProjectUrl({
           url: archiveUrl, product: getBuildProduct(),
           projectRoot, sevenZipPath: process.env.AILY_7ZA_PATH,
         });
