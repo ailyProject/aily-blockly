@@ -3,15 +3,17 @@
   "platform": "win32",
   "arch": "x64",
   "napi": 8,
-  "source": "a2d9c60f14d160a437fd6225277524cec284534e424cd8cc294763763eb2a915",
-  "recipe": "39c3d2b03f9742314a68e5b6235f4727616fdbec27907b30652c209b5e131b95",
+  "source": "81db8ad6c15815b74f5b22940ec081337fdbdee1b6e5b5b1a54e17f13ff4b5ea",
+  "recipe": "de87d1edc22ca080dc9e90907b068e81b37a773948c059c3e4625c3cea75eb1a",
   "toolchain": {
-    "kind": "msvc",
-    "compiler": "cl.exe",
+    "kind": "clang-cl",
+    "compiler": "clang-cl.exe",
+    "baseline": "sse2",
+    "version": "clang version 22.1.3 (https://github.com/llvm/llvm-project e9846648fd6183ee6d8cbdb4502213fcf902a211)",
     "headers": "explicit-node-api-headers"
   },
   "files": {
-    "aily-job.node": "73ba63f6d172a63cf8d33caf64bc09d0c0cdb86d7fed1a9edb5da53271fecb5b",
-    "aily-job-launcher.exe": "721d2cf0406400dc083cb73634ef12e12ee240bb20d2386b5b1039cd92914ce1"
+    "aily-job.node": "f903e8b1907de8b0120ba1d0b0ba215069ba69b9591f5dbd12d7aedeefed2252",
+    "aily-job-launcher.exe": "924d4ca2556c0d6f1dbe2d3e711e238c3cc0c42ebc05d223061601bfcd4260a2"
   }
 }
