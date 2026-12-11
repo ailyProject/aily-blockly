@@ -88,3 +88,21 @@ test('toolbar receipt is attached to the exact project, renderer and selected de
   fs.mkdirSync(project);
   assert.equal(host.latestManual(project, query), null);
 });
+
+test('toolbar records a confirmed process stop without treating an uncertain exit as finished', t => {
+  const { project, appData } = setup(t);
+  const host = createProjectUploadReceipts(appData);
+  const device = { name: '/dev/cu.arduino' };
+  const stopped = host.beginManual(project, device, 4);
+  host.finishManual(project, stopped, {
+    state: 'warn', code: 'PROJECT_UPLOAD_CANCELLED', uploadOutcome: 'failed', uploadStarted: true,
+  }, 4);
+  const result = host.status(project, { uploadRequest: stopped });
+  assert.equal(result.uploadReceipt.state, 'failed');
+  assert.equal(result.code, 'PROJECT_UPLOAD_CANCELLED');
+  assert.equal(result.uploadStarted, true);
+
+  const unconfirmed = host.beginManual(project, device, 4);
+  host.finishManual(project, unconfirmed, { state: 'warn' }, 4);
+  assert.equal(host.status(project, { uploadRequest: unconfirmed }).uploadReceipt.state, 'running');
+});

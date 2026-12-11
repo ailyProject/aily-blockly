@@ -1,4 +1,4 @@
-import { BehaviorSubject } from 'rxjs';
+import { BehaviorSubject, Subject } from 'rxjs';
 import { fakeAsync, flushMicrotasks, tick } from '@angular/core/testing';
 import { ProjectService, type ProjectSaveRequest } from '@domain/project/public-api';
 import { BlocklyLiveOperationBridgeService } from './blockly-live-operation-bridge.service';
@@ -19,6 +19,7 @@ describe('shared project save receipts and original completion', () => {
     domain = Object.create(ProjectService.prototype);
     domain.currentProjectPathSubject = new BehaviorSubject(project);
     domain.stateSubject = new BehaviorSubject('loaded');
+    domain.projectSaveCompleted = new Subject<string>();
     domain.getProjectMode = () => 'blockly';
     domain.getPackageJson = jasmine.createSpy('manifest').and.resolveTo({ name: 'isolated' });
     dispatch = jasmine.createSpy('save').and.resolveTo({ success: true,
@@ -62,15 +63,20 @@ describe('shared project save receipts and original completion', () => {
   }));
 
   it('preserves a false/partial business outcome rather than turning a completed receipt into saved success', async () => {
+    const acknowledged = jasmine.createSpy('confirmed save');
+    domain.projectSaveCompleted.subscribe(acknowledged);
     dispatch.and.resolveTo({ success: false, projectSaved: true, generatedCodePublished: false, partial: true,
       code: 'DERIVED_OUTPUT_FAILED', error: 'publish failed' });
     const saved = await domain.save(project);
     expect(saved.success).toBeFalse(); expect(saved.projectSaved).toBeTrue(); expect(saved.partial).toBeTrue();
     expect(saved.code).toBe('DERIVED_OUTPUT_FAILED'); expect(saved.saveReceipt.state).toBe('completed');
     expect(domain.stateSubject.value).toBe('saved');
+    expect(acknowledged).not.toHaveBeenCalled();
   });
 
   it('a late completion cannot mark a replacement project saved or read its manifest', fakeAsync(() => {
+    const acknowledged = jasmine.createSpy('confirmed save');
+    domain.projectSaveCompleted.subscribe(acknowledged);
     let finish!: (value: any) => void, saved: any;
     dispatch.and.returnValue(new Promise(resolve => { finish = resolve; }));
     domain.save(project).then(value => { saved = value; }); flushMicrotasks();
@@ -79,7 +85,17 @@ describe('shared project save receipts and original completion', () => {
     finish({ success: true, projectSaved: true, generatedCodePublished: true, partial: false }); flushMicrotasks();
     expect(saved.success).toBeTrue(); expect(domain.stateSubject.value).toBe('loaded');
     expect(domain.getPackageJson).not.toHaveBeenCalled();
+    expect(acknowledged).toHaveBeenCalledOnceWith(project);
   }));
+
+  it('acknowledges foreground saves and leaves the warning pending during autosave', async () => {
+    const acknowledged = jasmine.createSpy('confirmed save');
+    domain.projectSaveCompleted.subscribe(acknowledged);
+    expect((await domain.saveInBackground(project)).success).toBeTrue();
+    expect(acknowledged).not.toHaveBeenCalled();
+    expect((await domain.save(project)).success).toBeTrue();
+    expect(acknowledged).toHaveBeenCalledOnceWith(project);
+  });
 
   it('a new manual save intention is never coalesced with a previous revision', async () => {
     const first = await domain.save(project), second = await domain.save(project);

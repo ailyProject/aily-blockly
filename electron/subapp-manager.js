@@ -347,6 +347,14 @@ function hasRunnableEntries({ packagePath, mainEntry, uiIndex }) {
  * has a flattened portable package.json; otherwise dist entries are rejected.
  */
 function resolveRunnablePackage(packagePath, catalogId, packageJson) {
+  const root = {
+    packagePath,
+    packageJson,
+    mainEntry: typeof packageJson.main === 'string' && packageJson.main.trim() ? packageJson.main.trim() : 'index.js',
+    uiIndex: resolveUiIndex(packagePath, packageJson),
+  };
+  if (hasRunnableEntries(root)) return root;
+
   const nestedPortablePath = path.join(packagePath, 'dist', catalogId);
   const nestedPackageJsonPath = path.join(nestedPortablePath, 'package.json');
   if (fs.existsSync(nestedPackageJsonPath)) {
@@ -369,16 +377,7 @@ function resolveRunnablePackage(packagePath, catalogId, packageJson) {
     }
   }
 
-  const mainEntry = typeof packageJson.main === 'string' && packageJson.main.trim()
-    ? packageJson.main.trim()
-    : 'index.js';
-  const uiIndex = resolveUiIndex(packagePath, packageJson);
-  return {
-    packagePath,
-    packageJson,
-    mainEntry,
-    uiIndex,
-  };
+  return root;
 }
 
 function resolvePackageRelativePath(packagePath, relativePath, label) {

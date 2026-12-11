@@ -13,6 +13,11 @@ export interface NoticeLogTarget {
 }
 
 export interface NoticeOptions {
+  /** The project that owns this notice, when known by the producer. */
+  projectPath?: string;
+  /** A successful retry may retire only the matching earlier project failure. */
+  failureKind?: 'compile' | 'libraries';
+  failedLibraries?: readonly string[];
   title?: string;
   text?: string;
   state?: string;
@@ -29,6 +34,8 @@ export interface NoticeOptions {
   closable?: boolean;
   /** Optional owner callback for dismissing a persistent informational notice. */
   onClose?: () => void;
+  /** Releases foreground priority when the warning is kept for later. */
+  onRetain?: () => void;
   icon?: string;
   isCancellationNotice?: boolean;
   /** Before the task publishes real progress, other task owners may take over the panel. */

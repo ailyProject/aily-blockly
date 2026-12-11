@@ -1,10 +1,13 @@
 import { CoderProjectRuntimeService } from '../../../integrations/coder/coder-project-runtime.service';
+import { CodeEditorProProjectService } from '../../../editors/code-editor-pro/services/code-editor-pro-project.service';
+import { coderSourceFailure, readCoderSourceInput } from '../../../editors/code-editor-pro/services/code-editor-pro-source';
 import type { ProjectSaveRequest } from '@domain/project/public-api';
 import { Inject, Injectable, NgZone, Optional } from '@angular/core';
 import * as Blockly from 'blockly';
 
 import { ConfigService, ThemeService } from '@core/preferences/public-api';
 import { ElectronService } from '@core/platform/public-api';
+import { NoticeService } from '@core/app-shell/public-api';
 import {
   executeCoderProjectCreateOperation,
   getProjectApplicationName,
@@ -22,9 +25,14 @@ import { isAilyLibraryPackageName, isAilyScopedPackageName, normalizeProjectMode
 import { boardPublicationRequest } from '../../domains/project/project-board-publication-request';
 import {
   selectSerialPort,
+  assertSerialRetryDevice,
+  serialUploadConflictResult,
   SerialService,
   type FirmwareUploadOptions,
   type PortItem,
+  throwIfUploadCancelled,
+  UPLOAD_CANCELLED,
+  UPLOAD_TIMEOUT,
   UploaderService,
 } from '@domain/device/public-api';
 import { AbsGenerationToolsService } from '../../../integrations/blockly/abs/abs-generation-tools.service';
@@ -123,6 +131,7 @@ export class BlocklyLiveOperationBridgeService {
   private createReceipts?: ProjectCreateReceipts;
   private navigationReceipts?: ProjectNavigationReceipts;
   private readonly pendingOriginalAdmissions = new Set<string>();
+  private readonly pendingUploads = new Map<string, { controller: AbortController; generation?: number }>();
 
   constructor(
     private readonly configService: ConfigService,
@@ -141,6 +150,8 @@ export class BlocklyLiveOperationBridgeService {
     private readonly ngZone: NgZone,
     private readonly coderRuntime: CoderProjectRuntimeService,
     @Optional() private readonly projectFailureNotice?: BlocklyProjectFailureNoticeService,
+    @Optional() private readonly coderEditor?: CodeEditorProProjectService,
+    @Optional() private readonly notices?: NoticeService,
   ) {}
 
   ensureInitialized(): void {
@@ -161,6 +172,16 @@ export class BlocklyLiveOperationBridgeService {
       const request = readProjectNavigationRequest(value, path => window['path'].isAbsolute(path));
       if (request?.rendererGeneration === this.electronService.currentRendererGeneration) this.navigationReceipts?.stop(request);
     });
+    ipcRenderer.on('cli-bridge:project-upload-stop', (_event: unknown, stop: {
+      requestId?: string; rendererGeneration?: number; timedOut?: boolean;
+    }) => {
+      if (typeof stop?.requestId === 'string' && stop.rendererGeneration === this.electronService.currentRendererGeneration) {
+        const upload = this.pendingUploads.get(stop.requestId);
+        if (upload?.generation === stop.rendererGeneration) {
+          this.ngZone.run(() => upload?.controller.abort(stop.timedOut ? UPLOAD_TIMEOUT : UPLOAD_CANCELLED));
+        }
+      }
+    });
     this.initialized = true;
   }
 
@@ -179,6 +200,10 @@ export class BlocklyLiveOperationBridgeService {
       return;
     }
 
+    const upload = payload.operation === 'project_upload'
+      ? { controller: new AbortController(), generation: payload.rendererGeneration } : undefined;
+    if (upload && this.pendingUploads.has(requestId)) return;
+    if (upload) this.pendingUploads.set(requestId, upload);
     try {
       const reportsCanvas = payload.operation === 'abs_apply'
         || payload.operation === 'abs_recovery' && payload.params?.['action'] === 'candidate_capture';
@@ -217,10 +242,17 @@ export class BlocklyLiveOperationBridgeService {
           nextAction: { tool: 'project_recover', input: { project, action: 'inspect_dependencies' } },
           recovery: 'Inspect the retained dependency entries before reading ABS; projection did not complete. No version was discarded or candidate applied.' } : {}),
       });
+    } finally {
+      if (upload && this.pendingUploads.get(requestId) === upload) this.pendingUploads.delete(requestId);
     }
   }
 
+  private uploadSignal(payload: BlocklyLiveOperationPayload): AbortSignal | undefined {
+    return payload.requestId ? this.pendingUploads.get(payload.requestId)?.controller.signal : undefined;
+  }
+
   private async execute(payload: BlocklyLiveOperationPayload): Promise<Record<string, any>> {
+    if (payload.operation === 'coder_source') return this.executeCoderSource(payload);
     // Deny legacy copy requests before allocating a receipt or destination.
     // File permission approval cannot authorize an internal recovery clone.
     if (payload.operation === 'project_fork') return forkProject(this.projectService, payload.path, payload.params || {});
@@ -338,6 +370,15 @@ export class BlocklyLiveOperationBridgeService {
           message: error instanceof Error ? error.message : String(error) };
       }
     }
+    const explicitBuildBackend = (payload.operation === 'project_build' || payload.operation === 'project_build_status')
+      && Object.hasOwn(payload.params || {}, 'backend');
+    if (explicitBuildBackend && (payload.operation !== 'project_build' || payload.params?.['backend'] !== 'local'
+      || !Object.hasOwn(payload.params || {}, 'buildRequest')
+      || Object.hasOwn(payload.params || {}, 'local_fallback_from_request_id')
+      || payload.params?.['preprocess_only'] === true && payload.params?.['clear_cache'] === true)) {
+      return { ok: false, operation: payload.operation, buildOutcome: 'not-started', code: 'BUILD_BACKEND_INVALID',
+        message: 'A local backend requires a new build receipt and cannot be combined with fallback or preprocessing with cache clearing.' };
+    }
     if (payload.operation === 'project_build_status'
       || payload.operation === 'project_build' && Object.hasOwn(payload.params || {}, 'buildRequest')) {
       const project = payload.path || this.projectService.currentProjectPath;
@@ -358,10 +399,10 @@ export class BlocklyLiveOperationBridgeService {
         delete params['buildRequest'];
         delete params['local_fallback_from_request_id'];
         params['buildLogRequestId'] = request.requestId;
-        const signature = JSON.stringify([params['preprocess_only'] === true, params['clear_cache'] === true, fromRequestId]);
+        const signature = JSON.stringify([params['preprocess_only'] === true, params['clear_cache'] === true, fromRequestId, params['backend']]);
         return await receipts.start(project, request, signature, control => {
           if (control.local) params[buildFallbackControl] = control;
-          else if (params['preprocess_only'] !== true) {
+          else if (!explicitBuildBackend && params['preprocess_only'] !== true) {
             const capture = () => window['fs']?.captureProjectAttachment?.(project) as ProjectStorageAttachment | undefined;
             let attachment: ProjectStorageAttachment | undefined;
             try { attachment = capture(); } catch { /* The original build can still run without a fallback receipt. */ }
@@ -1028,13 +1069,16 @@ export class BlocklyLiveOperationBridgeService {
         : this.executeProjectClose(payload.path, lifecycleOwner);
     }
     if (payload.operation === 'project_load_status') {
-      const path = payload.path || this.projectService.currentProjectPath;
+      const requested = payload.path || this.projectService.currentProjectPath;
+      const isCoder = this.projectService.getProjectMode(requested) === 'coder';
+      const registered = isCoder ? this.registeredCoderProjectPath(requested) : undefined;
+      const path = registered ?? requested;
       const buildPreparation = {
         dependenciesPreparing: this.projectService.isProjectDependencyPreparationInProgress(path),
         compileBackend: this.projectService.isCloudBuild(path) ? 'cloud' : 'local',
       };
-      if (this.projectService.getProjectMode(path) === 'coder') {
-        const opened = this.projectService.coderProjects.some(project => this.normalizePath(project.path) === this.normalizePath(path));
+      if (isCoder) {
+        const opened = registered !== undefined;
         const ready = opened && this.coderRuntime.getSession(path).editorReady;
         return { ok: opened, operation: payload.operation, project: path, state: ready ? 'loaded' : opened ? 'loading' : 'default', ready, ...buildPreparation };
       }
@@ -1097,23 +1141,24 @@ export class BlocklyLiveOperationBridgeService {
         developmentMode: agentContext['developmentMode'] === 'coder' ? 'coder' : 'blockly',
       });
     }
-    const coderPath = payload.path || this.projectService.currentProjectPath;
-    if (this.projectService.getProjectMode(coderPath) === 'coder'
+    const requestedCoderPath = payload.path || this.projectService.currentProjectPath;
+    if (this.projectService.getProjectMode(requestedCoderPath) === 'coder'
       && ['project_build', 'project_upload', 'serial_ports_list', 'project_save'].includes(payload.operation)) {
       if (payload.operation === 'project_upload'
         && firmwareUploadFields.some(key => Object.hasOwn(payload.params ?? {}, key))) {
-        return { ok: false, operation: 'project_upload', project: coderPath, code: 'PREPARED_FIRMWARE_UNAVAILABLE',
+        return { ok: false, operation: 'project_upload', project: requestedCoderPath, code: 'PREPARED_FIRMWARE_UNAVAILABLE',
           ...uploadNotStarted,
           message: 'Firmware reuse requires an active Blockly project.' };
       }
-      if (!this.projectService.coderProjects.some(project => this.normalizePath(project.path) === this.normalizePath(coderPath))) {
-        return { ok: false, ...buildNotStarted, project: coderPath, message: '请先添加此 Coder 工程' };
+      const coderPath = this.registeredCoderProjectPath(requestedCoderPath);
+      if (!coderPath) {
+        return { ok: false, ...buildNotStarted, project: requestedCoderPath, message: '请先添加此 Coder 工程' };
       }
       if (payload.operation === 'project_build' && this.coderRuntime.getSession(coderPath).busy) {
         return { ok: false, ...buildNotStarted, project: coderPath, reason: 'project_operation_busy',
           message: '当前 Coder 工程正在编译或上传；本次编译尚未开始。' };
       }
-      return this.executeCoderProjectOperation(coderPath, payload.operation, payload.params || {});
+      return this.executeCoderProjectOperation(coderPath, payload.operation, payload.params || {}, this.uploadSignal(payload));
     }
 
     // Cleanup is token-scoped and remains available after a failed reload.
@@ -1419,7 +1464,7 @@ export class BlocklyLiveOperationBridgeService {
       case 'serial_ports_list':
         return this.executeSerialPortsList(payload.params || {});
       case 'project_upload':
-        return this.executeProjectUpload(payload.params || {});
+        return this.executeProjectUpload(payload.params || {}, this.uploadSignal(payload));
       case 'blocks_tidy':
         markWriter?.();
         return this.runBlockWritingOperation(() => this.executeBlocksTidy(nativeSaveRequest));
@@ -1518,6 +1563,8 @@ export class BlocklyLiveOperationBridgeService {
       operation: 'app_info',
       capabilities: { projectBuildReceipts: 1, projectForkReceipts: 1, projectRecoveryOpen: 1,
         projectProgramPublication: 1, projectLifecycle: 1, projectCreateSettlement: 1,
+        ...(this.coderEditor && typeof window['fs']?.withCoderSourceWrite === 'function'
+          && this.configService.getPreferredChatAgentRuntimeMode() === 'coder' ? { coderSource: 1 } : {}),
         ...(typeof window['fs']?.captureProjectAttachment === 'function' && this.configService.getPreferredChatAgentRuntimeMode() === 'blockly'
           ? { projectNavigationSettlement: 1, ...(window['projectLock']?.recordNavigation ? { projectNavigationRecovery: 1 } : {}) } : {}),
         ...(window['projectLock']?.recordCreatedActive && this.configService.getPreferredChatAgentRuntimeMode() === 'blockly'
@@ -1761,6 +1808,7 @@ export class BlocklyLiveOperationBridgeService {
       return { ok: false, operation: 'library_runtime_sync', ready: false, message: 'Invalid removedPackages' };
     }
     const projectPath = this.projectService.currentProjectPath;
+    const dismissFailure = this.notices?.captureFailureResolution(projectPath, 'libraries');
     const recovery = savedRecovery ? await this.projectService.reloadSavedRecoveryTarget(projectPath) : undefined;
     if (recovery && !recovery.ok) return { ...recovery, operation: 'library_runtime_sync', packages, removedPackages,
       ready: false, reason: 'library_runtime_not_ready',
@@ -1786,6 +1834,13 @@ export class BlocklyLiveOperationBridgeService {
       && missingToolboxLibraries.length === 0
       && failedLibraries.length === 0
       && remainingRemovedLibraries.length === 0;
+
+    // AI library changes synchronize the runtime directly, bypassing toolbox retry.
+    if (ready && dismissFailure) {
+      const resolved = runtime.loadedLibraries.filter(name =>
+        runtime.toolboxLibraries.includes(name) && !runtime.failedLibraries.includes(name));
+      dismissFailure(new Set([...resolved, ...removedPackages]));
+    }
 
     return {
       ok: ready,
@@ -1884,9 +1939,42 @@ export class BlocklyLiveOperationBridgeService {
 
   private getProjectRuntimeStatus(project: string): { ready: boolean; state: string; error?: string } {
     if (this.projectService.getProjectMode(project) !== 'coder') return this.projectService.getBlocklyProjectLoadStatus(project);
-    const opened = this.projectService.coderProjects.some(item => this.normalizePath(item.path) === this.normalizePath(project));
-    const ready = opened && this.coderRuntime.getSession(project).editorReady;
+    const registered = this.registeredCoderProjectPath(project);
+    const opened = registered !== undefined;
+    const ready = opened && this.coderRuntime.getSession(registered).editorReady;
     return { ready, state: ready ? 'loaded' : opened ? 'loading' : 'default' };
+  }
+
+  private registeredCoderProjectPath(requested: string): string | undefined {
+    if (!requested) return;
+    const pathApi = window['path'];
+    const windows = window['platform']?.isWindows === true;
+    const normalize = (value: string) => {
+      const path = pathApi?.normalize(value) ?? value;
+      return windows ? path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase() : path.replace(/\/+$/, '');
+    };
+    const projects = this.projectService.coderProjects;
+    const exact = projects.find(project => normalize(project.path) === normalize(requested));
+    if (exact) return exact.path;
+
+    // Runtime and editor state are keyed by the registered workspace path.
+    // An alias can select one of those sessions only with the same physical attachment.
+    const capture = window['fs']?.captureProjectAttachment;
+    if (typeof capture !== 'function' || !pathApi?.isAbsolute(requested)) return;
+    const attachment = (value: string): ProjectStorageAttachment | undefined => {
+      try { return capture(value); } catch { return undefined; }
+    };
+    const target = attachment(requested);
+    if (!target) return;
+    const matches = projects.filter(project => {
+      const original = attachment(project.path);
+      return original && normalize(original.root) === normalize(target.root)
+        && original.identity.dev === target.identity.dev && original.identity.ino === target.identity.ino
+        && original.identity.birthtimeNs === target.identity.birthtimeNs;
+    });
+    const active = normalize(this.projectService.currentProjectPath);
+    return matches.find(project => normalize(project.path) === active)?.path
+      ?? (matches.length === 1 ? matches[0].path : undefined);
   }
 
   private async waitForCoderEditor(project: string): Promise<boolean> {
@@ -2155,7 +2243,33 @@ export class BlocklyLiveOperationBridgeService {
     };
   }
 
-  private async executeCoderProjectOperation(path: string, operation: string, params: ProjectBuildParameters): Promise<Record<string, any>> {
+  private async executeCoderSource(payload: BlocklyLiveOperationPayload): Promise<Record<string, any>> {
+    const project = this.projectService.currentProjectPath, params = payload.params;
+    const input = readCoderSourceInput(params);
+    const targetUnconfirmed = () => coderSourceFailure('CODER_SOURCE_TARGET_UNCONFIRMED', 'The requested Coder editor is no longer active.');
+    if (!input || Object.keys(params ?? {}).some(key => !['file', 'attachment', 'viewRevision', 'edit'].includes(key)))
+      return coderSourceFailure('CODER_SOURCE_REQUEST_INVALID', 'The source request is not valid.');
+    if (!this.coderEditor || !project || payload.path !== project || this.projectService.getProjectMode(project) !== 'coder'
+      || !this.coderRuntime.getSession(project).editorReady) return targetUnconfirmed();
+    const revision = this.projectService.projectViewRevision;
+    const matchLifecycle = createProjectLifecycleAssertion(payload.lifecycle, () => this.projectService.currentProjectPath || null,
+      () => this.electronService.currentRendererGeneration, payload.rendererGeneration);
+    const assertCurrent = () => {
+      matchLifecycle();
+      const attachment = window['fs']?.captureProjectAttachment?.(project);
+      if (params?.['viewRevision'] !== revision || this.projectService.projectViewRevision !== revision
+        || attachment?.version !== 1 || absJson(attachment) !== absJson(params?.['attachment']))
+        throw Object.assign(new Error('The Coder project directory or editor view changed.'), { code: 'CODER_SOURCE_TARGET_UNCONFIRMED', commandDispatched: false });
+    };
+    if (input.edit && this.projectService.getCoderOperation(project))
+      return coderSourceFailure('CODER_SOURCE_EDITOR_BUSY', 'Wait for the current Coder build or upload before editing.');
+    const edit = () => this.coderEditor!.source(project, input, assertCurrent);
+    const result = input.edit ? await this.projectService.withProjectLifecycleAdmission(assertCurrent, edit) : await edit();
+    return { ...result, operation: 'coder_source', project, file: input.file };
+  }
+
+  private async executeCoderProjectOperation(path: string, operation: string, params: ProjectBuildParameters,
+    signal?: AbortSignal): Promise<Record<string, any>> {
     try {
       if (operation === 'serial_ports_list') {
         const { session, ports, selection } = await this.coderRuntime.resolvePort(path, params['port']);
@@ -2170,13 +2284,19 @@ export class BlocklyLiveOperationBridgeService {
         return { ok: result.success, operation, project: path, ...result };
       }
       const result = operation === 'project_upload'
-        ? await this.coderRuntime.upload(path, params['port'])
+        ? await this.coderRuntime.upload(path, params['port'], signal, params['serialRetryDevice'])
         : await this.coderRuntime.build(path, { preprocessOnly: params['preprocess_only'] === true, clearCache: params['clear_cache'] === true,
+          ...(params['backend'] === 'local' ? { backend: 'local' as const } : {}),
           requestId: params['buildLogRequestId'], ...(params[buildFallbackControl] ? { localFallback: params[buildFallbackControl] } : {}) });
       return { ok: true, operation, project: path, message: result?.text || '', result, ...(result?.buildLog ? { buildLog: result.buildLog } : {}) };
     } catch (error: any) {
+      const dependencyFailure = error?.details?.dependencyFailure ?? error?.buildResult?.details?.dependencyFailure;
       return { ok: false, operation, project: path, buildOutcome: error?.buildOutcome, ...(error?.code ? { code: error.code } : {}),
+        ...serialUploadConflictResult(error),
+        ...(error?.code === 'SERIAL_RETRY_DEVICE_CHANGED' ? uploadNotStarted : {}),
+        ...(typeof error?.uploadStarted === 'boolean' ? { uploadStarted: error.uploadStarted, uploadOutcome: error.uploadOutcome } : {}),
         message: error?.text || error?.message || String(error), result: error?.result || error?.buildResult,
+        ...(dependencyFailure ? { details: { dependencyFailure } } : {}),
         ...(error?.buildLog || error?.buildResult?.buildLog ? { buildLog: error.buildLog || error.buildResult.buildLog } : {}) };
     }
   }
@@ -2203,6 +2323,7 @@ export class BlocklyLiveOperationBridgeService {
         preprocessOnly: params['preprocess_only'] === true,
         clearCache: params['clear_cache'] === true,
         requestId: params['buildLogRequestId'],
+        backend: params['backend'] === 'local' ? 'local' : undefined,
         localFallback: params[buildFallbackControl],
       },
       projectPath,
@@ -2287,7 +2408,7 @@ export class BlocklyLiveOperationBridgeService {
     }
   }
 
-  private async executeProjectUpload(params: Record<string, any>): Promise<Record<string, any>> {
+  private async executeProjectUpload(params: Record<string, any>, signal?: AbortSignal): Promise<Record<string, any>> {
     const project = this.projectService.currentProjectPath;
     const firmware = Object.hasOwn(params, 'preparedFirmware') ? readPreparedBuildInput(params['preparedFirmware']) : undefined;
     const reuseCloud = Object.hasOwn(params, 'reuseCloudFirmware');
@@ -2311,7 +2432,9 @@ export class BlocklyLiveOperationBridgeService {
     const requestedPort = typeof params['port'] === 'string' ? params['port'].trim() : undefined;
     let uploadDispatched = false;
     try {
+      throwIfUploadCancelled(signal);
       const { ports, selection } = await this.getSerialPortSelection(requestedPort);
+      throwIfUploadCancelled(signal);
       if (options) {
         const changed = await this.blocklyEditor.hasUnsavedBuildChanges();
         if (!current()) {
@@ -2340,13 +2463,16 @@ export class BlocklyLiveOperationBridgeService {
         };
       }
 
+      throwIfUploadCancelled(signal);
       const selectedPort = await this.serialService.selectSerialPort(selection.selected.name);
+      assertSerialRetryDevice(params['serialRetryDevice'], selectedPort);
+      throwIfUploadCancelled(signal);
       if (options && (!current() || selectedPort?.name !== selection.selected.name)) {
         throw Object.assign(new Error('The active Blockly project or selected port changed before upload.'), { code: 'BUILD_ARTIFACT_STALE' });
       }
       uploadDispatched = true;
-      const uploadResult = options ? await this.uploaderService.upload(project, selectedPort.name, options)
-        : await this.uploaderService.upload();
+      const uploadResult = signal ? await this.uploaderService.upload(project, selectedPort.name, options, undefined, signal)
+        : options ? await this.uploaderService.upload(project, selectedPort.name, options) : await this.uploaderService.upload();
       if (options && uploadResult?.state !== 'done') {
         throw Object.assign(new Error('The host did not confirm completion of the prepared firmware upload.'),
           { code: 'PREPARED_FIRMWARE_UPLOAD_UNCONFIRMED' });
@@ -2374,6 +2500,9 @@ export class BlocklyLiveOperationBridgeService {
         project: options ? project : this.projectService.currentProjectPath,
         ...(options && typeof error?.code === 'string' ? { code: error.code } : {}),
         ...(options && (!uploadDispatched || error?.code === 'PROJECT_REUSABLE_FIRMWARE_REQUIRED') ? uploadNotStarted : {}),
+        ...serialUploadConflictResult(error),
+        ...(typeof error?.uploadStarted === 'boolean' ? { code: error.code,
+          uploadStarted: error.uploadStarted, uploadOutcome: error.uploadOutcome } : {}),
         ...(options && error?.requiresSave === true ? { requiresSave: true } : {}),
         selectedPort: this.serialService.currentPort || null,
         message: error?.text || error?.message || String(error),

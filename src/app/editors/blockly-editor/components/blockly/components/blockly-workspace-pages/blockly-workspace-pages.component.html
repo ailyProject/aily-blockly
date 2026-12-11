@@ -73,6 +73,12 @@
       </div>
     </ng-template>
     <div class="blocklyBox" data-onboarding="blockly-workspace" #blocklyDiv></div>
+    @if (missingLibraryProjectPreview$ | async; as preview) {
+      <section class="workspace-preview" aria-label="可加载积木的只读预览">
+        <div class="workspace-preview__label">可加载的积木（只读）</div>
+        <img [src]="preview" draggable="false" alt="当前工作区可完整加载的积木堆叠">
+      </section>
+    }
 
     <div class="blockly-spin"
          *ngIf="showSpinOverlay"

@@ -60,7 +60,7 @@ const PREPROCESS_PENDING_CHAT_MAX_WAIT_MS = 10_000;
 const PREPROCESS_POST_CHAT_QUIET_MS = 1500;
 const PREPROCESS_SLOW_PHASE_MS = 32;
 const PREPROCESS_ERROR_OUTPUT_LIMIT = 64 * 1024;
-type BuildPreparation = Partial<Pick<BlocklyBuildInput, 'projectPath' | 'source' | 'clearCache' | 'localFallback'>>;
+type BuildPreparation = Partial<Pick<BlocklyBuildInput, 'projectPath' | 'source' | 'clearCache' | 'backend' | 'localFallback'>>;
 type BuildActionState = ActionState & { buildInput?: BuildInput };
 
 @Injectable({ providedIn: 'root' })
@@ -73,9 +73,16 @@ export class _BuilderService {
 
   private isolatedBuilds(): boolean { return window['builder']?.isolatedBuildExecutionVersion === 1; }
 
-  private async prepareExecution(config: any, workspace?: PreparedBlocklyCode['sourceWorkspace'], operation: 'compile' | 'preprocess' = 'compile'): Promise<any> {
-    this.projectService.assertActiveProjectDirectory?.(config.currentProjectPath);
-    return this.isolatedBuilds() ? window['builder'].prepareBuildExecution(config, workspace, operation) : config;
+  private async prepareExecution(config: any, workspace: PreparedBlocklyCode['sourceWorkspace'],
+    operation: 'compile' | 'preprocess', assertCurrent: () => void): Promise<any> {
+    const prepare = () => {
+      assertCurrent();
+      this.projectService.assertActiveProjectDirectory?.(config.currentProjectPath);
+      return this.isolatedBuilds() ? window['builder'].prepareBuildExecution(config, workspace, operation) : config;
+    };
+    return window['builder']?.sharedBuildExecutionVersion === 1
+      ? this.builderService.runSharedBuildPreparation(config.currentProjectPath, prepare)
+      : prepare();
   }
 
   private async abandonPreparedPreprocess({ currentProjectPath, execution, sourceCapture }: any): Promise<void> {
@@ -588,7 +595,7 @@ export class _BuilderService {
           action.payload?.graphSemanticRevision as string | undefined;
         const requestId = action.payload?.requestId as string | undefined;
         const preparation = { projectPath: action.payload?.projectPath, clearCache: action.payload?.clearCache === true,
-          localFallback: action.payload?.localFallback, source: action.payload?.source };
+          backend: action.payload?.backend, localFallback: action.payload?.localFallback, source: action.payload?.source };
         const result = action.payload?.preprocessOnly === true
           ? await this.preprocessProject(requestId ?? crypto.randomUUID(), checkpoint, preparation)
           : await this.build(graphSemanticRevision, requestId, checkpoint, preparation);
@@ -601,9 +608,10 @@ export class _BuilderService {
       const requestId = action.payload?.requestId as string | undefined;
       this.cancel(requestId);
     }, 'builder-compile-cancel');
-    this.actionService.listen('compile-reset', async (action) => {
+    this.actionService.listen('compile-reset', () => {
       this.passed = false;
       this.lastCode = "";
+      ++this.preprocessRunGeneration;
     }, 'builder-compile-reset');
 
     this.actionService.listen('preprocess-stop', async (action) => {
@@ -787,7 +795,12 @@ export class _BuilderService {
           return;
         }
 
-        // 构建配置对象
+        const assertCurrent = () => {
+          if (this.shouldCancelBackgroundPreprocess(runGeneration) || currentProjectPath !== this.projectService.currentProjectPath) {
+            throw new BlocklyCodePreparationInvalidatedError('Background preprocessing was superseded.');
+          }
+          assertFresh();
+        };
         const buildConfig = await this.prepareExecution({
           currentProjectPath,
           boardModule,
@@ -798,9 +811,9 @@ export class _BuilderService {
           za7Path: this.platformService.za7,
           devmode: this.configService.data.devmode || false,
           partitionFilePath: this.electronService.pathJoin(currentProjectPath, 'partitions.csv')
-        }, sourceWorkspace, 'preprocess');
+        }, sourceWorkspace, 'preprocess', assertCurrent);
         if (buildConfig.execution?.operation === 'preprocess') unstartedExecution = buildConfig;
-        assertFresh();
+        assertCurrent();
 
         const writeConfigStartedAt = Date.now();
         if (buildConfig.execution?.layout !== 'shared') {
@@ -1186,10 +1199,10 @@ export class _BuilderService {
         const sourceCapture = captureBuildSource(config, prepared.sourceWorkspace);
         reusable = await window['cloudBuild'].reusable({ config: { ...config, sourceCapture }, forUpload: true });
       } else if (captureExecution) {
-        execution = window['builder'].resolveBuildExecution(projectPath, config);
+        execution = await window['builder'].resolveBuildExecution(projectPath, config);
         reusable = !!execution;
       } else {
-        reusable = (isolatedLocal || prepared.code === this.lastCode) && verifyLocal(config);
+        reusable = (isolatedLocal || prepared.code === this.lastCode) && await verifyLocal(config);
       }
       assertCurrent();
       if (settingsKey !== this.compileSettingsKey() || (!backend && cloud !== this.isCloudBuild())) {
@@ -1369,6 +1382,8 @@ export class _BuilderService {
     const cleanDetailMessage = (details || errorMessage).trim();
 
     this.noticeService.update({
+      projectPath: this.projectService?.currentProjectPath,
+      failureKind: 'compile',
       title: this.t('FAILED_TITLE'),
       text: this.messageWithDuration(cleanErrorMessage, buildDuration),
       state: 'error',
@@ -1408,6 +1423,8 @@ export class _BuilderService {
     requestId ??= crypto.randomUUID();
     let cloudBuild = this.isCloudBuild();
     const requestedProjectPath = this.projectService.currentProjectPath;
+    const dismissFailure = this.noticeService?.captureFailureResolution?.(requestedProjectPath, 'compile');
+    const successTimeout = preparation.source === 'ai' ? 3000 : 600000;
     if ((preparation.projectPath !== undefined && preparation.projectPath !== requestedProjectPath)
       || (preparation.clearCache && !preparation.projectPath)) {
       throw Object.assign(new Error('The requested Blockly build project is no longer active.'), { buildOutcome: 'not-started' });
@@ -1432,6 +1449,10 @@ export class _BuilderService {
     }
     // Python 的“构建”只生成 main.py；没有 Python 路由时继续执行原 Arduino 编译流程。
     const pythonRoute = resolveLinuxBoardProjectRoute(this.projectService.currentPackageData);
+    if (pythonRoute && preparation.backend === 'local') {
+      throw Object.assign(new Error('This project generates a Python entry and has no local compiler.'),
+        { code: 'BUILD_BACKEND_UNAVAILABLE', buildOutcome: 'not-started' });
+    }
     if (!this.workflowService.startBuild()) {
       const state = this.workflowService.currentState;
       let msg = this.t('BUSY_SYSTEM');
@@ -1445,10 +1466,10 @@ export class _BuilderService {
 
     this.activeExecutionConfig = undefined;
     checkpoint.startedAt = Date.now();
-    const projectCurrent = this.projectService.captureCurrentProjectGuard();
 
     if (pythonRoute) {
       const project = requestedProjectPath;
+      const projectCurrent = this.projectService.captureCurrentProjectGuard();
       const log = await createProjectBuildLog(project, requestId);
       return log.run(async () => {
       try {
@@ -1457,6 +1478,7 @@ export class _BuilderService {
           throw Object.assign(buildSourceStale('project', 'Build project changed.'), { buildOutcome: 'not-started' });
         }
         const result = await this.generateAndWritePythonEntry();
+        if (projectCurrent()) dismissFailure?.();
         this.workflowService.finishBuild(true);
         return result;
       } catch (error) {
@@ -1487,6 +1509,8 @@ export class _BuilderService {
 
     const requestedSettingsKey = this.compileSettingsKey();
     const backendOperation = this.projectService.beginBuildBackendOperation(requestedProjectPath);
+    // Selecting the backend may replace the dependency session after a settings change.
+    const projectCurrent = this.projectService.captureCurrentProjectGuard();
     const attempt = this.buildAttempt = (this.buildAttempt || 0) + 1;
     let settled!: () => void;
     const cleanup = new Promise<void>(resolve => { settled = resolve; });
@@ -1569,6 +1593,16 @@ export class _BuilderService {
           requestLog.append(`AI requested local compilation after cloud build ${fallback.fromRequestId}.\n`);
           await switchToLocal();
           await fallback.assertCurrent();
+        } else if (preparation.backend === 'local') {
+          if (backendOperation.isNested) {
+            throw Object.assign(new Error('A build already owns the project backend.'), { code: 'BUILD_BACKEND_UNAVAILABLE', buildOutcome: 'not-started' });
+          }
+          requestLog.append('Explicit local build backend requested.\n');
+          try { await switchToLocal(); }
+          catch (error) {
+            if (error && typeof error === 'object' && !('buildOutcome' in error)) Object.assign(error, { buildOutcome: 'not-started' });
+            throw error;
+          }
         } else if (retryLocally) {
           backendOperation.useLocal();
           cloudBuild = false;
@@ -1608,7 +1642,7 @@ export class _BuilderService {
           } catch { assertCloudFailureSource = undefined; }
         };
         captureFallbackSource();
-        if (!fallback && this.configService.getCompileBackend() === 'cloud') {
+        if (!fallback && preparation.backend !== 'local' && this.configService.getCompileBackend() === 'cloud') {
           await this.npmService.prepareCompileBackend(requestedProjectPath, () => cancellation.signal.aborted)
             .catch(rememberTargetLookupFailure);
           if (cancellation.signal.aborted || requestedSettingsKey !== this.compileSettingsKey()
@@ -1803,7 +1837,8 @@ export class _BuilderService {
                 this.cloudBuildUsesIsolatedWorkspace = isolatedCloudBuild;
                 this.buildCompleted = true;
                 this.buildPromiseReject = null;
-                this.safeUpdateNotice({ title: this.t('COMPLETE_TITLE'), text: state.text, state: 'done', progress: 100, setTimeout: 600000 });
+                dismissFailure?.();
+                this.safeUpdateNotice({ title: this.t('COMPLETE_TITLE'), text: state.text, state: 'done', progress: 100, setTimeout: successTimeout });
                 this.workflowService.finishBuild(true);
                 resolve(state);
                 return;
@@ -1811,7 +1846,7 @@ export class _BuilderService {
             }
             const localConfig = { ...buildConfig, buildRequestId: requestId, executionRetryOf: previousLocalExecutionId };
             delete localConfig.isolatedCloudBuild;
-            const executionConfig = await this.prepareExecution(localConfig, sourceWorkspace);
+            const executionConfig = await this.prepareExecution(localConfig, sourceWorkspace, 'compile', assertCurrent);
             if (executionConfig.execution?.isolatedRecovery) {
               const message = '上一次编译的退出状态待确认，正在独立工作区重新编译。';
               this.appendCompileLog(message, 'INFO');
@@ -2145,7 +2180,8 @@ export class _BuilderService {
                       const displayTextWithTime = this.messageWithDuration(displayText, buildDuration);
 
                       // 安全更新UI
-                      this.safeUpdateNotice({ title: completeTitle, text: displayTextWithTime, state: 'done', setTimeout: 600000 });
+                      dismissFailure?.();
+                      this.safeUpdateNotice({ title: completeTitle, text: displayTextWithTime, state: 'done', setTimeout: successTimeout });
 
                       this.passed = true;
 
@@ -2699,10 +2735,11 @@ export class _BuilderService {
    */
   private async preprocessProject(requestId: string, checkpoint: BuildCheckpoint, preparation: BuildPreparation): Promise<ActionState> {
     const project = preparation.projectPath;
+    const explicitLocal = preparation.backend === 'local';
     const rejectAdmission = (text: string) => Object.assign(new Error(text), { buildOutcome: 'not-started' });
     if (!project || project !== this.projectService.currentProjectPath || !this.blocklyService.workspace
       || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(requestId)
-      || !this.isolatedBuilds() || this.isCloudBuild()
+      || !this.isolatedBuilds() || !explicitLocal && this.isCloudBuild()
       || resolveLinuxBoardProjectRoute(this.projectService.currentPackageData)) {
       throw rejectAdmission('当前项目没有可用的本地 Blockly 预处理器。');
     }
@@ -2710,7 +2747,7 @@ export class _BuilderService {
     checkpoint.startedAt = Date.now();
     const owner: NonNullable<typeof this.explicitPreprocess> = { requestId, cancellation: new AbortController() };
     this.explicitPreprocess = owner;
-    const projectCurrent = this.projectService.captureCurrentProjectGuard();
+    let projectCurrent = this.projectService.captureCurrentProjectGuard();
     const settings = this.compileSettingsKey();
     const { signal } = owner.cancellation;
     const contextCurrent = () => projectCurrent() && this.explicitPreprocess === owner && this.compileSettingsKey() === settings;
@@ -2719,10 +2756,22 @@ export class _BuilderService {
       if (!contextCurrent()) throw buildSourceStale('project', 'Project changed before preprocessing.');
     };
     let dispatched = false;
+    let backendOperation: ReturnType<ProjectService['beginBuildBackendOperation']> | undefined;
     try {
       const log = await createProjectBuildLog(project, requestId);
       return await log.run(async () => {
         assertCurrent();
+        if (explicitLocal) {
+          backendOperation = this.projectService.beginBuildBackendOperation(project);
+          if (backendOperation.isNested) throw rejectAdmission('已有项目操作正在使用编译后端。');
+          // Backend admission can refresh the dependency session under the same settings.
+          projectCurrent = this.projectService.captureCurrentProjectGuard();
+          backendOperation.useLocal();
+          log.append('Explicit local build backend requested.\n');
+          await this.npmService.prepareLocalCompileBackend(project, () => signal.aborted || !contextCurrent(),
+            () => this.cancel(requestId), { preserveCloudArtifact: true });
+          assertCurrent();
+        }
         await this.waitForAilyBuilderReady();
         assertCurrent();
         const boardModule = await this.projectService.getBoardModule();
@@ -2742,7 +2791,7 @@ export class _BuilderService {
           currentProjectPath: project, boardModule, code, projectMacros, generatedArtifacts, buildRequestId: requestId,
           explicitPreprocess: true, appDataPath: window['path'].getAppDataPath(), za7Path: this.platformService.za7,
           devmode: this.configService.data.devmode || false,
-        }, sourceWorkspace, 'preprocess');
+        }, sourceWorkspace, 'preprocess', () => { assertCurrent(); assertFresh(); });
         assertCurrent();
         assertFresh();
         const file = await this.writeCompileRequest(owner.config);
@@ -2791,6 +2840,7 @@ export class _BuilderService {
     } finally {
       try { if (owner.config && !dispatched) await this.abandonPreparedPreprocess(owner.config); }
       finally {
+        backendOperation?.release();
         this.explicitPreprocess = undefined;
         // The workflow reserves the shared editor; the receipt owns preprocessing status.
         this.workflowService.finishBuild(true);

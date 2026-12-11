@@ -9,7 +9,8 @@ const TOOL = '"__AILY_TOOL_esptool_py__/esptool.exe"';
 const BOOT_APP = 'tools/partitions/boot_app0.bin';
 const FLASHER = 'tools/flasher.exe';
 
-function fixture({ wrapped = true, bootApp = true } = {}) {
+function fixture({ wrapped = true, bootApp = true, chip = 'esp32c3' } = {}) {
+  const s31 = chip === 'esp32s31';
   const artifact = (filename, role, sizeBytes, index) => ({
     path: filename, role, sizeBytes, artifactId: 'file-' + index, sha256: String(index).repeat(64),
   });
@@ -19,6 +20,11 @@ function fixture({ wrapped = true, bootApp = true } = {}) {
     artifact('sketch.bootloader.bin', 'auxiliary', 18672, 2),
     artifact('sketch.partitions.bin', 'auxiliary', 3072, 3),
   ];
+  if (s31) firmware.push(
+    artifact('boot_app0.bin', 'auxiliary', 8192, 6),
+    artifact('sketch.merged.bin', 'auxiliary', 8388608, 7),
+    artifact('sketch.elf', 'auxiliary', 42215652, 8),
+  );
   const resources = [];
   if (wrapped) resources.push({ ...artifact('upload-resources/' + FLASHER, 'upload-resource', 9464216, 4),
     sdkPath: FLASHER, kind: 'executable' });
@@ -26,26 +32,26 @@ function fixture({ wrapped = true, bootApp = true } = {}) {
     sdkPath: BOOT_APP, kind: 'static' });
   const recipe = {
     schemaVersion: 1, hostPlatform: 'win32', hostArch: 'x64',
-    fqbn: 'esp32:esp32:esp32c3:PartitionScheme=default,FlashSize=4M,UploadSpeed=921600',
-    sdkIdentity: { package: '@aily-project/sdk-esp32', version: '3.3.10',
+    fqbn: `esp32:esp32:${chip}:PartitionScheme=default,FlashSize=${s31 ? '8M' : '4M'},UploadSpeed=921600`,
+    sdkIdentity: { package: '@aily-project/sdk-esp32', version: s31 ? '4.0.0' : '3.3.10',
       sourceFiles: ['boards.txt', 'platform.txt'].map(file => ({ path: file, sha256: 'a'.repeat(64) })) },
-    tools: [{ id: 'esptool_py', package: '@aily-project/tool-esptool_py', version: '5.3.0' }],
+    tools: [{ id: 'esptool_py', package: '@aily-project/tool-esptool_py', version: s31 ? '5.3.1' : '5.3.0' }],
     sdkAssets: resources.map(({ sdkPath, kind, ...item }) => ({ ...reference(item), sdkPath, kind })),
     boardOverrides: { uploadParam: null, linkUploadParam: null },
     upload: {
       toolName: 'esptool_py', use1200bpsTouch: false, waitForUploadPort: false,
       command: [
         wrapped ? '"__AILY_SDK__\\tools\\flasher.exe" --esptool ' + TOOL + ' --build-dir "__AILY_BUILD__"' : TOOL,
-        '--chip esp32c3 --port "$' + '{serial}" --baud 921600  --before default-reset --after hard-reset',
+        `--chip ${chip} --port "\${serial}" --baud 921600  --before default-reset --after hard-reset`,
         'write-flash  -z --flash-mode keep --flash-freq keep --flash-size keep',
-        '0x0 "__AILY_BUILD__/sketch.bootloader.bin" 0x8000 "__AILY_BUILD__/sketch.partitions.bin"',
+        `${s31 ? '0x2000' : '0x0'} "__AILY_BUILD__/sketch.bootloader.bin" 0x8000 "__AILY_BUILD__/sketch.partitions.bin"`,
         ...(bootApp ? ['0xe000 "__AILY_SDK__/tools/partitions/boot_app0.bin"'] : []),
         '0x10000 "__AILY_BUILD__/sketch.bin"',
       ].join(' '),
     },
   };
   const flashPlan = {
-    schemaVersion: 1, protocol: 'cloud-recipe', uploaderId: 'windows-sdk', targetChip: 'esp32c3',
+    schemaVersion: 1, protocol: 'cloud-recipe', uploaderId: 'windows-sdk', targetChip: chip,
     lifecycle: { reset: 'cloud-recipe', verify: true }, options: {}, segments: firmware.map(reference), recipe,
   };
   const artifacts = [...firmware, ...resources.map(({ sdkPath, kind, ...item }) => item)];
@@ -106,6 +112,45 @@ test('checks the reviewed bootloader address for the selected chip', () => {
   assert.equal(macEsp32SerialPlan(manifest, recipe), null);
   recipe.upload.command = recipe.upload.command.replace('0x0 ', '0x1000 ');
   assert.equal(macEsp32SerialPlan(manifest, recipe).segments[0].offset, 0x1000);
+});
+
+test('the signed IBOX S31 cloud inventory produces only its four serial write operands', () => {
+  const { manifest, recipe } = fixture({ chip: 'esp32s31' });
+  const root = path.resolve('staged cloud firmware');
+  const plan = macEsp32SerialPlan(manifest, recipe);
+  assert.equal(plan.chip, 'esp32s31');
+  assert.deepEqual(macEsp32SerialArgs(plan, '/dev/cu.usbmodem1101', root), [
+    '--chip', 'esp32s31', '--port', '/dev/cu.usbmodem1101', '--baud', '921600',
+    '--before', 'default-reset', '--after', 'hard-reset', 'write-flash', '-z',
+    '--flash-mode', 'keep', '--flash-freq', 'keep', '--flash-size', 'keep',
+    '0x2000', path.join(root, 'sketch.bootloader.bin'),
+    '0x8000', path.join(root, 'sketch.partitions.bin'),
+    '0xe000', path.join(root, 'upload-resources', ...BOOT_APP.split('/')),
+    '0x10000', path.join(root, 'sketch.bin'),
+  ]);
+});
+
+test('the IBOX S31 route requires the reviewed inventory and exact flash addresses', () => {
+  const rejected = [
+    ({ recipe }) => { recipe.upload.command = recipe.upload.command.replace('0x2000 ', '0x0 '); },
+    ({ recipe }) => { recipe.upload.command = recipe.upload.command.replace('__AILY_SDK__/' + BOOT_APP, '__AILY_BUILD__/boot_app0.bin'); },
+    ({ manifest }) => { manifest.flashPlan.segments[4].sha256 = 'f'.repeat(64); },
+    ({ manifest }) => { manifest.artifacts.find(item => item.path === 'sketch.elf').role = 'firmware'; },
+    ({ manifest }) => {
+      manifest.flashPlan.segments.find(item => item.path === 'sketch.elf').path = 'other.elf';
+      manifest.artifacts.find(item => item.path === 'sketch.elf').path = 'other.elf';
+    },
+    ({ manifest, recipe }) => {
+      manifest.flashPlan.targetChip = 'esp32c3';
+      recipe.fqbn = recipe.fqbn.replace('esp32s31', 'esp32c3');
+      recipe.upload.command = recipe.upload.command.replace('--chip esp32s31', '--chip esp32c3').replace('0x2000 ', '0x0 ');
+    },
+  ];
+  for (const change of rejected) {
+    const fixtureData = fixture({ chip: 'esp32s31' });
+    change(fixtureData);
+    assert.equal(macEsp32SerialPlan(fixtureData.manifest, fixtureData.recipe), null);
+  }
 });
 
 for (const [description, change] of [

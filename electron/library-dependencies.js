@@ -1,20 +1,27 @@
 const fs = require('node:fs');
 const path = require('node:path');
+const { isDeepStrictEqual } = require('node:util');
 const { spawn, getOwnedProcessInfo } = require('./owned-process');
 const { captureRegisteredProcessIdentity, killRegisteredProcessTree } = require('./process-tree');
 const { createProjectFileAccess, acquireProjectFileLock, assertNoPendingAbsGeneration } = require('./project-file-access');
 const { readProjectMode } = require('./project-companion');
+const { openProjectSyncStorage } = require('./project-sync-storage');
 const { mergeDependencies, LibraryDependencyConflicts, archiveDependencyResolution, digest, fault } = require('./library-dependency-conflicts');
 const { manifestInput, retainDerivedManifest } = require('./library-manifest-input');
+const { historyEnvironmentDigest, prepareHistoryLocalSources,
+  materializeHistoryLocalSources, verifyHistoryLocalSources } = require('./library-history-local-sources');
 
 const fields = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'];
+const isolatedLibraryName = /^@aily-project(?:-linux)?\/lib-(?!core-)[a-z\d][a-z\d._-]*$/;
+const dependencyFiles = ['package.json', 'package-lock.json', '.npmrc', 'npm-shrinkwrap.json', 'yarn.lock'];
+const isInputHash = value => value === null || (typeof value === 'string' && /^sha256:[0-9a-f]{64}$/.test(value));
 const clone = value => JSON.parse(JSON.stringify(value));
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const deps = manifest => Object.assign({}, ...fields.map(field => manifest[field]));
 // Build fingerprints can be refreshed independently while npm is running.
 // Keep all other project inputs guarded, and preserve the latest fingerprints.
 const sameLibraryInput = (before, after) => {
-  try { return require('node:util').isDeepStrictEqual(manifestInput(before), manifestInput(after)); } catch { return false; }
+  try { return isDeepStrictEqual(manifestInput(before), manifestInput(after)); } catch { return false; }
 };
 const conflict = () => fault('LIBRARY_DEPENDENCY_INPUT_CHANGED', 'Project dependencies changed outside this operation. Inspect dependency recovery; every version was retained.');
 const workers = new Set();
@@ -41,6 +48,8 @@ class LibraryDependencies {
       } : undefined);
     };
     this.states = new Map();
+    this.blocklyLibraryFailures = new Map();
+    this.blocklyLibraryInstallations = new Map();
     this.queues = new Map();
     this.locals = new (require('./library-local-changes').LocalLibraryChanges)({ trash: trashLocalDirectory });
     this.conflicts = new LibraryDependencyConflicts();
@@ -169,6 +178,8 @@ class LibraryDependencies {
   beginEnvironmentAttempt(project, request, control) {
     return this.queue(project, root => this.locked(root, assertCurrent => {
       control?.assertActive();
+      if (request?.historyTracking === 'coder-install' && !isCoderProject(root))
+        throw fault('CODER_PROJECT_REQUIRED', 'A Coder project is required to record library install history.');
       this.environment.begin(root, request ? { ...request, operation: 'library-change' } : { operation: 'library-edit-session' },
         this.states.get(root), assertCurrent, control?.submission);
       return this.environment.beginAttempt(root, this.states.get(root), assertCurrent);
@@ -218,7 +229,9 @@ class LibraryDependencies {
       let result;
       try {
         if (request.localSource) this.prepareLocalSource(root, request, assertCurrent);
-        result = await this.run(root, { ...plan, options: request.options }, control);
+        const failures = this.blocklyLibraryFailures.get(root);
+        result = await this.run(root, { ...plan, options: request.options,
+          ...(failures ? { verifyBlocklyLibraries: failures.entries.map(({ name }) => name) } : {}) }, control);
         control?.assertActive();
         assertCurrent();
         if (!sameLibraryInput(original, fs.readFileSync(path.join(root, 'package.json'), 'utf8'))) throw conflict();
@@ -239,8 +252,12 @@ class LibraryDependencies {
       }
       if (request.localSources) manifest.ailyLocalLibrarySources = { ...manifest.ailyLocalLibrarySources, ...request.localSources };
       const prior = this.states.get(root);
-      this.states.set(root, { base: prior?.base || disk, manifest, options: request.options || prior?.options, metadata: prior?.metadata || {} });
-      if (fields.every(field => same(manifest[field] || {}, disk[field] || {}))
+      const verified = result.verifiedBlocklyLibraryManifests;
+      const blocklyLibraryCheck = verified ? { fingerprint: blocklyLibraryFailureFingerprint(manifest), verified } : undefined;
+      this.states.set(root, { base: prior?.base || disk, manifest, options: request.options || prior?.options, metadata: prior?.metadata || {},
+        ...(blocklyLibraryCheck ? { blocklyLibraryCheck } : {}) });
+      // Even an unchanged pin needs to publish its lock when reify recovered a missing package.
+      if (!Object.keys(verified || {}).length && fields.every(field => same(manifest[field] || {}, disk[field] || {}))
         && same(manifest.ailyLocalLibrarySources, disk.ailyLocalLibrarySources) && !Object.keys(prior?.metadata || {}).length) this.states.delete(root);
       return this.status(root);
     }));
@@ -351,9 +368,10 @@ class LibraryDependencies {
     }));
   }
 
-  async prepareSources(root, assertCurrent, control) {
+  async prepareSources(root, assertCurrent, control, historyCanonicalSources) {
     const before = this.dependencyInput(root);
-    await this.run(root, { materializeSources: true, manifest: this.effective(root) }, control);
+    await this.run(root, { materializeSources: true, manifest: this.effective(root),
+      ...(historyCanonicalSources ? { historyCanonicalSources } : {}) }, control);
     control?.assertActive();
     assertCurrent();
     const after = this.dependencyInput(root);
@@ -378,6 +396,202 @@ class LibraryDependencies {
     const root = this.root(project), raw = fs.readFileSync(path.join(root, 'package.json'), 'utf8');
     return this.configure(root, { operation: 'environment-reconcile', options: request.options,
       files: { 'package.json': { expectedHash: digest(raw), content: raw } } });
+  }
+
+  getBlocklyLibraryInstallFailures(project) {
+    let root;
+    try { root = this.root(project); } catch { return []; }
+    if (this.blocklyLibraryInstallations.has(root)) {
+      throw fault('LIBRARY_OPERATION_BUSY', '积木库安装仍在进行，请等待完成后再编译。');
+    }
+    const recorded = this.blocklyLibraryFailures.get(root);
+    if (!recorded) return [];
+    try {
+      if (recorded.attachment !== blocklyLibraryProjectAttachment(root)) return [];
+      const manifest = this.read(root);
+      if (manifest.type !== 'coder' && !this.states.has(root) && recorded.fingerprint === blocklyLibraryFailureFingerprint(manifest)
+        && recorded.entries.every(({ name, stamp }) => installedManifestStamp(root, name) === stamp)) {
+        return recorded.entries.map(({ name, spec, message, stamp }) =>
+          ({ name, spec, message, installedManifestSha256: stamp === null ? null : stamp.slice('sha256:'.length) }));
+      }
+    } catch { /* Reject a project whose previous partial dependency state can no longer be verified. */ }
+    throw fault('LIBRARY_DEPENDENCY_INPUT_CHANGED', '积木库依赖已变化，请重新打开项目确认依赖后再编译。');
+  }
+
+  refreshBlocklyLibraryFailures(root, manifest, check) {
+    const recorded = this.blocklyLibraryFailures.get(root);
+    if (!recorded || !check || manifest.type === 'coder') return;
+    const fingerprint = blocklyLibraryFailureFingerprint(manifest);
+    if (check.fingerprint !== fingerprint) return;
+    try {
+      if (recorded.attachment !== blocklyLibraryProjectAttachment(root)) return;
+      const declarations = deps(manifest);
+      const entries = [];
+      for (const entry of recorded.entries) {
+        if (!Object.hasOwn(declarations, entry.name)) continue;
+        const stamp = installedManifestStamp(root, entry.name);
+        if (stamp !== null && stamp === check.verified[entry.name]) continue;
+        if (declarations[entry.name] !== entry.spec || stamp !== entry.stamp) return;
+        entries.push(entry);
+      }
+      if (entries.length) this.blocklyLibraryFailures.set(root, { ...recorded, fingerprint, entries });
+      else this.blocklyLibraryFailures.delete(root);
+    } catch { /* Preserve the last report if the committed installation cannot be verified. */ }
+  }
+
+  reconcileBlocklyLibraries(project, request = {}) {
+    const root = this.root(project);
+    this.blocklyLibraryInstallations.set(root, (this.blocklyLibraryInstallations.get(root) || 0) + 1);
+    const finished = () => {
+      const active = this.blocklyLibraryInstallations.get(root);
+      if (active > 1) this.blocklyLibraryInstallations.set(root, active - 1);
+      else this.blocklyLibraryInstallations.delete(root);
+    };
+    try { return this.queue(root, current => this.installIsolatedBlocklyLibraries(current, request)).finally(finished); }
+    catch (error) { finished(); throw error; }
+  }
+
+  installIsolatedBlocklyLibraries(root, request) {
+    return this.locked(root, async assertCurrent => {
+      const { options, retry, change } = request;
+      if (Object.keys(request).some(name => !['options', 'retry', 'change'].includes(name))
+        || (retry !== undefined && change !== undefined)
+        || retry !== undefined && (typeof retry !== 'string' || !isolatedLibraryName.test(retry))) {
+        throw fault('LIBRARY_DEPENDENCY_RECOVERY_INVALID', 'Invalid Blockly library retry.');
+      }
+      let target;
+      if (change !== undefined) {
+        const spec = change?.package;
+        const at = typeof spec === 'string' ? spec.indexOf('@', 1) : -1;
+        const name = typeof spec === 'string' ? (at < 0 ? spec : spec.slice(0, at)) : '';
+        if (!change || Object.keys(change).some(key => !['action', 'package', 'expectedAbiSha256'].includes(key))
+          || !['install', 'remove'].includes(change.action) || !isolatedLibraryName.test(name) || spec.length > 256
+          || (change.action === 'remove' && spec !== name)
+          || (change.expectedAbiSha256 !== undefined
+            && (typeof change.expectedAbiSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(change.expectedAbiSha256)))) {
+          throw fault('LIBRARY_DEPENDENCY_RECOVERY_INVALID', 'Invalid Blockly library change.');
+        }
+        target = { action: change.action, name, spec };
+      }
+      if (this.status(root).dirty || this.environment.owned.has(root)) {
+        throw fault('LIBRARY_CHANGES_UNSAVED', '请先保存或放弃手动库变更。');
+      }
+      const access = createProjectFileAccess(root, root);
+      const checkProgram = () => {
+        if (change?.expectedAbiSha256 === undefined) return;
+        const bytes = access.readRegular(path.join(root, 'project.abi'));
+        if (bytes === null || digest(bytes) !== `sha256:${change.expectedAbiSha256}`) {
+          throw fault('LIBRARY_DEPENDENCY_INPUT_CHANGED', '原项目内容已变化，请重新打开项目后再卸载库。');
+        }
+      };
+      checkProgram();
+      const before = () => dependencyFiles.map(name => {
+        const bytes = access.readRegular(path.join(root, name));
+        return bytes === null ? null : digest(bytes);
+      });
+      const saved = before(), manifest = this.read(root), declarations = deps(manifest);
+      if (!isBlocklyDependencyProject(root, manifest, access)) {
+        throw fault('BLOCKLY_PROJECT_REQUIRED', 'A Blockly project is required to isolate library installation failures.');
+      }
+      const attachment = blocklyLibraryProjectAttachment(root), fingerprint = blocklyLibraryFailureFingerprint(manifest);
+      const recorded = this.blocklyLibraryFailures.get(root);
+      const matchesRecord = attachment === recorded?.attachment && fingerprint === recorded.fingerprint;
+      const previous = matchesRecord ? recorded.entries : [];
+      const needsCompleteLock = matchesRecord && recorded.needsCompleteLock === true;
+      if ((retry || target) && (!previous.length
+        || (retry && !previous.some(failure => failure.name === retry))
+        || previous.some(({ name, stamp }) => installedManifestStamp(root, name) !== stamp))) {
+        throw fault('LIBRARY_DEPENDENCY_INPUT_CHANGED', '积木库安装状态已变化，请重新打开项目后重试。');
+      }
+      if (target?.action === 'remove' && !previous.some(failure => failure.name === target.name)) {
+        throw fault('LIBRARY_DEPENDENCY_RECOVERY_INVALID', '只能临时从这条修复流程卸载已隔离失败的库。');
+      }
+      const kept = target ? previous.filter(failure => failure.name !== target.name) : [];
+      // Other missing roots remain excluded on selective retry. A new unpacking
+      // failure rolls back completely before another partial publication.
+      const unavailable = new Map(kept.map(({ name, message }) => [name, message]));
+      for (;;) {
+        assertCurrent();
+        const preparation = this.environment.begin(root, { operation: 'environment-reconcile-blockly-libraries',
+          ...(retry ? { retry } : {}), ...(target ? { change } : {}) }, null, assertCurrent);
+        try {
+          const result = await this.run(root, { options: { ...options, installLinks: false },
+            ...(target?.action === 'install' ? { install: [target.spec] } : {}),
+            isolateBlocklyLibraries: { retry, unavailable: [...unavailable],
+              ...(target ? { change: target, omitted: kept.map(({ name }) => name) } : {}) } });
+          assertCurrent();
+          await this.run(root, { materializeSources: true, manifest: result.manifest,
+            isolatableSources: result.isolationCandidates, hiddenLockSha256: result.writtenHiddenLock });
+          assertCurrent();
+          if (!same(saved, before())) throw conflict();
+          const retained = target ? kept : retry ? previous.filter(failure => failure.name !== retry) : [];
+          const remaining = [...retained, ...result.failures];
+          const file = path.join(root, 'package.json');
+          const original = fs.readFileSync(file, 'utf8');
+          const publish = (content) => {
+            this.environment.preserveInputWrites(root, { 'package.json': content }, assertCurrent);
+            const temporary = path.join(root, `.package.json.${require('node:crypto').randomUUID()}.tmp`);
+            try {
+              fs.writeFileSync(temporary, content, { flag: 'wx' });
+              assertCurrent();
+              checkProgram();
+              fs.renameSync(temporary, file);
+            } finally { fs.rmSync(temporary, { force: true }); }
+          };
+          let published = manifest;
+          let content = original;
+          if (target) {
+            checkProgram();
+            published = clone(manifest);
+            if (target.action === 'install') {
+              const version = deps(result.manifest)[target.name];
+              if (!version || !installedManifestStamp(root, target.name)) {
+                throw fault('LIBRARY_DEPENDENCY_RECOVERY_INVALID', '无法确认已安装库的版本。');
+              }
+              const declaredFields = fields.filter(field => Object.hasOwn(manifest[field] || {}, target.name));
+              for (const field of declaredFields.length ? declaredFields : ['dependencies']) {
+                (published[field] ||= {})[target.name] = version;
+              }
+            } else {
+              for (const field of fields) {
+                if (published[field]) delete published[field][target.name];
+              }
+              if (published.ailyLocalLibrarySources) delete published.ailyLocalLibrarySources[target.name];
+              if (published.ailyBlocklyUsedLibraries) delete published.ailyBlocklyUsedLibraries[target.name];
+            }
+            content = retainDerivedManifest(JSON.stringify(published, null, 2) + '\n', original);
+            publish(content);
+          }
+          // A complete npm lock can be generated after the last unavailable root
+          // returns. The exact previous lock otherwise remains the saved baseline.
+          const lockPending = !!target || needsCompleteLock;
+          if (lockPending && !remaining.length) {
+            await this.run(root, { options: { ...options, installLinks: false }, save: true });
+            assertCurrent();
+            const current = fs.readFileSync(file, 'utf8');
+            if (!sameLibraryInput(content, current)) throw conflict();
+            if (current !== content) publish(content);
+          }
+          const entries = remaining.map(({ name, spec, message }) =>
+            ({ name, spec, message, stamp: installedManifestStamp(root, name) }));
+          this.environment.complete(root, assertCurrent);
+          if (entries.length) this.blocklyLibraryFailures.set(root,
+            { attachment, fingerprint: target ? blocklyLibraryFailureFingerprint(published) : fingerprint,
+              entries, needsCompleteLock: lockPending });
+          else this.blocklyLibraryFailures.delete(root);
+          return { failures: target ? [...kept.map(({ name, spec, message }) => ({ name, spec, message })), ...result.failures] : result.failures };
+        } catch (error) {
+          try { this.environment.restore(root, preparation, assertCurrent); }
+          catch (rollback) {
+            throw new AggregateError([error, rollback], `依赖修复失败，恢复原依赖也失败：${error.message}；${rollback.message}`);
+          }
+          const name = error.sourceLibrary;
+          if (target || !isolatedLibraryName.test(name || '') || !Object.hasOwn(declarations, name)
+            || (retry && retry !== name) || unavailable.has(name)) throw error;
+          unavailable.set(name, error.message);
+        }
+      }
+    });
   }
 
   save(project, options = {}) {
@@ -417,7 +631,7 @@ class LibraryDependencies {
       }
       // npm owns lockfile creation and resolution. Library transactions call
       // this after source preparation, independently of saving editor content.
-      if (prepareSources) await this.prepareSources(root, assertCurrent, control);
+      if (prepareSources || state.blocklyLibraryCheck) await this.prepareSources(root, assertCurrent, control);
       let publication;
       control?.assertActive();
       onPublish();
@@ -447,68 +661,131 @@ class LibraryDependencies {
       this.states.delete(root);
       this.locals.save(root);
       this.environment.complete(root, assertCurrent);
+      this.refreshBlocklyLibraryFailures(root, saved, state.blocklyLibraryCheck);
       return this.status(root);
   }
 
   configure(project, request) {
-    return this.queue(project, root => this.locked(root, async assertCurrent => {
-      if (request?.requestId) {
-        const original = this.environment.find(root, request.requestId);
-        if (original) {
-          if (!same(original.record.request.files, request.files)
-            || original.record.request.operation !== (request.operation || 'environment-configure')) throw fault('LIBRARY_ENVIRONMENT_INVALID', 'The original environment request arguments changed.');
-          return { ...this.status(root), environment: this.environment.observe(root, request.requestId), candidateApplied: false };
-        }
+    const historySources = request?.localSources !== undefined || request?.programRef?.request?.historyEnvironmentDigest !== undefined;
+    if (historySources && (request.operation !== 'history-environment' || request.programRef?.request?.operation !== 'history_restore'
+      || request.version !== 1 || typeof request.requestId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(request.requestId)
+      || !request.localSources || Object.keys(request).some(key => !['version', 'requestId', 'files', 'localSources', 'operation', 'programRef'].includes(key)))) {
+      return Promise.reject(fault('LIBRARY_ENVIRONMENT_INVALID', 'Local sources require their original History environment.'));
+    }
+    const existing = root => {
+      if (!request?.requestId) return;
+      const original = this.environment.find(root, request.requestId);
+      if (!original) return;
+      const saved = original.record.request;
+      if (!isDeepStrictEqual(saved.files, request.files) || !isDeepStrictEqual(saved.programRef, request.programRef)
+        || !isDeepStrictEqual(saved.localSources, request.localSources)
+        || saved.operation !== (request.operation || 'environment-configure')) {
+        throw fault('LIBRARY_ENVIRONMENT_INVALID', 'The original environment request arguments changed.');
       }
+      return { ...this.status(root), environment: this.environment.observe(root, request.requestId), candidateApplied: false };
+    };
+    return this.queue(project, root => (historySources && existing(root)) || this.locked(root, async assertCurrent => {
+      const coderHistory = request?.operation === 'coder-history';
+      if (coderHistory) {
+        if (!isCoderProject(root)) throw fault('CODER_PROJECT_REQUIRED', 'A Coder project is required to restore library history.');
+        if (this.status(root).dirty) throw fault('LIBRARY_CHANGES_UNSAVED', '请先保存或放弃手动库变更。');
+      }
+      const retained = existing(root);
+      if (retained) return retained;
       const originalFiles = request?.files;
-      const files = originalFiles && JSON.parse(JSON.stringify(originalFiles));
-      if (!files || !files['package.json'] || Object.keys(files).some(name => !['package.json', 'package-lock.json', '.npmrc', 'npm-shrinkwrap.json', 'yarn.lock'].includes(name))) {
+      if (!originalFiles || !originalFiles['package.json'] || Object.keys(originalFiles).some(name => !['package.json', 'package-lock.json', '.npmrc', 'npm-shrinkwrap.json', 'yarn.lock'].includes(name))) {
         throw fault('LIBRARY_ENVIRONMENT_INVALID', 'Environment publication requires exact whitelisted target files.');
       }
+      const targetKey = coderHistory ? 'contentHash' : 'content';
+      for (const value of Object.values(originalFiles)) {
+        if (!value || Object.keys(value).some(key => key !== 'expectedHash' && key !== targetKey)
+          || !isInputHash(value.expectedHash)
+          || (coderHistory ? !isInputHash(value.contentHash) : value.content !== null && typeof value.content !== 'string'))
+          throw fault('LIBRARY_ENVIRONMENT_INVALID', 'Invalid environment file binding.');
+      }
+      const files = clone(originalFiles);
+      if (coderHistory) {
+        const storage = await openProjectSyncStorage(root, assertCurrent);
+        for (const [name, { expectedHash, contentHash }] of Object.entries(originalFiles)) {
+          const content = contentHash === null ? null : await storage.read(`history-objects/${contentHash.slice(7)}`);
+          if (contentHash !== (content === null ? null : digest(content)))
+            throw fault('LIBRARY_ENVIRONMENT_INVALID', 'The original Coder dependency history object is missing or changed.');
+          files[name] = { expectedHash, content };
+        }
+      }
       for (const [name, value] of Object.entries(files)) {
-        if (!value || Object.keys(value).some(key => !['expectedHash', 'content'].includes(key))
-          || value.content !== null && typeof value.content !== 'string'
-          || value.expectedHash !== null && !/^sha256:[0-9a-f]{64}$/.test(value.expectedHash)) throw fault('LIBRARY_ENVIRONMENT_INVALID', 'Invalid environment file binding.');
         const file = path.join(root, name), actual = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null;
         if ((actual === null ? null : digest(actual)) !== value.expectedHash) throw conflict();
       }
       const manifest = JSON.parse(files['package.json'].content);
       if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) throw fault('LIBRARY_ENVIRONMENT_INVALID', 'Invalid target manifest.');
-      files['package.json'].content = retainDerivedManifest(files['package.json'].content, fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
-      this.environment.begin(root, { operation: request.operation || 'environment-configure', requestId: request.requestId,
-        files: originalFiles, effectiveFiles: files, ...(request.programRef ? { programRef: request.programRef } : {}) }, this.states.get(root), assertCurrent);
-      // The desired bytes are durable before the first manifest/lock write.
-      for (const [name, value] of Object.entries(files)) {
-        const file = path.join(root, name), temporary = `${file}.${require('node:crypto').randomUUID()}.tmp`;
-        if (value.content === null) {
-          if (fs.existsSync(file)) fs.renameSync(file, path.join(this.environment.owned.get(root).folder, `replaced-${name.replace(/\W/g, '-')}`));
-        } else {
-          const descriptor = fs.openSync(temporary, 'wx', 0o600);
-          try { fs.writeFileSync(descriptor, value.content); fs.fsyncSync(descriptor); } finally { fs.closeSync(descriptor); }
-          assertCurrent(); fs.renameSync(temporary, file);
+      let localSources;
+      if (historySources) {
+        localSources = await prepareHistoryLocalSources(root, request.localSources, deps(manifest), assertCurrent);
+        this.environment.assertHistorySourceAdmission(root, request.programRef, historyEnvironmentDigest(request), assertCurrent);
+      }
+      if (!coderHistory)
+        files['package.json'].content = retainDerivedManifest(files['package.json'].content, fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+      const restoreOnFailure = request.operation === 'environment-reconcile' && !request.programRef && !this.environment.owned.has(root);
+      const preparation = this.environment.begin(root, { operation: request.operation || 'environment-configure', requestId: request.requestId,
+        files: originalFiles, effectiveFiles: files, ...(request.programRef ? { programRef: request.programRef } : {}),
+        ...(localSources ? { localSources: request.localSources } : {}) }, this.states.get(root), assertCurrent);
+      let completed;
+      try {
+        if (localSources) {
+          this.environment.preserve(root, localSources.locations, assertCurrent);
+          materializeHistoryLocalSources(localSources, preparation.folder, assertCurrent);
         }
-      }
-      await this.run(root, { add: [], remove: [], options: { ...request.options, installLinks: false }, reconcileOnly: true });
-      assertCurrent();
-      if (!['package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock'].some(name => Object.hasOwn(files, name))) {
-        // A normal board/config change asks npm to produce its own matching
-        // lock. History supplied an exact lock and must retain those bytes.
-        await this.run(root, { add: [], remove: [], options: { ...request.options, installLinks: false }, save: true });
+        // The desired bytes are durable before the first manifest/lock write.
+        for (const [name, value] of Object.entries(files)) {
+          const file = path.join(root, name), temporary = `${file}.${require('node:crypto').randomUUID()}.tmp`;
+          if (value.content === null) {
+            if (fs.existsSync(file)) fs.renameSync(file, path.join(preparation.folder, `replaced-${name.replace(/\W/g, '-')}`));
+          } else {
+            const descriptor = fs.openSync(temporary, 'wx', 0o600);
+            try { fs.writeFileSync(descriptor, value.content); fs.fsyncSync(descriptor); } finally { fs.closeSync(descriptor); }
+            assertCurrent(); fs.renameSync(temporary, file);
+          }
+        }
+        await this.run(root, { add: [], remove: [], options: { ...request.options, installLinks: false }, reconcileOnly: true });
         assertCurrent();
-        if (!sameLibraryInput(files['package.json'].content, fs.readFileSync(path.join(root, 'package.json'), 'utf8'))) throw conflict();
-        const temporary = path.join(root, `.package.json.${require('node:crypto').randomUUID()}.tmp`);
-        try {
-          fs.writeFileSync(temporary, files['package.json'].content, { flag: 'wx' });
-          assertCurrent(); fs.renameSync(temporary, path.join(root, 'package.json'));
-        } finally { fs.rmSync(temporary, { force: true }); }
-      }
-      await this.prepareSources(root, assertCurrent);
-      for (const [name, value] of Object.entries(files)) {
-        const actual = fs.existsSync(path.join(root, name)) ? fs.readFileSync(path.join(root, name), 'utf8') : null;
-        if (actual !== value.content) throw conflict();
+        if (!coderHistory && !['package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock'].some(name => Object.hasOwn(files, name))) {
+          // A normal board/config change asks npm to produce its own matching
+          // lock. History supplied an exact lock and must retain those bytes.
+          await this.run(root, { add: [], remove: [], options: { ...request.options, installLinks: false }, save: true });
+          assertCurrent();
+          if (!sameLibraryInput(files['package.json'].content, fs.readFileSync(path.join(root, 'package.json'), 'utf8'))) throw conflict();
+          const temporary = path.join(root, `.package.json.${require('node:crypto').randomUUID()}.tmp`);
+          try {
+            fs.writeFileSync(temporary, files['package.json'].content, { flag: 'wx' });
+            assertCurrent(); fs.renameSync(temporary, path.join(root, 'package.json'));
+          } finally { fs.rmSync(temporary, { force: true }); }
+        }
+        await this.prepareSources(root, assertCurrent, undefined, localSources?.canonicalSources);
+        if (localSources) verifyHistoryLocalSources(localSources);
+        for (const [name, value] of Object.entries(files)) {
+          const actual = fs.existsSync(path.join(root, name)) ? fs.readFileSync(path.join(root, name), 'utf8') : null;
+          if (actual !== value.content) throw conflict();
+        }
+        if (localSources) completed = this.environment.complete(root, assertCurrent);
+      } catch (error) {
+        // This call has not returned a successful environment to the native
+        // program publisher. Restore its original inputs while still locked.
+        if (restoreOnFailure || localSources) {
+          try { this.environment.restore(root, preparation, assertCurrent); }
+          catch (rollback) {
+            if (rollback?.code === 'LIBRARY_HISTORY_RECOVERY_CONFLICT') {
+              if (this.environment.owned.get(root) === preparation) this.environment.owned.delete(root);
+              throw Object.assign(new AggregateError([error, rollback], rollback.message), { code: rollback.code });
+            }
+            throw new AggregateError([error, rollback], `依赖修复失败，恢复原依赖也失败：${error.message}；${rollback.message}`);
+          }
+        }
+        throw error;
       }
       this.states.delete(root);
-      const completed = this.environment.complete(root, assertCurrent);
+      completed ??= this.environment.complete(root, assertCurrent);
+      if (request.operation === 'environment-reconcile') this.blocklyLibraryFailures.delete(root);
       return { ...this.status(root), environment: this.environment.observe(root, completed.requestId), candidateApplied: false };
     }));
   }
@@ -658,6 +935,27 @@ function isCoderProject(root) {
   catch { return false; }
 }
 
+function isBlocklyDependencyProject(root, manifest, access) {
+  if (manifest?.type === 'coder') return false;
+  return fs.existsSync(path.join(root, 'project.abi'))
+    || !!access.readRegular(path.join(root, 'project.abs'))?.includes('\n# @project-state:');
+}
+
+function blocklyLibraryProjectAttachment(root) {
+  const { dev, ino, birthtimeNs } = fs.statSync(root, { bigint: true });
+  return `${dev}:${ino}:${birthtimeNs}`;
+}
+
+function blocklyLibraryFailureFingerprint(manifest) {
+  const dependencies = fields.map(field => Object.entries(manifest[field] || {}).sort(([left], [right]) => left.localeCompare(right)));
+  return digest(JSON.stringify(dependencies));
+}
+
+function installedManifestStamp(root, name) {
+  const bytes = createProjectFileAccess(root, root).readRegular(path.join(root, 'node_modules', ...name.split('/'), 'package.json'));
+  return bytes === null ? null : digest(bytes);
+}
+
 async function runDependencyWorker(root, request, hooks) {
   if (shuttingDown) return Promise.reject(new Error('Application is shutting down'));
   hooks?.assertActive?.();
@@ -697,7 +995,12 @@ async function runDependencyWorker(root, request, hooks) {
     child.on('error', error => { workerError ??= error; });
     child.on('close', code => {
       workers.delete(child);
-      response?.ok && code === 0 ? resolve(response) : reject(workerError ?? new Error(response?.error || detail || `npm dependency worker exited: ${code}`));
+      if (response?.ok && code === 0) resolve(response);
+      else {
+        const error = workerError ?? new Error(response?.error || detail || `npm dependency worker exited: ${code}`);
+        if (response?.sourceLibrary) error.sourceLibrary = response.sourceLibrary;
+        reject(error);
+      }
     });
     child.stdin.on('error', error => { workerError ??= error; });
     child.stdin.end(JSON.stringify({ ...request, ...(hooks ? { environmentCheckpoint: true } : {}), npmRoot }));

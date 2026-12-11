@@ -6,6 +6,12 @@ export interface ProjectDependencySession {
   readonly signal: AbortSignal;
 }
 
+export interface PlatformDependencyFailure {
+  disposition: 'unavailable' | 'retryable' | 'blocked';
+  packageName: string;
+  version: string;
+}
+
 interface DependencyEntry {
   session: ProjectDependencySession;
   controller: AbortController;
@@ -13,6 +19,7 @@ interface DependencyEntry {
   pending: number;
   result?: 'ready' | 'error';
   cloudPreflightFailed?: boolean;
+  platformFailure?: PlatformDependencyFailure;
   idleWaiters: Array<() => void>;
 }
 
@@ -94,12 +101,19 @@ export class ProjectDependencyLifecycle {
     this.changesSubject.next();
   }
 
-  setResult(session: ProjectDependencySession, ready: boolean, cloudPreflightFailed = false): void {
+  setResult(session: ProjectDependencySession, ready: boolean, cloudPreflightFailed = false,
+    platformFailure?: PlatformDependencyFailure): void {
     this.assertCurrent(session);
     const entry = this.entries.get(this.normalize(session.projectPath))!;
     entry.result = ready ? 'ready' : 'error';
     entry.cloudPreflightFailed = !ready && cloudPreflightFailed;
+    entry.platformFailure = ready ? undefined : platformFailure;
     this.changesSubject.next();
+  }
+
+  getPlatformFailure(projectPath: string): PlatformDependencyFailure | undefined {
+    if (this.getStatus(projectPath) !== 'error') return undefined;
+    return this.entries.get(this.normalize(projectPath))?.platformFailure;
   }
 
   hasCloudPreflightFailure(projectPath: string): boolean {

@@ -1,4 +1,5 @@
 import { HeaderComponent } from './header.component';
+import { SerialUploadConflictError } from '@domain/device/public-api';
 
 describe('Header compile readiness', () => {
   let header: any;
@@ -17,7 +18,7 @@ describe('Header compile readiness', () => {
     header.message = { info: jasmine.createSpy('info') };
     header.connectorState = { running: false };
     header.configService = { isCoderProduct: jasmine.createSpy('isCoderProduct').and.returnValue(false) };
-    header.coderRuntime = { canJoinCloudDependencyPreparation: jasmine.createSpy('canJoin').and.returnValue(false) };
+    header.coderRuntime = { canJoinDependencyPreparation: jasmine.createSpy('canJoin').and.returnValue(false) };
     header.uploaderService = { requiresLocalPort: jasmine.createSpy('requiresPort').and.returnValue(true),
       upload: jasmine.createSpy('upload').and.resolveTo({ state: 'done' }) };
     header.serialService = { currentPort: null };
@@ -77,7 +78,7 @@ describe('Header compile readiness', () => {
     header.configService.isCoderProduct.and.returnValue(true);
     header.projectService.getProjectMode.and.returnValue('coder');
     header.projectService.getProjectDependencyBlockMessage.and.returnValue('installing');
-    header.coderRuntime.canJoinCloudDependencyPreparation.and.returnValue(true);
+    header.coderRuntime.canJoinDependencyPreparation.and.returnValue(true);
 
     const compile = { action: 'compile', state: 'default' };
     expect(header.dependencyBlockMessage(compile)).toBeUndefined();
@@ -131,5 +132,35 @@ describe('Header compile readiness', () => {
     header.projectService.getProjectDependencyBlockMessage.and.returnValue('installing');
     expect(header.dependencyBlockMessage({ action: 'play', state: 'running' })).toBeUndefined();
     expect(header.dependencyBlockMessage({ action: 'upload', state: 'running' })).toBeUndefined();
+  });
+
+  it('publishes manual upload recovery and refuses retry on a replacement device', async () => {
+    const port = 'COM6';
+    const serialNumber = 'original';
+    const owner = { pid: 54, name: 'Other Monitor', source: 'fixture' };
+    const fail = new SerialUploadConflictError({ port, owner, release: 'manual' }, 'Serial port is busy.');
+    header.projectService.captureCurrentProjectGuard = () => () => true;
+    header.configService.getCompileSettingsKey = () => 'local';
+    header.serialService = {
+      currentPort: port,
+      currentPortInfo: { serialNumber },
+      getSerialPorts: jasmine.createSpy('ports').and.resolveTo([{ name: port, serialNumber: 'replacement' }]),
+    };
+    header.uploaderService.uploadManual = jasmine.createSpy('manual upload').and.rejectWith(fail);
+    header.operationFailures = { report: jasmine.createSpy('report') };
+    const item = { action: 'upload', state: 'default' };
+
+    await expectAsync(header.runToolbarUpload(item, 'manual')).toBeRejectedWith(fail);
+    const failure = header.operationFailures.report.calls.mostRecent().args[0];
+    expect(item.state).toBe('error');
+    expect(failure.exposeRetry).toBeTrue();
+    expect(failure.target).toEqual({ port, ownerName: owner.name, ownerPid: owner.pid });
+    await expectAsync(failure.retry()).toBeRejectedWithError('BLOCKLY_EDITOR.UPLOAD.SERIAL_RETRY_TARGET_CHANGED');
+    expect(header.uploaderService.uploadManual).toHaveBeenCalledTimes(1);
+
+    header.serialService.getSerialPorts.and.resolveTo([{ name: port, serialNumber }]);
+    header.uploaderService.uploadManual.and.resolveTo({ state: 'done' });
+    expect(await failure.retry()).toEqual({ state: 'done' });
+    expect(header.uploaderService.uploadManual).toHaveBeenCalledTimes(2);
   });
 });

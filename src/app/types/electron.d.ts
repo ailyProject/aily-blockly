@@ -88,6 +88,7 @@ declare global {
     electronAPI: {
       SerialPort: {
         list: () => Promise<any[]>;
+        inspectOwner?: (port: string) => Promise<unknown>;
         create: (options: any) => any;
         createRaw: (options: any) => any;
       };

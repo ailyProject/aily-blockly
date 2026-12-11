@@ -9,6 +9,7 @@ import { AbsBaselineStore, AbsSyncStoragePort, AbsSyncStorageAccess, absBaseline
 import { AbsOperationJournal } from './abs-operation-journal';
 import { readWorkingCandidate } from './abs-working-candidate';
 import { acceptedInputEditProof } from './abs-accepted-input-edits';
+import type { AbsSourceEdit } from './abs-edit-provenance';
 import { absJson, createAbsProjection, hashAbsText, indexAbsSyntax } from './abs-identity-map';
 import { parseAbsSyntax } from './abs-syntax';
 import { normalizeAbsSerializedWorkspace } from './abs-serialized-workspace';
@@ -23,6 +24,7 @@ import { BlocklyDeclarativeBlockCatalog } from '../../../editors/blockly-editor/
 import { NATIVE_CANDIDATE_LIMITS } from '../../../editors/blockly-editor/services/blockly-native-budget';
 import { AbsGenerationToolsService } from './abs-generation-tools.service';
 import { absWorkspaceProtocol } from './abs-workspace-protocol';
+import { mergeAbsHistoryDocument } from './abs-history-document';
 import { inspectEnvironmentSuccessor } from '../environment-settlement';
 import { BlocklyEditorAutomationAdapter } from '../blockly-editor-automation.adapter';
 import { BlocklyGeneratorRuntimeService } from '../../../editors/blockly-editor/services/blockly-generator-runtime.service';
@@ -240,7 +242,7 @@ describe('v2 actual workspace generation coordinator', () => {
   });
 
   const retainWorkingCandidate = async (capture: any, source: string,
-    authored?: { source: string; edits: Array<{ start: number; end: number; text: string }>; replacements?: string[] }) => {
+    authored?: { source: string; edits: AbsSourceEdit[]; replacements?: string[]; trackedAuthorRestore?: boolean }) => {
     const put = async (text: string) => {
       const hash = (await hashAbsText(text)).slice(7); disk.set(`history-objects/${hash}`, text);
       return { hash, bytes: new TextEncoder().encode(text).byteLength };
@@ -253,11 +255,17 @@ describe('v2 actual workspace generation coordinator', () => {
       scope: capture.scope, base, source: base.abs, derivation: { kind: 'capture' }, intent: { anchorId: 'user-entry-1' } };
     let origin = { version: 1 as const, id, revisionHash: (await put(absJson(original))).hash };
     if (authored && (authored.source !== capture.abs || authored.replacements?.length)) {
-      for (const replacement of [...(authored.replacements ?? []), authored.source]) {
+      for (const replacement of authored.replacements ?? []) {
         const revision = absJson({ ...original, parent: origin, source: await put(replacement),
           derivation: { kind: 'replace', mapping: 'unresolved' } });
         origin = { ...origin, revisionHash: (await put(revision)).hash };
       }
+      const previous = authored.replacements?.at(-1) ?? capture.abs;
+      const derivation = authored.trackedAuthorRestore
+        ? { kind: 'splices', edits: await put(absJson([{ start: 0, end: previous.length, text: authored.source }])) }
+        : { kind: 'replace', mapping: 'unresolved' };
+      const revision = absJson({ ...original, parent: origin, source: await put(authored.source), derivation });
+      origin = { ...origin, revisionHash: (await put(revision)).hash };
     }
     const initial = authored?.source ?? capture.abs;
     const start = initial.indexOf('TEXT="before"');
@@ -650,11 +658,11 @@ describe('v2 actual workspace generation coordinator', () => {
     } finally { window['libraryDependencies'] = previous; }
   });
 
-  it('R2 History object transport preserves GUI edits through undo redo and observes completed IDs without reading objects', async () => {
+  it('R2 History object transport allows viewport changes through undo redo and observes completed IDs without reading objects', async () => {
     const savedA = await service.exportGeneration({ save: true }), sourceA = disk.get('project.abs')!;
     roots().setFieldValue('after', 'TEXT');
     const savedB = await service.exportGeneration({ save: true }), sourceB = disk.get('project.abs')!;
-    editor.mutateOtherPage();
+    editor.setViewState({ scale: 1.25, scrollX: 75, scrollY: 0 });
     const working = editor.captureProjectSnapshot().document;
     const makeRequest = async (base: string, target: string, expected: any) => {
       const baseHash = await hashAbsText(base), targetHash = await hashAbsText(target);
@@ -684,12 +692,11 @@ describe('v2 actual workspace generation coordinator', () => {
     expect(gate.blocked).toBeFalse();
   });
 
-  it('R2 imports a full ABI History target on another page while preserving a later unrelated edit', async () => {
+  it('R2 imports a full ABI History target on another page from the original program', async () => {
     const saved = await service.exportGeneration({ save: true });
     const base = absJson(JSON.parse(disk.get('project.abi')!));
     const target = JSON.parse(base);
     target.activePageId = 'other'; target.openedPageIds = ['main', 'other'];
-    editor.mutateOtherPage();
     const working = editor.captureProjectSnapshot().document;
     const source = absJson(target);
     const result = await service.publishHistoryProgram({ version: 2, requestId: `pub2-${crypto.randomUUID()}`,
@@ -703,6 +710,101 @@ describe('v2 actual workspace generation coordinator', () => {
     expect(JSON.parse(disk.get('project.abi')!)).toEqual(actual);
     expect(result.result!['evidence'].binding.scope.pageId).toBe('other');
     expect(gate.blocked).toBeFalse();
+  });
+
+  for (const change of ['working', 'saved', 'author'] as const) {
+    it('R2 blocks History before changing the program when the original ' + change + ' source changed', async () => {
+      await service.exportGeneration({ save: true });
+      const source = disk.get('project.abs')!;
+      roots().setFieldValue('after', 'TEXT');
+      let saved = await service.exportGeneration({ save: true });
+      const base = disk.get('project.abs')!;
+      if (change === 'author') {
+        disk.set('project.abs', base.replace('TEXT="after"', 'TEXT="manual"'));
+        expect(disk.get('project.abs')).not.toBe(base);
+      } else {
+        editor.mutateOtherPage();
+        if (change === 'saved') saved = await service.exportGeneration({ save: true });
+      }
+      const before = [...disk], working = editor.captureProjectSnapshot().document;
+      const load = spyOn(editor, 'loadProjectDocumentSettled').and.callThrough();
+      const result = await service.publishHistoryProgram({ version: 2, requestId: 'pub2-' + crypto.randomUUID(),
+        history: { id: 'guarded-history-transition', expected: saved.evidence!.binding,
+          base: { source: base, hash: await hashAbsText(base), bytes: new TextEncoder().encode(base).byteLength },
+          candidate: { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength }, source } });
+      expect(result.saveReceipt.state).toBe('completed');
+      expect(result.result!['publication'].status).toBe('NOT_COMMITTED');
+      expect(result.result!['code']).toBe('ABS_HISTORY_PROGRAM_CHANGED');
+      expect(load).not.toHaveBeenCalled();
+      expectProgramFilesUnchanged(before);
+      expect(editor.captureProjectSnapshot().document).toEqual(working);
+    });
+  }
+
+  it('History keeps Working root positions and zoom without blocking removal of a moved root', () => {
+    const base = editor.captureProjectSnapshot().document;
+    base.pages[0].content.blocks.blocks.push({ id: 'standalone', type: 'math_number', x: 70, y: 80 });
+    const working = structuredClone(base), target = structuredClone(base);
+    working.pages[0].content.blocks.blocks[0].x = 95;
+    working.pages[0].content.blocks.blocks[1].x = 155;
+    working.pages[0].viewState = { scale: 1.5, scrollX: 20, scrollY: 10 };
+    const roots = target.pages[0].content.blocks.blocks;
+    roots[0].x = 120;
+    roots.pop();
+    const result = mergeAbsHistoryDocument(base, working, target);
+    expect(result.pages[0].content.blocks.blocks).toEqual([{ ...roots[0], x: 95 }]);
+    expect(result.pages[0].viewState).toEqual(working.pages[0].viewState);
+  });
+
+  it('settles a failed local library History request before restoring its previous runtime', async () => {
+    await service.exportGeneration({ save: true });
+    const source = disk.get('project.abs')!;
+    roots().setFieldValue('after', 'TEXT');
+    const saved = await service.exportGeneration({ save: true }), base = disk.get('project.abs')!;
+    const requestId = 'pub2-' + crypto.randomUUID(), events: string[] = [];
+    const sourceReference = async (text: string) => ({ hash: await hashAbsText(text), bytes: new TextEncoder().encode(text).byteLength });
+    const request = { version: 2, requestId, history: { id: 'local-library-history', expected: saved.evidence!.binding,
+      base: { ...await sourceReference(base), source: base }, candidate: await sourceReference(source), source,
+      environment: { version: 1, requestId, files: { 'package.json': { expectedHash: null, content: '{}' } },
+        localSources: { 'local-libraries/@aily-project/lib-test/blocks.js': {
+          expectedHash: null, expectedMode: null, contentHash: await hashAbsText('library'), mode: 0o644,
+        } } },
+    } };
+    let pending: any[] = [];
+    const previous = window['libraryDependencies'];
+    window['libraryDependencies'] = {
+      environmentVersion: 2,
+      pendingEnvironment: async () => pending,
+      settleLinkedEnvironment: async (_path, value) => {
+        expect(value.programRef).toEqual(pending[0].programRef);
+        expect(value.observation.result.publication.status).toBe('NOT_COMMITTED');
+        expect(roots().getFieldValue('TEXT')).toBe('after');
+        events.push('rolled back'); pending = [];
+      },
+    };
+    const applyEnvironment = spyOn(project, 'restoreHistoryEnvironment').and.callFake(async (_input, target, lease, guard, ref) => {
+      expect(ref.request.historyEnvironmentDigest).toMatch(/^sha256:[a-f0-9]{64}$/);
+      pending = [{ requestId, programRef: ref }];
+      await editor.loadProjectDocumentSettled(target, lease, guard);
+      expect(roots().getFieldValue('TEXT')).toBe('before');
+      throw Object.assign(new Error('runtime readback failed'), { code: 'LIBRARY_ENVIRONMENT_UNCERTAIN' });
+    });
+    spyOn(project, 'restoreRolledBackHistoryRuntime').and.callFake(async (_document, lease, guard, original) => {
+      lease.assertCurrent(); guard();
+      expect(original).toBe(requestId);
+      expect(pending).toEqual([]);
+      events.push('runtime restored');
+    });
+    try {
+      const result = await service.publishHistoryProgram(request);
+      expect(result.saveReceipt.state).toBe('completed');
+      expect(result.result!['publication'].status).toBe('NOT_COMMITTED');
+      expect(result.result!['code']).withContext(JSON.stringify(result.result)).toBe('LIBRARY_ENVIRONMENT_UNCERTAIN');
+      expect(events).toEqual(['rolled back', 'runtime restored']);
+      expect(disk.get('project.abs')).toBe(base);
+      await service.publishHistoryProgram(request);
+      expect(applyEnvironment).toHaveBeenCalledTimes(1);
+    } finally { window['libraryDependencies'] = previous; }
   });
 
   it('R2 retains a committed state result when only the terminal append fails, without quarantining the verified canvas', async () => {
@@ -2507,6 +2609,29 @@ describe('v2 actual workspace generation coordinator', () => {
     expect(service.describeCapabilities({ version: 1, filter: 'unique-library' }).blocks.map(block => block.type)).toEqual(['abs_declared_text']);
     editor.switchPage('other');
     expect(service.describeCapabilities({ version: 1, type: 'abs_declared_text' }).scope.pageId).toBe('other');
+  });
+
+  it('reads only the selected live instance, its menu and direct connections without publishing', () => {
+    const w = editor.workspace;
+    const first = w.newBlock('math_arithmetic', 'first');
+    const second = w.newBlock('math_arithmetic', 'second');
+    second.setFieldValue('MINUS', 'OP');
+    const child = w.newBlock('math_number', 'number');
+    first.getInput('A').connection.connect(child.outputConnection);
+    const before = Blockly.serialization.workspaces.save(w);
+    const inspect = (blockId: string) => service.describeBlockInstance({ version: 1, blockId }).instance;
+    const op = (id: string) => inspect(id)!.inputs.flatMap(i => i.fields).find(f => f.name === 'OP')!;
+    expect(op('first').value).toBe('ADD');
+    expect(op('second').value).toBe('MINUS');
+    expect((op('first') as any).options.map(o => o[1])).toContain('MULTIPLY');
+    expect(inspect('first')!.inputs.find(i => i.name === 'A')!.targetId).toBe('number');
+    expect(inspect('number')!.parentId).toBe('first');
+    expect(Blockly.serialization.workspaces.save(w)).toEqual(before);
+    expect(disk.size).toBe(0);
+    second.dispose(false);
+    expect(inspect('second')).toBeNull();
+    expect(() => service.describeBlockInstance({ version: 1, blockId: 'first', type: 'math_arithmetic' })).toThrow();
+    expect(() => service.describeBlockInstance({ version: 1, blockId: ' ' })).toThrow();
   });
 
   it('offers native validation only with a current complete replay, without probing blocks', () => {
@@ -5378,6 +5503,24 @@ describe('v2 actual workspace generation coordinator', () => {
 
   describe('project-v1 author tree', () => {
     const select = () => disk.set('workspace-mode.json', absJson({ version: 1, mode: 'project-v1' }));
+    const validateTrackedAuthorEdits = async (capture: Awaited<ReturnType<typeof service.captureWorkingCandidate>>, author: string,
+      edits: AbsSourceEdit[], trackedAuthorRestore?: boolean) => {
+      let source = author;
+      for (const edit of [...edits].reverse()) source = source.slice(0, edit.start) + edit.text + source.slice(edit.end);
+      const workingCandidate = await retainWorkingCandidate(capture, source, { source: author, edits, trackedAuthorRestore });
+      disk.set('project.abs', source);
+      const bound = await service.bindWorkingCandidate(source, { version: 2, requestId: crypto.randomUUID(), workingCandidate,
+        candidate: { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength },
+      } as any);
+      return { source, validation: await service.validateGeneration(source, bound) };
+    };
+    const applyTrackedAuthorEdit = async (capture: Awaited<ReturnType<typeof service.captureWorkingCandidate>>, author: string,
+      edit: AbsSourceEdit, trackedAuthorRestore?: boolean) => {
+      const { source, validation } = await validateTrackedAuthorEdits(capture, author, [edit], trackedAuthorRestore);
+      const result = await service.applyGeneration(source, validation.base.generation, {}, validation);
+      expect(result.publication.status).toBe('COMMITTED');
+      return source;
+    };
     for (const checkpoint of ['clean restored', 'dirty restored', 'pending'] as const) {
       it(`saves the latest canvas with a missing projection only when its runtime checkpoint is safe (${checkpoint})`, async () => {
         select();
@@ -5668,20 +5811,8 @@ describe('v2 actual workspace generation coordinator', () => {
         `,
       });
       await baseline(); select();
-      const applyTracked = async (capture: Awaited<ReturnType<typeof service.captureWorkingCandidate>>, original: string,
-        edit: { start: number; end: number; text: string }) => {
-        const source = original.slice(0, edit.start) + edit.text + original.slice(edit.end);
-        const workingCandidate = await retainWorkingCandidate(capture, source, { source: original, edits: [edit] });
-        disk.set('project.abs', source);
-        const request = await service.bindWorkingCandidate(source, { version: 2, requestId: crypto.randomUUID(), workingCandidate,
-          candidate: { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength } } as any);
-        const validation = await service.validateGeneration(source, request);
-        const result = await service.applyGeneration(source, validation.base.generation, {}, validation);
-        expect(result.publication.status).toBe('COMMITTED');
-        return source;
-      };
       const initial = await service.captureWorkingCandidate(), state = initial.abs.indexOf('\n# @project-state:');
-      const author = await applyTracked(initial, initial.abs, { start: state, end: state, text: '\nabs_author_conditional()\n    @ELSE:\nabs_author_settings(115200)\n' });
+      const author = await applyTrackedAuthorEdit(initial, initial.abs, { start: state, end: state, text: '\nabs_author_conditional()\n    @ELSE:\nabs_author_settings(115200)\n' });
       const established = editor.workspace.getBlocksByType(type, false)[0];
       expect(established.saveExtraState()).toEqual({ hasElse: true });
       const successor = await service.captureWorkingCandidate();
@@ -5697,13 +5828,108 @@ describe('v2 actual workspace generation coordinator', () => {
         expect(acceptedInputEditProof(committed, changed)).toBeUndefined();
       }
       const replaced = /math_number\([^)]*\)/.exec(author)!;
-      const edited = await applyTracked(successor, author, {
+      const edited = await applyTrackedAuthorEdit(successor, author, {
         start: replaced.index, end: replaced.index + replaced[0].length, text: 'abs_author_value()',
       });
       expect(disk.get('project.abs')).toBe(edited);
       expect(roots().getInputTargetBlock('VALUE').type).toBe('abs_author_value');
       expect(editor.workspace.getBlockById(established.id)?.saveExtraState()).toEqual({ hasElse: true });
       expect(gate.busy).toBeFalse();
+    });
+    it('continues a saved author edit after restoring equivalent comments and checkbox syntax with a full splice', async () => {
+      renderWorkspace();
+      const replay = enableNative();
+      const settings = { type: 'abs_author_checkbox', message0: '%1', args0: [
+        { type: 'field_checkbox', name: 'FLAG', checked: true },
+      ] };
+      const repeated = { type: 'abs_author_close', message0: 'close', previousStatement: null, nextStatement: null };
+      for (const definition of [settings, repeated]) declare(definition);
+      replay.steps.push({ kind: 'definitions', definitions: [settings, repeated] }, {
+        kind: 'script', label: 'accepted author comments and checkbox', source: `
+          Arduino.forBlock.abs_author_checkbox = () => '';
+          Arduino.forBlock.abs_author_close = () => '';
+        `,
+      });
+      await baseline(); select();
+      const initial = await service.captureWorkingCandidate();
+      const state = initial.abs.indexOf('\n# @project-state:');
+      const comment = 'Close storage in the SET branch';
+      const text = `\nabs_author_checkbox("TRUE")\nabs_author_close() @comment:${JSON.stringify(comment)}\nabs_author_close()\n`;
+      const author = await applyTrackedAuthorEdit(initial, initial.abs, { start: state, end: state, text });
+      const capture = await service.captureWorkingCandidate();
+      const store = new AbsBaselineStore(port, scope);
+      const committed = (await store.inspectCommittedAncestor(capture.published!.generation))!.projection;
+      expect(capture.authorSource?.text).toBe(author);
+      expect(splitAbsState(capture.abs).program).not.toContain('@comment:');
+      expect(splitAbsState(capture.abs).program).toMatch(/abs_author_checkbox\((FLAG=)?true\)/);
+      expect(acceptedInputEditProof(committed, author)).toBeDefined();
+      for (const changed of [author.replace(comment, 'Changed note'),
+        author.replace('abs_author_close()\n', 'abs_author_close() @comment:"New note"\n'),
+        author.replace('"TRUE"', '"FALSE"')]) {
+        expect(changed).not.toBe(author);
+        expect(acceptedInputEditProof(committed, changed)).toBeUndefined();
+      }
+      const blocks = editor.workspace.getBlocksByType(repeated.type, false);
+      expect(blocks.length).toBe(2);
+      const notes = blocks.map(block => ({ id: block.id, comment: block.getCommentText() }));
+      expect(notes.map(entry => entry.comment ?? '').sort()).toEqual(['', comment]);
+      const old = 'TEXT="before"', start = author.indexOf(old);
+      const edited = await applyTrackedAuthorEdit(capture, author,
+        { start, end: start + old.length, text: 'TEXT="a longer name"' }, true);
+      expect(disk.get('project.abs')).toBe(edited);
+      expect(disk.get('project.abi')).toContain('a longer name');
+      expect(roots().getFieldValue('TEXT')).toBe('a longer name');
+      for (const note of notes) expect(editor.workspace.getBlockById(note.id)?.getCommentText()).toBe(note.comment);
+    });
+    it('keeps model and block IDs when a saved ordinary declaration and all of its references are renamed together', async () => {
+      enableNativeDeclarations();
+      const original = editor.captureProjectSnapshot().document;
+      editor.loadProjectDocument({ ...original, openedPageIds: ['main'], pages: original.pages.slice(0, 1) });
+      await baseline(); select();
+      const initial = await service.captureWorkingCandidate();
+      const start = initial.abs.indexOf('\n# @project-state:');
+      const text = [
+        '', 'native_model_owner()',
+        '    native_commit_shape(B, variables_get($counter), "first")',
+        '    ' + nativeDeclaration,
+        '    native_commit_shape(B, variables_get($counter), "second")',
+        '    native_model_declare("spare", math_number(8), int)', '',
+      ].join('\n');
+      const firstAuthor = await applyTrackedAuthorEdit(initial, initial.abs, { start, end: start, text });
+      const capture = await service.captureWorkingCandidate();
+      expect(capture.authorSource?.text).toBe(firstAuthor);
+      const author = capture.abs;
+      const oldModelId = editor.workspace.getVariableMap().getVariable('counter', '').getId();
+      const spareModelId = editor.workspace.getVariableMap().getVariable('spare', '').getId();
+      const blockIds = () => editor.workspace.getAllBlocks(false).map(block => block.id).sort();
+      const references = editor.workspace.getBlocksByType('variables_get', false).map(block => block.id);
+      expect(references.length).toBe(2);
+      const ids = blockIds(), savedAbi = disk.get('project.abi')!, before = absJson(nativeState());
+      const program = splitAbsState(author).program;
+      const edits = (name: string) => [...program.matchAll(/\bcounter\b/g)]
+        .map(match => ({ start: match.index!, end: match.index! + match[0].length, text: name }));
+      expect(edits('counterValue').length).toBe(3);
+      await expectAsync(service.applyGeneration(program.replaceAll('counter', 'counterValue'),
+        capture.published!.generation)).toBeRejected();
+      for (const invalid of [edits('spare'), edits('counterValue').slice(0, -1)]) {
+        await expectAsync(validateTrackedAuthorEdits(capture, author, invalid))
+          .toBeRejectedWith(jasmine.objectContaining({ code: 'ABS_DECLARATION_RENAME_REQUIRES_HOST' }));
+        expect(disk.get('project.abi')).toBe(savedAbi);
+        expect(absJson(nativeState())).toBe(before);
+      }
+      const { source, validation } = await validateTrackedAuthorEdits(capture, author, edits('counterValue'));
+      expect(disk.get('project.abi')).toBe(savedAbi);
+      expect(absJson(nativeState())).toBe(before);
+      const result = await service.applyGeneration(source, validation.base.generation, {}, validation);
+      expect(result.publication.status).toBe('COMMITTED');
+      expect(disk.get('project.abs')).toBe(source);
+      editor.restoreProjectWorkspaceSnapshot(JSON.parse(disk.get('project.abi')!));
+      const variables = editor.workspace.getVariableMap();
+      expect(variables.getVariableById(oldModelId)).toEqual(jasmine.objectContaining({ name: 'counterValue', type: '' }));
+      expect(variables.getVariableById(spareModelId)).toEqual(jasmine.objectContaining({ name: 'spare', type: '' }));
+      expect(variables.getVariable('counter', '')).toBeNull();
+      expect(blockIds()).toEqual(ids);
+      for (const id of references) expect(editor.workspace.getBlockById(id)?.getFieldValue('VAR')).toBe(oldModelId);
     });
     it('tracks deletions across accepted aliases, inherited protection and restored author source', async () => {
       const replay = enableNative(), type = 'abs_alias_owner';
@@ -5752,21 +5978,31 @@ describe('v2 actual workspace generation coordinator', () => {
       };
       const deletion = removeAlias(author), changedDeletion = removeAlias(changed);
       expect(deletion.source).toBe(changedDeletion.source);
-      for (const [base, candidate] of [[{ ...capture, published: null }, deletion], [capture, changedDeletion]] as const) {
-        const ref = await retainWorkingCandidate(base, candidate.source, candidate.trace);
-        expect((await readWorkingCandidate(ref, port, scope, candidate.source, store)).sourceEditOrigin).toBeUndefined();
-        await expectAsync(service.validateGeneration(candidate.source, await request(candidate.source, ref)))
-          .toBeRejectedWith(jasmine.objectContaining({ code: 'ABS_DELETION_INTENT_REQUIRED' }));
-      }
+      const changedRef = await retainWorkingCandidate(capture, changedDeletion.source, changedDeletion.trace);
+      expect((await readWorkingCandidate(changedRef, port, scope, changedDeletion.source, store)).sourceEditOrigin).toBeUndefined();
+      await expectAsync(service.validateGeneration(changedDeletion.source, await request(changedDeletion.source, changedRef)))
+        .toBeRejectedWith(jasmine.objectContaining({ code: 'ABS_DELETION_INTENT_REQUIRED' }));
       const ref = await retainWorkingCandidate(capture, deletion.source, deletion.trace);
       const fixed = await readWorkingCandidate(ref, port, scope, deletion.source, store);
       expect(fixed.sourceEditOrigin?.source).toBe(author);
       expect(fixed.sourceEdits).toBeDefined();
+      const canvasCapture = await service.captureWorkingCandidate([], true);
+      expect(canvasCapture.published).toBeNull();
+      const canvasRef = await retainWorkingCandidate(canvasCapture, deletion.source, { ...deletion.trace, trackedAuthorRestore: true });
+      const pending = disk.get('committed.json')!;
+      disk.set('prepared.json', pending);
+      expect(await store.inspectPending()).not.toBeNull();
+      expect((await readWorkingCandidate(canvasRef, port, scope, deletion.source, store)).sourceEditOrigin).toBeUndefined();
+      expect(disk.get('prepared.json')).toBe(pending);
+      disk.delete('prepared.json');
+      const recovered = await readWorkingCandidate(canvasRef, port, scope, deletion.source, store);
+      expect(recovered.sourceEditOrigin).toEqual(fixed.sourceEditOrigin);
+      expect(recovered.sourceEdits).toEqual(fixed.sourceEdits);
       const restoredRef = await retainWorkingCandidate(capture, deletion.source, { ...deletion.trace, replacements: [deletion.source] });
       const restored = await readWorkingCandidate(restoredRef, port, scope, deletion.source, store);
       expect(restored.sourceEditOrigin).toEqual(fixed.sourceEditOrigin);
       expect(restored.sourceEdits).toEqual(fixed.sourceEdits);
-      await apply(deletion.source, restoredRef);
+      await apply(deletion.source, canvasRef);
       expect(editor.workspace.getBlockById(byPath[0].blockId)).toBeNull();
       expect(editor.workspace.getBlockById(retained)?.getInputTargetBlock('VALUE')?.id).toBe(child);
       expect(roots().isDeletable()).toBeFalse();
@@ -5799,7 +6035,7 @@ describe('v2 actual workspace generation coordinator', () => {
       disk.set(key, recordText); expect(await store.readAcceptedAuthorInput(generation)).toBe(f.source);
       expect(gate.busy).toBeFalse();
     });
-    it('S3 History preserves both clean and dirty author bytes while only the accepted Working follows undo redo', async () => {
+    it('S3 History preserves a verified author and blocks redo after a later manual draft change', async () => {
       await baseline(); select();
       const first: any = await project.save(scope.projectKey), sourceA = (await service.inspectHistoryProgram()).abs;
       roots().setFieldValue('clean author C', 'TEXT');
@@ -5822,11 +6058,19 @@ describe('v2 actual workspace generation coordinator', () => {
       const acceptedA = (await service.inspectHistoryProgram()).abs;
       expect(acceptedA).toContain('TEXT="before"'); expect(acceptedA).not.toBe(sourceC);
       const authorD = sourceC + '\n# later independent dirty D'; disk.set('project.abs', authorD);
+      const rejected = await tools.execute('abs_recovery', await request(sourceA, sourceC, restored.result.evidence.binding)) as any;
+      expect(rejected.result.publication.status).toBe('NOT_COMMITTED');
+      expect(rejected.result.code).toBe('ABS_HISTORY_PROGRAM_CHANGED');
+      expect(roots().getFieldValue('TEXT')).toBe('before');
+      expect(disk.get('project.abs')).toBe(authorD);
+      expect((await service.inspectHistoryProgram()).evidence.binding).toEqual(restored.result.evidence.binding);
+
+      disk.set('project.abs', sourceC);
       const redo = await request(sourceA, sourceC, restored.result.evidence.binding);
       const reapplied: any = await tools.execute('abs_recovery', redo);
       expect(reapplied.ok).toBeTrue(); expect(roots().getFieldValue('TEXT')).toBe('clean author C');
-      expect(disk.get('project.abs')).toBe(authorD); expect(reapplied.result.publication.absMirrored).toBeFalse();
-      expect(reapplied.result.acceptedSource.authorSource.hash).toBe(await hashAbsText(authorD));
+      expect(disk.get('project.abs')).toBe(sourceC); expect(reapplied.result.publication.absMirrored).toBeTrue();
+      expect(reapplied.result.acceptedSource.authorSource.hash).toBe(await hashAbsText(sourceC));
       expect(reapplied.result.evidence.binding.generation).not.toBe(first.evidence.binding.generation);
       expect(gate.busy).toBeFalse();
     });
@@ -5963,7 +6207,55 @@ describe('v2 actual workspace generation coordinator', () => {
       expect(disk.get('history-workspace.json')).toBe('{');
       expect(gate.busy).toBeFalse();
     });
-    it('S3 publishes full History undo redo in the original Working while retaining the dirty author and observing exact IDs', async () => {
+    it('checks the live program for draft-only History without writing any native state', async () => {
+      await baseline(); select(); await project.save(scope.projectKey);
+      const tools = new AbsGenerationToolsService(service);
+      const request = { version: 2, requestId: crypto.randomUUID(), action: 'history_inspect' };
+      const before = [...disk];
+
+      roots().moveBy(20, 30);
+      const moved = roots().getRelativeToSurfaceXY();
+      const layout: any = await tools.execute('abs_recovery', { ...request, checkWorking: true });
+      expect(layout).toEqual(jasmine.objectContaining({ ok: true, workingProgramChecked: true }));
+      expect(layout.acceptedSource.binding).toEqual(layout.evidence.binding);
+
+      roots().setFieldValue('unsaved program', 'TEXT');
+      const ordinary: any = await tools.execute('abs_recovery', request);
+      expect(ordinary.ok).toBeTrue();
+      expect(ordinary.workingProgramChecked).toBeUndefined();
+      const checked: any = await tools.execute('abs_recovery', { ...request, checkWorking: true });
+      expect(checked).toEqual(jasmine.objectContaining({ ok: false, code: 'ABS_HISTORY_PROGRAM_CHANGED' }));
+      expect(checked.workingProgramChecked).toBeUndefined();
+      const malformed: any = await tools.execute('abs_recovery', { ...request, checkWorking: 'true' });
+      expect(malformed.code).toBe('ABS_REQUEST_INVALID');
+      expect(roots().getFieldValue('TEXT')).toBe('unsaved program');
+      expect(roots().getRelativeToSurfaceXY()).toEqual(moved);
+      expect([...disk]).toEqual(before);
+      expect(gate.busy).toBeFalse();
+    });
+    it('refuses draft-only History inspection if the canvas program changes during a read', async () => {
+      await baseline(); select(); await project.save(scope.projectKey);
+      const before = [...disk], read = port.read;
+      let changed = false;
+      spyOn(port, 'read').and.callFake(async key => {
+        const result = await read(key);
+        if (!changed && key === 'committed.json') {
+          changed = true;
+          roots().setFieldValue('concurrent program edit', 'TEXT');
+        }
+        return result;
+      });
+      const tools = new AbsGenerationToolsService(service);
+      const checked: any = await tools.execute('abs_recovery', {
+        version: 2, requestId: crypto.randomUUID(), action: 'history_inspect', checkWorking: true,
+      });
+      expect(checked).toEqual(jasmine.objectContaining({ ok: false, code: 'ABS_HISTORY_PROGRAM_CHANGED' }));
+      expect(checked.workingProgramChecked).toBeUndefined();
+      expect(roots().getFieldValue('TEXT')).toBe('concurrent program edit');
+      expect([...disk]).toEqual(before);
+      expect(gate.busy).toBeFalse();
+    });
+    it('S3 rejects an edited author, then publishes full History undo redo once the original source is restored', async () => {
       await baseline(); select();
       const previousRecord = [...disk].find(([key]) => key.startsWith('baselines/'))!;
       const migrated = await service.inspectHistoryProgram();
@@ -5987,11 +6279,20 @@ describe('v2 actual workspace generation coordinator', () => {
           candidate: { hash: await hashAbsText(target), bytes: new TextEncoder().encode(target).byteLength }, source: target },
       });
       const load = spyOn(editor, 'loadProjectDocumentSettled').and.callThrough();
+      const blocked = await request(sourceB, sourceA, second.evidence.binding);
+      const rejected: any = await tools.execute('abs_recovery', blocked);
+      expect(rejected.result.publication.status).toBe('NOT_COMMITTED');
+      expect(rejected.result.code).toBe('ABS_HISTORY_PROGRAM_CHANGED');
+      expect(disk.get('project.abs')).toBe(draft);
+      expect(roots().getFieldValue('TEXT')).toBe('after history edit');
+      expect(load).not.toHaveBeenCalled();
+
+      disk.set('project.abs', sourceB);
       const undo = await request(sourceB, sourceA, second.evidence.binding);
       const restored: any = await tools.execute('abs_recovery', undo);
       expect(restored.ok).toBeTrue(); expect(restored.saveReceipt.state).toBe('completed');
       expect(restored.result.publication.status).toBe('COMMITTED'); expect(roots().getFieldValue('TEXT')).toBe('before');
-      expect(disk.get('project.abs')).toBe(draft); expect(restored.result.acceptedSource.authorSource.pending).toBeTrue();
+      expect(disk.get('project.abs')).toBe(sourceB); expect(restored.result.acceptedSource.authorSource.pending).toBeTrue();
       expect(restored.result.acceptedSource.binding).toEqual(restored.result.evidence.binding);
       expect(restored.result.publication.absMirrored).toBeFalse();
       const before = [...disk], generation = restored.result.evidence.binding.generation;
@@ -6003,7 +6304,7 @@ describe('v2 actual workspace generation coordinator', () => {
       const redo = await request(sourceA, sourceB, restored.result.evidence.binding);
       const reapplied: any = await tools.execute('abs_recovery', redo);
       expect(reapplied.ok).toBeTrue(); expect(roots().getFieldValue('TEXT')).toBe('after history edit');
-      expect(reapplied.result.publication.status).toBe('COMMITTED'); expect(disk.get('project.abs')).toBe(draft);
+      expect(reapplied.result.publication.status).toBe('COMMITTED'); expect(disk.get('project.abs')).toBe(sourceB);
       expect(reapplied.result.acceptedSource.authorSource.pending).toBeTrue();
       expect(first.evidence.binding.generation).not.toBe(reapplied.result.evidence.binding.generation);
       expect(gate.busy).toBeFalse();

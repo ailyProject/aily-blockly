@@ -1,5 +1,6 @@
 export class ProjectLifecycleError extends Error {
-  constructor(readonly code: 'PROJECT_OPERATION_BUSY' | 'PROJECT_LIFECYCLE_OWNER_STALE' | 'PROJECT_RELOAD_REJECTED' | 'PROJECT_SAVE_FAILED', message: string) {
+  constructor(readonly code: 'PROJECT_OPERATION_BUSY' | 'PROJECT_LIFECYCLE_OWNER_STALE' | 'PROJECT_RELOAD_REJECTED'
+    | 'PROJECT_SAVE_FAILED' | 'PROJECT_CLOSE_UNSAVED_CHANGES', message: string) {
     super(message); this.name = 'ProjectLifecycleError';
   }
 }

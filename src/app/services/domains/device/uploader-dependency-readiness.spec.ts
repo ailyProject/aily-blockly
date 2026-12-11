@@ -94,6 +94,40 @@ describe('Coder upload dependency preflight', () => {
     expect(uploader.sendSerialResourceUploadSignal).not.toHaveBeenCalled();
   });
 
+  it('returns a retryable failure with the verified owner before dispatching either editor upload', async () => {
+    const previous = window.electronAPI;
+    const owner = { pid: 41, name: 'Serial Monitor', source: 'lsof' };
+    const events: string[] = [];
+    const flasher = jasmine.createSpy('flash');
+    try {
+      window.electronAPI = { SerialPort: { inspectOwner: async () => {
+        events.push('inspect');
+        return { status: 'occupied', owner };
+      } } } as any;
+      uploader.isPythonProject = () => false;
+      uploader.serialService = { currentPort: 'COM6', currentPortInfo: { type: 'serial' } };
+      uploader.translate = { instant: (key: string) => key };
+      uploader.application = {
+        beginUploadPreparation: () => undefined,
+        publishUploadFailure: jasmine.createSpy('notice'),
+        hasActionListener: flasher,
+        uploadFromBlocklyEditor: flasher,
+        dispatchActionWithFeedback: flasher,
+      };
+      uploader.electronService = { isWindowFocused: () => true };
+      uploader.sendSerialResourceUploadSignal = async (signal: string) => { events.push(signal); };
+      const pending = UploaderService.prototype['uploadCurrentProject'].call(uploader, undefined, () => {});
+      await expectAsync(pending).toBeRejectedWith(jasmine.objectContaining({
+        code: 'SERIAL_PORT_BUSY', uploadStarted: false, uploadOutcome: 'not-started',
+        serialPortConflict: { port: 'COM6', owner, release: 'manual', device: { name: 'COM6', type: 'serial' } },
+      }));
+      expect(flasher).not.toHaveBeenCalled();
+      expect(events).toEqual(['serial-monitor:disconnect', 'inspect', 'serial-monitor:connect']);
+    } finally {
+      window.electronAPI = previous;
+    }
+  });
+
   it('preserves Blockly upload dispatch without invoking the Coder preflight', async () => {
     uploader.configService.isCoderProduct = () => false;
     uploader.npmService.assertCoderDependenciesReady.and.rejectWith(new Error('must not run'));

@@ -1,5 +1,7 @@
 import { LogService } from '@core/platform/public-api';
+import { NgZone } from '@angular/core';
 import { NoticeService } from './notice.service';
+import { OperationFailureNoticeService } from './operation-failure-notice.service';
 import type { NoticeOptions } from '@shared/public-api';
 
 describe('通知日志关联', () => {
@@ -57,5 +59,107 @@ describe('通知日志关联', () => {
     expect((await logs.readPage()).entries).toEqual([coderEntry!]);
     expect((await logs.readPage({}, target?.streamId)).entries).toEqual([target!]);
     expect(logs.list).toEqual([coderEntry!]);
+  });
+
+  it('keeps the diagnosis across project activation and uses new actions when the failure recurs', () => {
+    const first: NoticeOptions = { projectPath: '/linkbit', state: 'error', title: 'Install failed', detail: 'ETARGET',
+      onRetry: jasmine.createSpy('previous-session retry') };
+    notices.updateOwned('install', first);
+    notices.setWorkspaceNotice(first);
+    expect(notices.rememberProjectWarning('/linkbit', first)).toBeTrue();
+    notices.hideWorkspaceNotice(first);
+    notices.finishWarningDismissal(first);
+    notices.changeWorkspaceProject('/uno');
+    expect(notices.hasProjectWarning('/uno')).toBeFalse();
+    notices.reopenProjectWarning('/linkbit');
+    expect(notices.data.logTarget).toBe(first.logTarget);
+    expect(notices.data.onRetry).toBeUndefined();
+
+    const second = { ...first, onRetry: jasmine.createSpy('current-session retry') };
+    notices.updateOwned('install', second);
+    notices.setWorkspaceNotice(second);
+    notices.acknowledgeProjectSave('/linkbit');
+    expect(notices.data).toBeNull();
+    expect(notices.hasProjectWarning('/linkbit')).toBeFalse();
+    expect(logs.list.length).toBe(2);
+  });
+
+  it('clears only the recovered subapp launch and retains the failure log', () => {
+    const operations = new OperationFailureNoticeService(notices, logs, new NgZone({ enableLongStackTrace: false }));
+    const launch = { operation: 'subapp.start', stage: 'start-runtime', error: 'Launch changed' };
+    operations.report({ ...launch, title: 'Builder launch', target: { toolId: 'builder' } });
+    operations.report({ ...launch, title: 'Chat launch', target: { toolId: 'chat' } });
+    operations.resolve('subapp.start', 'start-runtime', { toolId: 'chat' });
+    expect(notices.data?.title).toBe('Builder launch');
+    expect(logs.list.map(log => log.title)).toEqual(['Builder launch', 'Chat launch']);
+  });
+
+  it('retires only the captured project error, including its retained warning, leaving later work intact', () => {
+    const original: NoticeOptions = { projectPath: '/a', state: 'error', failureKind: 'compile', detail: 'failed' };
+    notices.update(original);
+    const dismiss = notices.captureFailureResolution('/a', 'compile');
+    notices.captureFailureResolution('/b', 'compile')();
+    notices.captureFailureResolution('/a', 'libraries')();
+    expect(notices.data).toBe(original);
+    notices.setWorkspaceNotice(original);
+    expect(notices.rememberProjectWarning('/a', original)).toBeTrue();
+    notices.finishWarningDismissal(original);
+    const newer = { ...original };
+    notices.update(newer);
+    dismiss();
+    expect(notices.isRememberedWarning('/a', newer)).toBeTrue();
+    expect(notices.data).toBe(newer);
+    notices.captureFailureResolution('/a', 'compile')();
+    expect(notices.hasProjectWarning('/a')).toBeFalse();
+    expect(notices.data).toBeNull();
+    expect(logs.list.length).toBe(2);
+  });
+
+  it('does not resurrect a resolved failure behind a busy owner', () => {
+    const progress = { state: 'doing', title: 'Other task' };
+    notices.updateOwned('busy', progress);
+    const error = { state: 'error', detail: 'unavailable' };
+    notices.updateOwned('repair', error);
+    notices.tryDismissResolved(error);
+    expect(notices.data).toBe(progress);
+    notices.clearOwned('busy');
+    expect(notices.data).toBeNull();
+  });
+
+  it('keeps a failed repair and lets a successful retry return even if notification cleanup throws', async () => {
+    const operations = new OperationFailureNoticeService(notices, logs, new NgZone({ enableLongStackTrace: false }));
+    const report = (ok: boolean) => operations.report({ operation: 'library_install', title: 'Broken library',
+      projectPath: '/a', error: 'unavailable', retry: async () => ({ ok }) });
+    let retry!: () => Promise<{ ok: boolean }>;
+    operations.connectRepairHandler(async (_, callback) => { retry = callback!; return { ok: true }; });
+    report(false);
+    const original = notices.data;
+    original.onAiProcess!();
+    expect((await retry()).ok).toBeFalse();
+    expect(notices.data).toBe(original);
+    report(true);
+    notices.data.onAiProcess!();
+    const clear = spyOn(notices, 'clear').and.throwError('panel disposed');
+    expect((await retry()).ok).toBeTrue();
+    expect(clear).toHaveBeenCalledTimes(1);
+    notices.update({ state: 'doing', title: 'Next task' });
+    expect(notices.data.title).toBe('Next task');
+  });
+
+  it('discards a retained operation error on verified repair without hiding a newer notice', async () => {
+    const operations = new OperationFailureNoticeService(notices, logs, new NgZone({ enableLongStackTrace: false }));
+    let retry!: () => Promise<{ ok: boolean }>;
+    operations.connectRepairHandler(async (_, callback) => { retry = callback!; return { ok: true }; });
+    operations.report({ operation: 'install', title: 'Missing', projectPath: '/a', error: 'missing', retry: async () => true });
+    const original = notices.data;
+    original.onAiProcess!();
+    notices.setWorkspaceNotice(original);
+    expect(notices.rememberProjectWarning('/a', original)).toBeTrue();
+    notices.finishWarningDismissal(original);
+    const busy = { state: 'doing', title: 'Another download' };
+    notices.updateOwned('another', busy);
+    expect((await retry()).ok).toBeTrue();
+    expect(notices.data).toBe(busy);
+    expect(notices.hasProjectWarning('/a')).toBeFalse();
   });
 });

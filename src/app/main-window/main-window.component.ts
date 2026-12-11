@@ -8,7 +8,7 @@ import { NzResizableModule, NzResizeEvent } from 'ng-zorro-antd/resizable';
 import { NzTabsModule } from 'ng-zorro-antd/tabs';
 import { TerminalComponent } from '../tools/terminal/terminal.component';
 import { LogComponent } from '../tools/log/log.component';
-import { UiService, UpdateService, OnboardingService, OperationFailureNoticeService, ProjectSaveMessageService, type ProjectSaveMessage } from '@core/app-shell/public-api';
+import { UiService, UpdateService, OnboardingService, NoticeService, OperationFailureNoticeService, ProjectSaveMessageService, type ProjectSaveMessage } from '@core/app-shell/public-api';
 import { ChildToolHostComponent } from '../tools/child-tool-host/child-tool-host.component';
 import { CodeViewerComponent } from '../editors/blockly-editor/tools/code-viewer/code-viewer.component';
 import { ProjectService } from '@domain/project/public-api';
@@ -130,6 +130,7 @@ export class MainWindowComponent implements OnDestroy {
   private oauthResultListener: (() => void) | null = null;
   private exampleListListener: (() => void) | null = null;
   private cloudProjectListener: (() => void) | null = null;
+  private settingChangedListener: (() => void) | null = null;
   private configNoticeSubscription: Subscription | null = null;
   private projectContextSubscription: Subscription | null = null;
   private projectStateSubscription: Subscription | null = null;
@@ -177,6 +178,8 @@ export class MainWindowComponent implements OnDestroy {
 
   private readonly injector = inject(Injector);
   private readonly operationFailures = inject(OperationFailureNoticeService);
+  private readonly notices = inject(NoticeService);
+  get workspaceProjectPath(): string { return this.projectService.currentProjectPath; }
   private detachOperationRepair?: () => void;
 
   async ngOnInit(): Promise<void> {
@@ -271,17 +274,9 @@ export class MainWindowComponent implements OnDestroy {
       this.cd.detectChanges();
     });
 
-    // 语言设置变化后，重新加载项目
-    window['ipcRenderer']?.on?.('setting-changed', async (event, data) => {
+    this.settingChangedListener = window['ipcRenderer']?.on?.('setting-changed', async () => {
       await this.configService.load();
-      if (data.action == 'language-changed' && this.router.url.includes('/main/blockly-editor')) {
-        console.log('mainwindow setLanguage', data);
-        this.projectService.save();
-        setTimeout(() => {
-          this.projectService.projectOpen();
-        }, 100);
-      }
-    });
+    }) ?? null;
   }
 
   private handleLoginDialogRequest(state: LoginDialogRequestState | null): void {
@@ -531,6 +526,8 @@ export class MainWindowComponent implements OnDestroy {
     this.exampleListListener = null;
     this.cloudProjectListener?.();
     this.cloudProjectListener = null;
+    this.settingChangedListener?.();
+    this.settingChangedListener = null;
   }
 
   private watchConfigNotices() {
@@ -698,9 +695,14 @@ export class MainWindowComponent implements OnDestroy {
       }
       this.cd.detectChanges();
     });
-    this.projectStateSubscription.add(this.projectService.currentProjectPath$.pipe(skip(1)).subscribe(() => {
+    this.projectStateSubscription.add(this.projectService.currentProjectPath$.pipe(skip(1)).subscribe(path => {
       // Opening a project starts loading before the new path is published.
       if (this.projectService.stateSubject.value !== 'loading') this.clearProjectProgressMessage();
+      this.notices.changeWorkspaceProject(path);
+      this.cd.markForCheck();
+    }));
+    this.projectStateSubscription.add(this.projectService.projectSaveCompleted$.subscribe(path => {
+      this.notices.acknowledgeProjectSave(path);
     }));
   }
 

@@ -259,4 +259,16 @@ describe('Project command lifecycle during close', () => {
     expect(closed).toBeTrue();
     expect(service.currentProjectPath).toBe('');
   }));
+
+  it('carries a displayed dependency failure to the original open request while leaving unreported failures eligible for fallback', async () => {
+    for (const reported of [true, false]) {
+      service.beginBlocklyProjectLoad('/active');
+      const open = service.waitForProjectOpenCompletion('/active');
+      service.markBlocklyProjectLoadFailed('/active', 'missing library', 'PROJECT_LOAD_FAILED', reported);
+      const error = await open.catch(value => value);
+      expect(error.message).toBe('missing library');
+      expect(error.code).toBe('PROJECT_LOAD_FAILED');
+      expect(error.blocklyProjectLoadNotice === true).toBe(reported);
+    }
+  });
 });

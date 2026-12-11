@@ -318,6 +318,8 @@ async function main() {
         }
 
         if (exitCode !== 0) {
+            const partitionError = output.join('').match(/ESP32_PARTITION_FLASH_CAPACITY: ([^\r\n\x1b]+)/)?.[1];
+            if (partitionError) throw new Error(`分区方案超出当前 Flash 容量，请调整闪存大小或分区方案。 ${partitionError}`);
             throw new Error(`编译进程异常退出，退出码: ${exitCode}`);
         }
 

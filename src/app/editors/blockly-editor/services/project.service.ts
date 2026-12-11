@@ -111,8 +111,13 @@ export class _ProjectService {
     await this.rebuildOwnedEnvironment(targetDocument, lease, guard, environment.requestId);
   }
 
-  private async rebuildOwnedEnvironment(targetDocument: unknown, lease: BlocklyWorkspaceEditLease,
+  async restoreRolledBackHistoryRuntime(document: BlocklyProjectDocument, lease: BlocklyWorkspaceEditLease,
     guard: () => void, requestId: string): Promise<void> {
+    await this.rebuildOwnedEnvironment(document, lease, guard, requestId, 'restored');
+  }
+
+  private async rebuildOwnedEnvironment(targetDocument: unknown, lease: BlocklyWorkspaceEditLease,
+    guard: () => void, requestId: string, expectedStatus: 'completed' | 'restored' = 'completed'): Promise<void> {
     const project = this.currentProjectPath, host = window['libraryDependencies'];
     if (!this.environmentRuntimeReader) throw new Error('The matching environment runtime reader is unavailable.');
     const reader = await this.environmentRuntimeReader(project);
@@ -129,7 +134,7 @@ export class _ProjectService {
     guard(); reader.assertCurrent();
     const verified = await host.observeEnvironment(project, { requestId });
     guard(); reader.assertCurrent();
-    if (verified.environment?.status !== 'completed' || verified.environment.current !== true
+    if (verified.environment?.status !== expectedStatus || verified.environment.current !== true
       || !this.blocklyService.isLibraryRuntimeReady(lease) || !reader.acknowledge()) {
       throw Object.assign(new Error('Environment/runtime changed before the original program publication.'),
         { code: 'LIBRARY_ENVIRONMENT_UNCERTAIN', environment: verified.environment, candidateApplied: false });

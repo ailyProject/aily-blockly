@@ -1,4 +1,4 @@
-import { fakeAsync, tick } from '@angular/core/testing';
+import { fakeAsync, flushMicrotasks, tick } from '@angular/core/testing';
 import { _BuilderService } from './builder.service';
 import { _ProjectService } from './project.service';
 import { NoticeService, ProcessState } from '@core/app-shell/public-api';
@@ -7,6 +7,62 @@ import { BlocklyComponent } from '../components/blockly/blockly.component';
 import { ProjectApplicationAdapter } from '../../../integrations/project/project-application.adapter';
 import { BlocklyProjectFailureNoticeService } from '../../../integrations/blockly/blockly-project-failure-notice.service';
 import { BlocklyProjectModelError } from './blockly-project-model';
+
+describe('Blockly language refresh during project writes', () => {
+  function fixture() {
+    let current = true;
+    const component = Object.create(BlocklyComponent.prototype);
+    const save = jasmine.createSpy('save');
+    const refresh = jasmine.createSpy('refresh').and.resolveTo();
+    Object.assign(component, {
+      destroy$: new Subject<void>(), languageRefresh: Promise.resolve(),
+      translateService: { currentLang: 'ja' },
+      blocklyService: { workspace: {}, readAfterWorkspaceEdit: (read: () => unknown) => read() },
+      projectService: {
+        currentProjectPath: '/project', captureProjectNavigationGuard: () => () => current,
+        getBlocklyProjectLoadStatus: () => ({ ready: true }),
+        isProjectTransitionInProgress: () => false, hasBlocklyRuntimeRecovery: () => false,
+        hasUnsavedChanges: async () => true, save, ensureBlocklyLibraryRuntimeReady: refresh,
+      },
+    });
+    return { component, save, refresh, navigate: () => { current = false; } };
+  }
+
+  it('waits for a complete save before asking the same workspace to refresh', fakeAsync(() => {
+    const { component, save, refresh } = fixture();
+    let finishSave: (result: { success: boolean }) => void;
+    save.and.callFake(() => new Promise(resolve => { finishSave = resolve; }));
+    component.queueWorkspaceLanguageRefresh('ja');
+    flushMicrotasks();
+    expect(save).toHaveBeenCalledOnceWith('/project');
+    expect(refresh).not.toHaveBeenCalled();
+
+    finishSave!({ success: true });
+    flushMicrotasks();
+    expect(refresh).toHaveBeenCalledOnceWith('/project', jasmine.any(Function));
+  }));
+
+  it('leaves the workspace alone after an incomplete save', fakeAsync(() => {
+    const { component, save, refresh } = fixture();
+    save.and.resolveTo({ success: true, partial: true });
+    component.queueWorkspaceLanguageRefresh('ja');
+    flushMicrotasks();
+    expect(refresh).not.toHaveBeenCalled();
+  }));
+
+  it('drops a delayed refresh after a new navigation intent', fakeAsync(() => {
+    const { component, save, refresh, navigate } = fixture();
+    let finishSave: (result: { success: boolean }) => void;
+    save.and.callFake(() => new Promise(resolve => { finishSave = resolve; }));
+    component.queueWorkspaceLanguageRefresh('ja');
+    flushMicrotasks();
+
+    navigate();
+    finishSave!({ success: true });
+    flushMicrotasks();
+    expect(refresh).not.toHaveBeenCalled();
+  }));
+});
 
 describe('complete save and background preprocess handoff', () => {
   let previousFs: any;

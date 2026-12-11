@@ -8,6 +8,7 @@ import { reconcileAbsDraft } from './abs-reconciler';
 import { assertAbsReadback } from './abs-readback';
 import { describeAbsBlockCapability } from './abs-block-capabilities';
 import { fieldShapeLibraryFixtures as fixtures } from './abs-library-field-shape.fixture';
+import { acceptedInputEditProof } from './abs-accepted-input-edits';
 
 describe('loaded library field-shape mechanisms', () => {
   let runtime: BlocklyGeneratorRuntimeService, workspace: Blockly.Workspace, catalog: BlocklyDeclarativeBlockCatalog, oldBlockly: unknown;
@@ -75,6 +76,24 @@ describe('loaded library field-shape mechanisms', () => {
     await edit((await projection()).abs.replace('FIRST, LAST', 'FROM_END, FROM_START, abs_lib_num(2), abs_lib_num(4)'));
     expect(workspace.getBlockById(id)!.getInputTargetBlock('STRING')!.id).toBe(textId);
     expect(workspace.getBlockById(id)!.getInputTargetBlock('AT2_VALUE')!.getFieldValue('NUM')).toBe(4);
+  });
+  it('recovers the accepted positional source of a substring without an explicit mutation', async () => {
+    load('core-text');
+    const call = 'tt_getSubstring(abs_lib_text("SET LIMIT"), FROM_START, LAST, abs_lib_num(4))';
+    const author = `# ABS Schema: 2\n${call}`;
+    await edit(author);
+    const projected = await projection();
+    const contract = shapes();
+    expect(projected.abs).toContain('@extra:');
+    expect(acceptedInputEditProof(projected, author, contract.get)).toBeDefined();
+    for (const changed of [
+      author.replace('FROM_START', 'FROM_END'),
+      author.replace('abs_lib_num(4)', 'abs_lib_num(7)'),
+      `${author} @extra:${JSON.stringify('<mutation at1="true" at2="false" other="state"></mutation>')}`,
+    ]) {
+      expect(changed).not.toBe(author);
+      expect(acceptedInputEditProof(projected, changed, contract.get)).toBeUndefined();
+    }
   });
   it('supports extension-driven input changes without XML and with different block/helper/field names', async () => {
     load('esp32_i2c', source => source.replaceAll('esp32_i2c', 'unrelated_transport').replaceAll('updateI2CCustomAddressInput', 'updateOtherInput')

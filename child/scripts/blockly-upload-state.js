@@ -6,7 +6,7 @@ const { constants: { MAX_STRING_LENGTH } } = require('node:buffer');
 const { createHash, randomUUID } = require('node:crypto');
 const { sourceManifest } = require('./build-source-capture');
 const { captureLibrarySource } = require('./library-source-evidence');
-const { collectLibraryPackages } = require('./library-packages');
+const { collectLibraryPackages, projectBlocklyLibraryDependencies } = require('./library-packages');
 const { blocklyProjectBuildInputs } = require('./blockly-project-build-inputs');
 const hash = value => createHash('sha256').update(value).digest('hex');
 const receiptPath = root => path.join(root, '.build', 'aily-upload-state.json');
@@ -31,7 +31,8 @@ function captureBlocklyUploadInputs(config, generatorDigest) {
     for (const name of blocklyProjectBuildInputs(root)) add(path.join(root, name));
     const board = path.join(root, 'node_modules', config.boardModule);
     for (const name of ['package.json', 'board.json']) add(path.join(board, name));
-    for (const lib of collectLibraryPackages(pkg.dependencies, root)) {
+    const dependencies = projectBlocklyLibraryDependencies(pkg.dependencies, root, config.isolatedBlocklyLibraryFailures);
+    for (const lib of collectLibraryPackages(dependencies, root)) {
         for (const name of ['package.json', 'src', 'src.7z']) add(path.join(lib.packagePath, name));
     }
     if (config.execution?.storage === 'cache') return hash(JSON.stringify({ root, manifest, boardModule: config.boardModule,

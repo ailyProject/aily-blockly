@@ -1,5 +1,6 @@
 'use strict';
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
@@ -80,21 +81,61 @@ function msvcEnvironment() {
   }
   return environment;
 }
+function verifyMsvcObjectBaseline(dumpbin, object, env) {
+  // Scan the two product-owned object files before any linked CRT routines can
+  // introduce their own CPU-dispatched implementations into the final images.
+  const disassembly = execFileSync(dumpbin, ['/NOLOGO', '/DISASM:BYTES', object],
+    { env, encoding: 'utf8', windowsHide: true, maxBuffer: 16 * 1024 * 1024 });
+  let count = 0;
+  for (const line of disassembly.split(/\r?\n/)) {
+    const match = /^[ \t]*([0-9a-f]+):[ \t]+((?:[0-9a-f]{2}[ \t]+)+)([a-z][\w.]*)(?:\s|$)/i.exec(line);
+    if (!match || /^[0-9a-f]{2}$/i.test(match[3])) continue;
+    count++;
+    const bytes = match[2].trim().toLowerCase().split(/\s+/);
+    const opcode = bytes.find(byte => !/^(?:2e|36|3e|26|64|65|66|67|f0|f2|f3|4[0-9a-f])$/.test(byte));
+    if (opcode === 'c4' || opcode === 'c5' || opcode === '62')
+      throw new Error(`Windows x64 baseline violation in ${path.basename(object)} at ${match[1]}: ${match[3]} uses a VEX or EVEX encoding`);
+  }
+  if (count === 0) throw new Error(`No instruction bytes found in MSVC object disassembly: ${object}`);
+}
 function compile(directory, headers) {
   const override = process.env.WINDOWS_CXX;
-  if (process.platform === 'win32' && (!override || /(?:^|[\\/])cl(?:\.exe)?$/i.test(override))) {
-    const env = msvcEnvironment(), compiler = override || onPath('cl.exe', env);
-    const common = ['/nologo', '/TP', '/std:c++17', '/O2', '/EHsc', '/MT', '/GS', '/guard:cf', '/DUNICODE', '/D_UNICODE', `/I${headers}`];
+  if (process.platform === 'win32' && (!override || /(?:^|[\\/])(?:clang-)?cl(?:\.exe)?$/i.test(override))) {
+    const env = msvcEnvironment();
+    // Use the VS-bundled Clang so its version matches the installed MSVC STL.
+    // The Windows SDK's wide string headers omit their AVX2 paths for Clang
+    // targeting baseline x64, even when MSVC would compile them under /arch:SSE2.
+    const bundledClang = !override && ['x64/bin', 'bin']
+      .map(bin => path.join(env.VCINSTALLDIR, 'Tools/Llvm', bin, 'clang-cl.exe'))
+      .find(candidate => fs.existsSync(candidate));
+    const compiler = override || bundledClang || onPath('cl.exe', env);
+    const clang = /(?:^|[\\/])clang-cl(?:\.exe)?$/i.test(compiler);
+    for (const key of Object.keys(env)) {
+      if (/^(?:cl|_cl_|CCC_OVERRIDE_OPTIONS)$/i.test(key)) delete env[key];
+    }
+    const target = clang
+      ? ['--no-default-config', '--target=x86_64-pc-windows-msvc', '/clang:-march=x86-64', '-fuse-ld=link']
+      : ['/arch:SSE2'];
+    const version = clang
+      ? execFileSync(compiler, ['--no-default-config', '--version'], { env, encoding: 'utf8', windowsHide: true }).split(/\r?\n/, 1)[0]
+      : env.VCToolsVersion;
+    if (clang) console.info(`[windows-process] ${version}`);
+    const common = [...target, '/nologo', '/TP', '/std:c++17', '/O1', '/EHsc', '/MT', '/GS', '/guard:cf',
+      '/D_USE_STD_VECTOR_ALGORITHMS=0', '/DUNICODE', '/D_UNICODE', `/I${headers}`];
+    const dumpbin = onPath('dumpbin.exe', env);
     for (const [source, output, dll] of [['job.cc', names[0], true], ['launcher.cc', names[1], false]]) {
-      execFileSync(compiler, [...common, ...(dll ? ['/LD'] : []), `/Fo${path.join(directory, source + '.obj')}`,
+      const object = path.join(directory, source + '.obj');
+      execFileSync(compiler, [...common, ...(!clang && dll ? ['/Bv'] : []), ...(dll ? ['/LD'] : []), `/Fo${object}`,
         path.join(nativeSource, source), '/link', '/Brepro', '/DYNAMICBASE', '/NXCOMPAT', '/HIGHENTROPYVA', '/GUARD:CF',
         `/OUT:${path.join(directory, output)}`, ...(dll ? [`/IMPLIB:${path.join(directory, 'job.lib')}`] : [])],
       { cwd: directory, env, stdio: 'inherit', windowsHide: true });
+      verifyMsvcObjectBaseline(dumpbin, object, env);
     }
-    return { kind: 'msvc', compiler: path.basename(compiler) };
+    return { kind: clang ? 'clang-cl' : 'msvc', compiler: path.basename(compiler), baseline: 'sse2',
+      ...(version ? { version } : {}) };
   }
   const compiler = override || 'x86_64-w64-mingw32-g++';
-  const common = ['-std=c++17', '-O2', '-s', '-static', '-static-libgcc', '-static-libstdc++', '-Wl,--no-insert-timestamp'];
+  const common = ['-std=c++17', '-march=x86-64', '-O2', '-s', '-static', '-static-libgcc', '-static-libstdc++', '-Wl,--no-insert-timestamp'];
   execFileSync(compiler, [...common, '-shared', '-I' + headers, path.join(nativeSource, 'job.cc'), '-o', path.join(directory, names[0])], { stdio: 'inherit' });
   execFileSync(compiler, [...common, '-municode', path.join(nativeSource, 'launcher.cc'), '-o', path.join(directory, names[1])], { stdio: 'inherit' });
   return { kind: 'mingw', compiler: path.basename(compiler), version: execFileSync(compiler, ['-dumpfullversion'], { encoding: 'utf8' }).trim() };
@@ -162,9 +203,21 @@ function smokePackaged(context) {
   const executable = path.join(context.appOutDir, context.packager.appInfo.productFilename + '.exe');
   const probe = `
     const assert = require('node:assert/strict');
+    const fs = require('node:fs');
     const path = require('node:path');
     const owned = require(path.join(process.argv[1], 'app.asar/electron/owned-process.js'));
-    assert(owned.runtime(), 'Packaged Windows native module did not load');
+    const native = owned.runtime();
+    assert(native, 'Packaged Windows native module did not load');
+
+    const descriptor = path.join(process.argv[2], process.pid + '.json');
+    const instanceId = 'a'.repeat(32);
+    const contents = JSON.stringify({ pid: process.pid, instanceId });
+    fs.writeFileSync(descriptor, contents, { flag: 'wx' });
+    assert.equal(native.binding.removeDescriptor(descriptor, 'instanceId', 'b'.repeat(32)), false);
+    assert.equal(fs.readFileSync(descriptor, 'utf8'), contents);
+    assert.equal(native.binding.removeDescriptor(descriptor, 'instanceId', instanceId), true);
+    assert.equal(fs.existsSync(descriptor), false);
+
     const code = "const cp=require('child_process');const c=cp.spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{env:process.env,stdio:'ignore'});console.log('ready:'+c.pid);setInterval(()=>{},1000)";
     const child = owned.spawn(process.execPath, ['-e', code], { windowsHide: true, env: process.env });
     child.stderr.pipe(process.stderr);
@@ -184,11 +237,26 @@ function smokePackaged(context) {
   `;
   const environment = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
   delete environment.AILY_CHILD_PATH;delete environment.NODE_PATH;
-  const output = execFileSync(executable, ['-e', probe, resources], {
-    env: environment, cwd: context.appOutDir, encoding: 'utf8', windowsHide: true, timeout: 20000,
-  });
-  if (!output.includes('PACKAGED_WINDOWS_JOB_OK')) throw new Error('Packaged Windows native smoke did not acknowledge cleanup');
-  console.info('[windows-process] packaged Electron load, launcher and Job cleanup verified');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'aily-job-smoke-'));
+  try {
+    const output = execFileSync(executable, ['-e', probe, resources, directory], {
+      env: environment, cwd: context.appOutDir, encoding: 'utf8', windowsHide: true, timeout: 20000,
+    });
+    if (!output.includes('PACKAGED_WINDOWS_JOB_OK')) throw new Error('Packaged Windows native smoke did not acknowledge cleanup');
+
+    const profile = path.join(directory, 'cli-profile');
+    fs.mkdirSync(profile);
+    const discoveryProbe = path.join(root, 'tests/electron/fixtures/windows-packaged-cli-smoke.cjs');
+    const discoveryOutput = execFileSync(executable, [discoveryProbe, resources, profile], {
+      env: { ...environment, HOME: profile, USERPROFILE: profile },
+      cwd: context.appOutDir, encoding: 'utf8', windowsHide: true, timeout: 20000,
+    });
+    if (!discoveryOutput.includes('PACKAGED_WINDOWS_CLI_DISCOVERY_OK'))
+      throw new Error('Packaged Windows CLI discovery smoke did not acknowledge stale-record cleanup');
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+  console.info('[windows-process] packaged Electron load, descriptor removal, launcher and Job cleanup verified');
 }
 if (require.main === module) {
   const args = process.argv.slice(2), arch = args.find(arg => arg !== '--verify') || 'x64';

@@ -436,7 +436,7 @@ export class LibManagerComponent implements AfterViewInit, OnDestroy {
         }
 
         const result = await this.runLibraryOperation(operation, projectPath);
-        if (result.changed) changedPackages.add(result.packageSpec);
+        if (result.requiresRuntimeRebuild) changedPackages.add(result.packageSpec);
 
         if (!result.success) {
           const detail = result.error ? `: ${result.error}` : '';
@@ -473,12 +473,21 @@ export class LibManagerComponent implements AfterViewInit, OnDestroy {
     this.output = '';
 
     let changed = false;
+    let requiresRuntimeRebuild = false;
     try {
       if (!installing && this.checkLibUsage(lib)) {
         throw Object.assign(new Error(this.translate.instant('LIB_MANAGER.LIB_IN_USE')), { code: 'LIBRARY_IN_USE' });
       }
 
-      await this.projectService.changeLibraries(installing ? 'install' : 'remove', [packageSpec]);
+      const action = installing ? 'install' : 'remove';
+      if (!await this.projectService.tryRepairBlocklyLibraries(action, [packageSpec])) {
+        if (!current()) {
+          this.clearLibraryOperationState(lib.name);
+          return { packageSpec, requiresRuntimeRebuild, success: false };
+        }
+        await this.projectService.changeLibraries(action, [packageSpec]);
+        requiresRuntimeRebuild = true;
+      }
       changed = true;
       this.clearLibraryOperationState(lib.name);
       if (current() && !this.isDestroyed) {
@@ -486,7 +495,7 @@ export class LibManagerComponent implements AfterViewInit, OnDestroy {
         const done = installing ? 'LIB_MANAGER.INSTALLED' : 'LIB_MANAGER.UNINSTALLED';
         if (current()) this.message.success(`${this.getLibraryDisplayName(lib)} ${this.translate.instant(done)}`);
       }
-      return { packageSpec, changed, success: true };
+      return { packageSpec, requiresRuntimeRebuild, success: true };
     } catch (error) {
       const failure = installing ? 'LIB_MANAGER.INSTALL_FAILED' : 'NPM.UNINSTALL_FAILED_TITLE';
       const title = this.translate.instant(changed ? 'LIB_MANAGER.LIST_REFRESH_FAILED' : failure);
@@ -500,7 +509,7 @@ export class LibManagerComponent implements AfterViewInit, OnDestroy {
         await this.refreshCurrentLibraryList().catch(refreshError => console.warn('刷新积木库列表失败', refreshError));
       }
       if (installing && current() && !this.isDestroyed) this.setDisplayedLibraryState(lib.name, 'error');
-      return { packageSpec, changed, success: false, error: this.getErrorMessage(error, title) };
+      return { packageSpec, requiresRuntimeRebuild, success: false, error: this.getErrorMessage(error, title) };
     }
   }
 
@@ -763,7 +772,7 @@ interface LibraryOperation {
 
 interface LibraryOperationResult {
   packageSpec: string;
-  changed: boolean;
+  requiresRuntimeRebuild: boolean;
   success: boolean;
   error?: string;
 }

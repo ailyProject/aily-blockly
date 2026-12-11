@@ -48,7 +48,7 @@ describe('native read-only media snapshot and shared generator projection', () =
   afterEach(() => expect(document.querySelector('[data-blockly-native-candidate]')).toBeNull());
 
   it('gives the exact import target when a registered U8g2 or TFT field rejects a quoted value', async () => {
-    for (const entry of [cases[0], cases[2], cases[3]]) {
+    for (const entry of [cases[0], cases[1], cases[2], cases[3]]) {
       const input = await fixture(entry);
       const argument = input.abs.split('native_media(')[1].slice(0, -1);
       const quoted = { ...input, abs: '# ABS Schema: 2\nnative_media(' + JSON.stringify(argument) + ')' };
@@ -60,7 +60,7 @@ describe('native read-only media snapshot and shared generator projection', () =
   });
 
   it('keeps the ordinary rejection for fields unsupported by the importer', async () => {
-    const input = await fixture(cases[1]);
+    const input = await fixture(cases[4]);
     const argument = input.abs.split('native_media(')[1].slice(0, -1);
     const quoted = { ...input, abs: '# ABS Schema: 2\nnative_media(' + JSON.stringify(argument) + ')' };
     await expectAsync(run(quoted)).toBeRejectedWith(jasmine.objectContaining({

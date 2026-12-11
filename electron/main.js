@@ -1077,7 +1077,7 @@ function retainDispatchedNavigation(payload, generation) {
     return { ok: false, code: 'PROJECT_NAVIGATION_REQUEST_REUSED', commandDispatched: false };
   let sourceAttachment;
   if (source) {
-    try { sourceAttachment = require('./project-file-lock-owner').rootAttachment(source); }
+    try { sourceAttachment = projectLock.captureHeldView(source)?.attachment; }
     catch { return { ok: false, code: 'PROJECT_NAVIGATION_SOURCE_CHANGED', commandDispatched: false }; }
     if (!sourceAttachment)
       return { ok: false, code: 'PROJECT_NAVIGATION_SOURCE_CHANGED', commandDispatched: false };
@@ -1187,7 +1187,7 @@ function rendererCommandAvailability() {
   return isCurrentRendererGenerationReady() ? 'ready' : '';
 }
 
-function requestMainWindow(channel, responseChannel, payload, timeoutMs = 12000, signal, onDispatchedTimeout, onDispatch) {
+function requestMainWindow(channel, responseChannel, payload, timeoutMs = 12000, signal, onDispatchedTimeout, onDispatch, onDispatchedAbort) {
   const deadline = Date.now() + timeoutMs;
   const startupDeadline = Date.now() + Math.min(Math.max(timeoutMs, 0), RENDERER_STARTUP_WAIT_MS);
 
@@ -1195,6 +1195,7 @@ function requestMainWindow(channel, responseChannel, payload, timeoutMs = 12000,
     if (signal?.aborted) {
       resolve({
         ok: false,
+        ...(onDispatchedAbort ? { commandDispatched: false } : {}),
         errorCode: 'RENDERER_REQUEST_CANCELLED',
         message: 'Renderer request was cancelled.',
       });
@@ -1219,13 +1220,15 @@ function requestMainWindow(channel, responseChannel, payload, timeoutMs = 12000,
 
     const requestGeneration = rendererGeneration;
     const requestId = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    const timer = setTimeout(() => {
+    const expire = () => {
       signal?.removeEventListener('abort', onAbort);
       ipcMain.removeListener(responseChannel, listener);
       const result = { ok: false, errorCode: 'RENDERER_RESPONSE_TIMEOUT', message: '等待渲染进程响应超时' };
       if (!onDispatchedTimeout || rendererGeneration !== requestGeneration) { resolve(result); return; }
-      Promise.resolve().then(() => onDispatchedTimeout(requestGeneration)).finally(() => resolve(result)).catch(() => {});
-    }, remaining);
+      Promise.resolve().then(() => onDispatchedTimeout(requestGeneration, requestId)).finally(() => resolve(result)).catch(() => {});
+    };
+    let timer = setTimeout(expire, remaining);
+    let dispatched = false;
 
     const listener = (event, message) => {
       if (!isCurrentMainRenderer(event.sender)
@@ -1245,9 +1248,16 @@ function requestMainWindow(channel, responseChannel, payload, timeoutMs = 12000,
 
     const onAbort = () => {
       clearTimeout(timer);
+      if (dispatched && onDispatchedAbort) {
+        // Give the original operation time to report its actual settlement.
+        timer = setTimeout(expire, Math.min(remaining, 15000));
+        onDispatchedAbort(requestGeneration, requestId);
+        return;
+      }
       ipcMain.removeListener(responseChannel, listener);
       resolve({
         ok: false,
+        ...(onDispatchedAbort ? { commandDispatched: false } : {}),
         errorCode: 'RENDERER_REQUEST_CANCELLED',
         message: 'Renderer request was cancelled.',
       });
@@ -1267,6 +1277,7 @@ function requestMainWindow(channel, responseChannel, payload, timeoutMs = 12000,
       resolve(refusal);
       return;
     }
+    dispatched = true;
     mainWindow.webContents.send(channel, {
       ...payload,
       requestId,
@@ -1277,6 +1288,7 @@ function requestMainWindow(channel, responseChannel, payload, timeoutMs = 12000,
   return new Promise((resolve) => {
     const cancelled = () => resolve({
       ok: false,
+      ...(onDispatchedAbort ? { commandDispatched: false } : {}),
       errorCode: 'RENDERER_REQUEST_CANCELLED',
       message: 'Renderer request was cancelled.',
     });
@@ -1644,6 +1656,11 @@ async function handleCliBridgeCommand(action, payload, commandSignal) {
         return refusal;
       };
       if (navigationRequest) releasePreparation = () => notifyNavigationStop?.();
+      const stopUpload = operation === 'project_upload' ? (generation, requestId, timedOut = false) => {
+        if (rendererGeneration === generation && isCurrentRendererGenerationReady())
+          mainWindow.webContents.send('cli-bridge:project-upload-stop', { requestId, rendererGeneration: generation, timedOut });
+      } : undefined;
+      if (stopUpload) releasePreparation = (generation, requestId) => stopUpload(generation, requestId, true);
       const onDispatch = operation === 'project_create' ? generation => retainDispatchedProjectCreate(payload, generation)
         : durableNavigation || navigationRequest ? dispatchNavigation
         : route.originalPublication ? () => { rendererSendStarted = true; } : undefined;
@@ -1660,9 +1677,10 @@ async function handleCliBridgeCommand(action, payload, commandSignal) {
           ...(payload.lifecycle !== undefined || saveLifecycle ? { lifecycle: payload.lifecycle ?? saveLifecycle } : {}),
         },
         liveOperationTimeoutMs,
-        undefined,
+        stopUpload ? commandSignal : undefined,
         releasePreparation,
         onDispatch,
+        stopUpload,
       ).finally(() => { if (notifyNavigationStop) commandSignal?.removeEventListener('abort', notifyNavigationStop); });
       const result = operation === 'project_upload' && cliParams?.uploadRequest !== undefined
         ? await (projectUploadReceipts ??= createProjectUploadReceipts(process.env.AILY_APPDATA_PATH))
@@ -3244,7 +3262,18 @@ function createWindow() {
         const publisher = reader?.hostPid === process.pid && reader.storagePid === event.senderFrame.osProcessId ? reader : undefined;
         return librarySessions.readStatus(projectPath, publisher);
       }
-      return runProjectLibraryOperation(operation, projectPath, request);
+      if (operation === 'getBlocklyLibraryInstallFailures') {
+        try { return { ok: true, failures: await librarySessions.run(operation, projectPath, request) }; }
+        catch (error) { return { ok: false, code: error.code, message: error.message }; }
+      }
+      try { return await runProjectLibraryOperation(operation, projectPath, request); }
+      catch (error) {
+        // Electron drops custom Error fields when rejecting an IPC invocation.
+        if (error?.code === 'LIBRARY_HISTORY_RECOVERY_CONFLICT') {
+          return { ok: false, code: error.code, message: error.message };
+        }
+        throw error;
+      }
     });
   }
   if (!buildDeliveryAuthority) {
@@ -3270,6 +3299,7 @@ function createWindow() {
       canReadGateway: sender => isCurrentMainRenderer(sender) || windowController?.isSettingsWindowSender(sender) === true,
       getAuth: queryCloudBuildAuth,
       querySource: queryBuildSource,
+      getBlocklyLibraryInstallFailures: projectPath => projectLibraries.getBlocklyLibraryInstallFailures(projectPath),
       getRuntimeRoot: () => process.env.AILY_TOOLS_PATH || path.join(process.env.AILY_APPDATA_PATH, 'tools'),
     });
   }
@@ -4102,13 +4132,14 @@ ipcMain.handle('project-navigation-startup-check', (event, projectPath, ticket) 
 ipcMain.handle('project-navigation-active', (event, projectPath, startupTicket) => {
   if (!mainWindow || event.sender !== mainWindow.webContents || !ownsProjectNavigation(projectPath))
     return { ok: false, reason: 'project-not-owned' };
+  const selectedAttachment = projectLock.captureHeldView(projectPath)?.attachment;
   let restore;
   if (startupTicket !== undefined) {
     if (event.senderFrame !== mainWindow.webContents.mainFrame
       || !(restore = startupProjectOpen.consume(startupTicket, projectPath, rendererGeneration)))
       return { ok: false, reason: 'startup-superseded' };
   } else startupProjectOpen.invalidate();
-  const result = projectCrashResumeController()?.record(projectPath, { restore, explicit: startupTicket === undefined });
+  const result = projectCrashResumeController()?.record(projectPath, { selectedAttachment, restore, explicit: startupTicket === undefined });
   return result ?? { ok: false, reason: 'navigation-storage-unavailable' };
 });
 ipcMain.handle('project-navigation-created-active', (event, { projectPath, request, recoverySessionId, attachment } = {}) => {

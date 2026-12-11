@@ -44,9 +44,10 @@ export class BlocklyProjectFailureNoticeService {
     if (options.background) this.lastAutoSaveFailure = key;
     this.saveNoticeHasPriority = !!result.saveReceipt || options.allowRepair === false;
     if (this.saveNoticeHasPriority) this.notice.clearOwned(WORKSPACE_NOTICE);
-    this.notice.updateOwned(SAVE_NOTICE, { title, text: summary, detail, state: 'error',
+    this.notice.updateOwned(SAVE_NOTICE, { projectPath, title, text: summary, detail, state: 'error',
       ...(options.allowRepair === false ? { allowAiProcess: false }
         : { onAiProcess: this.repairAction(projectPath, 'save', title, result, summary) }),
+      onRetain: () => { this.saveNoticeHasPriority = false; },
       onClose: () => { this.saveNoticeHasPriority = false; this.notice.clearOwned(SAVE_NOTICE); } });
     return true;
   }
@@ -70,7 +71,7 @@ export class BlocklyProjectFailureNoticeService {
     if (this.lastWorkspaceFailure?.key === key) return true;
     this.lastWorkspaceFailure = { key, source };
     const detail = [result.code && `[${result.code}]`, result.message, result.blockIds?.join(', ')].filter(Boolean).join('\n') || summary;
-    this.notice.updateOwned(WORKSPACE_NOTICE, { title, text: summary, detail, state: 'error',
+    this.notice.updateOwned(WORKSPACE_NOTICE, { projectPath, title, text: summary, detail, state: 'error',
       onAiProcess: this.repairAction(projectPath, 'workspace', title, result, summary),
       onClose: () => this.notice.clearOwned(WORKSPACE_NOTICE) });
     return true;

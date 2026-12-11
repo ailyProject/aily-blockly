@@ -1,9 +1,14 @@
-import { Injectable } from '@angular/core';
+import { Injectable, signal } from '@angular/core';
 import { Subject } from 'rxjs';
 import { LogService } from '@core/platform/public-api';
 import type { NoticeOptions } from '@shared/public-api';
 
 export type { NoticeOptions } from '@shared/public-api';
+
+function canRetainWarning(notice: NoticeOptions): boolean {
+  return (notice.state === 'error' || notice.state === 'warn') && notice.allowAiProcess !== false
+    && !!(notice.detail || notice.onAiProcess);
+}
 
 /** Let the renderer paint before synchronous toolchain or firmware checks.
  * A minimized window may stop producing frames after the visibility check. */
@@ -29,6 +34,9 @@ export class NoticeService {
   data: NoticeOptions;
   private owner: string | undefined;
   private readonly ownedNotices = new Map<string, NoticeOptions>();
+  private readonly visibleWorkspaceNotice = signal<NoticeOptions | null>(null);
+  private readonly projectWarnings = signal(new Map<string, { notice: NoticeOptions; owner?: string }>());
+  readonly workspaceNotice = this.visibleWorkspaceNotice.asReadonly();
 
   stateSubject = new Subject<NoticeOptions>();
 
@@ -87,13 +95,115 @@ export class NoticeService {
     return true;
   }
 
+  /** Capture identity before work starts. A later error, even with the same
+   * title or owner, must not be dismissed by an older completion. */
+  captureFailureResolution(projectPath: string, kind: NonNullable<NoticeOptions['failureKind']>) {
+    const originals = new Set([this.data, this.projectWarnings().get(projectPath)?.notice]
+      .filter((notice): notice is NoticeOptions => !!notice && notice.projectPath === projectPath
+        && notice.state === 'error' && notice.failureKind === kind));
+    return (resolvedLibraries?: ReadonlySet<string>) => {
+      for (const notice of originals) {
+        if (resolvedLibraries && (!notice.failedLibraries?.length ||
+          !notice.failedLibraries.every(name => resolvedLibraries.has(name)))) continue;
+        this.tryDismissResolved(notice);
+      }
+    };
+  }
+
+  /** Presentation cleanup cannot change an already confirmed operation result.
+   * Do not call onClose, which can cancel work or release an unrelated owner. */
+  tryDismissResolved(notice: NoticeOptions): void {
+    if (!notice || notice.state !== 'error') return;
+    try {
+      const path = notice.projectPath;
+      if (path && this.isRememberedWarning(path, notice)) {
+        const warnings = new Map(this.projectWarnings());
+        warnings.delete(path);
+        this.projectWarnings.set(warnings);
+      }
+      for (const [owner, candidate] of this.ownedNotices) {
+        if (candidate === notice) this.ownedNotices.delete(owner);
+      }
+      if (this.data === notice) this.clear();
+    } catch (error) {
+      console.warn('[NoticeService] Failed to dismiss a resolved notification', error);
+    }
+  }
+
+  setWorkspaceNotice(notice: NoticeOptions | null): void {
+    this.visibleWorkspaceNotice.set(notice);
+  }
+
+  hideWorkspaceNotice(notice: NoticeOptions): void {
+    if (this.workspaceNotice() === notice) this.setWorkspaceNotice(null);
+  }
+
+  rememberProjectWarning(projectPath: string, notice: NoticeOptions): boolean {
+    if (!projectPath || this.data !== notice || this.workspaceNotice() !== notice
+      || !canRetainWarning(notice)) return false;
+
+    const warnings = new Map(this.projectWarnings());
+    warnings.set(projectPath, { notice, owner: this.owner });
+    this.projectWarnings.set(warnings);
+    // Keep the original actions alive while removing this notice from the foreground queue.
+    if (this.owner && this.ownedNotices.get(this.owner) === notice) this.ownedNotices.delete(this.owner);
+    notice.onRetain?.();
+    return true;
+  }
+
+  isRememberedWarning(projectPath: string, notice: NoticeOptions): boolean {
+    return this.projectWarnings().get(projectPath)?.notice === notice;
+  }
+
+  hasProjectWarning(projectPath: string): boolean {
+    return this.projectWarnings().has(projectPath);
+  }
+
+  reopenProjectWarning(projectPath: string): void {
+    const warning = this.projectWarnings().get(projectPath);
+    if (!warning || this.workspaceNotice()) return;
+    this.owner = warning.owner;
+    this.publish(warning.notice, false);
+  }
+
+  finishWarningDismissal(notice: NoticeOptions): void {
+    if (this.data !== notice) return;
+    if (this.owner && this.ownedNotices.get(this.owner) === notice) this.ownedNotices.delete(this.owner);
+    this.clear();
+  }
+
+  changeWorkspaceProject(projectPath: string): void {
+    const warnings = new Map(this.projectWarnings());
+    let activeWarning: NoticeOptions | undefined;
+    for (const [path, { notice }] of warnings) {
+      if (path === projectPath) continue;
+      if (notice === this.data) activeWarning = notice;
+      // Actions were admitted by the previous project session. Keep its diagnosis
+      // and exact log target until a new session reports the failure again.
+      const { onAiProcess, onRetry, onRetryLocally, onClose, onRetain, ...diagnosis } = notice;
+      warnings.set(path, { notice: diagnosis });
+    }
+    this.projectWarnings.set(warnings);
+    if (activeWarning) this.finishWarningDismissal(activeWarning);
+  }
+
+  acknowledgeProjectSave(projectPath: string): void {
+    const warning = this.projectWarnings().get(projectPath);
+    if (!warning) return;
+    const warnings = new Map(this.projectWarnings());
+    warnings.delete(projectPath);
+    this.projectWarnings.set(warnings);
+    this.finishWarningDismissal(warning.notice);
+  }
+
   /** A completed foreground panel can uncover notices it previously kept queued. */
   revealOwnedAfterClose(presentation: NoticeOptions): void {
     if (this.data === presentation && !this.owner && this.ownedNotices.size) this.clear();
   }
 
   updateAiProcessError(action: () => void, error?: string): void {
-    const notice = [this.data, ...this.ownedNotices.values()].find(candidate => candidate?.onAiProcess === action);
+    const notice = [this.data, ...this.ownedNotices.values(), ...[...this.projectWarnings().values()].map(warning => warning.notice)]
+      .find(candidate => candidate?.onAiProcess === action);
     if (!notice || notice.aiProcessError === error) return;
     notice.aiProcessError = error;
     if (notice === this.data) this.publish(notice, false);
@@ -119,6 +229,15 @@ export class NoticeService {
         const detail = clean(item.detail);
         return !!detail && details.some(expected => expected.includes(detail) || detail.includes(expected));
       });
+    }
+    const projectPath = opts.projectPath;
+    const warning = projectPath ? this.projectWarnings().get(projectPath) : undefined;
+    if (writeLog && projectPath && warning && warning.notice !== opts && canRetainWarning(opts) && opts.state === warning.notice.state
+      && opts.title === warning.notice.title && opts.detail === warning.notice.detail) {
+      // A later project activation can report the same failure with fresh actions.
+      const warnings = new Map(this.projectWarnings());
+      warnings.set(projectPath, { notice: opts, owner: this.owner });
+      this.projectWarnings.set(warnings);
     }
     this.stateSubject.next(opts);
   }

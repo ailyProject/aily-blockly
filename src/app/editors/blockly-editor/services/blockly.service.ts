@@ -65,6 +65,8 @@ import {
   RuntimeBlockMetadata,
   serializeRuntimeBlockMetadata,
 } from './blockly-runtime-block-metadata';
+import { projectDependencyInstallDiagnostic } from '../../../utils/project-dependency-diagnostic.utils';
+import { renderMissingLibraryProjectPreview } from './blockly-missing-library-project-preview';
 
 export type { BlocklyWorkspaceViewState, BlocklySharedModel, BlocklyPageSnapshot, BlocklyProjectDocument } from './blockly-project-model';
 
@@ -98,6 +100,30 @@ interface LoadedBlocklyLibraryInfo {
   blockTypes: string[];
   generatorPath: string;
   localPath?: string;
+}
+
+interface FailedBlocklyLibraryRuntime {
+  snapshot: BlocklyLibraryPackageSnapshot;
+  localPath?: string;
+  errors: string[];
+  installation?: never;
+}
+
+interface FailedBlocklyLibraryInstallation {
+  snapshot?: never;
+  errors: string[];
+  installation: {
+    packageName: string;
+    projectPath: string;
+    retry: () => Promise<boolean>;
+    pending?: Promise<boolean>;
+  };
+}
+
+function isFailedBlocklyLibraryInstallation(
+  failure: FailedBlocklyLibraryRuntime | FailedBlocklyLibraryInstallation,
+): failure is FailedBlocklyLibraryInstallation {
+  return !!failure?.installation;
 }
 
 export interface BlocklyLibraryRuntimeRebuildOptions {
@@ -228,6 +254,7 @@ export class BlocklyService {
 
   set workspace(workspace: Blockly.WorkspaceSvg | null) {
     if (workspace !== this._workspace) {
+      this.clearMissingLibraryProjectPreview();
       this.functionView?.dispose();
       this.functionView = null;
       this.functionViewSubject.next(emptyBlocklyFunctionView());
@@ -287,11 +314,10 @@ export class BlocklyService {
   private libraryLoadTasks = new Map<string, Promise<void>>();
   private libraryLoadQueue: Promise<void> = Promise.resolve();
   private libraryLoadEpoch = 0;
-  private failedLibraryLoads = new Map<string, {
-    snapshot: BlocklyLibraryPackageSnapshot;
-    localPath?: string;
-    errors: string[];
-  }>();
+  private failedLibraryLoads = new Map<string, FailedBlocklyLibraryRuntime | FailedBlocklyLibraryInstallation>();
+  private readonly missingLibraryProjectPreviewSubject = new BehaviorSubject<string | null>(null);
+  readonly missingLibraryProjectPreview$ = this.missingLibraryProjectPreviewSubject.asObservable();
+  private missingLibraryProjectPreview?: { url: string; releaseInput: () => void };
   private libraryIntegrityFailureLogSignatures = new Map<string, string>();
   private libraryIntegrityWarningLogSignatures = new Map<string, string>();
   private rebuildingLibraryRuntime = false;
@@ -1718,8 +1744,69 @@ export class BlocklyService {
     }
   }
 
+  setMissingLibraryInstallFailure(packageName: string, projectPath: string, message: string,
+    retry: () => Promise<boolean>): void {
+    const libraryPath = this.blocklyLibraryPackageService.getPackagePath(projectPath, packageName);
+    const errors = [projectDependencyInstallDiagnostic(message) || '请检查此积木库的版本和来源后重试。'];
+    const previous = this.failedLibraryLoads.get(libraryPath);
+    if (previous?.installation) {
+      previous.errors = errors;
+      previous.installation.retry = retry;
+    } else {
+      this.failedLibraryLoads.set(libraryPath, { errors, installation: { packageName, projectPath, retry } });
+    }
+    this.restoreFailedLibraryDisplay(libraryPath);
+  }
+
+  clearMissingLibraryInstallFailure(packageName: string, projectPath: string): void {
+    const libraryPath = this.blocklyLibraryPackageService.getPackagePath(projectPath, packageName);
+    if (!this.failedLibraryLoads.get(libraryPath)?.installation) return;
+    this.failedLibraryLoads.delete(libraryPath);
+    const index = this.findToolboxItemIndex({ ailyLibraryPath: libraryPath });
+    if (index >= 0 && (this.toolbox.contents[index] as any).ailyLibraryLoadFailed) {
+      this.toolbox.contents.splice(index, 1);
+      this.refreshToolboxFromContents();
+    }
+  }
+
+  private retryMissingLibraryInstallation(libraryPath: string, failure: FailedBlocklyLibraryInstallation): Promise<boolean> {
+    const installation = failure.installation;
+    if (installation.pending) return installation.pending;
+    const isCurrent = () => this.failedLibraryLoads.get(libraryPath) === failure;
+    const retry = async () => {
+      if (!isCurrent()) return false;
+      let installed = false;
+      try {
+        installed = await installation.retry();
+      } catch (error) {
+        const detail = projectDependencyInstallDiagnostic(error);
+        if (isCurrent() && detail) failure.errors = [detail];
+      }
+      if (!isCurrent()) return installed;
+      if (installed) {
+        this.clearMissingLibraryInstallFailure(installation.packageName, installation.projectPath);
+      } else {
+        this.noticeService.update({
+          projectPath: installation.projectPath,
+          title: `库安装失败：${installation.packageName}`,
+          text: failure.errors[0],
+          detail: [`积木库：${installation.packageName}`, ...failure.errors].join('\n'),
+          state: 'error',
+          showProgress: false,
+          setTimeout: 10000,
+          onRetry: () => { if (isCurrent()) void this.retryMissingLibraryInstallation(libraryPath, failure); },
+        });
+      }
+      return installed;
+    };
+    installation.pending = Promise.resolve().then(retry).finally(() => { installation.pending = undefined; });
+    return installation.pending;
+  }
+
   async retryLibrary(libPackageName: string, projectPath: string): Promise<boolean> {
     const libPackagePath = this.blocklyLibraryPackageService.getPackagePath(projectPath, libPackageName);
+    const failure = this.failedLibraryLoads.get(libPackagePath);
+    if (isFailedBlocklyLibraryInstallation(failure)) return this.retryMissingLibraryInstallation(libPackagePath, failure);
     const workspace = this.workspace, generator = getActiveProjectGenerator();
     const projectDocument = this.getProjectDocument();
     try {
@@ -1727,6 +1814,7 @@ export class BlocklyService {
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error || '未知错误');
       this.noticeService.update({
+        projectPath,
         title: `库加载失败：${libPackageName}`,
         text: errorMessage,
         detail: errorMessage,
@@ -1768,6 +1856,7 @@ export class BlocklyService {
       '修复后点击异常库或通知中的重试，重新加载该库。',
     ].join('\n');
     this.noticeService.update({
+      projectPath,
       title: `库加载失败：${displayName}`,
       text: errors[0],
       detail,
@@ -1952,6 +2041,10 @@ export class BlocklyService {
   private restoreFailedLibraryDisplay(libraryPath: string): void {
     const failure = this.failedLibraryLoads.get(libraryPath);
     if (!failure) return;
+    if (isFailedBlocklyLibraryInstallation(failure)) {
+      this.loadFailedLibraryToolbox(undefined, failure.installation.packageName, libraryPath, false);
+      return;
+    }
     const { snapshot, localPath } = failure;
     // Retain readable block shapes so existing project blocks are not discarded.
     // Explicitly reject code generation instead of silently skipping failed blocks.
@@ -2067,17 +2160,17 @@ export class BlocklyService {
   }
 
   private loadFailedLibraryToolbox(
-    snapshot: BlocklyLibraryPackageSnapshot,
+    snapshot: BlocklyLibraryPackageSnapshot | undefined,
     libraryName: string,
     libraryPath: string,
     isLocalLibrary: boolean,
   ): void {
-    const toolboxIcon = typeof snapshot.toolboxRoot?.icon === 'string' && snapshot.toolboxRoot.icon.trim()
+    const toolboxIcon = typeof snapshot?.toolboxRoot?.icon === 'string' && snapshot.toolboxRoot.icon.trim()
       ? snapshot.toolboxRoot.icon
       : 'fa-light fa-cube';
     const placeholder = {
       kind: 'category',
-      name: this.getLibraryToolboxDisplayName(snapshot, libraryName),
+      name: snapshot ? this.getLibraryToolboxDisplayName(snapshot, libraryName) : libraryName,
       icon: toolboxIcon,
       contents: [],
     };
@@ -2223,7 +2316,11 @@ export class BlocklyService {
         boardConfig: this.boardConfig,
         ...(options.projectService !== undefined ? { projectService: options.projectService } : {}),
       });
-      this.failedLibraryLoads.clear();
+      const declared = { ...options.packageJson?.dependencies, ...options.packageJson?.devDependencies };
+      for (const [libraryPath, failure] of this.failedLibraryLoads) {
+        if (!failure.installation || failure.installation.projectPath !== options.projectPath
+          || !Object.hasOwn(declared, failure.installation.packageName)) this.failedLibraryLoads.delete(libraryPath);
+      }
       this.clearLoadedLibraryStateForRuntimeRebuild();
 
       const assertRuntimeCurrent = () => {
@@ -2237,6 +2334,8 @@ export class BlocklyService {
         await this.loadLibrary(libraryName, options.projectPath, owner);
         assertRuntimeCurrent();
       }
+
+      for (const libraryPath of this.failedLibraryLoads.keys()) this.restoreFailedLibraryDisplay(libraryPath);
 
       assertRuntimeCurrent();
       // Serialize once at the replacement boundary, not once per installed library.
@@ -2466,7 +2565,7 @@ export class BlocklyService {
       .filter(([, lib]) => lib?.name === packageName)
       .map(([blockType]) => blockType);
     for (const failure of this.failedLibraryLoads.values()) {
-      if (failure.snapshot.ref.name === packageName) {
+      if (failure.snapshot?.ref.name === packageName) {
         blockTypes.push(...this.getFailedLegacyProcedureBlockTypes(failure.snapshot));
       }
     }
@@ -2537,6 +2636,7 @@ export class BlocklyService {
   }
 
   reset() {
+    this.clearMissingLibraryProjectPreview();
     this.declarativeBlocks.clear();
     console.log('开始重置 BlocklyService...');
 
@@ -2688,6 +2788,34 @@ export class BlocklyService {
   getMissingBlockDefinitions(document: BlocklyProjectDocument): string[] {
     return this.collectBlockTypesFromProjectDocument(document)
       .filter(type => typeof Blockly.Blocks[type]?.init !== 'function');
+  }
+
+  showMissingLibraryProjectPreview(document: BlocklyProjectDocument): boolean {
+    this.clearMissingLibraryProjectPreview();
+    const workspace = this.workspace;
+    if (!workspace) return false;
+    let svg: string | null;
+    try {
+      svg = renderMissingLibraryProjectPreview(document, workspace);
+    } catch (error) {
+      console.warn('无法显示缺少积木库工程的只读预览:', error);
+      return false;
+    }
+    if (!svg || this.workspace !== workspace) return false;
+    const url = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml' }));
+    const releaseInput = fenceBlocklyWorkspaceInput(workspace.getInjectionDiv());
+    this.missingLibraryProjectPreview = { url, releaseInput };
+    this.missingLibraryProjectPreviewSubject.next(url);
+    return true;
+  }
+
+  clearMissingLibraryProjectPreview(): void {
+    const preview = this.missingLibraryProjectPreview;
+    if (!preview) return;
+    this.missingLibraryProjectPreview = undefined;
+    this.missingLibraryProjectPreviewSubject.next(null);
+    preview.releaseInput();
+    URL.revokeObjectURL(preview.url);
   }
 
   private collectBlockTypesFromWorkspaceContent(content: any, blockTypes: Set<string>) {

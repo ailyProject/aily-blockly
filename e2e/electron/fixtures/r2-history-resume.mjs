@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import {loadHistorySdk} from './r2-history-sdk.mjs'
-import {historyExpectedDocument} from './r2-history-document.mjs'
+import {historyExpectedDocument,historyExpectedLayout} from './r2-history-document.mjs'
 import {sha,documentHash} from './r1-customer-native.mjs'
 
 // Test-only continuation of the exact preserved suite after the pre-fault
@@ -34,8 +34,15 @@ export async function loadHistoryResume({resultFile,testRoot,projectInput,agentR
     assert.equal(sha(await fs.readFile(path.join(agentRoot,'dist',module.name+'.js'))),module.sha256,'The resumed run must use the original sealed SDK')
   const original=JSON.parse(await fs.readFile(path.join(projectInput,'project.abi'),'utf8'))
   const expectedA=historyExpectedDocument(original,previous.plans.A,previous.plans.A.valueA)
-  const expectedAC=historyExpectedDocument(expectedA,previous.plans.C,previous.plans.C.valueA)
-  const expectedC=historyExpectedDocument(original,previous.plans.C,previous.plans.C.valueA)
+  // The sealed historical bundle used a numeric C, while new suites use a
+  // layout-only C. Each continuation still verifies its original hashes.
+  const withC=document=>previous.plans.layout ? historyExpectedLayout(document,previous.plans.layout)
+    : historyExpectedDocument(document,previous.plans.C,previous.plans.C.valueA)
+  if(previous.plans.layout){
+    assert.equal(previous.undoRedo.layoutCPreserved,true)
+    assert.equal(previous.programEditRefusal?.code,'ABS_HISTORY_PROGRAM_CHANGED')
+  }
+  const expectedAC=withC(expectedA),expectedC=withC(original)
   assert.equal(documentHash(expectedAC),previous.undoRedo.redoFullDocumentHash)
   assert.equal(documentHash(expectedC),previous.undoRedo.undoFullDocumentHash)
   assert.equal(documentHash(JSON.parse(await fs.readFile(path.join(project,'project.abi'),'utf8'))),documentHash(expectedAC))

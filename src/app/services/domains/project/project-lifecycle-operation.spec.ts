@@ -1,3 +1,4 @@
+import { NoticeService } from '@core/app-shell/public-api';
 import { BehaviorSubject } from 'rxjs';
 import { ProjectService } from './project.service';
 import { ProjectLifecycleGate } from './project-lifecycle-gate';
@@ -113,6 +114,14 @@ describe('project lifecycle admission across sessions', () => {
     return { service, registry };
   }
 
+  function coderCloseFixture() {
+    const { service } = fixture();
+    service.projectNavigationIntentRevision = 0;
+    service.getProjectMode = () => 'coder';
+    service.application.hasSavedCoderProject = jasmine.createSpy('hasSavedCoderProject').and.resolveTo(true);
+    return service;
+  }
+
   it('allows manual open, reload and close while a session remains active', async () => {
     const { service, registry } = fixture();
     registry.setActive('chat', true, { projectPath: '/a', sessionId: 'session-a' });
@@ -194,6 +203,59 @@ describe('project lifecycle admission across sessions', () => {
     await expectAsync(service.close({ save: true })).toBeRejectedWith(jasmine.objectContaining({ code: 'PROJECT_SAVE_FAILED' }));
     expect(service.closeInternal).not.toHaveBeenCalled();
     expect(service.isProjectTransitionInProgress('/a')).toBeFalse();
+  });
+
+  it('saves the exact Coder target before closing even without a ready Blockly runtime', async () => {
+    const service = coderCloseFixture();
+    service.getBlocklyProjectLoadStatus = jasmine.createSpy('getBlocklyProjectLoadStatus').and.returnValue({ ready: false });
+    service.coderProjectsSubject.next([{ path: '/a' }, { path: '/b' }]);
+    service.save.and.callFake(async (path: string) => {
+      expect(service.isProjectTransitionInProgress(path)).toBeTrue();
+      expect(service.isCoderSaveClosePending).toBeTrue();
+      expect(service.closeInternal).not.toHaveBeenCalled();
+      return { success: true };
+    });
+    service.closeInternal.and.callFake(async () => {
+      expect(service.isCoderSaveClosePending).toBeTrue();
+      return true;
+    });
+    expect(await service.close({ save: true })).toBeTrue();
+    expect(service.isCoderSaveClosePending).toBeFalse();
+    expect(service.save).toHaveBeenCalledOnceWith('/a');
+    expect(service.getBlocklyProjectLoadStatus).not.toHaveBeenCalled();
+    expect(service.application.hasSavedCoderProject.calls.allArgs()).toEqual([['/b'], ['/b'], ['/a']]);
+    expect(service.closeInternal).toHaveBeenCalledOnceWith(['/a', '/b'], undefined);
+  });
+
+  it('keeps a Coder editor open on a failed save and permits a new close', async () => {
+    const service = coderCloseFixture();
+    service.save.and.resolveTo({ success: false, error: 'read-only source' });
+    await expectAsync(service.close({ save: true })).toBeRejectedWith(jasmine.objectContaining({ code: 'PROJECT_SAVE_FAILED' }));
+    expect(service.currentProjectPath).toBe('/a');
+    expect(service.closeInternal).not.toHaveBeenCalled();
+    expect(service.isProjectTransitionInProgress('/a')).toBeFalse();
+    expect(service.isCoderSaveClosePending).toBeFalse();
+    service.save.and.resolveTo({ success: true });
+    expect(await service.close({ save: true })).toBeTrue();
+  });
+
+  it('rejects closing a Coder view with a dirty or unconfirmed retained tab before any save', async () => {
+    const service = coderCloseFixture();
+    service.coderProjectsSubject.next([{ path: '/a' }, { path: '/b' }]);
+    service.application.hasSavedCoderProject.and.resolveTo(false);
+    await expectAsync(service.close({ save: true })).toBeRejectedWith(jasmine.objectContaining({ code: 'PROJECT_CLOSE_UNSAVED_CHANGES' }));
+    expect(service.application.hasSavedCoderProject).toHaveBeenCalledOnceWith('/b');
+    expect(service.save).not.toHaveBeenCalled();
+    expect(service.stopProjectCommands).not.toHaveBeenCalled();
+    expect(service.closeInternal).not.toHaveBeenCalled();
+  });
+
+  it('leaves Coder open when edits arrive before post-save verification', async () => {
+    const service = coderCloseFixture();
+    service.application.hasSavedCoderProject.and.resolveTo(false);
+    await expectAsync(service.close({ save: true })).toBeRejectedWith(jasmine.objectContaining({ code: 'PROJECT_CLOSE_UNSAVED_CHANGES' }));
+    expect(service.save).toHaveBeenCalledOnceWith('/a');
+    expect(service.closeInternal).not.toHaveBeenCalled();
   });
 
   it('does not close the active project for a stale cross-project tool request', async () => {
@@ -344,4 +406,53 @@ describe('project lifecycle admission across sessions', () => {
       expect(service.isProjectTransitionInProgress('/a')).toBeFalse();
     });
   }
+});
+
+describe('AI library runtime recovery notice', () => {
+  const project = '/counter', first = '@aily-project/lib-one', second = '@aily-project/lib-two';
+  function fixture() {
+    const notices = new NoticeService({} as any);
+    const error = { state: 'error', projectPath: project, failureKind: 'libraries' as const,
+      failedLibraries: [first, second], detail: 'install failed', sendToLog: false };
+    notices.update(error);
+    const bridge: any = Object.create(BlocklyLiveOperationBridgeService.prototype);
+    const runtime = { active: true, loadedLibraries: [first], toolboxLibraries: [first], failedLibraries: [second] };
+    Object.assign(bridge, { notices, blocklyEditor: { getLibraryRuntimeSnapshot: () => runtime },
+      projectService: { currentProjectPath: project, getBlocklyProjectLoadStatus: () => ({ ready: true }),
+        ensureBlocklyLibraryRuntimeReady: async () => {} } });
+    return { notices, error, runtime, sync: (packages: string[]) => bridge.executeLibraryRuntimeSync({ packages }) };
+  }
+
+  it('retains a partially restored warning and retires it only after all named packages are ready', async () => {
+    const { notices, error, runtime, sync } = fixture();
+    notices.setWorkspaceNotice(error);
+    notices.rememberProjectWarning(project, error);
+    notices.finishWarningDismissal(error);
+    expect((await sync([first])).ok).toBeTrue();
+    expect(notices.hasProjectWarning(project)).toBeTrue();
+    expect((await sync([second])).ok).toBeFalse();
+    expect(notices.hasProjectWarning(project)).toBeTrue();
+    runtime.loadedLibraries.push(second);
+    runtime.toolboxLibraries.push(second);
+    runtime.failedLibraries.length = 0;
+    const busy = { state: 'doing', title: 'AI' };
+    notices.updateOwned('chat', busy);
+    expect((await sync([second])).ok).toBeTrue();
+    expect(notices.data).toBe(busy);
+    expect(notices.hasProjectWarning(project)).toBeFalse();
+  });
+
+  it('returns successful runtime sync and allows the next operation if dismissal throws', async () => {
+    const { notices, runtime, sync } = fixture();
+    runtime.loadedLibraries.push(second);
+    runtime.toolboxLibraries.push(second);
+    runtime.failedLibraries.length = 0;
+    const clear = spyOn(notices, 'clear').and.throwError('panel already destroyed');
+    expect((await sync([first, second])).ready).toBeTrue();
+    expect(clear).toHaveBeenCalledTimes(1);
+    notices.update({ state: 'doing', title: 'next' });
+    expect((await sync([first])).ok).toBeTrue();
+    expect(notices.data.title).toBe('next');
+    expect(clear).toHaveBeenCalledTimes(1);
+  });
 });

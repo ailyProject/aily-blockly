@@ -168,6 +168,42 @@ test('only a verified same-operation canonical library archive permits restoring
   assert.equal(fs.readFileSync(path.join(external, 'old.txt'), 'utf8'), 'external new', 'No external source may be compensated');
 });
 
+test('failed local-library import restores the original dangling installed link and its exact receipt', t => {
+  const { LibraryEnvironmentJournal } = require('../../electron/library-environment-journal');
+  const parent = path.resolve('tests/test-results/r2-environment-boundaries');
+  fs.mkdirSync(parent, { recursive: true });
+  const root = fs.mkdtempSync(path.join(parent, 'dangling-library-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const canonicalPath = 'local-libraries/@aily-project/lib-missing';
+  const installedPath = 'node_modules/@aily-project/lib-missing';
+  const canonical = path.join(root, canonicalPath), installed = path.join(root, installedPath);
+  const windows = process.platform === 'win32';
+  fs.mkdirSync(path.dirname(installed), { recursive: true });
+  fs.writeFileSync(path.join(root, 'package.json'), '{"name":"dangling-library"}');
+  fs.symlinkSync(windows ? canonical : path.relative(path.dirname(installed), canonical), installed, windows ? 'junction' : 'dir');
+  const originalTarget = fs.readlinkSync(installed);
+  assert.equal(fs.existsSync(installed), false);
+
+  const journal = new LibraryEnvironmentJournal(), assertCurrent = () => {};
+  const original = journal.begin(root, { operation: 'local-import' }, null, assertCurrent);
+  const attempt = journal.beginAttempt(root, null, assertCurrent);
+  journal.preserve(root, [canonicalPath, installedPath], assertCurrent);
+  fs.mkdirSync(canonical, { recursive: true });
+  fs.writeFileSync(path.join(canonical, 'library.txt'), 'imported content');
+  assert.equal(fs.readFileSync(path.join(installed, 'library.txt'), 'utf8'), 'imported content');
+  journal.restore(root, journal.attempt(root, attempt), assertCurrent);
+  journal.endAttempt(root, attempt);
+  assert.equal(fs.existsSync(canonical), false);
+  assert.equal(fs.existsSync(installed), false);
+  assert.equal(fs.readlinkSync(installed), originalTarget);
+  journal.complete(root, assertCurrent, 'restored');
+  assert.equal(journal.observe(root, original.record.requestId).status, 'restored');
+  assert.equal(journal.observe(root, original.record.requestId).current, true);
+
+  fs.mkdirSync(canonical, { recursive: true });
+  assert.equal(journal.observe(root, original.record.requestId).current, false);
+});
+
 test('retaining and restoring an absent installed leaf never creates or removes its parent directories', t => {
   const { LibraryEnvironmentJournal } = require('../../electron/library-environment-journal');
   const parent = path.resolve('tests/test-results/r2-environment-boundaries'); fs.mkdirSync(parent, { recursive: true });

@@ -63,3 +63,36 @@ test('only actual project changes update discovery while original requests settl
   bridge.updateProject(null);
   assert.equal(readDiscovery().project, null);
 });
+
+test('a transient discovery write failure can recover on the next project change', async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'aily-cli-publication-'));
+  t.mock.method(os, 'homedir', () => home);
+  const descriptor = path.join(getBridgeDir(), `${process.pid}.json`);
+  const failed = Promise.withResolvers();
+  const writeFile = fs.writeFileSync;
+  let failInitialWrite = true;
+  t.mock.method(console, 'warn', () => {});
+  t.mock.method(fs, 'writeFileSync', (filename, ...args) => {
+    if (filename === descriptor && failInitialWrite) {
+      failInitialWrite = false;
+      failed.resolve();
+      throw new Error('simulated sharing violation');
+    }
+    return writeFile(filename, ...args);
+  });
+  const discovery = require('../../electron/cli-discovery-lifecycle');
+  t.mock.method(discovery, 'startDiscoveryFileMaintenance',
+    () => ({ ready: Promise.resolve({}), prune() {}, close() {} }));
+  const bridge = startCliBridge({ logger: { log() {}, warn() {}, error() {} } });
+  t.after(() => {
+    bridge.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  await failed.promise;
+  assert.equal(bridge.getPort(), null);
+  const project = path.join(home, 'project');
+  bridge.updateProject(project);
+  assert.equal(JSON.parse(fs.readFileSync(descriptor, 'utf8')).project, project);
+  assert(bridge.getPort() > 0);
+});

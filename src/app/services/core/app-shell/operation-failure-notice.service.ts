@@ -1,6 +1,6 @@
 import { Injectable, NgZone } from '@angular/core';
 import { LogService } from '@core/platform/public-api';
-import { NoticeService } from './notice.service';
+import { NoticeService, type NoticeOptions } from './notice.service';
 
 export interface OperationFailure {
   operation: string;
@@ -10,9 +10,10 @@ export interface OperationFailure {
   target?: Record<string, string | number | boolean>;
   stage?: string;
   retry?: () => Promise<unknown>;
+  exposeRetry?: boolean;
 }
 
-export interface OperationFailureEvidence extends Omit<OperationFailure, 'error' | 'retry'> {
+export interface OperationFailureEvidence extends Omit<OperationFailure, 'error' | 'retry' | 'exposeRetry'> {
   message: string;
   code?: string;
   detail: string;
@@ -29,6 +30,14 @@ type RepairHandler = (
   evidence: OperationFailureEvidence,
   retry?: () => Promise<OperationRepairResult>,
 ) => Promise<OperationRepairResult>;
+
+interface OperationFailureRecord {
+  id: string;
+  evidence: OperationFailureEvidence;
+  retry?: () => Promise<unknown>;
+  retrying?: boolean;
+  notice?: NoticeOptions;
+}
 
 const MAX_DETAIL = 12_000;
 
@@ -68,7 +77,7 @@ export function operationFailureEvidence(failure: OperationFailure): OperationFa
 
 @Injectable({ providedIn: 'root' })
 export class OperationFailureNoticeService {
-  private readonly failures = new Map<string, { id: string; retry?: () => Promise<unknown> }>();
+  private readonly failures = new Map<string, OperationFailureRecord>();
 
   private repairHandler?: RepairHandler;
 
@@ -93,7 +102,7 @@ export class OperationFailureNoticeService {
     const evidence = operationFailureEvidence(failure);
     const id = crypto.randomUUID();
     const owner = JSON.stringify(['operation-failure', evidence.operation, evidence.projectPath, evidence.stage, evidence.target]);
-    const record = { id, retry: failure.retry };
+    const record: OperationFailureRecord = { id, evidence, retry: failure.retry };
     if (!this.failures.has(owner) && this.failures.size >= 20) {
       const oldest = this.failures.keys().next().value;
       this.failures.delete(oldest);
@@ -124,15 +133,29 @@ export class OperationFailureNoticeService {
     };
 
     const logTarget = sendToMain ? { ...log, streamId: this.log.ownStreamId } : this.log.update(log);
-    this.notice.updateOwned(owner, {
+    record.notice = {
+      projectPath: evidence.projectPath,
       title: evidence.title, text: evidence.message, detail: evidence.detail, state: 'error',
       logTarget, sendToLog: false, onAiProcess: handle,
+      ...(failure.exposeRetry && record.retry ? { onRetry: () => { void this.retry(id); } } : {}),
       onClose: () => {
         if (this.failures.get(owner) !== record) return;
         this.failures.delete(owner);
         this.notice.clearOwned(owner);
       },
-    });
+    };
+    this.notice.updateOwned(owner, record.notice);
+  }
+
+  resolve(operation: string, stage: string, target: NonNullable<OperationFailure['target']>): void {
+    const fields = Object.entries(target);
+    if (!fields.length) return;
+    for (const [owner, { evidence, notice }] of this.failures) {
+      if (evidence.operation !== operation || evidence.stage !== stage ||
+        !fields.every(([key, value]) => evidence.target?.[key] === value)) continue;
+      this.failures.delete(owner);
+      if (notice) this.notice.tryDismissResolved(notice);
+    }
   }
 
   async startRepair(evidence: OperationFailureEvidence, retry?: () => Promise<OperationRepairResult>): Promise<OperationRepairResult> {
@@ -144,9 +167,11 @@ export class OperationFailureNoticeService {
     const entry = [...this.failures.entries()].find(([, record]) => record.id === id);
     if (!entry?.[1].retry) return { ok: false, code: 'OPERATION_REPAIR_EXPIRED', error: '原操作恢复入口已失效，请重新核对当前状态。' };
     const [owner, record] = entry;
+    if (record.retrying) return { ok: false, code: 'OPERATION_REPAIR_BUSY', error: '原操作正在等待确认或重试。' };
     const action = record.retry;
-    record.retry = undefined;
+    record.retrying = true;
     try {
+      record.retry = undefined;
       const result = await action();
       const outcome = result && typeof result === 'object' ? result as Record<string, unknown> : {};
       if (result === false || outcome['ok'] === false || outcome['success'] === false) {
@@ -155,13 +180,15 @@ export class OperationFailureNoticeService {
       this.log.update({ title: 'AI 修复', detail: '宿主已完成原操作的恢复步骤。', state: 'done' });
       if (this.failures.get(owner) === record) {
         this.failures.delete(owner);
-        this.notice.clearOwned(owner);
+        if (record.notice) this.notice.tryDismissResolved(record.notice);
       }
       return { ok: true };
     } catch (error) {
       const evidence = operationFailureEvidence({ operation: 'repair', title: '宿主操作恢复失败', error });
       this.log.update({ title: evidence.title, detail: evidence.detail, state: 'error' });
       return { ok: false, code: evidence.code, error: evidence.message, detail: evidence.detail };
+    } finally {
+      record.retrying = false;
     }
   }
 }

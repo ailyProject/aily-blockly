@@ -40,7 +40,7 @@ function createProjectUploadReceipts(appDataPath) {
   const manual = new Map();
   const pendingManual = new Map();
   const projectKey = project => process.platform === 'win32' ? project.toLowerCase() : project;
-  const relevantOptions = params => Object.fromEntries(['port', 'preparedFirmware', 'reuseCloudFirmware', 'reuseExistingFirmware']
+  const relevantOptions = params => Object.fromEntries(['port', 'serialRetryDevice', 'preparedFirmware', 'reuseCloudFirmware', 'reuseExistingFirmware']
     .filter(name => Object.hasOwn(params, name)).map(name => [name, params[name]]));
   const attachment = project => {
     if (typeof project !== 'string' || !path.isAbsolute(project)) throw Error('找不到原烧录所属项目。');
@@ -129,7 +129,8 @@ function createProjectUploadReceipts(appDataPath) {
         ok: raw?.state === 'done',
         uploadResult: { state: raw?.state },
         ...(typeof raw?.code === 'string' ? { code: raw.code } : {}),
-        ...(raw?.state !== 'done' ? { uploadOutcome: 'unknown' } : {}),
+        ...(raw?.state !== 'done' ? { uploadOutcome: raw?.uploadOutcome === 'failed' ? 'failed' : 'unknown' } : {}),
+        ...(typeof raw?.uploadStarted === 'boolean' ? { uploadStarted: raw.uploadStarted } : {}),
         ...(raw?.notStarted === true ? { commandDispatched: false, uploadStarted: false, uploadOutcome: 'not-started' } : {}),
         ...(['cloud', 'local'].includes(raw?.firmwareBackend) ? { firmwareBackend: raw.firmwareBackend } : {}),
         ...(typeof raw?.firmwareBuildRequestId === 'string' ? { firmwareBuildRequestId: raw.firmwareBuildRequestId } : {}),
