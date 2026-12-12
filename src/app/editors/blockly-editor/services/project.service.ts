@@ -38,7 +38,7 @@ import { isAilyLibraryPackageName } from '@shared/public-api';
 import { settleLinkedProjectEnvironment } from '../../../integrations/blockly/environment-settlement';
 import { describeRuntimeRecovery, runtimeRecoveryInput, runtimeRecoveryLibraries, type RuntimeRecoveryDescription,
   type RuntimeRecoveryRecord } from './blockly-library-runtime-recovery';
-import { BlocklyProjectModelError } from './blockly-project-model';
+import { BlocklyProjectModelError, sameBlocklyDocumentForUnsavedCheck } from './blockly-project-model';
 
 export type OwnedBlocklyDocumentMutation = (lease: BlocklyWorkspaceEditLease,
   assertCurrent: () => void, publication: NativeSaveOperationRef) => Promise<void>;
@@ -218,7 +218,7 @@ export class _ProjectService {
     if (this.blocklyService.captureProjectSnapshot().revision !== revision || window['fs'].readFileSync(path, 'utf8') !== diskText) {
       throw new Error('Project changed while checking unsaved state. Please retry.');
     }
-    return canonicalProjectJsonStringify(memory) !== canonicalProjectJsonStringify(this.blocklyService.normalizeProjectAbi(materialized));
+    return !sameBlocklyDocumentForUnsavedCheck(memory, this.blocklyService.normalizeProjectAbi(materialized));
   }
 
   /** Called only by the authoritative open path, never an ABS draft/rollback. */

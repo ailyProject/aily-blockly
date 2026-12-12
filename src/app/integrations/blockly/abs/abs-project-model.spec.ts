@@ -44,6 +44,9 @@ describe('pure Blockly page/shared ownership', () => {
     expect(revision.observe(normalizeBlocklyOwnership(input))).toBe(before);
     input.pages[0].viewState.scrollX = 0.001;
     expect(revision.observe(normalizeBlocklyOwnership(input))).toBe(before + 1);
+    input.pages[0].viewState.scrollX = 0.5;
+    expect(revision.observe(normalizeBlocklyOwnership(input))).toBe(before + 2);
+    expect(JSON.parse(revision.documentText!).pages[0].viewState.scrollX).toBe(0.5);
   });
   it('shares definitions, keeps calls page-owned, and never infers a role from a prefix', () => {
     const input = source();
