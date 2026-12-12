@@ -48,6 +48,7 @@ export interface AbsUnpublishedDocumentSave {
   attachment: AbsProjectAttachment; originalExecutor: AbsStorageExecutor; observerExecutor: AbsStorageExecutor;
   oldWriter: AbsStorageExecutorObservation & { state: 'exited' };
   snapshotHash: string;
+  retiredBeforeSourceStage?: true;
   saved: { abiHash: string | null; absHash: string | null; mapHash: string | null;
     committedHash: string | null; operationPointerHash: string };
 }
@@ -95,11 +96,11 @@ export class AbsOperationJournal {
    * its dead parent did not publish source, not that Working was restored. */
   async inspectUnpublishedDocumentSave(ref: NativeSaveOperationRef, guard: () => void): Promise<AbsUnpublishedDocumentSave | null> {
     if (!this.port.observeExecutor) return null;
-    return this.port.withLock(storage => this.inspectUnpublishedSaveLocked(ref, guard, storage));
+    return this.port.withLock(storage => this.inspectUnpublishedSaveLocked(ref, guard, storage, 'linked-environment'));
   }
 
   private async inspectUnpublishedSaveLocked(ref: NativeSaveOperationRef, guard: () => void, storage: AbsSyncStorageAccess,
-    requireRestoredPreimage = false): Promise<AbsUnpublishedDocumentSave | null> {
+    scope?: 'linked-environment' | 'restored-preimage'): Promise<AbsUnpublishedDocumentSave | null> {
     const context = nativeSaveCapability(this.port);
     guard();
     const original = await readNativeSaveRequest({ ...context, read: key => storage.read(key) }, this.project, ref.request);
@@ -107,17 +108,24 @@ export class AbsOperationJournal {
     const pointerText = await storage.read(currentKey);
     if (pointerText === null) return null;
     const pointer = this.pointer(pointerText);
-    if (pointer.id !== ref.operationId || pointer.hash !== original.snapshotHash || pointer.state === 'completed') return null;
+    if (pointer.id !== ref.operationId || pointer.hash !== original.snapshotHash) return null;
+    const retired = pointer.state === 'completed';
+    const requireRestoredPreimage = scope === 'restored-preimage';
+    // Older editors could retire a rejected board save on explicit discard
+    // without settling its environment. The pointer alone proves no outcome.
+    if (retired && (scope !== 'linked-environment' || ref.request.operation !== 'project_save'
+      || original.sourceStageVersion !== 1 || pointer.sourceCommitted !== undefined || pointer.sourceAbiHash !== undefined)) return null;
     if (requireRestoredPreimage && (pointer.state !== 'restored' || pointer.sourceCommitted !== undefined)) return null;
     const source = await this.unpublishedSource(storage, pointerText, original.snapshot, guard);
-    if (!source || requireRestoredPreimage && source.saved.absHash !== await hashNullable(original.snapshot.disk.abs)) return null;
+    if (!source || retired && source.staged !== null
+      || (retired || requireRestoredPreimage) && source.saved.absHash !== await hashNullable(original.snapshot.disk.abs)) return null;
     const oldWriter = await this.port.observeExecutor!(ref.executor);
     if (!exitedApplicationWriter(oldWriter) || !await source.unchanged()
       || absJson(await this.port.observeExecutor!(ref.executor)) !== absJson(oldWriter)) return null;
     guard();
     return { version: 1, kind: 'source-not-published', requestId: ref.request.requestId, operationId: ref.operationId,
       attachment: context.attachment, originalExecutor: ref.executor, observerExecutor: context.executor,
-      oldWriter, snapshotHash: original.snapshotHash, saved: source.saved };
+      oldWriter, snapshotHash: original.snapshotHash, saved: source.saved, ...(retired ? { retiredBeforeSourceStage: true } : {}) };
   }
 
   /** A recovered view can close the original History request without publishing its target. */
@@ -132,7 +140,7 @@ export class AbsOperationJournal {
   }
 
   private async settleRestoredHistorySaveLocked(ref: NativeSaveOperationRef, guard: () => void, storage: AbsSyncStorageAccess): Promise<boolean> {
-    if (!await this.inspectUnpublishedSaveLocked(ref, guard, storage, true)) return false;
+    if (!await this.inspectUnpublishedSaveLocked(ref, guard, storage, 'restored-preimage')) return false;
     const locked: AbsSyncStoragePort = { ...this.port, read: key => storage.read(key), withLock: action => action(storage) };
     await new NativeSavePublications(locked, this.project).completeNativeSave(ref, {
       projectSaved: false, generatedCodePublished: false, partial: false, publication: { status: 'NOT_COMMITTED' },

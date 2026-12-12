@@ -44,6 +44,8 @@ export interface ProjectSaveOutcome {
   code?: string;
   error?: string;
   diagnostic?: ProjectSaveDiagnostic;
+  /** Both the original dependencies and in-memory Working document were read back. */
+  environmentRolledBack?: true;
   /** Recovery copies establish ABS only after loading a fresh target runtime. */
   projectionPending?: boolean;
   recoverySource?: ProjectRecoverySource;

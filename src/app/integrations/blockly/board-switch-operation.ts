@@ -17,7 +17,8 @@ function publicationFacts(value: unknown): Record<string, unknown> {
   const source = value as Record<string, unknown>;
   return Object.fromEntries(['projectSaved', 'generatedCodePublished', 'partial', 'publication', 'requiresReload',
     'evidence', 'warnings', 'generation', 'projectionReceipt', 'absPersistence', 'finalValidation', 'environment',
-    'saveReceipt', 'publicationObservation'].filter(key => Object.hasOwn(source, key)).map(key => [key, source[key]]));
+    'saveReceipt', 'publicationObservation', 'diagnostic', 'environmentRolledBack']
+    .filter(key => Object.hasOwn(source, key)).map(key => [key, source[key]]));
 }
 
 export async function switchProjectBoard(input: Record<string, unknown>, port: BoardSwitchPort): Promise<Record<string, any>> {
@@ -65,11 +66,16 @@ export async function switchProjectBoard(input: Record<string, unknown>, port: B
       guidance: 'Board template options were reset when switching. Existing project source and user libraries are retained; verify their compatibility before editing/building.' };
   } catch (error) {
     const code = (error as any)?.code;
-    return { ...publicationFacts(publication ?? error), ...base, ok: false, changed: changed ? true : changeAttempted ? null : false,
-      stateMayHaveChanged: changeAttempted, code,
+    const facts = publicationFacts(publication ?? error);
+    const rolledBack = facts['environmentRolledBack'] === true;
+    const incompatible = rolledBack && code === 'ABS_FIELD_OPTION_INVALID';
+    return { ...facts, ...base, ok: false, changed: changed ? true : changeAttempted && !rolledBack ? null : false,
+      stateMayHaveChanged: changeAttempted && !rolledBack, code,
       reason: code === 'PROJECT_RELOAD_REJECTED' ? 'project_reload_rejected' : code === 'PROJECT_OPERATION_BUSY' ? 'project_operation_busy' : 'board_switch_failed',
       message: error instanceof Error ? error.message : String(error),
-      recovery: { automaticRetry: false, action: 'resolve_host_lifecycle_error' },
-      guidance: 'Inspect the current project/board state before retrying. A failed switch is not proof of rollback; do not use lib_add/lib_remove or edit package.json to switch boards.' };
+      recovery: { automaticRetry: false, action: incompatible ? 'resolve_incompatible_board_field' : 'resolve_host_lifecycle_error' },
+      guidance: incompatible
+        ? 'The original board and Working document were restored. Inspect the affected block and both boards. If the user intent permits, choose a valid compatible value or replace the block, verify the edit, then switch with a new request. Do not retry unchanged input.'
+        : 'Inspect the current project/board state before retrying. A failed switch is not proof of rollback; do not use lib_add/lib_remove or edit package.json to switch boards.' };
   }
 }

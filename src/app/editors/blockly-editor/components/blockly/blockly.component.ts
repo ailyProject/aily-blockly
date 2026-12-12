@@ -9,7 +9,7 @@ import { Subject, combineLatest } from 'rxjs';
 
 import { debounceTime, takeUntil, map, distinctUntilChanged, pairwise, startWith } from 'rxjs/operators';
 import { TranslateService } from '@ngx-translate/core';
-import { NoticeService } from '@core/app-shell/public-api';
+import { hasOperationFailureNotice, NoticeService } from '@core/app-shell/public-api';
 import { AuthService } from '@core/auth/public-api';
 import { NzMessageService } from 'ng-zorro-antd/message';
 import { normalizeLanguageCode, type SupportedLanguageCode } from '../../../../utils/language-code';
@@ -838,7 +838,7 @@ export class BlocklyComponent implements OnInit, AfterViewInit, OnDestroy {
       let isHandlingError = false;
       console.error = ((originalError) => {
         return (message, ...args) => {
-          if ([message, ...args].some(hasBlocklyProjectLoadNotice)) {
+          if ([message, ...args].some(value => hasBlocklyProjectLoadNotice(value) || hasOperationFailureNotice(value))) {
             originalError.apply(console, [message, ...args]);
             return;
           }

@@ -8,7 +8,7 @@ import { mergeAbsHistoryDocument } from './abs-history-document';
 import { restoreObservedProgramMap } from './abs-derived-map-recovery';
 import { assertProgramDriftObservation, assertProgramDriftShape, type AbsProgramDriftObservation } from './abs-program-drift';
 import type { HistoryEnvironmentPlan } from '../history-environment';
-import { settleLinkedProjectEnvironment } from '../environment-settlement';
+import { findLinkedProjectEnvironment, settleLinkedProjectEnvironment } from '../environment-settlement';
 import { observeRuntimePublication } from './abs-runtime-publication-observation';
 import { AbsOperationJournal, type NativeSaveOperationRef } from './abs-operation-journal';
 import { prepareWorkspaceMigrationProof, verifyWorkspaceMigrationRecord } from './abs-workspace-migration';
@@ -268,16 +268,17 @@ export class AbsWorkspaceSyncService {
       const checkpoint: AbsDocumentSaveCheckpoint = { journal, id: admitted.ref.operationId, native: { ref: admitted.ref, application } };
       let transformed = false;
       let historyTarget: AbsHistoryAuthorTarget | undefined;
+      const assertOwner = () => {
+        lease.assertCurrent();
+        if (this.project.currentProjectPath !== path || this.editor.workspace !== initialContext.workspace
+          || projectDataRuntime.getSessionToken() !== initialContext.session)
+          throw new AbsSyncError('ABS_CONTEXT_STALE', 'The runtime mutation changed its project or workspace owner.');
+        this.project.assertProjectDirectory?.(path);
+      };
       try {
         if (change) {
           // Runtime replacement is an owned phase, not permission for a stale
           // root/workspace or a second editor operation to adopt this request.
-          const assertOwner = () => {
-            lease.assertCurrent();
-            if (this.project.currentProjectPath !== path || this.editor.workspace !== initialContext.workspace)
-              throw new AbsSyncError('ABS_CONTEXT_STALE', 'The runtime mutation changed its project or workspace owner.');
-            this.project.assertProjectDirectory?.(path);
-          };
           guard();
           const historyDocument = history ? await this.prepareHistoryDocument(history, document, disk, store, guard) : undefined;
           const target = historyDocument?.document;
@@ -337,33 +338,49 @@ export class AbsWorkspaceSyncService {
         return { outcome, ref: admitted.ref, project, identity, port, linkedEnvironmentError };
       } catch (error) {
         if (background) console.warn('Background project save failed:', error instanceof Error ? error.stack : error);
-        // Only a fully unchanged source and a restored latest Working view can
-        // obtain a durable NOT_COMMITTED terminal. The journal checks source
-        // bytes/head/prepared again under its lock; uncertainty stays retained.
+        // The journal checks the source preimage under its lock. A linked
+        // change must restore the original definitions before reading back Working.
         try {
-          context.assertCurrent(); lease.assertCurrent();
-          const current = await store.captureDisk();
-          if (absJson(current) !== absJson(disk) || await store.inspectPending()) throw error;
-          if (transformed) await this.editor.restoreProjectWorkspaceSnapshotSettled(before.document, lease,
-            () => { context.assertCurrent(); lease.assertCurrent(); },
-            composeBlocklyPage(before.document, context.scope.pageId).blocks.blocks.map(block => block.id));
-          if (!background) assertProjectLoadPreserved(before.document, this.editor.captureProjectSnapshot(lease).document);
+          const runtimeChange = transformed && change && 'runtime' in change;
+          const guard = runtimeChange ? assertOwner : () => { context.assertCurrent(); lease.assertCurrent(); };
+          guard();
+          if (runtimeChange) storageGuard = guard;
+          const rollbackStore = runtimeChange ? new AbsBaselineStore(port, context.scope) : store;
+          const current = await rollbackStore.captureDisk();
+          if (absJson(current) !== absJson(disk) || await rollbackStore.inspectPending()) throw error;
+          const linked = runtimeChange
+            ? await findLinkedProjectEnvironment(project, admitted.ref, guard) : undefined;
           const failure: NativeSaveResultFacts = { projectSaved: false, generatedCodePublished: false, partial: false,
             publication: { status: 'NOT_COMMITTED' }, requiresReload: false,
             code: typeof (error as any)?.code === 'string' ? (error as any).code : 'ABS_NATIVE_SAVE_FAILED',
-            error: error instanceof Error ? error.message : String(error) };
-          await application.completeNativeSave(admitted.ref, failure, context.assertCurrent);
-          await journal.restored(admitted.ref.operationId, context.assertCurrent);
+            error: error instanceof Error ? error.message : String(error),
+            ...(error instanceof AbsSyncError && error.diagnostic ? {
+              diagnostic: { code: error.code, message: error.message, blockIds: error.blockIds },
+            } : {}) };
+          if (linked) {
+            // The intact source preimage proves noncommit under the native
+            // lock. Restore the old field definitions before loading Working.
+            await application.completeNativeSave(admitted.ref, failure, guard);
+            if (!await settleLinkedProjectEnvironment(project, guard, admitted.ref, undefined, 'NOT_COMMITTED')) throw error;
+            await this.project.restoreRolledBackEnvironmentRuntime(before.document, lease, guard, linked.requestId);
+            assertProjectLoadPreserved(before.document, this.editor.captureProjectSnapshot(lease).document);
+            await journal.restored(admitted.ref.operationId, guard);
+            return { facts: failure, ref: admitted.ref, project, identity, port, environmentRolledBack: true };
+          }
+          if (transformed) await this.editor.restoreProjectWorkspaceSnapshotSettled(before.document, lease, guard,
+            composeBlocklyPage(before.document, context.scope.pageId).blocks.blocks.map(block => block.id));
+          if (!background) assertProjectLoadPreserved(before.document, this.editor.captureProjectSnapshot(lease).document);
+          await application.completeNativeSave(admitted.ref, failure, guard);
+          await journal.restored(admitted.ref.operationId, guard);
           if (history?.history.environment?.localSources) {
-            const guard = () => { context.assertCurrent(); lease.assertCurrent(); };
             if (await settleLinkedProjectEnvironment(project, guard, admitted.ref, undefined, 'NOT_COMMITTED')) {
-              await this.project.restoreRolledBackHistoryRuntime(before.document, lease, guard, history.history.environment.requestId);
+              await this.project.restoreRolledBackEnvironmentRuntime(before.document, lease, guard, history.history.environment.requestId);
             }
           }
           return { facts: failure, ref: admitted.ref, project, identity, port };
-        } catch {
-          // An already written ABI or unavailable readback cannot be re-labelled
-          // as failed-before-commit. Recovery continues from the exact journal.
+        } catch (rollbackError) {
+          // An unverified rollback leaves the original recovery records available.
+          if (rollbackError !== error) console.warn('Original project publication recovery did not complete:', rollbackError);
           throw error;
         }
       }
@@ -373,7 +390,10 @@ export class AbsWorkspaceSyncService {
       if (response?.saveReceipt.state === 'completed' && response.result) return response.result as unknown as ProjectSaveOutcome;
       throw new AbsSyncError('ABS_NATIVE_SAVE_PENDING', 'The exact native save is retained; observe it without starting another writer.');
     }
-    if ('facts' in prepared && prepared.facts) return nativeSaveResult(prepared.project, prepared.identity, prepared.facts);
+    if ('facts' in prepared && prepared.facts) return {
+      ...nativeSaveResult(prepared.project, prepared.identity, prepared.facts),
+      ...(prepared.environmentRolledBack ? { environmentRolledBack: true } : {}),
+    };
     const result = prepared.outcome!;
     let dependencyError = prepared.linkedEnvironmentError;
     try {

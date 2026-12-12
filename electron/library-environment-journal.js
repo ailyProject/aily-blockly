@@ -117,13 +117,13 @@ function matchesOriginalProgram(root, access, original, actual) {
   return unchanged && (original['project.abs'] === actual['project.abs'] || matchesAuthorDraftProgram(root, access, actual));
 }
 
-/** An admitted successor may retain a different author draft from the one it
- * opened with. Check its immutable request and source snapshot under Main's lock. */
-function matchesNativeSuccessor(root, access, pointer, successor, actual) {
-  const ref = successor?.ref, requestId = ref?.request?.requestId;
-  if (successor?.kind !== 'native-admission' || ref?.request?.version !== 2
+/** A native admission may retain a separate author draft. Verify its
+ * immutable request and source snapshot under Main's lock. */
+function matchesNativeAdmission(root, access, pointer, ref, snapshotHash, actual, requireStageProtocol = false) {
+  const requestId = ref?.request?.requestId;
+  if (ref?.request?.version !== 2
     || typeof requestId !== 'string' || !/^pub2-[A-Za-z0-9][A-Za-z0-9._:-]{0,121}$/.test(requestId)
-    || ref.operationId !== pointer.id || successor.snapshotHash !== pointer.hash
+    || ref.operationId !== pointer.id || snapshotHash !== pointer.hash
     || !['pending', 'restored', 'completed'].includes(pointer.state) || !same(ref.attachment, access.attachment)) return false;
   const folder = path.join(root, '.aily/abs-sync/recoveries');
   const snapshotBytes = access.readRegular(path.join(folder, `operation-${pointer.id}.json`));
@@ -135,7 +135,8 @@ function matchesNativeSuccessor(root, access, pointer, successor, actual) {
     || !same(snapshot.nativeSave, ref.request) || !same(snapshot.attachment, ref.attachment) || !same(snapshot.executor, ref.executor)
     || index?.version !== 2 || index.kind !== 'native-save' || index.project !== root || index.operationId !== pointer.id
     || index.snapshotHash !== pointer.hash || !same(index.request, ref.request)
-    || !same(index.attachment, ref.attachment) || !same(index.executor, ref.executor)) return false;
+    || !same(index.attachment, ref.attachment) || !same(index.executor, ref.executor)
+    || requireStageProtocol && (snapshot.sourceStageVersion !== 1 || index.sourceStageVersion !== 1)) return false;
 
   const hash = value => typeof value === 'string' ? digest(value) : value === null ? null : undefined;
   const committed = pointer.sourceCommitted ?? snapshot.committed, disk = snapshot.disk;
@@ -383,7 +384,7 @@ class LibraryEnvironmentJournal {
       || ref.executor?.hostPid !== storageExecutor().hostPid || observeStorageExecutor(ref.executor).state === 'exited'
       || pointer?.version !== 1 || !/^[0-9a-f-]{36}$/.test(pointer.id || '') || pointer.id !== ref.operationId
       || pointer.state !== 'pending' || !/^sha256:[0-9a-f]{64}$/.test(pointer.hash || '')
-      || !matchesNativeSuccessor(root, access, pointer, { kind: 'native-admission', ref, snapshotHash: pointer.hash }, actual)) {
+      || !matchesNativeAdmission(root, access, pointer, ref, pointer.hash, actual)) {
       throw fail('Local library sources must belong to the exact admitted History environment.');
     }
     assertCurrent();
@@ -759,7 +760,8 @@ class LibraryEnvironmentJournal {
         const published = successor?.kind === 'complete-published-successor' && /^sha256:[0-9a-f]{64}$/.test(saved?.committedHash || '')
           && saved.committedHash !== operation.record.programSource['.aily/abs-sync/committed.json'];
         if (successor?.version === 1 && same(successor.attachment, ref.attachment) && same(actual, stamped)
-          && (published || matchesNativeSuccessor(root, access, pointer, successor, actual))) {
+          && (published || successor.kind === 'native-admission'
+            && matchesNativeAdmission(root, access, pointer, successor.ref, successor.snapshotHash, actual))) {
           immutable(resolution, { version: 1, requestId: request.requestId, status: 'superseded', programRef: ref,
             successor, candidateApplied: false });
           return { ...this.observe(root, request.requestId), current: false, superseded: true };
@@ -787,10 +789,25 @@ class LibraryEnvironmentJournal {
       '.aily/abs-sync/operation.json': fact.saved?.operationPointerHash };
     const access = createProjectFileAccess(root, root);
     const actual = programSource(root, access), pointer = programPointer(root, access), original = operation.record.programPointer;
+    const retired = pointer?.state === 'completed' && fact.retiredBeforeSourceStage === true;
     if (!original || pointer?.version !== 1 || pointer.id !== ref.operationId || pointer.id !== original.id
-      || pointer.hash !== original.hash || pointer.hash !== fact.snapshotHash || !['pending', 'restored'].includes(pointer.state)
+      || pointer.hash !== original.hash || pointer.hash !== fact.snapshotHash || (!retired && !['pending', 'restored'].includes(pointer.state))
       || !same(actual, expected) || !matchesOriginalProgram(root, access, source, actual)) {
       throw fail('The unpublished source or recovery pointer changed after native observation.');
+    }
+    if (retired) {
+      const environment = this.observe(root, request.requestId, { forRollback: true });
+      const recoveries = path.join(root, '.aily/abs-sync/recoveries');
+      const hasPublication = ['application-', 'application-commit-', 'application-result-'].some(prefix =>
+        access.readRegular(path.join(recoveries, `${prefix}${pointer.id}.json`)) !== null);
+      if (ref.request.operation !== 'project_save' || observation.state !== 'pending' || !same(observation.ref, ref)
+        || original.state !== 'pending' || !same(pointer, { ...original, state: 'completed' })
+        || actual['project.abs'] !== source['project.abs'] || hasPublication
+        || access.readRegular(path.join(root, '.aily/abs-sync/prepared.json')) !== null
+        || !environment.current || !['completed', 'restored'].includes(environment.status)
+        || !matchesNativeAdmission(root, access, pointer, ref, fact.snapshotHash, actual, true)) {
+        throw fail('The retired save no longer proves an unpublished original environment.');
+      }
     }
     const restored = this.restoreLinked(root, operation, assertCurrent);
     assertCurrent();

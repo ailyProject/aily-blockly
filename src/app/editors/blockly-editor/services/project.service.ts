@@ -111,7 +111,7 @@ export class _ProjectService {
     await this.rebuildOwnedEnvironment(targetDocument, lease, guard, environment.requestId);
   }
 
-  async restoreRolledBackHistoryRuntime(document: BlocklyProjectDocument, lease: BlocklyWorkspaceEditLease,
+  async restoreRolledBackEnvironmentRuntime(document: BlocklyProjectDocument, lease: BlocklyWorkspaceEditLease,
     guard: () => void, requestId: string): Promise<void> {
     await this.rebuildOwnedEnvironment(document, lease, guard, requestId, 'restored');
   }

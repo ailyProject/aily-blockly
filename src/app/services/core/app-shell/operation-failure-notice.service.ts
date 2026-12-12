@@ -40,6 +40,11 @@ interface OperationFailureRecord {
 }
 
 const MAX_DETAIL = 12_000;
+const reportedOperationFailures = new WeakSet<object>();
+
+export function hasOperationFailureNotice(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && reportedOperationFailures.has(error);
+}
 
 function redact(text: string): string {
   return text
@@ -145,6 +150,7 @@ export class OperationFailureNoticeService {
       },
     };
     this.notice.updateOwned(owner, record.notice);
+    if (typeof failure.error === 'object' && failure.error !== null) reportedOperationFailures.add(failure.error);
   }
 
   resolve(operation: string, stage: string, target: NonNullable<OperationFailure['target']>): void {

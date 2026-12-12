@@ -658,6 +658,56 @@ describe('v2 actual workspace generation coordinator', () => {
     } finally { window['libraryDependencies'] = previous; }
   });
 
+  it('restores the linked environment before reconstructing an incompatible board switch', async () => {
+    await service.exportGeneration({ save: true });
+    roots().setFieldValue('unsaved edit', 'TEXT');
+    const working = editor.captureProjectSnapshot().document;
+    const abi = disk.get('project.abi');
+    const previous = window['libraryDependencies'];
+    const events: string[] = [];
+    let pending: any[] = [];
+    window['libraryDependencies'] = {
+      environmentVersion: 2,
+      pendingEnvironment: async () => pending,
+      settleLinkedEnvironment: async (_path, original) => {
+        expect(original.programRef).toEqual(pending[0].programRef);
+        expect(original.observation.result.publication.status).toBe('NOT_COMMITTED');
+        expect(JSON.parse(disk.get('operation.json')!).state).toBe('pending');
+        expect(disk.get('project.abi')).toBe(abi);
+        events.push('environment');
+        pending = [];
+      },
+    };
+    const restoreOldRuntime = spyOn(project, 'restoreRolledBackEnvironmentRuntime')
+      .and.callFake(async (document, lease, guard, requestId) => {
+        expect(events).toEqual(['environment']);
+        expect(requestId).toBe('rejected-board-environment');
+        lease.assertCurrent(); guard();
+        await editor.loadProjectDocumentSettled(document, lease, guard);
+        events.push('working');
+      });
+    const request = { version: 2 as const, requestId: `pub2-${crypto.randomUUID()}`, operation: 'project_save' as const,
+      input: { kind: 'board-switch' as const, boardName: '@aily-project/board-test' } };
+    try {
+      const result = await project.publishRuntimeMutation(scope.projectKey, async (_lease, _guard, programRef) => {
+        pending = [{ requestId: 'rejected-board-environment', programRef }];
+        roots().setFieldValue('new-board-runtime', 'TEXT');
+        throw Object.assign(new Error('Unsupported board field'), { code: 'ABS_FIELD_OPTION_INVALID' });
+      }, request);
+      expect(result.environmentRolledBack).toBeTrue();
+      expect(result.code).toBe('ABS_FIELD_OPTION_INVALID');
+      expect(result.projectSaved).toBeFalse();
+      expect(restoreOldRuntime).toHaveBeenCalledTimes(1);
+      expect(events).toEqual(['environment', 'working']);
+      expect(editor.captureProjectSnapshot().document).toEqual(working);
+      expect(disk.get('project.abi')).toBe(abi);
+      expect(JSON.parse(disk.get('operation.json')!).state).toBe('restored');
+      const nextSave = await project.save(scope.projectKey);
+      expect(nextSave.projectSaved).toBeTrue();
+      expect(disk.get('project.abi')).toContain('unsaved edit');
+    } finally { window['libraryDependencies'] = previous; }
+  });
+
   it('R2 History object transport allows viewport changes through undo redo and observes completed IDs without reading objects', async () => {
     const savedA = await service.exportGeneration({ save: true }), sourceA = disk.get('project.abs')!;
     roots().setFieldValue('after', 'TEXT');
@@ -789,7 +839,7 @@ describe('v2 actual workspace generation coordinator', () => {
       expect(roots().getFieldValue('TEXT')).toBe('before');
       throw Object.assign(new Error('runtime readback failed'), { code: 'LIBRARY_ENVIRONMENT_UNCERTAIN' });
     });
-    spyOn(project, 'restoreRolledBackHistoryRuntime').and.callFake(async (_document, lease, guard, original) => {
+    spyOn(project, 'restoreRolledBackEnvironmentRuntime').and.callFake(async (_document, lease, guard, original) => {
       lease.assertCurrent(); guard();
       expect(original).toBe(requestId);
       expect(pending).toEqual([]);

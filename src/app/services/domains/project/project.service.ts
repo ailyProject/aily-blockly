@@ -4683,7 +4683,7 @@ export class ProjectService {
       return result;
     }, request);
     if (!outcome.projectSaved || outcome.partial) throw Object.assign(new Error(outcome.error || 'Board environment/source publication is incomplete.'), outcome,
-      { environment, candidateApplied: false });
+      { ...(outcome.environmentRolledBack ? {} : { environment }), candidateApplied: false });
     if (!current()) throw new Error('Project changed after board source publication.');
     return { ...outcome, environment, candidateApplied: false };
   }
@@ -6199,11 +6199,13 @@ export class ProjectService {
     let coderAttachment: ProjectStorageAttachment | undefined;
     const reportFailure = (error: unknown, stage: string, retry?: () => Promise<void>) => {
       if (!projectPath || this.currentProjectPath !== projectPath) return;
+      const restored = typeof error === 'object' && error !== null
+        && 'environmentRolledBack' in error && error.environmentRolledBack === true;
       this.operationFailures?.report({
         operation: 'board-switch',
         title: this.translate.instant('PROJECT.BOARD_SWITCH_FAILED').replace(/[:：]\s*$/, ''),
         error, projectPath, stage,
-        target: { boardName: boardInfo.name, boardVersion: boardInfo.version },
+        target: { boardName: boardInfo.name, boardVersion: boardInfo.version, ...(restored && { environmentRolledBack: true }) },
         ...(retry && { retry }),
       });
     };
@@ -6402,11 +6404,11 @@ export class ProjectService {
       return nativePublication;
     } catch (error) {
       this.rejectBoardSwitchReload(error);
-      console.error('切换开发板失败:', error);
       if (this.boardSwitchNotice === notice) {
         this.clearBoardSwitchMessage();
         reportFailure(error, stage, reloadTarget && this.captureCoderBoardReloadRetry(reloadTarget));
       }
+      console.error('切换开发板失败:', error);
       throw error;
     } finally {
       this.isBoardSwitchInProgress = false;

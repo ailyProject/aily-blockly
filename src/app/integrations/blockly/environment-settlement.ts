@@ -17,6 +17,19 @@ interface LinkedEnvironmentHost {
     & { successor?: Awaited<ReturnType<typeof inspectEnvironmentSuccessor>> }): Promise<unknown>;
 }
 
+export async function findLinkedProjectEnvironment(project: string, ref: NativeSaveOperationRef,
+  guard: () => void): Promise<LinkedEnvironmentReference | undefined> {
+  const host = window['libraryDependencies'];
+  if (host?.environmentVersion !== 2 || typeof host.pendingEnvironment !== 'function') return undefined;
+  const pending = (await host.pendingEnvironment(project) as LinkedEnvironmentReference[])
+    .filter(item => item.programRef.request.requestId === ref.request.requestId);
+  guard();
+  if (!pending.length) return undefined;
+  if (pending.length !== 1 || absJson(pending[0].programRef) !== absJson(ref))
+    throw new Error('The linked environment no longer identifies the original source publication.');
+  return pending[0];
+}
+
 /** Only a read may outlive this wait. Native journal writes keep their own
  * transaction ownership until completion. */
 export async function observeOpenEnvironment<T>(read: () => Promise<T>, signal?: AbortSignal): Promise<T> {

@@ -261,6 +261,8 @@ export class AilyChatDemandSessionService {
       if (!isCurrent()) throw new Error('原工程已切换，请先核对操作结果。');
     };
     const serialBusy = evidence.operation === 'firmware.upload' && evidence.code === 'SERIAL_PORT_BUSY';
+    const boardFieldConflict = developmentMode === 'blockly' && evidence.operation === 'board-switch'
+      && evidence.code === 'ABS_FIELD_OPTION_INVALID' && evidence.target?.['environmentRolledBack'] === true;
     const { port, ownerPid, ownerName } = evidence.target ?? {};
     const confirmation: HostDemandSessionRequest['operationRepairConfirmation'] = serialBusy && typeof port === 'string' && port
       ? { kind: 'serial-port-release', port, ...(typeof ownerPid === 'number' && typeof ownerName === 'string'
@@ -275,9 +277,13 @@ export class AilyChatDemandSessionService {
         : retry
         ? '可使用 host_operation_repair 执行此次已授权、绑定原目标的恢复步骤。先结合失败阶段诊断，需要时调用一次，然后核对结果。'
         : '当前未签发宿主重试。使用当前可用工具诊断和进行可验证的修正。若操作结果未知，先检查，不要盲目重做。',
+      ...(boardFieldConflict ? [
+        '宿主已核对原开发板和编辑中的积木均已恢复。用工程工具检查受影响的所有同类字段，并用开发板工具确认目标板。根据项目中已知的硬件用途确定映射，保留其余积木和设置。',
+        '如果两块板的下拉值没有交集，且对应积木输入支持两板通用的表达式，可先用通用表达式保留程序结构，通过工程工具保存后再用 board_switch 切板。切板完成后设置目标板的原生值，保存并重开核对。迁移中间态不运行或烧录。硬件用途不明确时，保留原工程并询问。',
+      ] : []),
       '报告实际修正和核验结果。遇到登录、系统权限或目标冲突等阻塞，说明用户需要执行的具体步骤。',
       JSON.stringify({ operation: evidence.operation.slice(0, 100), stage: evidence.stage?.slice(0, 100),
-        ...(serialBusy ? { target: evidence.target } : {}),
+        ...(serialBusy || boardFieldConflict ? { target: evidence.target } : {}),
         code: evidence.code?.slice(0, 100), detail: evidence.detail.slice(0, 12_000) }),
     ].join('\n\n');
     return this.startDemandSession({ kind: 'operation-repair', title: evidence.title.slice(0, 160),

@@ -1,6 +1,6 @@
 import type { AbsDiskSnapshot, AbsProjectAttachment, AbsStorageExecutor, AbsSyncStoragePort } from './abs-baseline-store';
 import type { AbsGenerationEvidence } from './abs-generation-protocol';
-import type { ProjectPublicationOperation } from '@domain/project/public-api';
+import type { ProjectPublicationOperation, ProjectSaveDiagnostic } from '@domain/project/public-api';
 import type { AbsBlockState, AbsBlockStateUpdateRequest } from './abs-block-state';
 import { absJson, hashAbsText } from './abs-identity-map';
 import { readSaveSnapshot } from './abs-save-snapshot';
@@ -35,6 +35,7 @@ export interface NativeSaveFailureFacts {
   projectSaved: false; generatedCodePublished: false; partial: false;
   publication: { status: 'NOT_COMMITTED'; generation?: string };
   requiresReload: false; code: string; error?: string; cancelled?: boolean; warnings?: readonly string[];
+  diagnostic?: ProjectSaveDiagnostic;
   evidence?: never;
   blockState?: never;
   acceptedSource?: never;
