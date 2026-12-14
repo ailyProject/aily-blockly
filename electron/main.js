@@ -4538,7 +4538,58 @@ app.on("activate", async () => {
 // 用于嵌入的iframe打开外部链接
 app.on('web-contents-created', (event, contents) => {
   // 处理iframe中的链接点击
-  contents.setWindowOpenHandler(({ url }) => {
+  contents.setWindowOpenHandler(({ url, frameName }) => {
+    if (frameName === 'aily-header-menu' && url === 'about:blank' && isCurrentMainRenderer(contents)) {
+      const owner = mainWindow;
+
+      return {
+        action: 'allow',
+        createWindow(options) {
+          // The popup shares its opener's DOM access but paints above the simulator.
+          const layer = new WebContentsView(options);
+          const popup = layer.webContents;
+          const resize = () => {
+            const { width, height } = owner.getContentBounds();
+
+            layer.setBounds({ x: 0, y: 0, width, height });
+          };
+
+          const detach = () => {
+            owner.removeListener('resize', resize);
+            contents.ipc.removeListener('dismiss-header-menu', dismiss);
+            contents.removeListener('did-start-navigation', onNavigation);
+
+            if (!owner.isDestroyed()) owner.contentView.removeChildView(layer);
+          };
+
+          const dismiss = () => {
+            popup.removeListener('destroyed', detach);
+            detach();
+            popup.close({ waitForBeforeUnload: false });
+          };
+
+          const onNavigation = (_event, _url, inPlace, mainFrame) => {
+            if (mainFrame && !inPlace) dismiss();
+          };
+
+          layer.setBackgroundColor('#00000000');
+          owner.contentView.addChildView(layer);
+          resize();
+          owner.on('resize', resize);
+          contents.ipc.on('dismiss-header-menu', dismiss);
+          contents.on('did-start-navigation', onNavigation);
+
+          popup.setZoomFactor(contents.getZoomFactor());
+          popup.on('will-navigate', event => event.preventDefault());
+          popup.setWindowOpenHandler(() => ({ action: 'deny' }));
+          popup.once('destroyed', detach);
+          popup.focus();
+
+          return popup;
+        },
+      };
+    }
+
     shell.openExternal(url);
 
     return { action: 'deny' }; // 阻止在Electron中打开

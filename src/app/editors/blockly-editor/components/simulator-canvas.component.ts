@@ -126,15 +126,12 @@ export class SimulatorCanvasComponent implements BrowserCanvas, OnDestroy {
   private observe(): void {
     this.resize.observe(this.element);
     document.addEventListener('visibilitychange', this.schedule);
-
-    // Angular menus and modal backdrops cannot paint over a native child view.
-    const header = document.querySelector('app-header');
-    if (header) this.popups.observe(header, { childList: true });
     this.popups.observe(this.overlays.getContainerElement(), { childList: true });
   }
 
   private geometry() {
-    const covered = document.querySelector('app-header > app-menu, .cdk-overlay-backdrop');
+    const covered = this.overlays.getContainerElement().querySelector('.cdk-overlay-backdrop');
+
     return measureBrowserSurface(this.element, this.active && !covered);
   }
 

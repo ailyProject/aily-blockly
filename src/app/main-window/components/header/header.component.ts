@@ -25,6 +25,7 @@ import {
 } from '@domain/device/public-api';
 
 import { MenuComponent } from '../../../components/menu/menu.component';
+import { HeaderMenuLayerDirective } from './header-menu-layer.directive';
 import { ActBtnComponent } from '../act-btn/act-btn.component';
 import { NzMessageService } from 'ng-zorro-antd/message';
 import { NzModalService } from 'ng-zorro-antd/modal';
@@ -116,6 +117,7 @@ interface NetworkOtaTarget {
     CommonModule,
     NzToolTipModule,
     MenuComponent,
+    HeaderMenuLayerDirective,
     ActBtnComponent,
     TranslateModule
   ],
