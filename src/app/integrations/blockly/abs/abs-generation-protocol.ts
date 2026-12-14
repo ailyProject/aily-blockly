@@ -132,7 +132,7 @@ export function readGenerationApplyValidation(input: any): AbsGenerationValidati
   const validation = input['validation'];
   try {
     assertGenerationValidation(validation);
-    if (validation.requestId !== input.requestId || validation['validation']?.scope !== 'prepared-generation'
+    if (Object.hasOwn(validation, 'probeOnly') || validation.requestId !== input.requestId || validation['validation']?.scope !== 'prepared-generation'
       || validation['validation']?.ok !== true || input['chunk'] !== undefined && typeof input['chunk'] !== 'boolean'
       || absJson(input['replacement'] ?? null) !== absJson(validation.replacement ?? null)
       || input['replacement'] === null

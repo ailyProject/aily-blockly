@@ -1734,6 +1734,11 @@ export class BlocklyLiveOperationBridgeService {
     if (changed) return { ...changed, project: this.projectService.currentProjectPath,
       ...((result as any).candidateArchive ? { candidateArchive: (result as any).candidateArchive } : {}) };
 
+    // A diagnostic probe has no application receipt or writer reservation.
+    if (params['probeOnly'] === true) {
+      assertCurrent();
+      return { ...result, probe: { ...(result as any).probe, libraryRuntimeFingerprint } };
+    }
     const reserveWriter = Boolean(params['workingCandidate'] && window['fs']?.projectSyncStorageVersion === 2);
     if (reserveWriter) {
       const receipt = (result as any).receipt;

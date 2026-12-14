@@ -28,9 +28,11 @@ export function samePreservedAbsCall(before: AbsSyntaxNode, after: AbsSyntaxNode
       const definition = fields?.[name];
       let value = token.value;
       if (definition && !definition.symbol && !token.reference && value !== peer.fields[name]?.value) {
-        // Blockly may serialize a numeric-looking dropdown key as a string
-        // and a legacy checkbox token as a boolean.
-        if (definition.type === 'field_dropdown') value = resolveAbsFieldValue(token, definition);
+        // Use the same exact lexeme as field assignment. For example an
+        // unquoted text pin 8 persists as "8", while 8.0 persists as "8.0".
+        if (definition.type === 'field_dropdown' || definition.type === 'field_input' && !definition.preservedValue) {
+          value = resolveAbsFieldValue(token, definition);
+        }
         if (definition.type === 'field_checkbox' && !definition.preservedValue) value = normalizeAbsSerializedField(value, definition);
       }
       return [name, { value, ...(token.reference ? { reference: token.reference } : {}) }];

@@ -224,12 +224,19 @@ export class AbsGenerationToolsService {
       if (typeof source !== 'string' || !source.trim()) throw new AbsSyncError('ABS_REQUEST_INVALID', 'Candidate source is empty.');
       if (operation === 'abs_validate') {
         assertGenerationCandidate(params);
-        if (params['workingCandidate']) params = await this.sync.bindWorkingCandidate(source, params as any);
+        const { probeOnly, ...candidate } = params;
+        const request = candidate.workingCandidate ? await this.sync.bindWorkingCandidate(source, candidate) : candidate;
         if (execution?.archive) {
           await execution.archive.prepareRuntime?.();
           execution.archive.assertCurrent();
         }
-        const { syntaxAdvice, ...prepared } = await this.sync.validateGeneration(source, params as any);
+        if (probeOnly === true) {
+          await this.sync.probeGeneration(source, request);
+          return { ok: true, operation, project: request.base.scope.projectKey, candidateApplied: false,
+            probe: { version: 1, requestId: request.requestId, workingCandidate: request.workingCandidate,
+              candidate: request.candidate, scope: 'isolated-candidate', ok: true } };
+        }
+        const { syntaxAdvice, ...prepared } = await this.sync.validateGeneration(source, request);
         return { ok: true, operation, project: prepared.base.scope.projectKey, syntaxAdvice,
           receipt: { ...prepared, validation: { ok: true, scope: 'prepared-generation' } } };
       }
@@ -245,7 +252,7 @@ export class AbsGenerationToolsService {
     } catch (error) {
       if (typeof (error as any)?.code === 'string' && /^LIBRARY_/.test((error as any).code)) throw error;
       const failure = serializeAbsFailure(error);
-      const nativeFailure = ['abs_validate', 'abs_apply'].includes(operation) && /^ABS_(NATIVE_|RUNTIME_|GENERATION_FAILED$)/.test(failure.code)
+      const nativeFailure = !input['probeOnly'] && ['abs_validate', 'abs_apply'].includes(operation) && /^ABS_(NATIVE_|RUNTIME_|GENERATION_FAILED$)/.test(failure.code)
         ? await this.sync.describeNativeCandidateFailure(source) : undefined;
       return { ok: false, operation, ...failure,
         ...(nativeFailure ? { nativeCandidateFailure: nativeFailure } : {}),

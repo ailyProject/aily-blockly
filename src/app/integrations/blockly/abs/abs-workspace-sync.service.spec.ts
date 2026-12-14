@@ -5924,6 +5924,73 @@ describe('v2 actual workspace generation coordinator', () => {
       expect(editor.workspace.getBlockById(established.id)?.saveExtraState()).toEqual({ hasElse: true });
       expect(gate.busy).toBeFalse();
     });
+    it('isolates a diagnostic probe from a broken full draft without preparing it for application', async () => {
+      enableNative(); await baseline(); select();
+      const tools = new AbsGenerationToolsService(service), capture = await service.captureWorkingCandidate();
+      const source = capture.abs.replace('TEXT="before"', 'TEXT="candidate A"');
+      const workingCandidate = await retainWorkingCandidate(capture, source);
+      const request = { version: 2, requestId: crypto.randomUUID(), workingCandidate, abs: source,
+        candidate: { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength } };
+      disk.set('project.abs', '# ABS Schema: 2\nabs_sync_root(\n');
+      const before = [...disk], state = nativeState();
+      const result: any = await tools.execute('abs_validate', { ...request, probeOnly: true }, source);
+      expect(result.ok).toBeTrue();
+      expect(result.probe).toEqual({ version: 1, scope: 'isolated-candidate', ok: true,
+        requestId: request.requestId, workingCandidate, candidate: request.candidate });
+      expect(result.candidateApplied).toBeFalse();
+      expect(result.receipt).toBeUndefined();
+      const refused: any = await tools.execute('abs_apply', { ...request, validation: result.probe }, source);
+      expect(refused.code).toBe('ABS_REQUEST_INVALID');
+      // The same candidate must still account for the pending disk draft on its normal path.
+      const normal: any = await tools.execute('abs_validate', request, source);
+      expect(normal.ok).toBeFalse();
+      expect(normal.code).toBe('ABS_SYNTAX_INVALID');
+      expect(nativeState()).toEqual(state);
+      expect([...disk]).toEqual(before);
+      expect(gate.busy).toBeFalse();
+    });
+    it('continues a verified SPI probe with an unquoted text pin, without trusting an unrelated rewrite', async () => {
+      const replay = enableNative();
+      const spi = { type: 'abs_author_spi', message0: '%1 %2', args0: [
+        { type: 'field_dropdown', name: 'MOSI', options: [['Pin 9', '9']] },
+        { type: 'field_input', name: 'MISO', text: '' },
+      ] };
+      declare(spi);
+      replay.steps.push({ kind: 'definitions', definitions: [spi] },
+        { kind: 'script', label: 'SPI probe', source: "Arduino.forBlock.abs_author_spi = () => '';" });
+      await baseline(); select();
+      const initial = await service.captureWorkingCandidate();
+      const state = initial.abs.indexOf('\n# @project-state:');
+      const probe = 'math_number(NUM=91)';
+      const author = await applyTrackedAuthorEdit(initial, initial.abs, {
+        start: state, end: initial.abs.length, text: '\nabs_author_spi(9, 8)\n' + probe + '\n',
+      });
+      const capture = await service.captureWorkingCandidate(), store = new AbsBaselineStore(port, scope);
+      const committed = (await store.inspectCommittedAncestor(capture.published!.generation))!.projection;
+      const pin = editor.workspace.getBlocksByType(spi.type, false)[0];
+      expect(pin.getFieldValue('MISO')).toBe('8');
+      expect(capture.authorSource?.text).toBe(author);
+      expect(acceptedInputEditProof(committed, author)).toBeDefined();
+      for (const literal of ['8.0', '8e0', '"08"', '"8 "', '9', '$pin']) {
+        expect(acceptedInputEditProof(committed, author.replace('9, 8)', '9, ' + literal + ')'))).toBeUndefined();
+      }
+      const start = author.indexOf(probe), edit = { start, end: start + probe.length, text: 'math_number(NUM=92)\nmath_number(NUM=93)' };
+      const next = author.replace(probe, edit.text);
+      // Even semantically equivalent text cannot select a different author revision.
+      const other = author.replace('9, 8)', '9, "8")');
+      const untrusted = await retainWorkingCandidate(capture, next, { source: other,
+        edits: [{ start: 0, end: other.length, text: next }] });
+      expect((await readWorkingCandidate(untrusted, port, scope, next, store)).sourceEdits).toBeUndefined();
+      const request = await service.bindWorkingCandidate(next, { version: 2, requestId: crypto.randomUUID(), workingCandidate: untrusted,
+        candidate: { hash: await hashAbsText(next), bytes: new TextEncoder().encode(next).byteLength } } as any);
+      await expectAsync(service.validateGeneration(next, request))
+        .toBeRejectedWith(jasmine.objectContaining({ code: 'ABS_DELETION_INTENT_REQUIRED' }));
+      const source = await applyTrackedAuthorEdit(capture, author, edit);
+      expect(source).toBe(next);
+      expect(editor.workspace.getBlockById(pin.id)?.getFieldValue('MISO')).toBe('8');
+      expect(roots().isDeletable()).toBeFalse();
+      expect(disk.get('project.abs')).toBe(next);
+    });
     it('continues a saved author edit after restoring equivalent comments and checkbox syntax with a full splice', async () => {
       renderWorkspace();
       const replay = enableNative();
@@ -6090,6 +6157,12 @@ describe('v2 actual workspace generation coordinator', () => {
       const restored = await readWorkingCandidate(restoredRef, port, scope, deletion.source, store);
       expect(restored.sourceEditOrigin).toEqual(fixed.sourceEditOrigin);
       expect(restored.sourceEdits).toEqual(fixed.sourceEdits);
+      const probe: any = await new AbsGenerationToolsService(service).execute('abs_validate', {
+        version: 2, requestId: crypto.randomUUID(), workingCandidate: canvasRef, abs: deletion.source, probeOnly: true,
+        candidate: { hash: await hashAbsText(deletion.source), bytes: new TextEncoder().encode(deletion.source).byteLength },
+      }, deletion.source);
+      expect(probe.code).toBe('ABS_DELETION_INTENT_REQUIRED');
+      expect(editor.workspace.getBlockById(byPath[0].blockId)).not.toBeNull();
       await apply(deletion.source, canvasRef);
       expect(editor.workspace.getBlockById(byPath[0].blockId)).toBeNull();
       expect(editor.workspace.getBlockById(retained)?.getInputTargetBlock('VALUE')?.id).toBe(child);
