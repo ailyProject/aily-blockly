@@ -1,4 +1,9 @@
 {
+  "CANVAS_MODE": {
+    "LABEL": "Modo del lienzo",
+    "BLOCKS": "Bloques",
+    "SIMULATION": "Simulación"
+  },
   "SUBAPP_DOCK": {
     "LABEL": "Panel de actividad de subaplicaciones",
     "TITLE": "Subaplicaciones",

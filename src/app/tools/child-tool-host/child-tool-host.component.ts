@@ -10,7 +10,7 @@ import { Connection, WindowMessenger, connect } from 'penpal';
 import { combineLatest, firstValueFrom, merge, Subscription } from 'rxjs';
 import { SubWindowComponent } from '../../components/sub-window/sub-window.component';
 import { ToolContainerComponent } from '../../components/tool-container/tool-container.component';
-import { ChildToolConfig, getChildToolConfig, isAppAvailableForApplication, isWindowOnlyChildTool } from '../../configs/tool.config';
+import { ChildToolConfig, getChildToolConfig, isAppAvailableForApplication, usesProjectToolView } from '../../configs/tool.config';
 import { AILY_CODER_EDITOR_SUBAPP_ID } from '../../configs/required-subapp.config';
 import {
   ChildToolHostInfo,
@@ -145,7 +145,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
   private readonly windowButtons: string[];
 
   get standaloneWinBtns(): string[] {
-    return isWindowOnlyChildTool(this.resolvedToolId)
+    return usesProjectToolView(this.resolvedToolId)
       ? this.windowButtons.filter(button => button !== 'go-main')
       : this.windowButtons;
   }
@@ -792,8 +792,8 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
   }
 
   async embed(): Promise<Record<string, unknown>> {
-    if (isWindowOnlyChildTool(this.resolvedToolId)) {
-      return { ok: false, message: '电路仿真仅支持独立窗口。' };
+    if (usesProjectToolView(this.resolvedToolId)) {
+      return { ok: false, message: '请从积木工程顶栏切换到仿真画布。' };
     }
 
     if (!this.isStandalone) {
@@ -2270,7 +2270,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
     const config = getChildToolConfig(toolId);
     const surface = current.presentation?.surface || 'compact';
     if (surfaceState === 'expanded' && !config?.runtime?.observer && !config?.ui?.surfaces?.[surface]?.entry) {
-      // A window-only subapp remains usable from the activity bar without
+      // A project tool remains usable from the activity bar without
       // mounting a Dock iframe for an undeclared surface.
       const opened = await this.mainUiAutomation.openChildApp({ toolId, mode: 'embedded' });
       if (opened['ok'] !== true) return opened;
@@ -2317,7 +2317,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
 
   private chatSubappActivities(sessionId: string): SubappActivity[] {
     return this.subappActivityService.getSessionActivities(sessionId)
-      .filter(activity => !isWindowOnlyChildTool(activity.toolId));
+      .filter(activity => !usesProjectToolView(activity.toolId));
   }
 
   private projectSubappActivity(activity: SubappActivity): Record<string, unknown> {

@@ -1,5 +1,9 @@
 @if (devmode) {
+<app-simulator-canvas #simulator></app-simulator-canvas>
+
 <blockly-main
+  [inert]="simulator.active"
+  [style.visibility]="simulator.active ? 'hidden' : null"
   [devmode]="devmode"
   (libraryManagerRequested)="openProjectManager()"></blockly-main>
 }

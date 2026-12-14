@@ -16,6 +16,22 @@
     <div class="down ccenter"><i class="fa-regular fa-angle-down"></i></div>
   </div>
   }
+  @if (showCanvasSwitch) {
+  <div class="canvas-switch" role="group" [attr.aria-label]="'CANVAS_MODE.LABEL' | translate">
+    <button type="button" data-action="canvas-blocks" [attr.aria-pressed]="!simulationActive" (click)="showBlocks()">
+      {{ 'CANVAS_MODE.BLOCKS' | translate }}
+    </button>
+    <button type="button" data-action="canvas-simulation" [attr.aria-pressed]="simulationActive" (click)="showSimulator('embedded')">
+      {{ 'CANVAS_MODE.SIMULATION' | translate }}
+    </button>
+  </div>
+  @if (simulationActive) {
+  <button class="canvas-detach ccenter" type="button" data-action="canvas-detach" (click)="showSimulator('window')"
+    [attr.aria-label]="'SUBAPP_DOCK.OPEN_WINDOW' | translate" [title]="'SUBAPP_DOCK.OPEN_WINDOW' | translate">
+    <i class="fa-light fa-arrow-up-right-from-square" aria-hidden="true"></i>
+  </button>
+  }
+  }
   @if (showCoderSidebarToggle) {
   <button class="btn ccenter coder-sidebar-toggle" type="button" data-action="toggle-coder-sidebar"
     [disabled]="coderSidebarVisible === null"

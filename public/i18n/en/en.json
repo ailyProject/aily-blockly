@@ -1,4 +1,9 @@
 {
+  "CANVAS_MODE": {
+    "LABEL": "Canvas mode",
+    "BLOCKS": "Blocks",
+    "SIMULATION": "Simulation"
+  },
   "SUBAPP_DOCK": {
     "LABEL": "Subapp activity dock",
     "TITLE": "Subapps",

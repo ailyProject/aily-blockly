@@ -1,4 +1,9 @@
 {
+  "CANVAS_MODE": {
+    "LABEL": "キャンバスモード",
+    "BLOCKS": "ブロック",
+    "SIMULATION": "シミュレーション"
+  },
   "SUBAPP_DOCK": {
     "LABEL": "サブアプリのアクティビティパネル",
     "TITLE": "サブアプリ",

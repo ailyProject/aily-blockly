@@ -17,7 +17,7 @@ import {
   ProtectedToolCloseError,
   switchServiceRegionAndRequestLogin,
 } from '@core/auth/public-api';
-import { getChildToolConfig, isWindowOnlyChildTool } from '../../../configs/tool.config';
+import { getChildToolConfig, usesProjectToolView } from '../../../configs/tool.config';
 import { ConfigService } from '@core/preferences/public-api';
 import { BoardSelectorDialogComponent } from '../../../main-window/components/board-selector-dialog/board-selector-dialog.component';
 import {
@@ -375,7 +375,7 @@ export class UiService {
     if (this.requestLoginForProtectedTool(name)) {
       return;
     }
-    if (isWindowOnlyChildTool(name)) {
+    if (usesProjectToolView(name)) {
       void import('@integration/automation/public-api')
         .then(({ MainUiAutomationService }) => this.injector.get(MainUiAutomationService).openChildApp({ toolId: name, mode: 'window' }))
         .then(result => {
@@ -410,7 +410,7 @@ export class UiService {
    * the requested presentation mode before calling this method.
    */
   openToolEmbedded(name: string, presentationId?: string): boolean {
-    if (isWindowOnlyChildTool(name) || getChildToolConfig(name)?.app?.extension === true) return false;
+    if (usesProjectToolView(name) || getChildToolConfig(name)?.app?.extension === true) return false;
     if (this.requestLoginForProtectedTool(name)) {
       return false;
     }
@@ -428,7 +428,7 @@ export class UiService {
   }
 
   private openToolInMainWindow(name: string, presentationId?: string) {
-    if (isWindowOnlyChildTool(name) || getChildToolConfig(name)?.app?.extension === true) return;
+    if (usesProjectToolView(name) || getChildToolConfig(name)?.app?.extension === true) return;
     if (!name || this.requestLoginForProtectedTool(name)) {
       return;
     }

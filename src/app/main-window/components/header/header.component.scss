@@ -60,6 +60,47 @@ app-act-btn.dependency-blocked {
     }
   }
 
+  .canvas-switch {
+    display: flex;
+    flex-shrink: 0;
+    margin-inline-start: 6px;
+    padding: 2px;
+    border-radius: 7px;
+    background: var(--aily-bg-secondary);
+    -webkit-app-region: no-drag;
+  }
+
+  .canvas-switch button,
+  .canvas-detach {
+    height: 23px;
+    padding: 0 12px;
+    border: 0;
+    border-radius: 5px;
+    font-size: 12px;
+    color: var(--aily-text-secondary);
+    background: transparent;
+    cursor: pointer;
+    -webkit-app-region: no-drag;
+
+    &:hover { color: var(--aily-text-primary); }
+
+    &[aria-pressed="true"] {
+      color: var(--aily-text-primary);
+      background: color-mix(in srgb, var(--aily-text-primary) 12%, var(--aily-bg-secondary));
+      font-weight: 600;
+      box-shadow: 0 1px 3px #0002;
+    }
+
+    &:focus-visible {
+      outline: 1px solid var(--aily-color-accent);
+    }
+  }
+
+  .canvas-detach {
+    margin-inline-start: 4px;
+    padding: 0 7px;
+  }
+
   .coder-sidebar-toggle {
     flex-shrink: 0;
     margin-left: 4px;
@@ -232,5 +273,15 @@ app-act-btn.dependency-blocked {
     &:hover {
       color: var(--aily-color-error);
     }
+  }
+}
+
+// Keep the project title between the selector and the toolbar on small windows.
+@media (max-width: 1280px) {
+  .header-box:has(.canvas-switch) .project-box {
+    position: static;
+    min-width: 0;
+    transform: none;
+    margin-inline: 6px auto;
   }
 }

@@ -6,7 +6,7 @@ import {
   ChildToolConfig,
   getChildToolConfig,
   getChildToolConfigs,
-  isWindowOnlyChildTool,
+  usesProjectToolView,
 } from '../../../configs/tool.config';
 
 import { ChildToolHostInfo, ChildToolProcessService } from './child-tool-process.service';
@@ -236,21 +236,20 @@ export class SubappAgentBridgeService implements OnDestroy {
       const mapped = this.mapRpc(resolved.definition, rpcParams);
       let presentation: Record<string, unknown> | undefined;
 
-      // These operations acquire the desktop project's circuit. Its window owns
-      // that circuit even when Chat is the first caller and the window is hidden.
+      // Chat shares the project's circuit even when the user has moved it into the editor.
       const needsCircuit = mapped.method === 'simulator.scene.apply' || mapped.method === 'simulator.session.open'
         || mapped.method === 'simulator.scene.build-request' || mapped.method === 'simulator.scene-generation.open';
-      if (browserPresentation && isWindowOnlyChildTool(resolved.config.id) && (presentationPolicy.uiMode === 'window' || needsCircuit)) {
+      if (browserPresentation && usesProjectToolView(resolved.config.id) && (presentationPolicy.uiMode === 'window' || needsCircuit)) {
         await this.prepareRuntime(resolved.config.id, ownerSessionId, signal);
         this.throwIfCancelled(signal);
 
         const opened = await this.automation.openChildApp({
-          toolId: resolved.config.id, mode: 'window', reveal: presentationPolicy.uiMode === 'window' && tool !== 'simulator_open',
+          toolId: resolved.config.id, mode: 'window', keepPlacement: true, reveal: presentationPolicy.uiMode === 'window' && tool !== 'simulator_open',
         });
 
         if (opened['ok'] !== true) throw new SubappRpcError(String(opened['message']), 'SUBAPP_PRESENTATION_NOT_READY');
 
-        if (presentationPolicy.uiMode === 'window') presentation = { ...opened, mode: 'window' };
+        if (presentationPolicy.uiMode === 'window') presentation = { mode: 'window', ...opened };
       } else if (presentationPolicy.uiMode === 'window' && browserPresentation) {
         // Browser execution stays on its original Agent owner. Ordinary
         // window opening has no trusted View grant and selects a default UI.
@@ -266,7 +265,7 @@ export class SubappAgentBridgeService implements OnDestroy {
 
         presentation = await this.automation.openChildApp({
           toolId: resolved.config.id,
-          mode: webSelected && !isWindowOnlyChildTool(resolved.config.id) ? 'embedded' : 'window',
+          mode: webSelected && !usesProjectToolView(resolved.config.id) ? 'embedded' : 'window',
         });
 
         if (presentation['ok'] !== true) {
@@ -338,9 +337,9 @@ export class SubappAgentBridgeService implements OnDestroy {
       }
 
       if (tool === 'simulator_open' && presentationPolicy.uiMode === 'window'
-        && browserPresentation && isWindowOnlyChildTool(resolved.config.id)) {
+        && browserPresentation && usesProjectToolView(resolved.config.id)) {
         try {
-          presentation = await this.automation.openChildApp({ toolId: resolved.config.id, mode: 'window' });
+          presentation = await this.automation.openChildApp({ toolId: resolved.config.id, mode: 'window', keepPlacement: true });
         } catch (error) {
           presentation = { ok: false, toolId: resolved.config.id, message: error instanceof Error ? error.message : String(error) };
         }
@@ -594,12 +593,12 @@ export class SubappAgentBridgeService implements OnDestroy {
       throw new SubappRpcError('This Subapp has no Agent Browser presentation', 'SUBAPP_OWNER_PRESENTATION_UNAVAILABLE');
     }
 
-    if (isWindowOnlyChildTool(toolId)) {
-      const opened = await this.automation.openChildApp({ toolId, mode: 'window' });
+    if (usesProjectToolView(toolId)) {
+      const opened = await this.automation.openChildApp({ toolId, mode: 'window', keepPlacement: true });
 
       validate();
 
-      return { ...opened, mode: 'window' };
+      return { mode: 'window', ...opened };
     }
 
     const mode = 'embedded';

@@ -1,20 +1,45 @@
 'use strict';
 
-// Scoped one-way delivery only. No contextBridge, invoke, Node, file,
+// Scoped port delivery and a trusted window button. No contextBridge, invoke, Node, file,
 // compiler, Agent credentials, arbitrary IPC or localhost access is exposed.
 const { ipcRenderer } = require('electron');
 
 let windowTitle;
 
-ipcRenderer.on('subapp-browser-window-title', (_event, title) => {
+ipcRenderer.on('subapp-browser-window-title', (_event, title, movable) => {
+    if (title === null) {
+        windowTitle?.remove();
+
+        windowTitle = undefined;
+
+        return;
+    }
+
     if (!windowTitle) {
         windowTitle = document.createElement('header');
         windowTitle.id = 'aily-simulator-window-title';
 
+        windowTitle.append(document.createElement('span'));
+
+        if (movable) {
+            const button = document.createElement('button');
+
+            button.title = navigator.language.startsWith('zh') ? '收回到 Blockly' : 'Return to Blockly';
+
+            button.setAttribute('aria-label', button.title);
+            button.innerHTML = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H2v11h11V8M14 2 7 9m0-5v5h5"/></svg>';
+
+            button.addEventListener('click', event => {
+                if (event.isTrusted) ipcRenderer.send('subapp-return-to-canvas');
+            });
+
+            windowTitle.append(button);
+        }
+
         document.body.prepend(windowTitle);
     }
 
-    windowTitle.textContent = title;
+    windowTitle.firstChild.textContent = title;
 });
 
 ipcRenderer.on('subapp-browser-execution-port', (event, data) => {

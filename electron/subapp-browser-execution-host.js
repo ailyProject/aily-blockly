@@ -31,6 +31,23 @@ const SIMULATOR_TITLE_BAR_CSS = `
         user-select: none;
         app-region: drag;
     }
+
+    #aily-simulator-window-title button {
+        position: absolute;
+        inset: 3px 8px auto auto;
+        width: 28px;
+        height: 26px;
+        border: 0;
+        border-radius: 5px;
+        color: inherit;
+        background: transparent;
+        cursor: pointer;
+        app-region: no-drag;
+    }
+
+    #aily-simulator-window-title button:hover {
+        background: var(--aily-bg-tertiary, #8883);
+    }
 `;
 
 const fault = message => new Error(message);
@@ -519,7 +536,7 @@ class SubappBrowserExecutionHost {
     }
 
     async openView(input, { show = true, presentation = 'window', parent, bounds, visible = true,
-        managedClose = false, projectName } = {}) {
+        managedClose = false, projectName, movable = false } = {}) {
         input.guard();
 
         const state = this.runtimes.get(input.runtimeId);
@@ -532,16 +549,21 @@ class SubappBrowserExecutionHost {
 
         const customTitleBar = presentation === 'window' && Boolean(projectName) && process.platform === 'darwin';
 
-        const win = presentation === 'embedded'
-            ? this.protectDocument(state, this.createViewDocument({ parent, bounds, visible, webPreferences: this.documentPreferences(state) }))
-            : this.createDocument(state, {
-                ...(managedClose ? this.windowBounds?.(parent) : undefined),
-                ...(customTitleBar ? {
-                    frame: false,
-                    titleBarStyle: 'hiddenInset',
-                    trafficLightPosition: { x: 12, y: 8 },
-                } : {}),
-            });
+        const windowOptions = () => ({
+            ...(managedClose ? this.windowBounds?.(parent) : undefined),
+            ...(customTitleBar ? {
+                frame: false,
+                titleBarStyle: 'hiddenInset',
+                trafficLightPosition: { x: 12, y: 8 },
+            } : {}),
+        });
+
+        const win = presentation === 'embedded' || movable
+            ? this.protectDocument(state, this.createViewDocument({
+                parent, bounds, visible, webPreferences: this.documentPreferences(state),
+                windowOptions: movable ? windowOptions : undefined,
+            }))
+            : this.createDocument(state, windowOptions());
 
         (state.views ||= new Set()).add(win);
 
@@ -551,13 +573,22 @@ class SubappBrowserExecutionHost {
             await this.bounded(win.loadURL(new URL(state.source.surfaces[input.surface], state.resourceBaseUrl).href),
                 'Browser View load', this.viewLoadTimeoutMs);
 
-            if (customTitleBar) await win.webContents.insertCSS(SIMULATOR_TITLE_BAR_CSS);
-            if (projectName && presentation === 'window') this.bindProjectWindowTitle(win, parent, projectName, customTitleBar);
+            if (customTitleBar || movable) await win.webContents.insertCSS(SIMULATOR_TITLE_BAR_CSS);
+            if (projectName && presentation === 'window') this.bindProjectWindowTitle(win, parent, projectName, customTitleBar && !movable);
 
             const connected = await this.connect({ ...input, target: win.webContents, purpose: 'view' });
             const binding = state.connections.get(connected.connectionId); binding.window = win;
 
             if (presentation === 'window' && managedClose) {
+                if (movable) {
+                    win.webContents.ipc.on('subapp-return-to-canvas', event => {
+                        if (event.senderFrame !== win.webContents.mainFrame || win.presentation !== 'window'
+                            || binding.windowClosing || binding.disconnecting || parent.isDestroyed()) return;
+
+                        parent.send('subapp-return-to-canvas', connected.connectionId);
+                    });
+                }
+
                 // The owning renderer joins View cleanup before releasing its presentation grant.
                 binding.closeRequested = new Promise(resolve => {
                     binding.requestWindowClose = requested => {
@@ -613,7 +644,7 @@ class SubappBrowserExecutionHost {
         update();
     }
 
-    managedWindow(input, action) {
+    managedWindow(input, action, geometry) {
         input.guard();
 
         const state = this.runtimes.get(input.runtimeId), binding = state?.connections.get(input.connectionId);
@@ -625,7 +656,15 @@ class SubappBrowserExecutionHost {
 
         this.viewConnection(input);
 
-        if (binding.window.isMinimized()) binding.window.restore();
+        if (action === 'embedWindow') {
+            if (!binding.window.embed) throw fault('This window cannot be embedded');
+
+            binding.window.embed(geometry);
+
+            return { embedded: true };
+        }
+
+        if (binding.window.isMinimized?.()) binding.window.restore();
 
         binding.window.show();
         binding.window.focus();

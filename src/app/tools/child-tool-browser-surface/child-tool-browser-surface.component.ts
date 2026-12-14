@@ -1,6 +1,6 @@
 import { AfterViewInit, Component, ElementRef, EventEmitter, Input, OnChanges, OnDestroy, Output, SimpleChanges } from '@angular/core';
 import { ChildToolHostInfo } from '../../services/integrations/subapps/child-tool-process.service';
-import { SubappBrowserSurfaceService, type SubappBrowserSurfaceGeometry, type SubappBrowserSurfaceHandle } from '../../services/integrations/subapps/subapp-browser-surface.service';
+import { measureBrowserSurface, SubappBrowserSurfaceService, type SubappBrowserSurfaceGeometry, type SubappBrowserSurfaceHandle } from '../../services/integrations/subapps/subapp-browser-surface.service';
 
 @Component({
   selector: 'app-child-tool-browser-surface',
@@ -76,12 +76,7 @@ export class ChildToolBrowserSurfaceComponent implements AfterViewInit, OnChange
   }
 
   private geometry(): SubappBrowserSurfaceGeometry {
-    const rect = this.element.nativeElement.getBoundingClientRect();
-    const x = Math.max(0, Math.min(window.innerWidth - 1, Math.floor(rect.left)));
-    const y = Math.max(0, Math.min(window.innerHeight - 1, Math.floor(rect.top)));
-    const right = Math.min(window.innerWidth, Math.floor(rect.right)), bottom = Math.min(window.innerHeight, Math.floor(rect.bottom));
-    return { bounds: { x, y, width: Math.max(1, right - x), height: Math.max(1, bottom - y) },
-      visible: this.active && document.visibilityState === 'visible' && right > x && bottom > y && rect.width > 0 && rect.height > 0 };
+    return measureBrowserSurface(this.element.nativeElement, this.active);
   }
 
   private async update(): Promise<void> {

@@ -7,6 +7,16 @@ import { SubappBrowserPresentationService, type SubappBrowserPresentationClaim }
 
 export interface SubappBrowserSurfaceBounds { x: number; y: number; width: number; height: number; }
 export interface SubappBrowserSurfaceGeometry { bounds: SubappBrowserSurfaceBounds; visible: boolean; }
+
+export function measureBrowserSurface(element: HTMLElement, active: boolean): SubappBrowserSurfaceGeometry {
+  const rect = element.getBoundingClientRect();
+  const x = Math.max(0, Math.min(window.innerWidth - 1, Math.floor(rect.left)));
+  const y = Math.max(0, Math.min(window.innerHeight - 1, Math.floor(rect.top)));
+  const right = Math.min(window.innerWidth, Math.floor(rect.right)), bottom = Math.min(window.innerHeight, Math.floor(rect.bottom));
+  return { bounds: { x, y, width: Math.max(1, right - x), height: Math.max(1, bottom - y) },
+    visible: active && document.visibilityState === 'visible' && right > x && bottom > y && rect.width > 0 && rect.height > 0 };
+}
+
 export interface SubappBrowserSurfaceReady {
   hostInfo: ChildToolHostInfo; ownerSessionId: string; runtimeId: string; connectionId: string;
 }
@@ -16,10 +26,23 @@ export interface SubappBrowserSurfaceHandle {
   update(geometry: SubappBrowserSurfaceGeometry): Promise<void>;
   close(): Promise<Record<string, unknown>>;
 }
+
+export interface BrowserCanvas {
+  readonly toolId: string;
+  readonly active: boolean;
+
+  show(): Promise<void>;
+  hide(): void;
+}
+
 interface BrowserWindowPresentation {
   readonly workspace: string | null;
   readonly ready: Promise<SubappBrowserSurfaceReady>;
   readonly closing: boolean;
+  readonly embedded: boolean;
+
+  embed(geometry: SubappBrowserSurfaceGeometry): Promise<void>;
+  update(geometry: SubappBrowserSurfaceGeometry): Promise<void>;
   focus(): Promise<void>;
   close(): Promise<Record<string, unknown>>;
 }
@@ -39,6 +62,7 @@ export class SubappBrowserSurfaceService {
   private readonly guard = new SubappOwnerGuard();
   private readonly surfaces = new Map<string, SurfaceRecord>();
   private readonly windows = new Map<string, BrowserWindowPresentation>();
+  canvas?: BrowserCanvas;
 
   constructor(private readonly processService: ChildToolProcessService,
     private readonly workspaceHostProviders: SubappWorkspaceHostProviderService,
@@ -62,18 +86,55 @@ export class SubappBrowserSurfaceService {
 
     const surface = this.start(toolId, null, '', reveal);
     let closing = false;
+    let embedded = false;
+    let moving = Promise.resolve();
+
+    // Resize, tab selection and detaching all act on the same connection.
+    const enqueue = (operation: () => Promise<void>) => {
+      moving = moving.catch(() => undefined).then(async () => {
+        if (!closing) await operation();
+      });
+
+      return moving;
+    };
+
+    const leaveCanvas = () => {
+      embedded = false;
+
+      if (this.windows.get(toolId) === window && this.canvas?.toolId === toolId) this.canvas.hide();
+    };
 
     const window: BrowserWindowPresentation = {
       workspace,
       ready: surface.ready,
       get closing() { return closing; },
-      focus: async () => {
+      get embedded() { return embedded; },
+      embed: geometry => enqueue(async () => {
+        const { runtimeId, connectionId } = await surface.ready;
+
+        const result = await this.guard.browserView('embedWindow', toolId, surface.ownerSessionId,
+          { runtimeId, connectionId, ...geometry });
+
+        if (result['embedded'] !== true) throw new Error('无法将仿真器移回画布');
+
+        embedded = true;
+      }),
+      update: geometry => enqueue(async () => {
+        if (embedded) await surface.update(geometry);
+      }),
+      focus: () => enqueue(async () => {
         const { runtimeId, connectionId } = await surface.ready;
         const result = await this.guard.browserView('focusWindow', toolId, surface.ownerSessionId, { runtimeId, connectionId });
         if (result['focused'] !== true) throw new Error('Simulator window could not be focused');
-      },
+
+        leaveCanvas();
+      }),
       close: async () => {
         closing = true;
+
+        leaveCanvas();
+        await moving.catch(() => undefined);
+
         const receipt = await surface.close();
         workspaceChanges.unsubscribe();
         if (this.windows.get(toolId) === window) this.windows.delete(toolId);

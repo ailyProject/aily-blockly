@@ -1,4 +1,9 @@
 {
+  "CANVAS_MODE": {
+    "LABEL": "畫布模式",
+    "BLOCKS": "積木",
+    "SIMULATION": "模擬"
+  },
   "SUBAPP_DOCK": {
     "LABEL": "子應用活動面板",
     "TITLE": "子應用",

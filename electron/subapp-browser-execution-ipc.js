@@ -176,7 +176,8 @@ function registerBrowserExecutionHandlers({ ipcMain, host, supervisor, prepareLa
                 ? undefined : { presentation: input.presentation, parent: event.sender, bounds: input.bounds, visible: input.visible,
                     managedClose: input.managedClose === true, show: input.show !== false,
                     ...(input.toolId === 'simulator' && input.presentation === 'window' && getSimulatorProjectName
-                        ? { projectName: () => getSimulatorProjectName(event.sender) } : {}) });
+                        ? { projectName: () => getSimulatorProjectName(event.sender),
+                            movable: input.managedClose === true && event.sender.getURL().includes('/main/blockly-editor') } : {}) });
 
             if (!lease.nodeControlSource) return view;
 
@@ -199,8 +200,9 @@ function registerBrowserExecutionHandlers({ ipcMain, host, supervisor, prepareLa
             }
         }
 
-        if (input.action === 'waitForWindowClose' || input.action === 'focusWindow') {
-            const result = await host.managedWindow({ ...lease, guard, connectionId: input.connectionId }, input.action);
+        if (['waitForWindowClose', 'focusWindow', 'embedWindow'].includes(input.action)) {
+            const result = await host.managedWindow({ ...lease, guard, connectionId: input.connectionId }, input.action,
+                { bounds: input.bounds, visible: input.visible });
 
             return input.action === 'waitForWindowClose' ? { requested: result } : result;
         }

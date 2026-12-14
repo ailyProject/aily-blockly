@@ -1,4 +1,9 @@
 {
+  "CANVAS_MODE": {
+    "LABEL": "Ansicht",
+    "BLOCKS": "Blöcke",
+    "SIMULATION": "Simulation"
+  },
   "SUBAPP_DOCK": {
     "LABEL": "Aktivitätsbereich für Unteranwendungen",
     "TITLE": "Unteranwendungen",

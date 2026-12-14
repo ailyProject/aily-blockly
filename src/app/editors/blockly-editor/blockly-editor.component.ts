@@ -24,6 +24,7 @@ import {
   BlocklyUsedLibraryManifest,
   BlocklyUsedLibraryManifestEntry,
 } from './services/blockly.service';
+import { SimulatorCanvasComponent } from './components/simulator-canvas.component';
 import { BlocklyComponent } from './components/blockly/blockly.component';
 import { _ProjectService } from './services/project.service';
 import { _UploaderService } from './services/uploader.service';
@@ -63,6 +64,7 @@ type IsolatedLibraryChange = { action: 'install' | 'remove'; package: string; ex
   selector: 'app-blockly-editor',
   imports: [
     BlocklyComponent,
+    SimulatorCanvasComponent,
     LibManagerComponent,
     TranslateModule,
     DevToolComponent,

@@ -36,7 +36,7 @@ import { ConfigService } from '@core/preferences/public-api';
 import { AuthService } from '@core/auth/public-api';
 import { AppItem } from '../../../configs/tool.config';
 import { AppStoreService } from '../../../tools/app-store/app-store.service';
-import { RequiredSubappService } from '@integration/subapps/public-api';
+import { RequiredSubappService, SubappBrowserSurfaceService } from '@integration/subapps/public-api';
 import { Subscription, merge } from 'rxjs';
 import { BlocklyService } from '../../../editors/blockly-editor/services/blockly.service';
 
@@ -125,6 +125,34 @@ interface NetworkOtaTarget {
 
 export class HeaderComponent implements OnInit, OnDestroy {
   private readonly coderLayout = inject(CoderEditorLayoutService);
+  private readonly surfaces = inject(SubappBrowserSurfaceService);
+
+  get showCanvasSwitch(): boolean {
+    return this.electronService.isElectron && this.router.url.includes('/main/blockly-editor');
+  }
+
+  get simulationActive(): boolean {
+    return !!this.surfaces.canvas?.active;
+  }
+
+  showBlocks(): void {
+    this.surfaces.canvas?.hide();
+  }
+
+  async showSimulator(mode: 'embedded' | 'window'): Promise<void> {
+    const project = this.projectService.currentProjectPath;
+    if (!project || !this.surfaces.canvas) return;
+
+    try {
+      await this.requiredSubapps.ensureInstalled('aily-simulator');
+      if (this.destroyed || project !== this.projectService.currentProjectPath || !this.surfaces.canvas) return;
+
+      const result = await this.mainUiAutomation.openChildApp({ toolId: 'simulator', mode });
+      if (result['ok'] !== true) throw new Error(String(result['message']));
+    } catch (error) {
+      this.message.error(error.message);
+    }
+  }
 
   get showCoderSidebarToggle(): boolean {
     return this.router.url.includes('/main/code-editor-pro') && !!this.projectService.currentProjectPath;

@@ -1,6 +1,6 @@
 import { Inject, Injectable, Optional } from '@angular/core';
 import { TranslateService } from '@ngx-translate/core';
-import { getChildToolConfig, getChildToolConfigs, isWindowOnlyChildTool, type ChildToolConfig } from '../../../configs/tool.config';
+import { getChildToolConfig, getChildToolConfigs, usesProjectToolView, type ChildToolConfig } from '../../../configs/tool.config';
 import { ChildAppHostRegistryService, SubappManagerService, type ChildAppHostAction } from '@integration/subapps/public-api';
 import { recoverChildAppCapabilities } from './subapp-capability-recovery';
 import { UiAutomationRegistryService } from './ui-automation-registry.service';
@@ -160,8 +160,8 @@ export class MainUiAutomationService {
 
     if (!config) return false;
 
-    return !!this.browserSurfaces?.getWindow(config.id)
-      || (await this.readWindowState(this.routePath(config))).open === true;
+    const view = this.browserSurfaces?.getWindow(config.id);
+    return view ? !view.embedded : (await this.readWindowState(this.routePath(config))).open === true;
   }
 
   /** Called only through the internal Subapp port with a registry-owned grant.
@@ -247,7 +247,9 @@ export class MainUiAutomationService {
       return { ok: false, message: `不支持的打开模式: ${requestedMode}；可用 embedded 或 window。` };
     }
 
-    const mode: ChildAppOpenMode = isWindowOnlyChildTool(toolId) ? 'window' : requestedMode;
+    const canvas = this.browserSurfaces?.canvas;
+    const canEmbed = canvas?.toolId === toolId && !!config.runtime?.browserExecution;
+    const mode: ChildAppOpenMode = usesProjectToolView(toolId) && !canEmbed ? 'window' : requestedMode;
 
     if (config.app?.extension === true) {
       return this.extensionUiUnavailable(config);
@@ -286,15 +288,24 @@ export class MainUiAutomationService {
     }
 
     const presentationId = Reflect.get(params, SUBAPP_BROWSER_PRESENTATION) as string | undefined;
-    if (isWindowOnlyChildTool(toolId) && config.runtime?.browserExecution) {
+    if (usesProjectToolView(toolId) && config.runtime?.browserExecution) {
       if (!this.browserSurfaces) return { ok: false, message: '独立电路仿真窗口不可用。' };
 
       const reveal = params['reveal'] !== false;
       const existing = this.browserSurfaces.getWindow(toolId);
+
+      const keepCanvas = params['keepPlacement'] === true && (existing?.embedded || canvas?.active);
+      if (canEmbed && (mode === 'embedded' || keepCanvas) && (reveal || existing)) {
+        if (reveal) await canvas.show();
+        else await existing.ready;
+
+        return { ok: true, toolId, mode: 'embedded', requestedMode: mode, visible: canvas.active };
+      }
+
       const surface = await this.browserSurfaces.openWindow(toolId, reveal);
       await surface.ready;
       if (existing === surface && reveal) await surface.focus();
-      return { ok: true, toolId, requestedMode: mode, visible: reveal };
+      return { ok: true, toolId, mode: 'window', requestedMode: mode, visible: reveal };
     }
 
     const routePath = this.routePath(config);
@@ -368,14 +379,23 @@ export class MainUiAutomationService {
       return this.extensionUiUnavailable(config);
     }
 
-    if (action === 'embed' && isWindowOnlyChildTool(toolId)) {
-      return { ok: false, toolId, action, message: '电路仿真仅支持独立窗口。' };
+    const native = this.browserSurfaces?.getWindow(toolId);
+    if (usesProjectToolView(toolId) && (action === 'embed' || (action === 'focus' && native?.embedded))) {
+      if (this.browserSurfaces?.canvas?.toolId !== toolId) {
+        return { ok: false, toolId, action, message: '请先打开积木工程' };
+      }
+
+      return this.openChildApp({ toolId, mode: 'embedded' });
     }
 
-    const native = this.browserSurfaces?.getWindow(toolId);
     if (native && (action === 'focus' || action === 'detach' || action === 'close' || action === 'prepareUpdate')) {
-      if (action === 'close' || action === 'prepareUpdate') await native.close();
-      else await native.focus();
+      if (action === 'close' || action === 'prepareUpdate') {
+        const mode = native.embedded ? 'embedded' : 'window';
+        await native.close();
+        return { ok: true, toolId, action, mode };
+      }
+
+      await native.focus();
       return { ok: true, toolId, action, mode: 'window' };
     }
 
@@ -588,8 +608,9 @@ export class MainUiAutomationService {
   ): Promise<Record<string, unknown>> {
     const routePath = this.routePath(config);
     const native = this.browserSurfaces?.getWindow(config.id);
-    const windowState = native ? { open: true } : await this.readWindowState(routePath);
-    const embedded = this.ui.openToolList.includes(config.id);
+    const canvas = this.browserSurfaces?.canvas;
+    const windowState = native ? { open: !native.embedded } : await this.readWindowState(routePath);
+    const embedded = native ? native.embedded : this.ui.openToolList.includes(config.id);
     const session = sessions.find(candidate => candidate.toolId === config.id);
     let hostStatus = embedded ? this.childHostRegistry.getStatus(config.id) : null;
 
@@ -627,7 +648,7 @@ export class MainUiAutomationService {
       mode,
       ui: {
         embedded,
-        active: embedded && this.ui.topTool === config.id,
+        active: embedded && (native ? !!canvas?.active : this.ui.topTool === config.id),
         window: windowState,
         host: hostStatus,
       },
@@ -640,7 +661,7 @@ export class MainUiAutomationService {
         url: this.sanitizeLocalUrl(session?.hostInfo?.url),
       },
       supportedActions: config.app?.extension === true ? [] : [
-        ...(!isWindowOnlyChildTool(config.id) ? ['open_embedded', 'embed'] : []),
+        ...(!usesProjectToolView(config.id) || canvas?.toolId === config.id ? ['open_embedded', 'embed'] : []),
         'open_window', 'restart', 'detach', 'focus',
         'maximize', 'unmaximize', 'minimize', 'restore', 'move', 'resize', 'close',
       ],

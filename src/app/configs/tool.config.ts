@@ -39,7 +39,8 @@ export function isAppAvailableForApplication(only: unknown, applicationName: str
   return target === 'all' || target === applicationName.trim().toLowerCase();
 }
 
-export function isWindowOnlyChildTool(toolId: string): boolean {
+/** A shared project view uses the editor or its own window, never the tool sidebar. */
+export function usesProjectToolView(toolId: string): boolean {
   return toolId === 'simulator';
 }
 

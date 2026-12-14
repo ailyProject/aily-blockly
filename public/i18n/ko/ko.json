@@ -1,4 +1,9 @@
 {
+  "CANVAS_MODE": {
+    "LABEL": "캔버스 모드",
+    "BLOCKS": "블록",
+    "SIMULATION": "시뮬레이션"
+  },
   "SUBAPP_DOCK": {
     "LABEL": "하위 앱 활동 패널",
     "TITLE": "하위 앱",

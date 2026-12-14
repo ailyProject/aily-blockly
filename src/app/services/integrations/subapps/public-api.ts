@@ -16,6 +16,7 @@ export * from './ports/subapp-automation.port';
 export * from './required-subapp.service';
 export * from './subapp-activity.service';
 export * from './subapp-agent-bridge.service';
+export * from './subapp-browser-surface.service';
 export * from './subapp-manager.service';
 export * from './subapp-resource-lifecycle.service';
 export { resolveChildCloseDecision } from './child-close-decision';

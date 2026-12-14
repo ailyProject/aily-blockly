@@ -1,4 +1,9 @@
 {
+  "CANVAS_MODE": {
+    "LABEL": "Modo da área de trabalho",
+    "BLOCKS": "Blocos",
+    "SIMULATION": "Simulação"
+  },
   "SUBAPP_DOCK": {
     "LABEL": "Painel de atividade de subaplicativos",
     "TITLE": "Subaplicativos",

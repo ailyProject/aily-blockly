@@ -26,7 +26,8 @@ function viewBounds(input, parentWindow, parent) {
 /** A presentation-only document. Ownership, RPC and cleanup acknowledgements
  * remain in the execution Host. Parent loss physically retires this View but
  * supplies no Runtime or Node business cleanup acknowledgement. */
-function createEmbeddedViewDocument({ BrowserWindow, WebContentsView, parent, webPreferences, bounds, visible = true }) {
+function createEmbeddedViewDocument({ BrowserWindow, WebContentsView, parent, webPreferences, bounds, visible = true,
+    windowOptions }) {
     if (!parent || parent.isDestroyed() || typeof BrowserWindow?.fromWebContents !== 'function') {
         throw fault('Embedded View requires its current owner document');
     }
@@ -36,13 +37,15 @@ function createEmbeddedViewDocument({ BrowserWindow, WebContentsView, parent, we
         throw fault('Embedded View requires the owning Main window');
     }
     if (typeof visible !== 'boolean') throw fault('Embedded View visibility must be boolean');
-    const initialBounds = viewBounds(bounds, parentWindow, parent);
+
+    const initialBounds = windowOptions ? null : viewBounds(bounds, parentWindow, parent);
     // Lazy Electron access keeps the default BrowserWindow path independent of
     // this optional presentation. Tests may inject the real View constructor.
     const Constructor = WebContentsView || require('electron').WebContentsView;
     const view = new Constructor({ webPreferences });
     const contents = view.webContents, events = new EventEmitter();
-    let attached = false, closed = false, closing = null, desiredVisible = visible;
+    let container, standalone, title = '', closed = false, closing = null, desiredVisible = visible;
+
     const currentParent = () => {
         if (parent.isDestroyed() || parentWindow.isDestroyed() || BrowserWindow.fromWebContents(parent) !== parentWindow) {
             throw fault('Embedded View owner document ended');
@@ -54,29 +57,107 @@ function createEmbeddedViewDocument({ BrowserWindow, WebContentsView, parent, we
         parent.removeListener('did-start-navigation', parentNavigated);
     };
     const detach = () => {
-        if (!attached) return;
-        try { parentWindow.contentView.removeChildView(view); }
-        catch (error) { if (!parentWindow.isDestroyed()) throw error; }
-        attached = false;
+        if (container && !container.isDestroyed()) container.contentView.removeChildView(view);
+
+        container = undefined;
     };
+
+    const attach = (target, rect, show) => {
+        if (target !== container) {
+            view.setVisible(false);
+            detach();
+            target.contentView.addChildView(view);
+
+            container = target;
+        }
+
+        view.setBounds(rect);
+        view.setVisible(show);
+    };
+
+    const closeContainer = () => {
+        const previous = standalone;
+
+        standalone = undefined;
+
+        if (previous && !previous.isDestroyed()) previous.destroy();
+    };
+
+    const sizeToWindow = () => {
+        const { width, height } = standalone.getContentBounds();
+
+        attach(standalone, { x: 0, y: 0, width, height }, true);
+    };
+
+    const openWindow = () => {
+        if (!standalone) {
+            const { BaseWindow } = require('electron');
+            const win = standalone = new BaseWindow({ ...windowOptions(), title, show: false });
+
+            win.on('resize', sizeToWindow);
+            win.on('close', event => events.emit('close', event));
+
+            win.once('closed', () => {
+                if (standalone === win) parentEnded();
+            });
+
+            sizeToWindow();
+            contents.send('subapp-browser-window-title', title, true);
+        }
+
+        if (standalone.isMinimized()) standalone.restore();
+
+        standalone.show();
+    };
+
     const ended = () => {
         if (closed) return;
         closed = true; removeParentListeners();
-        try { detach(); } finally { events.emit('closed'); }
+
+        try { detach(); closeContainer(); } finally { events.emit('closed'); }
     };
     const document = {
-        webContents: contents, presentation: 'embedded',
+        webContents: contents,
+        get presentation() { return container === parentWindow ? 'embedded' : 'window'; },
         loadURL: url => contents.loadURL(url),
         isDestroyed: () => contents.isDestroyed(),
         on: (event, listener) => { events.on(event, listener); return document; },
         once: (event, listener) => { events.once(event, listener); return document; },
-        show() { currentParent(); view.setVisible(desiredVisible); },
+        show() {
+            currentParent();
+
+            if (windowOptions) openWindow();
+            else view.setVisible(desiredVisible);
+        },
+        focus() { standalone.focus(); contents.focus(); },
+        setTitle(value) {
+            title = value;
+
+            if (standalone) {
+                standalone.setTitle(value);
+                contents.send('subapp-browser-window-title', value, true);
+            }
+        },
+        embed(geometry) {
+            document.update(geometry);
+
+            if (standalone) {
+                contents.send('subapp-browser-window-title', null);
+                closeContainer();
+                parentWindow.focus();
+            }
+
+            if (desiredVisible) contents.focus();
+        },
         update({ bounds: nextBounds, visible: nextVisible }) {
             currentParent();
             if (contents.isDestroyed()) throw fault('Embedded View document ended');
             if (typeof nextVisible !== 'boolean') throw fault('Embedded View visibility must be boolean');
             const next = viewBounds(nextBounds, parentWindow, parent);
-            view.setBounds(next); desiredVisible = nextVisible; view.setVisible(nextVisible);
+
+            desiredVisible = nextVisible;
+
+            attach(parentWindow, next, nextVisible);
         },
         async destroy() {
             if (contents.isDestroyed()) { ended(); return; }
@@ -84,7 +165,8 @@ function createEmbeddedViewDocument({ BrowserWindow, WebContentsView, parent, we
             closing = new Promise((resolve, reject) => {
                 const done = () => resolve();
                 contents.once('destroyed', done);
-                try { view.setVisible(false); detach(); contents.close({ waitForBeforeUnload: false }); }
+
+                try { view.setVisible(false); detach(); closeContainer(); contents.close({ waitForBeforeUnload: false }); }
                 catch (error) { contents.removeListener('destroyed', done); reject(error); }
             });
             try { await closing; }
@@ -98,8 +180,16 @@ function createEmbeddedViewDocument({ BrowserWindow, WebContentsView, parent, we
     parent.once('render-process-gone', parentEnded);
     parent.on('did-start-navigation', parentNavigated);
     try {
-        view.setVisible(false); view.setBounds(initialBounds);
-        parentWindow.contentView.addChildView(view); attached = true;
+        if (initialBounds) attach(parentWindow, initialBounds, false);
+
+        else {
+            view.setVisible(false);
+
+            const { width, height } = windowOptions();
+
+            view.setBounds({ x: 0, y: 0, width, height });
+            contents.on('page-title-updated', (event, value) => events.emit('page-title-updated', event, value));
+        }
     } catch (error) { void document.destroy().catch(() => {}); throw error; }
     return document;
 }
