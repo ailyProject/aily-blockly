@@ -3,16 +3,26 @@ import { absJson } from '../../../integrations/blockly/abs/abs-json';
 import type { captureArduinoGeneratedArtifacts } from './generated-code-artifacts';
 import type { GeneratorMacroEffect } from './generator-project-effects';
 
-/** Evidence from exactly one generation in a disposable replay realm. */
-export interface NativeGenerationEvidence {
+interface NativeGeneratedOutput {
   code: string;
   artifacts: ReturnType<typeof captureArduinoGeneratedArtifacts>;
-  deferredUi: boolean;
   projectMacros?: readonly GeneratorMacroEffect[];
 }
 
-/** Compare independent first generations, not successive calls on mutable library state. */
+export interface NativeGenerationEvidence extends NativeGeneratedOutput {
+  deferredUi: boolean;
+  afterGenerationUi?: NativeGeneratedOutput;
+}
+
 export function assertNativeGenerationStable(before: NativeGenerationEvidence, after: NativeGenerationEvidence): void {
+  assertNativeOutputStable(before, after);
+  if (before.afterGenerationUi && after.afterGenerationUi) assertNativeOutputStable(before.afterGenerationUi, after.afterGenerationUi);
+  else if (before.afterGenerationUi || after.afterGenerationUi) {
+    throw new AbsSyncError('ABS_GENERATION_UNSTABLE', 'Independent native generations scheduled different UI work.');
+  }
+}
+
+export function assertNativeOutputStable(before: NativeGeneratedOutput, after: NativeGeneratedOutput): void {
   const fail = (field: string, left: string, right: string): never => {
     const a = left.split('\n'), b = right.split('\n');
     let line = 0;

@@ -49,6 +49,23 @@ test('Marlin layout retains src and configuration files; board switch retains th
  assert.equal(fs.readFileSync(path.join(root,'Configuration.h'),'utf8'),'#define USER_SETTING 1');
  assert.ok(fs.existsSync(path.join(root,'src','MarlinCore.cpp')));
 });
+test('Coder source roots honor the active workspace and keep library and linked inputs separate', t => {
+ const { root } = fixture(t, 'Coder 工程');
+ const sketch = path.join(root, 'sketch');
+ for (const folder of ['src', 'drivers', 'libraries', '.build', 'tests']) {
+  fs.mkdirSync(path.join(sketch, folder), { recursive: true });
+ }
+ fs.mkdirSync(path.join(root, 'outside'));
+ fs.symlinkSync(path.join(root, 'outside'), path.join(sketch, 'linked'), 'junction');
+ const manifest = { type: 'coder', entry: 'src/main.cpp',
+  sourceRoots: ['src', 'drivers', 'libraries', '.build', 'tests', '../outside', 'linked', 'missing'] };
+ fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify(manifest));
+ const entry = compileProject.resolveCompileSourcePath(root);
+ assert.deepEqual(compileProject.resolveProjectSourceRoots(root, manifest, entry),
+  [path.join(sketch, 'src'), path.join(sketch, 'drivers')]);
+ assert.deepEqual(compileProject.resolveProjectSourceRoots(root, {}, entry), [path.join(sketch, 'src')]);
+ assert.deepEqual(compileProject.resolveProjectSourceRoots(root, manifest, path.join(sketch, 'Blink.ino')), []);
+});
 test('ambiguous sketches and existing manifests are never silently converted',t=>{
  const {root,api}=fixture(t); for(const name of ['A.ino','B.ino'])fs.writeFileSync(path.join(root,name),'');
  assert.equal(api.findArduinoSketchEntry(root),null); assert.throws(()=>api.prepareArduinoSketchProject(root));

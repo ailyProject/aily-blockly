@@ -42,6 +42,7 @@ export class NativeUiTasks {
   }
 
   get hasPending(): boolean { return this.pending.size > 0; }
+  get scheduledCount(): number { return this.sequence; }
   assertClean(): void {
     if (this.failure) throw this.failure;
     if (this.disposed) throw new Error('Native UI tasks are disposed.');
@@ -60,7 +61,7 @@ export class NativeUiTasks {
   }
   private add(callback: () => unknown, delay: number, kind: NativeUiTaskKind): number {
     this.assertClean();
-    if (this.forbidden) return this.reject('Native candidate does not support timers during generation.');
+    if (this.forbidden) return this.reject('Native candidate does not support timers during readback.');
     if (typeof callback !== 'function' || typeof delay !== 'number' || !Number.isFinite(delay)
       || delay < 0) {
       return this.reject('Native UI tasks require a function and finite non-negative delay.');

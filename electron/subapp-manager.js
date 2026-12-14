@@ -411,6 +411,14 @@ function hasRunnableEntries({ packagePath, mainEntry, uiIndex }) {
  * has a flattened portable package.json; otherwise dist entries are rejected.
  */
 function resolveRunnablePackage(packagePath, catalogId, packageJson) {
+  const root = {
+    packagePath,
+    packageJson,
+    mainEntry: typeof packageJson.main === 'string' && packageJson.main.trim() ? packageJson.main.trim() : 'index.js',
+    uiIndex: resolveUiIndex(packagePath, packageJson),
+  };
+  if (hasRunnableEntries(root)) return root;
+
   const nestedPortablePath = path.join(packagePath, 'dist', catalogId);
   const nestedPackageJsonPath = path.join(nestedPortablePath, 'package.json');
 
@@ -437,18 +445,7 @@ function resolveRunnablePackage(packagePath, catalogId, packageJson) {
     }
   }
 
-  const mainEntry = typeof packageJson.main === 'string' && packageJson.main.trim()
-    ? packageJson.main.trim()
-    : 'index.js';
-
-  const uiIndex = resolveUiIndex(packagePath, packageJson);
-
-  return {
-    packagePath,
-    packageJson,
-    mainEntry,
-    uiIndex,
-  };
+  return root;
 }
 
 function resolvePackageRelativePath(packagePath, relativePath, label) {
@@ -3827,13 +3824,18 @@ function createSubappManager(options = {}) {
     if (!installed.installed) throw chatCompatibilityError();
 
     let next = null;
-
-    if (regularInstall && hasUpdate(installed.installedVersion, entry.version)) {
+    if (regularInstall && !background) {
       try {
-        const prepared = readPreparedVersion(rootDir, entry);
-
-        if (prepared?.integrity && (!entry.dist || prepared.integrity === entry.dist.integrity)) {
+        // The catalog describes the remote target. A different release may
+        // already be ready locally, even on the first launch after a host update.
+        for (const prepared of versions.listPreparedReleases(rootDir, entry)) {
+          if (prepared.installMode !== 'portable' || semver.prerelease(prepared.version)
+            || !prepared.distribution || !hasUpdate(installed.installedVersion, prepared.version)
+            || (prepared.version === entry.version && entry.dist && prepared.integrity !== entry.dist.integrity)) {
+            continue;
+          }
           next = await check(readInstalledState(rootDir, entry, prepared), true);
+          if (next) break;
         }
       } catch (error) {
         console.warn('[subapp-manager] prepared Chat update deferred:', error.message || error);

@@ -81,7 +81,7 @@ import {
 import { detectProjectMode, getProjectApplicationName, type ProjectMode } from './project-mode';
 import { deriveProjectPackageName } from './project-package-name';
 import { canonicalProjectJsonStringify } from './project-document-json';
-import { findReusableBlocklyBoardTemplate } from './blockly-project-template';
+import { correctLegacyNanoTemplateBoardName, findReusableBlocklyBoardTemplate } from './blockly-project-template';
 import { projectSaveOutcomeError, type ProjectSaveOutcome, type ProjectSaveAsOutcome, type ProjectRecoveryCopyOptions } from './project-save-outcome';
 
 import { isProjectConflictChoice, isProjectConflictOffer, isProjectConflictResolution,
@@ -2265,14 +2265,16 @@ export class ProjectService {
   private updateNewProjectPackageJson(
     projectPath: string,
     newProjectData: NewProjectData,
-    options?: { removeCloudId?: boolean; coderEntry?: string }
+    options?: { removeCloudId?: boolean; coderEntry?: string; boardPackage?: { name: string; path: string } }
   ) {
     const inputName = String(newProjectData.name ?? '').trim();
     const packageJson = JSON.parse(window['fs'].readFileSync(`${projectPath}/package.json`));
 
     packageJson.name = deriveProjectPackageName(inputName);
     packageJson.nickname = inputName;
-
+    if (options?.boardPackage) {
+      correctLegacyNanoTemplateBoardName(packageJson, options.boardPackage, window['path'], window['fs']);
+    }
     // Coder 使用 Arduino 模板；框架固定为 arduino，不沿用 Blockly 表单中的其他 devmode。
     if (!options?.coderEntry && newProjectData.devmode) {
       packageJson.devmode = newProjectData.devmode;
@@ -2434,6 +2436,7 @@ export class ProjectService {
 
       this.updateNewProjectPackageJson(projectPath, newProjectData, {
         coderEntry,
+        boardPackage: { name: boardPackageName, path: boardPackagePath },
       });
 
       ensureAilyCloudIgnoreFile(projectPath);
@@ -5865,8 +5868,7 @@ export class ProjectService {
     }, request);
 
     if (!outcome.projectSaved || outcome.partial) throw Object.assign(new Error(outcome.error || 'Board environment/source publication is incomplete.'), outcome,
-      { environment, candidateApplied: false });
-
+      { ...(outcome.environmentRolledBack ? {} : { environment }), candidateApplied: false });
     if (!current()) throw new Error('Project changed after board source publication.');
 
     return { ...outcome, environment, candidateApplied: false };
@@ -7733,11 +7735,13 @@ export class ProjectService {
     let coderAttachment: ProjectStorageAttachment | undefined;
     const reportFailure = (error: unknown, stage: string, retry?: () => Promise<void>) => {
       if (!projectPath || this.currentProjectPath !== projectPath) return;
+      const restored = typeof error === 'object' && error !== null
+        && 'environmentRolledBack' in error && error.environmentRolledBack === true;
       this.operationFailures?.report({
         operation: 'board-switch',
         title: this.translate.instant('PROJECT.BOARD_SWITCH_FAILED').replace(/[:：]\s*$/, ''),
         error, projectPath, stage,
-        target: { boardName: boardInfo.name, boardVersion: boardInfo.version },
+        target: { boardName: boardInfo.name, boardVersion: boardInfo.version, ...(restored && { environmentRolledBack: true }) },
         ...(retry && { retry }),
       });
     };
@@ -7883,6 +7887,8 @@ export class ProjectService {
           // 不保留其他自定义配置
           // ...(currentPackageJson.projectConfig && { projectConfig: currentPackageJson.projectConfig }),
         };
+        correctLegacyNanoTemplateBoardName(newPackageJson,
+          { name: normalizedBoardInfo.name, path: boardPackagePath }, window['path'], window['fs']);
 
         if (isAilyCode) {
           // template_arduino 决定基础库；用户自装库继续保留，源码不随开发板切换被覆盖。
@@ -7963,13 +7969,11 @@ export class ProjectService {
       return nativePublication;
     } catch (error) {
       this.rejectBoardSwitchReload(error);
-      console.error('切换开发板失败:', error);
-
       if (this.boardSwitchNotice === notice) {
         this.clearBoardSwitchMessage();
         reportFailure(error, stage, reloadTarget && this.captureCoderBoardReloadRetry(reloadTarget));
       }
-
+      console.error('切换开发板失败:', error);
       throw error;
     } finally {
       this.isBoardSwitchInProgress = false;

@@ -46,13 +46,19 @@ async function run(request) {
     const manifest = request.manifest;
     const dependencies = Object.assign({}, ...['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'].map(field => manifest[field]));
     const libraries = collectLibraryPackages(dependencies, process.cwd());
-    const expansions = libraries.filter(library => !fs.existsSync(path.join(library.packagePath, 'src')) && fs.existsSync(path.join(library.packagePath, 'src.7z')));
+    // History binds the canonical files exactly. The compiler can read
+    // src.7z in its own build workspace without expanding it through the link.
+    const realpath = fs.realpathSync.native || fs.realpathSync;
+    const canonical = new Set((request.historyCanonicalSources ?? []).map(relative => path.resolve(process.cwd(), relative)));
+    const expansions = libraries.filter(({ packagePath }) => !fs.existsSync(path.join(packagePath, 'src'))
+      && fs.existsSync(path.join(packagePath, 'src.7z')) && (!canonical.size || !canonical.has(realpath(packagePath))));
+    const expandable = new Set(expansions.map(library => library.packagePath));
     if (expansions.length) await checkpoint(expansions.map(library => path.posix.join('node_modules', library.packageName)));
     for (const library of libraries) {
       const source = path.join(library.packagePath, 'src');
       const archive = path.join(library.packagePath, 'src.7z');
       try {
-        if (!fs.existsSync(source) && fs.existsSync(archive)) {
+        if (!fs.existsSync(source) && expandable.has(library.packagePath)) {
           try { extractLibrarySourceArchive(request.extractor, archive, source); }
           catch (error) { throw new Error(`库 ${library.packageName} 解压失败: ${error.message}`); }
         }
@@ -180,7 +186,15 @@ async function run(request) {
         if (spec && node?.version && npa.resolve(name, spec).registry) manifest[field][name] = node.version;
       }
     }
-    return { manifest, ...(isolation ? { failures: isolation.failures, isolationCandidates: isolation.candidates, writtenHiddenLock } : {}) };
+    const verifiedBlocklyLibraryManifests = {};
+    for (const name of request.verifyBlocklyLibraries || []) {
+      try {
+        const bytes = installedRootManifest(tree, name);
+        if (bytes) verifiedBlocklyLibraryManifests[name] = `sha256:${hash(bytes)}`;
+      } catch { /* No usable package manifest to confirm. */ }
+    }
+    return { manifest, ...(request.verifyBlocklyLibraries ? { verifiedBlocklyLibraryManifests } : {}),
+      ...(isolation ? { failures: isolation.failures, isolationCandidates: isolation.candidates, writtenHiddenLock } : {}) };
   } finally { npm.unload(); }
 }
 
@@ -209,19 +223,23 @@ function failedInstallCandidate(error, ideal, candidates) {
   return matches.length === 1 ? matches[0] : undefined;
 }
 
-function verifyIsolatedInstall(tree, { candidates, required }, omitted) {
+function installedRootManifest(tree, name) {
   const fs = require('node:fs');
   const path = require('node:path');
+  const edge = tree.edgesOut.get(name);
+  if (!edge?.valid || !edge.to) return null;
+  const file = path.join(edge.to.path, 'package.json');
+  if (!fs.existsSync(file)) return null;
+  const bytes = fs.readFileSync(file);
+  const actual = JSON.parse(bytes.toString('utf8'));
+  return actual.name === edge.to.package.name && actual.version === edge.to.version ? bytes : null;
+}
+
+function verifyIsolatedInstall(tree, { candidates, required }, omitted) {
   const expected = new Set([...required, ...candidates].filter(name => !omitted.includes(name)));
   for (const name of expected) {
+    if (installedRootManifest(tree, name)) continue;
     const edge = tree.edgesOut.get(name);
-    if (edge?.valid && edge.to) {
-      const file = path.join(edge.to.path, 'package.json');
-      if (fs.existsSync(file)) {
-        const actual = JSON.parse(fs.readFileSync(file, 'utf8'));
-        if (actual.name === edge.to.package.name && actual.version === edge.to.version) continue;
-      }
-    }
     const error = new Error(`Validated install did not produce ${name}${edge?.spec ? '@' + edge.spec : ''}.`);
     if (candidates.includes(name)) error.sourceLibrary = name;
     throw error;

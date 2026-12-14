@@ -678,6 +678,7 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
     if (stillMissingLibraries.length > 0) {
       this.noticeService.update({
         projectPath,
+        failureKind: 'libraries', failedLibraries: stillMissingLibraries,
         title: '项目已加载，部分积木库缺失',
         text: `缺失积木库：${stillMissingLibraries.join(', ')}`,
         detail: dependencyInstallError || '请检查 package.json 中的库版本或本地 file: 路径。',
@@ -744,7 +745,12 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
     // Serialize different retry buttons as they share one project dependency tree.
     let queue = Promise.resolve();
     const enqueue = (work: () => Promise<boolean>) => {
-      const operation = queue.then(work);
+      const operation = queue.then(async () => {
+        const dismissFailure = this.noticeService?.captureFailureResolution?.(projectPath, 'libraries');
+        const restored = await work();
+        if (restored && !failures.size && ownsView() && this.projectService.getBlocklyProjectLoadStatus(projectPath).ready) dismissFailure?.();
+        return restored;
+      });
       queue = operation.then(() => undefined, () => undefined);
       return operation;
     };
@@ -813,7 +819,10 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
       if (failures.size) this.showIsolatedLibraryNotice(failures, ready, false);
       else if (ready) {
         this.releaseIsolatedLibraryRepair?.();
-        this.noticeService.update({ projectPath, title: '积木库已更新', text: name, state: 'done', setTimeout: 3000 });
+        const current = this.noticeService.data;
+        if (!current || (current.failureKind === 'libraries' && current.projectPath === projectPath)) {
+          this.noticeService.update({ projectPath, title: '积木库已更新', text: name, state: 'done', setTimeout: 3000 });
+        }
       }
       return true;
     };
@@ -937,6 +946,7 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
     const view = this.projectService.projectViewRevision;
     this.noticeService.update({
       projectPath,
+      failureKind: 'libraries', failedLibraries: names,
       title: ready ? '项目已加载，部分积木库安装失败' : '部分积木库安装失败',
       text: `在工具箱重试，或到库管理安装可用版本：${names.join(', ')}`,
       detail: [...failures.values()].map(({ name, spec, message }) => `${name}@${spec}\n${message}`).join('\n\n'),

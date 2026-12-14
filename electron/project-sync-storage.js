@@ -244,6 +244,11 @@ async function openProjectSyncStorage(projectPath, assertCurrent, options = {}) 
       guard(); return result;
     },
     read: async key => { guard(); return readText(key); },
+    readHistoryObjectBytes: digest => {
+      guard();
+      if (!isDigest(digest) || digest.length !== 71) throw fault('ABS_STORAGE_KEY_INVALID', 'Invalid History object digest.');
+      return readHistoryObject(digest.slice(7));
+    },
     retireEmptyProjectFileLock: async observation => retireEmptyProjectFileLock(access, ownerGuard, observation),
     retireProjectFileLock: async observation => retireProjectFileLock(access, ownerGuard, observation),
     retireCopiedLock,

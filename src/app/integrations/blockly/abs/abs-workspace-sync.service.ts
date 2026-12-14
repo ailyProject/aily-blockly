@@ -1,3 +1,4 @@
+import { inspectBlockInstance } from './abs-block-instance';
 import { absMapJson } from './abs-map-json';
 import { AbsBackgroundComputation } from './abs-background';
 import { splitAbsState, decodeAbsState } from './abs-full-state';
@@ -7,7 +8,7 @@ import { mergeAbsHistoryDocument } from './abs-history-document';
 import { restoreObservedProgramMap } from './abs-derived-map-recovery';
 import { assertProgramDriftObservation, assertProgramDriftShape, type AbsProgramDriftObservation } from './abs-program-drift';
 import type { HistoryEnvironmentPlan } from '../history-environment';
-import { settleLinkedProjectEnvironment } from '../environment-settlement';
+import { findLinkedProjectEnvironment, settleLinkedProjectEnvironment } from '../environment-settlement';
 import { observeRuntimePublication } from './abs-runtime-publication-observation';
 import { AbsOperationJournal, type NativeSaveOperationRef } from './abs-operation-journal';
 import { prepareWorkspaceMigrationProof, verifyWorkspaceMigrationRecord } from './abs-workspace-migration';
@@ -29,7 +30,7 @@ import { assertAbsProcedureModelIntents } from './abs-procedure-model-intents';
 import { BlocklyService, BlocklyProjectDocument } from '../../../editors/blockly-editor/services/blockly.service';
 import { _ProjectService, type OwnedBlocklyDocumentMutation } from '../../../editors/blockly-editor/services/project.service';
 import { BlocklyWorkspaceEditLease, fenceBlocklyWorkspaceInput } from '../../../editors/blockly-editor/services/blockly-workspace-edit-lease';
-import { composeBlocklyPage, replaceBlocklyPageWorkspace, assertBlocklyDocumentIdentities } from '../../../editors/blockly-editor/services/blockly-project-model';
+import { composeBlocklyPage, replaceBlocklyPageWorkspace, assertBlocklyDocumentIdentities, BlocklyProjectModelError } from '../../../editors/blockly-editor/services/blockly-project-model';
 import { getActiveProjectGenerator, getActiveProjectGeneratorRevision } from '../../../editors/blockly-editor/services/blockly-generator-runtime.service';
 import { projectDataRuntime, ProjectDataRuntime, cloneBlocklyJson, projectSaveOutcomeError, materializeGenericProjectDataValues,
   type AilyDataRef, type BlocklySaveAsSnapshot, type ProjectCopySnapshot } from '@domain/project/public-api';
@@ -37,7 +38,7 @@ import { assertAbsContractsCompatible } from './abs-contract-compatibility';
 import { inspectAbsDraft, canInspectAbsDraft, AbsDraftReadiness } from './abs-draft-readiness';
 import { absProgramDocument, orderAbsSharedRoots, retainAbsRootLayout, sameAbsProgram } from './abs-program-state';
 import { createAbsProjectSnapshotGuard } from './abs-project-snapshot-guard';
-import { AbsBaselineStore, AbsDiskSnapshot, AbsPublishResult, absBaselineKey, type AbsCommittedProgramSnapshot, type AbsHistoryAuthorTarget, type AbsMergedAuthorObservation, type AbsSyncStoragePort, type AbsViewResolutionRecord } from './abs-baseline-store';
+import { AbsBaselineStore, AbsDiskSnapshot, AbsPublishResult, absBaselineKey, type AbsCommittedProgramSnapshot, type AbsHistoryAuthorTarget, type AbsMergedAuthorObservation, type AbsSyncStorageAccess, type AbsSyncStoragePort, type AbsViewResolutionRecord } from './abs-baseline-store';
 import { openAbsHostStorage } from './abs-host-storage';
 import { absJson, assertAbsBaselineContext, assertCurrentAbsProjection, createAbsProjection, hashAbsText } from './abs-identity-map';
 import { AbsProjection, AbsProjectionContracts, AbsSyncError, type AbsIdentityMap } from './abs-state';
@@ -185,6 +186,12 @@ export class AbsWorkspaceSyncService {
     return observeNativePublication(port, project, identity, { originalTargetPid, viewRevision, input: request.input });
   }
 
+  private async identityRepairPending(port: AbsSyncStoragePort, storage: AbsSyncStorageAccess, path: string) {
+    const lockedPort = { ...port, read: (key: string) => storage.read(key) };
+    return await storage.read('prepared.json') !== null
+      || !!await new AbsOperationJournal(lockedPort, port.attachment?.root ?? path).inspect();
+  }
+
   /** Edit the exact live canvas, without opening a document publication or
    * relying on an invalid snapshot as rollback authority. */
   recoverBlockIdentities(path: string, action: 'inspect' | 'repair', token?: string) {
@@ -194,9 +201,7 @@ export class AbsWorkspaceSyncService {
       const guard = () => { context.assertCurrent(); lease.assertCurrent(); };
       const port = await openAbsHostStorage(path, guard);
       return port.withLock(async storage => {
-        const lockedPort = { ...port, read: (key: string) => storage.read(key) };
-        const pending = await storage.read('prepared.json') !== null
-          || !!await new AbsOperationJournal(lockedPort, port.attachment?.root ?? path).inspect();
+        const pending = await this.identityRepairPending(port, storage, path);
         guard();
         const plan = this.editor.inspectBlockIdentityRecovery(lease);
         if (action === 'repair') {
@@ -248,7 +253,26 @@ export class AbsWorkspaceSyncService {
       const original = await journal.findDocumentSave(identity, context.assertCurrent);
       if (original) return { original: await application.observeNativeSave(identity, context.assertCurrent), project, identity, port };
       if (repairMirrors) await port.retireMalformedPointers?.(true);
-      const before = this.editor.captureProjectSnapshot(lease);
+      let before: ReturnType<BlocklyService['captureProjectSnapshot']>;
+      try {
+        before = this.editor.captureProjectSnapshot(lease);
+      } catch (error) {
+        // Only an unbound native save may repair the live canvas. Never retry
+        // publication or substitute a different document for an owned input.
+        if (!repairMirrors || request.input || !(error instanceof BlocklyProjectModelError)
+          || error.code !== 'BLOCKLY_DUPLICATE_ID') throw error;
+        const repaired = await port.withLock(async storage => {
+          if (await this.identityRepairPending(port, storage, path)) return false;
+          context.assertCurrent();
+          lease.assertCurrent();
+          const plan = this.editor.inspectBlockIdentityRecovery(lease);
+          if (!plan.apply) return false;
+          this.blockIdentityOffer = undefined;
+          return plan.apply() > 0;
+        });
+        if (!repaired) throw error;
+        before = this.editor.captureProjectSnapshot(lease);
+      }
       if (computation) await this.yieldBackgroundSave();
       const guard = this.atRevision(context.assertCurrent, lease, before);
       if (repairMirrors && !computation) store = new AbsBaselineStore(port, context.scope, true);
@@ -267,18 +291,19 @@ export class AbsWorkspaceSyncService {
       const checkpoint: AbsDocumentSaveCheckpoint = { journal, id: admitted.ref.operationId, native: { ref: admitted.ref, application } };
       let transformed = false;
       let historyTarget: AbsHistoryAuthorTarget | undefined;
+      const assertOwner = () => {
+        lease.assertCurrent();
+        if (this.project.currentProjectPath !== path || this.editor.workspace !== initialContext.workspace
+          || projectDataRuntime.getSessionToken() !== initialContext.session)
+          throw new AbsSyncError('ABS_CONTEXT_STALE', 'The runtime mutation changed its project or workspace owner.');
+        this.project.assertProjectDirectory?.(path);
+      };
       try {
         if (change) {
           // Runtime replacement is an owned phase, not permission for a stale
           // root/workspace or a second editor operation to adopt this request.
-          const assertOwner = () => {
-            lease.assertCurrent();
-            if (this.project.currentProjectPath !== path || this.editor.workspace !== initialContext.workspace)
-              throw new AbsSyncError('ABS_CONTEXT_STALE', 'The runtime mutation changed its project or workspace owner.');
-            this.project.assertProjectDirectory?.(path);
-          };
           guard();
-          const historyDocument = history ? await this.prepareHistoryDocument(history, document, store, guard) : undefined;
+          const historyDocument = history ? await this.prepareHistoryDocument(history, document, disk, store, guard) : undefined;
           const target = historyDocument?.document;
           historyTarget = historyDocument?.authorTarget;
           transformed = true; storageGuard = assertOwner;
@@ -336,27 +361,49 @@ export class AbsWorkspaceSyncService {
         return { outcome, ref: admitted.ref, project, identity, port, linkedEnvironmentError };
       } catch (error) {
         if (background) console.warn('Background project save failed:', error instanceof Error ? error.stack : error);
-        // Only a fully unchanged source and a restored latest Working view can
-        // obtain a durable NOT_COMMITTED terminal. The journal checks source
-        // bytes/head/prepared again under its lock; uncertainty stays retained.
+        // The journal checks the source preimage under its lock. A linked
+        // change must restore the original definitions before reading back Working.
         try {
-          context.assertCurrent(); lease.assertCurrent();
-          const current = await store.captureDisk();
-          if (absJson(current) !== absJson(disk) || await store.inspectPending()) throw error;
-          if (transformed) await this.editor.restoreProjectWorkspaceSnapshotSettled(before.document, lease,
-            () => { context.assertCurrent(); lease.assertCurrent(); },
-            composeBlocklyPage(before.document, context.scope.pageId).blocks.blocks.map(block => block.id));
-          if (!background) assertProjectLoadPreserved(before.document, this.editor.captureProjectSnapshot(lease).document);
+          const runtimeChange = transformed && change && 'runtime' in change;
+          const guard = runtimeChange ? assertOwner : () => { context.assertCurrent(); lease.assertCurrent(); };
+          guard();
+          if (runtimeChange) storageGuard = guard;
+          const rollbackStore = runtimeChange ? new AbsBaselineStore(port, context.scope) : store;
+          const current = await rollbackStore.captureDisk();
+          if (absJson(current) !== absJson(disk) || await rollbackStore.inspectPending()) throw error;
+          const linked = runtimeChange
+            ? await findLinkedProjectEnvironment(project, admitted.ref, guard) : undefined;
           const failure: NativeSaveResultFacts = { projectSaved: false, generatedCodePublished: false, partial: false,
             publication: { status: 'NOT_COMMITTED' }, requiresReload: false,
             code: typeof (error as any)?.code === 'string' ? (error as any).code : 'ABS_NATIVE_SAVE_FAILED',
-            error: error instanceof Error ? error.message : String(error) };
-          await application.completeNativeSave(admitted.ref, failure, context.assertCurrent);
-          await journal.restored(admitted.ref.operationId, context.assertCurrent);
+            error: error instanceof Error ? error.message : String(error),
+            ...(error instanceof AbsSyncError && error.diagnostic ? {
+              diagnostic: { code: error.code, message: error.message, blockIds: error.blockIds },
+            } : {}) };
+          if (linked) {
+            // The intact source preimage proves noncommit under the native
+            // lock. Restore the old field definitions before loading Working.
+            await application.completeNativeSave(admitted.ref, failure, guard);
+            if (!await settleLinkedProjectEnvironment(project, guard, admitted.ref, undefined, 'NOT_COMMITTED')) throw error;
+            await this.project.restoreRolledBackEnvironmentRuntime(before.document, lease, guard, linked.requestId);
+            assertProjectLoadPreserved(before.document, this.editor.captureProjectSnapshot(lease).document);
+            await journal.restored(admitted.ref.operationId, guard);
+            return { facts: failure, ref: admitted.ref, project, identity, port, environmentRolledBack: true };
+          }
+          if (transformed) await this.editor.restoreProjectWorkspaceSnapshotSettled(before.document, lease, guard,
+            composeBlocklyPage(before.document, context.scope.pageId).blocks.blocks.map(block => block.id));
+          if (!background) assertProjectLoadPreserved(before.document, this.editor.captureProjectSnapshot(lease).document);
+          await application.completeNativeSave(admitted.ref, failure, guard);
+          await journal.restored(admitted.ref.operationId, guard);
+          if (history?.history.environment?.localSources) {
+            if (await settleLinkedProjectEnvironment(project, guard, admitted.ref, undefined, 'NOT_COMMITTED')) {
+              await this.project.restoreRolledBackEnvironmentRuntime(before.document, lease, guard, history.history.environment.requestId);
+            }
+          }
           return { facts: failure, ref: admitted.ref, project, identity, port };
-        } catch {
-          // An already written ABI or unavailable readback cannot be re-labelled
-          // as failed-before-commit. Recovery continues from the exact journal.
+        } catch (rollbackError) {
+          // An unverified rollback leaves the original recovery records available.
+          if (rollbackError !== error) console.warn('Original project publication recovery did not complete:', rollbackError);
           throw error;
         }
       }
@@ -366,7 +413,10 @@ export class AbsWorkspaceSyncService {
       if (response?.saveReceipt.state === 'completed' && response.result) return response.result as unknown as ProjectSaveOutcome;
       throw new AbsSyncError('ABS_NATIVE_SAVE_PENDING', 'The exact native save is retained; observe it without starting another writer.');
     }
-    if ('facts' in prepared && prepared.facts) return nativeSaveResult(prepared.project, prepared.identity, prepared.facts);
+    if ('facts' in prepared && prepared.facts) return {
+      ...nativeSaveResult(prepared.project, prepared.identity, prepared.facts),
+      ...(prepared.environmentRolledBack ? { environmentRolledBack: true } : {}),
+    };
     const result = prepared.outcome!;
     let dependencyError = prepared.linkedEnvironmentError;
     try {
@@ -391,16 +441,54 @@ export class AbsWorkspaceSyncService {
     return nativeSaveResult(prepared.project, prepared.identity, facts);
   }
 
-  async inspectHistoryProgram() {
+  async inspectHistoryProgram(checkWorking = false) {
+    if (checkWorking) {
+      const context = this.context();
+      return this.editor.runProjectOperation(async () => {
+        context.assertCurrent();
+        const lease = this.editor.acquireWorkspaceEditLease();
+        try {
+          const working = this.editor.captureProjectSnapshot(lease);
+          const atRevision = this.atRevision(context.assertCurrent, lease, working);
+          const guard = () => {
+            try { atRevision(); }
+            catch (error) {
+              if (error instanceof AbsSyncError && error.code === 'ABS_REVISION_STALE') {
+                throw new AbsSyncError('ABS_HISTORY_PROGRAM_CHANGED', 'The Blockly program changed during History inspection.');
+              }
+              throw error;
+            }
+          };
+          return await this.readHistoryProgram(context.path, guard, working.document);
+        } finally { lease.release(); }
+      });
+    }
     const path = this.project.currentProjectPath, guard = () => {
       if (!path || this.project.currentProjectPath !== path) throw new AbsSyncError('ABS_CONTEXT_STALE', 'The history project changed.');
     };
-    const store = new AbsBaselineStore(await openAbsHostStorage(path, guard), { projectKey: path, pageId: '' });
+    return this.readHistoryProgram(path, guard);
+  }
+
+  private async readHistoryProgram(path: string, guard: () => void, working?: BlocklyProjectDocument) {
+    const port = await openAbsHostStorage(path, guard);
+    const store = new AbsBaselineStore(port, { projectKey: path, pageId: '' });
     const snapshot = await store.readCommittedSnapshot(); guard();
     if (!snapshot || snapshot.abi === null) throw new AbsSyncError('ABS_HISTORY_BASELINE_REQUIRED', 'History requires an existing complete saved snapshot.');
     const acceptedSource = await store.acceptedSourceProof(snapshot.projection.map.generation); guard();
+    const evidence = await generationEvidence(snapshot.projection, snapshot.abi);
+    if (working) {
+      const matches = await sameAbsSavedProgram(JSON.parse(snapshot.abi), working, {
+        normalize: value => this.editor.normalizeProjectAbi(value), resolve: ref => projectDataRuntime.resolve(ref), assertCurrent: guard,
+      });
+      if (!matches) throw new AbsSyncError('ABS_HISTORY_PROGRAM_CHANGED', 'The Blockly program differs from the saved project.');
+      const pointer = await port.read('committed.json');
+      if (pointer === null || await hashAbsText(pointer) !== snapshot.pointerHash) {
+        throw new AbsSyncError('ABS_HISTORY_BASELINE_STALE', 'The saved head changed during History inspection.');
+      }
+      guard();
+    }
     return { ok: true, project: path, programPublicationVersion: 1,
-      evidence: await generationEvidence(snapshot.projection, snapshot.abi), abs: snapshot.projection.abs,
+      evidence, abs: snapshot.projection.abs, ...(working ? { workingProgramChecked: true as const } : {}),
       ...(acceptedSource ? { acceptedSource } : {}) };
   }
 
@@ -534,7 +622,24 @@ export class AbsWorkspaceSyncService {
     const request = await readAbsHistoryPublication(input, false);
     const port = await openAbsHostStorage(path, guard), project = port.attachment?.root ?? path;
     const identity = await historyPublicationIdentity(project, request);
-    const observed = await new AbsApplicationJournal(port, project).observeNativeSave(identity, guard);
+    const application = new AbsApplicationJournal(port, project);
+    let observed = await application.observeNativeSave(identity, guard);
+    if ((observed.state === 'pending' || observed.state === 'unknown') && observed.ref
+      && (originalTargetPid === undefined || observed.ref.executor.hostPid === originalTargetPid)
+      && await new AbsOperationJournal(port, project).settleRestoredHistorySave(observed.ref, guard)) {
+      observed = await application.observeNativeSave(identity, guard);
+    }
+    if (observed.state === 'completed' && observed.result.publication.status === 'NOT_COMMITTED'
+      && request.history.environment?.localSources
+      && (originalTargetPid === undefined || observed.ref.executor.hostPid === originalTargetPid)) {
+      const host = window['libraryDependencies'], ref = observed.ref;
+      const pending = await host?.pendingEnvironment?.(project);
+      guard();
+      if (pending?.some(entry => entry.programRef.request.requestId === ref.request.requestId)
+        || this.editor.isLibraryRuntimeReady?.() === false) {
+        observed = { state: 'pending', ref, code: 'ABS_HISTORY_ENVIRONMENT_PENDING', publication: { status: 'UNKNOWN' } };
+      }
+    }
     const response = nativeSaveObservationResponse(project, identity, observed, port.executor, originalTargetPid);
     return { ...(response ?? { ok: true, saveReceipt: { version: 2, requestId: identity.requestId, project,
       operation: 'history_restore', state: 'unknown' }, code: 'ABS_HISTORY_PUBLICATION_NOT_FOUND' }),
@@ -555,7 +660,7 @@ export class AbsWorkspaceSyncService {
   }
 
   private async prepareHistoryDocument(request: AbsHistoryPublicationRequest<HistoryEnvironmentPlan>, working: unknown,
-    store: AbsBaselineStore, guard: () => void): Promise<{ document: BlocklyProjectDocument; authorTarget: AbsHistoryAuthorTarget }> {
+    disk: AbsDiskSnapshot, store: AbsBaselineStore, guard: () => void): Promise<{ document: BlocklyProjectDocument; authorTarget: AbsHistoryAuthorTarget }> {
     const saved = await store.readCommittedSnapshot(); guard();
     if (!saved || saved.abi === null || absJson((await generationEvidence(saved.projection, saved.abi)).binding) !== absJson(request.history.expected)) {
       throw new AbsSyncError('ABS_HISTORY_BASELINE_STALE', 'The saved head changed before history publication; the original Working document is retained.');
@@ -574,6 +679,35 @@ export class AbsWorkspaceSyncService {
       assertBlocklyDocumentIdentities(document); return document;
     };
     const base = await decode(request.history.base.source!, request.history.base.format);
+    const comparison = {
+      normalize: (value: unknown) => this.editor.normalizeProjectAbi(value),
+      resolve: async <T>(ref: AilyDataRef) => { const value = await projectDataRuntime.resolve<T>(ref); guard(); return value; },
+      assertCurrent: guard,
+    };
+    let persisted: unknown;
+    try { if (disk.abi !== null) persisted = JSON.parse(disk.abi); } catch { /* A malformed ABI is a competing edit. */ }
+    if (!persisted || !await sameAbsSavedProgram(base, working, comparison)
+      || !await sameAbsSavedProgram(base, persisted, comparison)) {
+      throw new AbsSyncError('ABS_HISTORY_PROGRAM_CHANGED', 'The Blockly program changed after this History checkpoint.');
+    }
+    if (disk.abs !== saved.projection.abs) {
+      const currentHash = disk.abs === null ? null : await hashAbsText(disk.abs);
+      let recognized = saved.authorSource?.hash === currentHash;
+      if (recognized && disk.abs !== null && saved.authorSource?.disposition === 'preserved') {
+        recognized = await store.hasPublishedHistoryAuthor(disk.abs);
+      }
+      if (!recognized && disk.abs !== null && saved.workspaceMode === 'project-v1') {
+        // Lex can finish a verified author transition after the native receipt
+        // has sealed. The current generation's source proof accounts for it.
+        recognized = disk.abs === await store.readAcceptedAuthorInput(saved.projection.map.generation);
+      }
+      if (!recognized && disk.abs !== null) {
+        const decoded = await decodeAbsState(disk.abs).catch(() => undefined);
+        recognized = !!decoded && await sameAbsSavedProgram(base, decoded.document, comparison);
+      }
+      guard();
+      if (!recognized) throw new AbsSyncError('ABS_HISTORY_PROGRAM_CHANGED', 'The editable ABS source changed after this History checkpoint.');
+    }
     const source = request.history.source!, format = request.history.candidate.format;
     const target = await decode(source, format);
     const materialize = (document: unknown) => materializeGenericProjectDataValues(document, {
@@ -581,7 +715,8 @@ export class AbsWorkspaceSyncService {
     });
     const baseDocument = await materialize(base), targetDocument = await materialize(target);
     guard();
-    const desired = mergeAbsHistoryDocument(baseDocument, working, targetDocument) as BlocklyProjectDocument;
+    const desired = mergeAbsHistoryDocument(baseDocument as BlocklyProjectDocument, working as BlocklyProjectDocument,
+      targetDocument as BlocklyProjectDocument);
     if (desired?.schemaVersion !== 3 || !Array.isArray(desired.pages) || !desired.sharedModel
       || typeof desired.activePageId !== 'string' || !desired.pages.some(page => page.id === desired.activePageId)) {
       throw new AbsSyncError('ABS_HISTORY_DOCUMENT_INVALID', 'History did not contain a complete project document; its original bytes are retained.');
@@ -841,6 +976,13 @@ export class AbsWorkspaceSyncService {
         };
       } catch (error) { lease.release(); throw error; }
     });
+  }
+
+  describeBlockInstance(input: Record<string, unknown>) {
+    const context = this.context();
+    const instance = inspectBlockInstance(context.workspace, input, type => this.editor.blockTypeToLibMap.get(type)?.name ?? 'host');
+    context.assertCurrent();
+    return { version: 1, scope: context.scope, runtimeRevision: context.runtimeRevision, blocks: [], instance };
   }
 
   /** Synchronous runtime-scoped advice. No lease, persistence, generation or callback probing. */

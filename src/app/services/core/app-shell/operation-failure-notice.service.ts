@@ -1,6 +1,6 @@
 import { Injectable, NgZone } from '@angular/core';
 import { LogService } from '@core/platform/public-api';
-import { NoticeService } from './notice.service';
+import { NoticeService, type NoticeOptions } from './notice.service';
 
 export interface OperationFailure {
   operation: string;
@@ -33,11 +33,18 @@ type RepairHandler = (
 
 interface OperationFailureRecord {
   id: string;
+  evidence: OperationFailureEvidence;
   retry?: () => Promise<unknown>;
   retrying?: boolean;
+  notice?: NoticeOptions;
 }
 
 const MAX_DETAIL = 12_000;
+const reportedOperationFailures = new WeakSet<object>();
+
+export function hasOperationFailureNotice(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && reportedOperationFailures.has(error);
+}
 
 function redact(text: string): string {
   return text
@@ -100,7 +107,7 @@ export class OperationFailureNoticeService {
     const evidence = operationFailureEvidence(failure);
     const id = crypto.randomUUID();
     const owner = JSON.stringify(['operation-failure', evidence.operation, evidence.projectPath, evidence.stage, evidence.target]);
-    const record: OperationFailureRecord = { id, retry: failure.retry };
+    const record: OperationFailureRecord = { id, evidence, retry: failure.retry };
     if (!this.failures.has(owner) && this.failures.size >= 20) {
       const oldest = this.failures.keys().next().value;
       this.failures.delete(oldest);
@@ -131,7 +138,7 @@ export class OperationFailureNoticeService {
     };
 
     const logTarget = sendToMain ? { ...log, streamId: this.log.ownStreamId } : this.log.update(log);
-    this.notice.updateOwned(owner, {
+    record.notice = {
       projectPath: evidence.projectPath,
       title: evidence.title, text: evidence.message, detail: evidence.detail, state: 'error',
       logTarget, sendToLog: false, onAiProcess: handle,
@@ -141,7 +148,20 @@ export class OperationFailureNoticeService {
         this.failures.delete(owner);
         this.notice.clearOwned(owner);
       },
-    });
+    };
+    this.notice.updateOwned(owner, record.notice);
+    if (typeof failure.error === 'object' && failure.error !== null) reportedOperationFailures.add(failure.error);
+  }
+
+  resolve(operation: string, stage: string, target: NonNullable<OperationFailure['target']>): void {
+    const fields = Object.entries(target);
+    if (!fields.length) return;
+    for (const [owner, { evidence, notice }] of this.failures) {
+      if (evidence.operation !== operation || evidence.stage !== stage ||
+        !fields.every(([key, value]) => evidence.target?.[key] === value)) continue;
+      this.failures.delete(owner);
+      if (notice) this.notice.tryDismissResolved(notice);
+    }
   }
 
   async startRepair(evidence: OperationFailureEvidence, retry?: () => Promise<OperationRepairResult>): Promise<OperationRepairResult> {
@@ -166,7 +186,7 @@ export class OperationFailureNoticeService {
       this.log.update({ title: 'AI 修复', detail: '宿主已完成原操作的恢复步骤。', state: 'done' });
       if (this.failures.get(owner) === record) {
         this.failures.delete(owner);
-        this.notice.clearOwned(owner);
+        if (record.notice) this.notice.tryDismissResolved(record.notice);
       }
       return { ok: true };
     } catch (error) {

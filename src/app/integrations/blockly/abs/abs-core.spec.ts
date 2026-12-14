@@ -29,6 +29,22 @@ describe('ABS v2 pure syntax', () => {
     expect(nodes[0].next?.type).toBe('b');
     expect(nodes[1].inputs['BODY']?.next?.type).toBe('e');
   });
+  it('attaches a branch comment to the response block and keeps the loop and sibling separate', () => {
+    const [loop] = parseAbsSyntax(source([
+      'loop() @comment:"All serial commands"',
+      '    @BODY:',
+      '        branch()',
+      '            @DO0:',
+      '                increment()',
+      '            @DO1:',
+      '                print(TEXT="BOOT") @comment:"Status reply"',
+    ].join('\n')));
+    const branch = loop.inputs['BODY']!;
+    expect(loop.comment).toBe('All serial commands');
+    expect(branch.comment).toBeUndefined();
+    expect(branch.inputs['DO0']?.comment).toBeUndefined();
+    expect(branch.inputs['DO1']?.comment).toBe('Status reply');
+  });
   it('accepts CRLF, comments and multiline calls without rewriting source offsets', () => {
     const code = source('root(\r\n TEXT="hello", VALUE=num(NUM=2)\r\n)\r\n# end');
     expect(parseAbsSyntax(code)[0].fields['TEXT'].value).toBe('hello');

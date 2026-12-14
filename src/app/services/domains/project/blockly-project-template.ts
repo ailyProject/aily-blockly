@@ -15,6 +15,22 @@ function readObject(file: string, fs: TemplateReadApi): Record<string, unknown> 
   return value && typeof value === 'object' && !Array.isArray(value) ? value : undefined;
 }
 
+/** The published Nano 1.8.6 template copied the UNO label. Use its board metadata. */
+export function correctLegacyNanoTemplateBoardName(
+  manifest: Record<string, unknown>,
+  board: { name: string; path: string },
+  path: TemplatePathApi,
+  fs: TemplateReadApi,
+): void {
+  if (board.name !== '@aily-project/board-arduino_nano' || manifest['board'] !== 'Arduino UNO R3') return;
+  try {
+    const name = readObject(path.join(board.path, 'board.json'), fs)?.['name'];
+    if (typeof name === 'string' && name.trim()) manifest['board'] = name;
+  } catch {
+    // Missing or damaged board metadata is handled by normal board loading.
+  }
+}
+
 /** Reuse only the selected installed version and its complete Blockly template.
  * Project libraries and versioned SDK resources retain their normal lifecycle. */
 export function findReusableBlocklyBoardTemplate(

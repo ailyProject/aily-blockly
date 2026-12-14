@@ -19,6 +19,7 @@ import { retireEmptyProjectModels } from './abs-empty-project-models';
 import { orderAbsSharedRoots } from './abs-program-state';
 import { retainedAbsNativeModelCalls } from './abs-retained-native-models';
 import { retainedInactiveAbsCalls } from './abs-native-preservation';
+import { applyAbsVariableRenames, planAbsVariableRenames } from './abs-variable-renames';
 
 export type AbsNativeExecutor = (request: Omit<NativeCandidateRequest, 'steps'>) => Promise<NativeCandidateResult>;
 
@@ -45,18 +46,21 @@ export async function prepareAbsNativeReconciliation(reconciler: ReturnType<type
     hostCalls.push({ start: node.start, type: node.type, ...(argumentOrder ? { argumentOrder } : {}),
       ...(extraState === undefined ? {} : { extraState }) });
   } });
-  const modelState = cloneBlocklyJson(baseline.workspace);
-  if (source !== baseline.abs) retireEmptyProjectModels(baseline, modelState, source);
   const modelRequestId = await absDeclarationRequestId(baseline.map.generation, source);
   const retainedModelCalls = retainedAbsNativeModelCalls(baseline.abs, source, syntax);
   const retainedModelIds = (baseline.workspace['variables'] as Array<{ id: string }> | undefined)?.map(model => model.id) ?? [];
+  const bootstrap = (renames: ReturnType<typeof planAbsVariableRenames> = []) => {
+    const state = cloneBlocklyJson(baseline.workspace);
+    if (source !== baseline.abs) retireEmptyProjectModels(baseline, state, source);
+    prepareAbsVariableCreations(state, options.variableCreation);
+    applyAbsVariableRenames(state, renames);
+    if (options.declaration) readDefinitions(() => prepareAbsNativeModelInputs(syntax, state, options, modelRequestId));
+    return state['variables'];
+  };
   assertCurrent();
-  prepareAbsVariableCreations(modelState, options.variableCreation);
   // These tentative inputs only unblock shape binding. Scope/identity/model
   // decisions remain with reconcileAbsDraft and replace this table below.
-  if (options.declaration) {
-    readDefinitions(() => prepareAbsNativeModelInputs(syntax, modelState, options, modelRequestId));
-  }
+  let bootstrapVariables = bootstrap();
   const values = await captureAbsNativeValues(syntax, assertCurrent);
   const run = async (request: Omit<NativeCandidateRequest, 'steps'>) => {
     assertCurrent();
@@ -64,7 +68,7 @@ export async function prepareAbsNativeReconciliation(reconciler: ReturnType<type
     assertCurrent();
     return result;
   };
-  const bind = async (identities?: NativeCandidateRequest['identities'], variables = modelState['variables'], creations?: NativeCandidateRequest['creations']) => {
+  const bind = async (identities?: NativeCandidateRequest['identities'], variables = bootstrapVariables, creations?: NativeCandidateRequest['creations']) => {
     const suppliedIds = new Set((variables as Array<{ id: string }> | undefined)?.map(model => model.id));
     const result = await run({ blocks: [], abs: source, modelRequestId, retainedModelCalls,
       retainedModelIds: retainedModelIds.filter(id => suppliedIds.has(id)), values, ...(hostCalls.length ? { hostCalls } : {}),
@@ -74,7 +78,15 @@ export async function prepareAbsNativeReconciliation(reconciler: ReturnType<type
     if (absJson(result.binding.hostCalls ?? []) !== absJson(hostCalls)) throw new AbsSyncError('ABS_NATIVE_BINDING_INVALID', 'Native executor changed host preparation coverage.');
     return result.binding;
   };
-  const provisional = await bind();
+  let provisional = await bind();
+  if (options.declaration && options.sourceEdits) {
+    const renames = readDefinitions(() => planAbsVariableRenames(baseline, source, provisional.syntax,
+      options.declaration!, options.sourceEdits, options.sourceEditOrigin));
+    if (renames.length) {
+      bootstrapVariables = bootstrap(renames);
+      provisional = await bind();
+    }
+  }
   // Reuse the sole identity matcher, including ambiguity and protected-block policies.
   // The provisional tree is never externalized, loaded, persisted or used as a receipt.
   const planned = await reconciler.draft({ ...options, nativeBinding: provisional });
@@ -121,7 +133,7 @@ export async function prepareAbsNativeReconciliation(reconciler: ReturnType<type
   // Check the metadata/shadow merge, native loading and actual generator effects in
   // the disposable realm before the active workspace may execute any callbacks.
   const preparedModels = (binding.modelDeclarations ?? []).filter(effect =>
-    !(modelState['variables'] as Array<{ id: string }> | undefined)?.some(model => model.id === effect.id));
+    !(bootstrapVariables as Array<{ id: string }> | undefined)?.some(model => model.id === effect.id));
   const verified = await run({ blocks: [], values: await captureAbsNativeValues(materialized, assertCurrent),
     verify: { state: materialized, contracts: candidate.contracts,
       newRootIds: materialized.blocks.blocks.filter(block => added.has(block.id)).map(block => block.id),

@@ -1248,6 +1248,14 @@ export class BlocklyService {
     return this.normalizeProjectDocument(jsonData);
   }
 
+  private activatePage(pageId: string): void {
+    // One native workspace hosts multiple pages. Replaying a cut from a
+    // previous page can resurrect a block already pasted on another page.
+    if (pageId !== this.activePageIdSubject.value) this.workspace?.clearUndo();
+    this.activePageIdSubject.next(pageId);
+    this.loadActivePageIntoWorkspace();
+  }
+
   switchPage(pageId: string): boolean {
     this.assertWorkspaceEditAvailable();
     if (!pageId || pageId === this.activePageIdSubject.value || !this.pagesSubject.value.some(page => page.id === pageId)) {
@@ -1255,8 +1263,7 @@ export class BlocklyService {
     }
 
     this.persistActiveWorkspaceToState();
-    this.activePageIdSubject.next(pageId);
-    this.loadActivePageIntoWorkspace();
+    this.activatePage(pageId);
     return true;
   }
 
@@ -1274,8 +1281,7 @@ export class BlocklyService {
     pages.push(page);
     this.pagesSubject.next(pages);
     this.openedPageIdsSubject.next([...openedPageIds, page.id]);
-    this.activePageIdSubject.next(page.id);
-    this.loadActivePageIntoWorkspace();
+    this.activatePage(page.id);
     return page;
   }
 
@@ -1303,8 +1309,7 @@ export class BlocklyService {
     }
 
     if (activate) {
-      this.activePageIdSubject.next(pageId);
-      this.loadActivePageIntoWorkspace();
+      this.activatePage(pageId);
     }
 
     return true;
@@ -1338,11 +1343,7 @@ export class BlocklyService {
     }
 
     this.openedPageIdsSubject.next(nextOpenedPageIds);
-    this.activePageIdSubject.next(nextActivePageId);
-
-    if (pageId === currentActivePageId) {
-      this.loadActivePageIntoWorkspace();
-    }
+    if (pageId === currentActivePageId) this.activatePage(nextActivePageId);
 
     return nextActivePageId;
   }
@@ -1439,12 +1440,15 @@ export class BlocklyService {
             throw new Error('The native canvas did not preserve the verified identity repair.');
           }
           owner.assertCurrent();
-          return repair.changes;
         } catch (error) {
           repair.restoreNativeChanges();
           this.applyProjectDocument(source, false);
           throw error;
         }
+        // Rekeying a dormant shadow emits no native edit. Retry any failed
+        // preview and let successful generation retire its own warning.
+        this.requestCodeViewerRefresh(true);
+        return repair.changes;
       }),
     };
   }

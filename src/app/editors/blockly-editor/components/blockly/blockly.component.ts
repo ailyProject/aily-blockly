@@ -9,7 +9,7 @@ import { Subject, combineLatest } from 'rxjs';
 
 import { debounceTime, takeUntil, map, distinctUntilChanged, pairwise, startWith, skip } from 'rxjs/operators';
 import { TranslateService } from '@ngx-translate/core';
-import { NoticeService } from '@core/app-shell/public-api';
+import { hasOperationFailureNotice, NoticeService } from '@core/app-shell/public-api';
 import { AuthService } from '@core/auth/public-api';
 import { NzMessageService } from 'ng-zorro-antd/message';
 import { normalizeLanguageCode, type SupportedLanguageCode } from '../../../../utils/language-code';
@@ -49,7 +49,7 @@ const BLOCKLY_LOCALES: Record<SupportedLanguageCode, any> = {
 import './plugins/toolbox-search/src/index';
 import './blockly-native-registrations';
 import { installBlocklyWorkspaceDelete } from '../../utils/blockly-workspace-delete';
-import { registerProjectBlockPaster } from '../../services/blockly-copy-identities';
+import { isolateFlyoutBlockIds, registerProjectBlockPaster } from '../../services/blockly-copy-identities';
 import { batchBlocklyDragRenders } from '../../utils/blockly-drag-render-batch';
 import { bindBlocklyPointerBoundary } from '../../utils/blockly-pointer-boundary';
 import './plugins/stable-comment-icon';
@@ -285,6 +285,7 @@ installBlocklyWorkspaceDelete();
 })
 export class BlocklyComponent implements OnInit, AfterViewInit, OnDestroy {
   private releaseProjectBlockPaster?: () => void;
+  private releaseFlyoutBlockIds?: () => void;
   private releaseDragRenderBatch?: () => void;
   private readonly hostContextMenuItems = new Map<string, Blockly.ContextMenuRegistry.RegistryItem>();
   private releasePointerBoundary?: () => void;
@@ -626,6 +627,7 @@ export class BlocklyComponent implements OnInit, AfterViewInit, OnDestroy {
 
   ngOnDestroy(): void {
     this.releasePointerBoundary?.();
+    this.releaseFlyoutBlockIds?.();
     this.releaseDragRenderBatch?.();
     this.minimap?.dispose();
     this.minimap = null;
@@ -841,7 +843,7 @@ export class BlocklyComponent implements OnInit, AfterViewInit, OnDestroy {
       let isHandlingError = false;
       console.error = ((originalError) => {
         return (message, ...args) => {
-          if ([message, ...args].some(hasBlocklyProjectLoadNotice)) {
+          if ([message, ...args].some(value => hasBlocklyProjectLoadNotice(value) || hasOperationFailureNotice(value))) {
             originalError.apply(console, [message, ...args]);
             return;
           }
@@ -912,6 +914,7 @@ export class BlocklyComponent implements OnInit, AfterViewInit, OnDestroy {
         this.applyBlocklySounds();
         this.releasePointerBoundary = bindBlocklyPointerBoundary(this.workspace);
         this.releaseDragRenderBatch = batchBlocklyDragRenders(this.workspace);
+        this.releaseFlyoutBlockIds = isolateFlyoutBlockIds(this.workspace);
         this.workspace.setViewportRendering(this.configData.blockly.viewportRendering !== false);
         this.workspacePaneComponent.blocklyHostElement.addEventListener('pointerdown', this.onWorkspacePointerDownBound, true);
       });

@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const {copyCustomPartitionFile} = require('./preprocess');
+const {copyCustomPartitionFile, preparePartitionSource} = require('./preprocess');
 
 for (const isAilyCode of [false, true]) {
   test(`${isAilyCode ? 'Coder' : 'Blockly'} custom partitions prefer user sources and recover missing files from the selected board`, t => {
@@ -25,5 +25,14 @@ for (const isAilyCode of [false, true]) {
     write(source,'user'); copy();
     assert.equal(fs.readFileSync(destination,'utf8'),'user');
     assert.equal(fs.readFileSync(path.join(boardModulePath,'partitions.csv'),'utf8'),'board');
+    const context = {currentProjectPath:root, sketchPath, boardModulePath,
+      compileSourcePath:path.join(path.dirname(source),'main.cpp'), isAilyCode};
+    for (const preset of ['default_8MB', undefined]) {
+      preparePartitionSource(preset, context);
+      assert.equal(fs.existsSync(destination), isAilyCode, 'only a generated Blockly CSV may be removed');
+      assert.equal(fs.readFileSync(source,'utf8'),'user', 'project-owned custom partitions must be retained');
+    }
+    preparePartitionSource('custom', context);
+    assert.equal(fs.readFileSync(destination,'utf8'),'user');
   });
 }

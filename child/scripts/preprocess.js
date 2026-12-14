@@ -427,6 +427,14 @@ async function preprocessProject(config, workspace) {
     compilerParam = compilerParamList.join(' ');
 
     // 8. 解析项目编译参数
+    const partitionScheme = projectConfig.PartitionScheme;
+    preparePartitionSource(partitionScheme, {
+        currentProjectPath, sketchPath, customPartitionFilePath, boardModulePath, compileSourcePath, isAilyCode
+    });
+    // Imported Arduino sketches keep their source CSV convention until the user
+    // explicitly selects a partition scheme in the host.
+    const useBoardPartitions = boardType.split(':')[1] === 'esp32' && partitionScheme !== 'custom'
+        && (projectPackageJson.arduinoSketch !== true || Boolean(partitionScheme));
     let buildProperties = '';
 
     if (projectConfig) {
@@ -434,17 +442,6 @@ async function preprocessProject(config, workspace) {
 
         for (const [key, value] of getBoardOptionEntries(projectConfig)) {
             buildPropertyParams.push(`--board-options ${key}=${value}`);
-
-            if (key === 'PartitionScheme' && value === 'custom') {
-                copyCustomPartitionFile({
-                    currentProjectPath,
-                    sketchPath,
-                    customPartitionFilePath,
-                    boardModulePath,
-                    compileSourcePath,
-                    isAilyCode
-                });
-            }
         }
 
         buildProperties = buildPropertyParams.join(' ');
@@ -495,12 +492,25 @@ async function preprocessProject(config, workspace) {
         '--tool-versions', `"${toolVersions.join(',')}"`,
         '--save-result', `"${preprocessCachePath}"`
     ];
+    const capabilities = (isAilyCode || projectLibraryPaths.length || useBoardPartitions)
+        ? readBuilderCapabilities(builderCommand) : {};
+    if (useBoardPartitions && capabilities.esp32BoardPartitions) {
+        pre_args.push('--build-property', 'aily.partitions.board=true');
+    } else if (useBoardPartitions && isAilyCode
+        && fs.existsSync(path.join(path.dirname(compileSourcePath), 'partitions.csv'))) {
+        throw new Error('当前 Aily Builder 无法使用主板预设分区并保留项目的自定义分区文件，请更新 Aily Builder 后重新编译。');
+    }
 
-    const explicitPaths = projectLibraryPaths.length && readBuilderCapabilities(builderCommand).projectLibraryPaths
+    const explicitPaths = projectLibraryPaths.length && capabilities.projectLibraryPaths
         ? new Set(projectLibraryPaths) : new Set();
 
     for (const librarySearchPath of librarySearchPaths) {
         pre_args.push(explicitPaths.has(librarySearchPath) ? '--project-library-path' : '--libraries-path', `"${librarySearchPath}"`);
+    }
+    if (isAilyCode && capabilities.projectSketchSources) {
+        for (const sourceRoot of ailyCodeProject.resolveProjectSourceRoots(currentProjectPath, projectPackageJson, compileSourcePath)) {
+            pre_args.push('--sketch-source-root', `"${sourceRoot}"`);
+        }
     }
 
     // 添加项目配置参数（如 UploadSpeed, FlashMode, FlashSize, PartitionScheme, PSRAM 等）
@@ -590,6 +600,15 @@ function rm(pathToRemove) {
         if (e.code !== 'ENOENT') {
             logger.warn(`删除失败 ${pathToRemove}:`, e.message);
         }
+    }
+}
+
+function preparePartitionSource(partitionScheme, context) {
+    if (partitionScheme === 'custom') {
+        copyCustomPartitionFile(context);
+    } else if (!context.isAilyCode) {
+        // The Blockly sketch is derived and may outlive a partition or board switch.
+        fs.rmSync(path.join(context.sketchPath, 'partitions.csv'), { force: true });
     }
 }
 
@@ -1332,6 +1351,7 @@ if (require.main === module) {
 
 module.exports = {
     copyCustomPartitionFile,
+    preparePartitionSource,
     collectComponentLibraries,
     collectDependencyLibraryPackages,
     collectWorkspaceLibraries,

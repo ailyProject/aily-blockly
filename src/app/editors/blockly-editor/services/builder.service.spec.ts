@@ -2,7 +2,8 @@ import { _BuilderService } from './builder.service';
 import { fakeAsync, tick } from '@angular/core/testing';
 import * as Blockly from 'blockly';
 import { BlocklyService } from './blockly.service';
-import { ProcessState } from '@core/app-shell/public-api';
+import { ActionService, ProcessState } from '@core/app-shell/public-api';
+import { BuilderService } from '@domain/build/public-api';
 import { Subject } from 'rxjs';
 import { BlocklyCodePreparationInvalidatedError } from './prepared-project-code';
 import {
@@ -187,6 +188,7 @@ describe('BuilderService background preprocess ownership', () => {
 
   function queuedBuilder() {
     const service = Object.create(_BuilderService.prototype) as any;
+    service.noticeService = { update: jasmine.createSpy('preparationNotice') };
     service.metrics = { record: () => {} };
     service.configService = { getCompileBackend: () => 'local', getCompileSettingsKey: () => 'local', data: {} };
     service.projectService = { captureCurrentProjectGuard: () => () => true, beginBuildBackendOperation: () => ({ release() {} }), currentProjectPath: 'D:/owned', currentPackageData: {}, getBuildPath: async () => '' };
@@ -212,11 +214,16 @@ describe('BuilderService background preprocess ownership', () => {
     function backgroundBuilder() {
       const service = queuedBuilder();
       service.preprocessRunGeneration = 0;
-      service.actionService = { listen() {}, unlisten() {} };
+      service.actionService = new ActionService();
       service.ngZone = { runOutsideAngular: (task: () => unknown) => task() };
       service.blocklyService = { workspace: {}, dependencySubject: new Subject(), aiExecutionActive$: new Subject() };
       service.workflowService.state$ = new Subject();
       service.projectService.stateSubject = { value: 'loaded' };
+      service.projectService.boardChangeSubject = new Subject<void>();
+      service.projectService.isAilyCodeProject = () => false;
+      service.projectService.isCloudBuild = () => false;
+      service.builderService = new BuilderService(service.actionService, service.projectService,
+        service.cmdService, service.crossPlatformCmdService, service.electronService, {} as any);
       service.projectService.hasUnsavedChanges = async () => false;
       service.projectService.getBoardModule = async () => 'board';
       service.platformService = { za7: '7za' };
@@ -237,6 +244,44 @@ describe('BuilderService background preprocess ownership', () => {
       service.appendCompileLog = jasmine.createSpy('compileLog');
       return service;
     }
+
+    it('publishes the updated partition request only after the preceding shared cache clear finishes', fakeAsync(() => {
+      const service = backgroundBuilder(), previousBridge = window['builder'];
+      const project = service.projectService.currentProjectPath;
+      const requestPath = `${project}/.build/requests/current/config.json`;
+      let pendingRequest: string | undefined;
+      let partitionScheme = 'default';
+      const clearSharedBuildCache = jasmine.createSpy('clearSharedBuildCache').and.callFake(() => new Promise<void>(resolve => {
+        setTimeout(() => { pendingRequest = undefined; resolve(); }, 800);
+      }));
+      const prepareBuildExecution = jasmine.createSpy('prepareBuildExecution').and.callFake(async config => {
+        pendingRequest = requestPath;
+        return { ...config, partitionScheme, execution: { operation: 'preprocess', layout: 'shared' } };
+      });
+      window['builder'] = { sharedBuildExecutionVersion: 1, isolatedBuildExecutionVersion: 1, clearSharedBuildCache, prepareBuildExecution };
+      service.generateWorkspaceBuildSnapshotForPreprocess = async () => ({ code: 'void setup() {}', assertFresh: () => {} });
+      service.writeCompileRequest = jasmine.createSpy('writeCompileRequest').and.resolveTo(requestPath);
+      service.cmdService.spawn.and.callFake((_command, args) => {
+        expect(args[1]).toBe(pendingRequest);
+        return service.backgroundOutput;
+      });
+      try {
+        service.init();
+        partitionScheme = 'defaultffat';
+        service.projectService.boardChangeSubject.next();
+        service.builderService.triggerPreprocess('config-changed');
+        tick(500);
+        expect(clearSharedBuildCache).toHaveBeenCalledOnceWith(project, { preserveSketch: false });
+        expect(prepareBuildExecution).not.toHaveBeenCalled();
+        expect(service.cmdService.spawn).not.toHaveBeenCalled();
+
+        tick(300);
+        expect(service.writeCompileRequest).toHaveBeenCalledOnceWith(jasmine.objectContaining({ partitionScheme: 'defaultffat' }));
+        expect(service.cmdService.spawn).toHaveBeenCalledTimes(1);
+        expect(pendingRequest).toBe(requestPath);
+        service.backgroundOutput.complete();
+      } finally { service.destroy(); tick(); window['builder'] = previousBridge; }
+    }));
 
     it('defers dirty-canvas preprocessing until save completes instead of making save wait for it', fakeAsync(() => {
       const service = backgroundBuilder();
@@ -308,9 +353,13 @@ describe('BuilderService background preprocess ownership', () => {
         const service = backgroundBuilder(), previousBridge = window['builder'];
         const execution = { currentProjectPath: '/private/execution', execution: { operation: 'preprocess', id: 'captured' }, sourceCapture: { digest: 'capture' } };
         const abandon = jasmine.createSpy('abandon').and.resolveTo(true);
-        window['builder'] = { isolatedBuildExecutionVersion: 1, prepareBuildExecution: async () => ({ ...execution, code: 'generated code' }), abandonPreparedPreprocess: abandon };
+        let prepared = false;
+        window['builder'] = { isolatedBuildExecutionVersion: 1, prepareBuildExecution: async () => {
+          prepared = true;
+          return { ...execution, code: 'generated code' };
+        }, abandonPreparedPreprocess: abandon };
         service.generateWorkspaceBuildSnapshotForPreprocess = async () => ({ code: 'void setup() {}', assertFresh: () => {
-          if (phase === 'stale capture') throw new BlocklyCodePreparationInvalidatedError('invalidated by newer work');
+          if (prepared && phase === 'stale capture') throw new BlocklyCodePreparationInvalidatedError('invalidated by newer work');
         } });
         let finishWrite!: (request: string) => void;
         if (phase === 'configuration write failure') service.writeCompileRequest = async () => { throw new Error('configuration could not be written'); };

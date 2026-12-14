@@ -17,6 +17,19 @@ interface LinkedEnvironmentHost {
     & { successor?: Awaited<ReturnType<typeof inspectEnvironmentSuccessor>> }): Promise<unknown>;
 }
 
+export async function findLinkedProjectEnvironment(project: string, ref: NativeSaveOperationRef,
+  guard: () => void): Promise<LinkedEnvironmentReference | undefined> {
+  const host = window['libraryDependencies'];
+  if (host?.environmentVersion !== 2 || typeof host.pendingEnvironment !== 'function') return undefined;
+  const pending = (await host.pendingEnvironment(project) as LinkedEnvironmentReference[])
+    .filter(item => item.programRef.request.requestId === ref.request.requestId);
+  guard();
+  if (!pending.length) return undefined;
+  if (pending.length !== 1 || absJson(pending[0].programRef) !== absJson(ref))
+    throw new Error('The linked environment no longer identifies the original source publication.');
+  return pending[0];
+}
+
 /** Only a read may outlive this wait. Native journal writes keep their own
  * transaction ownership until completion. */
 export async function observeOpenEnvironment<T>(read: () => Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -70,20 +83,23 @@ export async function inspectEnvironmentSuccessor(io: AbsSyncStoragePort, projec
 /** Source observation and dependency restoration share a physical lock, so
  * these two existing owners are called sequentially, never inside each other. */
 export async function settleLinkedProjectEnvironment(project: string, assertCurrent: () => void,
-  completed?: NativeSaveOperationRef, startupSignal?: AbortSignal): Promise<void> {
+  completed?: NativeSaveOperationRef, startupSignal?: AbortSignal,
+  expectedPublication: 'COMMITTED' | 'NOT_COMMITTED' = 'COMMITTED'): Promise<boolean> {
   const host = window['libraryDependencies'];
-  if (host?.environmentVersion !== 2 || typeof host.pendingEnvironment !== 'function') return;
+  if (host?.environmentVersion !== 2 || typeof host.pendingEnvironment !== 'function') return false;
   const originals: LinkedEnvironmentReference[] = await observeOpenEnvironment(() => host.pendingEnvironment(project), startupSignal);
   assertCurrent();
   const pending = completed ? originals.filter(value => value.programRef.request.requestId === completed.request.requestId) : originals;
-  if (!pending.length) return;
+  if (!pending.length) return false;
   if (completed && (pending.length !== 1 || absJson(pending[0].programRef) !== absJson(completed))) {
     throw new Error('The linked environment no longer identifies the completed source publication.');
   }
   const io = completed ? undefined : await openAbsHostStorage(project, assertCurrent);
   if (io) await settleAbsProjectOpen(io, project, assertCurrent);
   assertCurrent();
-  for (const original of pending) await settleEnvironment(host, project, original, assertCurrent, io, !!completed);
+  for (const original of pending) await settleEnvironment(host, project, original, assertCurrent, io,
+    completed ? expectedPublication : undefined);
+  return true;
 }
 
 /** Authenticated callers supply the original native identity only. All source
@@ -113,11 +129,11 @@ export async function settleOriginalBoardEnvironment(io: AbsSyncStoragePort, pro
 }
 
 async function settleEnvironment(host: LinkedEnvironmentHost, project: string, original: LinkedEnvironmentReference,
-  guard: () => void, io?: AbsSyncStoragePort, requireCommit = false): Promise<void> {
+  guard: () => void, io?: AbsSyncStoragePort, expectedPublication?: 'COMMITTED' | 'NOT_COMMITTED'): Promise<void> {
   const facts = await observeRuntimePublication(project, original.programRef, guard, io);
   guard();
-  if (requireCommit && (facts.observation.state !== 'completed' || facts.observation.result.publication.status !== 'COMMITTED'))
-    throw new Error('The original source commit is not verified for its linked environment.');
+  if (expectedPublication && (facts.observation.state !== 'completed' || facts.observation.result.publication.status !== expectedPublication))
+    throw new Error('The original source result is not verified for its linked environment.');
   const successor = io && facts.observation.state === 'completed' && facts.observation.result.publication.status === 'NOT_COMMITTED'
     ? await inspectEnvironmentSuccessor(io, project, guard) : undefined;
   await host.settleLinkedEnvironment(project, { ...original, ...facts, ...(successor ? { successor } : {}) });

@@ -39,7 +39,11 @@ async function readDependencyEnvironmentCapability() {
 
 async function invokeDependencyEnvironmentMutation(operation, projectPath, request) {
   await readDependencyEnvironmentCapability();
-  return ipcRenderer.invoke('library-dependencies', { operation, projectPath, request });
+  const result = await ipcRenderer.invoke('library-dependencies', { operation, projectPath, request });
+  if (result?.ok === false && result.code === 'LIBRARY_HISTORY_RECOVERY_CONFLICT') {
+    throw Object.assign(new Error(result.message), { code: result.code });
+  }
+  return result;
 }
 
 async function readBlocklyLibraryInstallFailures(projectPath) {
@@ -1092,6 +1096,16 @@ contextBridge.exposeInMainWorld("electronAPI", {
     getZoomLevel: () => webFrame.getZoomLevel(),
     setZoomFactor: (factor) => webFrame.setZoomFactor(factor),
     getZoomFactor: () => webFrame.getZoomFactor()
+  },
+  hubDesktop: {
+    begin: (request, hubOrigin) => ipcRenderer.invoke('hub-desktop-begin', request, hubOrigin),
+    cancel: request => ipcRenderer.invoke('hub-desktop-cancel', request),
+    relay: (request, state, code) => ipcRenderer.invoke('hub-desktop-relay', request, state, code),
+    onAuthorize: callback => {
+      const listener = (_event, data) => callback(data);
+      ipcRenderer.on('hub-desktop-authorize', listener);
+      return () => ipcRenderer.removeListener('hub-desktop-authorize', listener);
+    },
   },
   // GitHub OAuth API (简化版，只处理协议回调)
   oauth: {

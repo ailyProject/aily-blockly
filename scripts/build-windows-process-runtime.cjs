@@ -25,12 +25,13 @@ function verifyPe(file, arch) {
   const dll = (bytes.readUInt16LE(offset + 22) & 0x2000) !== 0;
   if (dll !== file.endsWith('.node')) throw new Error(`Wrong Windows runtime binary type: ${file}`);
 }
-function verify(arch = 'x64', { directory = path.join(outputRoot, arch) } = {}) {
+function verify(arch = 'x64', { directory = path.join(outputRoot, arch), requireAudit = true } = {}) {
   assertArch(arch);
   const manifest = JSON.parse(fs.readFileSync(path.join(directory, 'runtime.json'), 'utf8'));
   if (manifest.version !== 2 || manifest.platform !== 'win32' || manifest.arch !== arch || manifest.napi !== 8
       || manifest.source !== fingerprint() || manifest.recipe !== recipe())
     throw new Error('Windows process runtime must be rebuilt for current sources and build recipe');
+  if (requireAudit && manifest.toolchain?.baseline !== 'sse2') throw new Error('Missing Windows x64 SSE2 audit');
   for (const name of names) {
     const file = path.join(directory, name);
     if (hash(fs.readFileSync(file)) !== manifest.files?.[name]) throw new Error(`Invalid Windows process runtime checksum: ${name}`);
@@ -100,26 +101,40 @@ function verifyMsvcObjectBaseline(dumpbin, object, env) {
 }
 function compile(directory, headers) {
   const override = process.env.WINDOWS_CXX;
-  if (process.platform === 'win32' && (!override || /(?:^|[\\/])cl(?:\.exe)?$/i.test(override))) {
-    const env = msvcEnvironment(), compiler = override || onPath('cl.exe', env);
+  if (process.platform === 'win32' && (!override || /(?:^|[\\/])(?:clang-)?cl(?:\.exe)?$/i.test(override))) {
+    const env = msvcEnvironment();
+    // Use the VS-bundled Clang so its version matches the installed MSVC STL.
+    // The Windows SDK's wide string headers omit their AVX2 paths for Clang
+    // targeting baseline x64, even when MSVC would compile them under /arch:SSE2.
+    const bundledClang = !override && ['x64/bin', 'bin']
+      .map(bin => path.join(env.VCINSTALLDIR, 'Tools/Llvm', bin, 'clang-cl.exe'))
+      .find(candidate => fs.existsSync(candidate));
+    const compiler = override || bundledClang;
+    if (!compiler) throw new Error('Rebuilding requires the Visual Studio C++ Clang compiler (clang-cl.exe).');
+    const clang = /(?:^|[\\/])clang-cl(?:\.exe)?$/i.test(compiler);
     for (const key of Object.keys(env)) {
-      if (/^(?:cl|_cl_)$/i.test(key)) delete env[key];
+      if (/^(?:cl|_cl_|CCC_OVERRIDE_OPTIONS)$/i.test(key)) delete env[key];
     }
-    // Keep this runtime usable on x64 PCs without AVX. MSVC's size optimization
-    // disables loop vectorization, and the STL switch disables vectorized string searches.
-    const common = ['/nologo', '/TP', '/std:c++17', '/arch:SSE2', '/O1', '/EHsc', '/MT', '/GS', '/guard:cf',
+    const target = clang
+      ? ['--no-default-config', '--target=x86_64-pc-windows-msvc', '/clang:-march=x86-64', '-fuse-ld=link']
+      : ['/arch:SSE2'];
+    const version = clang
+      ? execFileSync(compiler, ['--no-default-config', '--version'], { env, encoding: 'utf8', windowsHide: true }).split(/\r?\n/, 1)[0]
+      : env.VCToolsVersion;
+    if (clang) console.info(`[windows-process] ${version}`);
+    const common = [...target, '/nologo', '/TP', '/std:c++17', '/O1', '/EHsc', '/MT', '/GS', '/guard:cf',
       '/D_USE_STD_VECTOR_ALGORITHMS=0', '/DUNICODE', '/D_UNICODE', `/I${headers}`];
     const dumpbin = onPath('dumpbin.exe', env);
     for (const [source, output, dll] of [['job.cc', names[0], true], ['launcher.cc', names[1], false]]) {
       const object = path.join(directory, source + '.obj');
-      execFileSync(compiler, [...common, ...(dll ? ['/Bv', '/LD'] : []), `/Fo${object}`,
+      execFileSync(compiler, [...common, ...(!clang && dll ? ['/Bv'] : []), ...(dll ? ['/LD'] : []), `/Fo${object}`,
         path.join(nativeSource, source), '/link', '/Brepro', '/DYNAMICBASE', '/NXCOMPAT', '/HIGHENTROPYVA', '/GUARD:CF',
         `/OUT:${path.join(directory, output)}`, ...(dll ? [`/IMPLIB:${path.join(directory, 'job.lib')}`] : [])],
       { cwd: directory, env, stdio: 'inherit', windowsHide: true });
       verifyMsvcObjectBaseline(dumpbin, object, env);
     }
-    return { kind: 'msvc', compiler: path.basename(compiler), baseline: 'sse2',
-      ...(env.VCToolsVersion ? { version: env.VCToolsVersion } : {}) };
+    return { kind: clang ? 'clang-cl' : 'msvc', compiler: path.basename(compiler), baseline: 'sse2',
+      ...(version ? { version } : {}) };
   }
   const compiler = override || 'x86_64-w64-mingw32-g++';
   const common = ['-std=c++17', '-march=x86-64', '-O2', '-s', '-static', '-static-libgcc', '-static-libstdc++', '-Wl,--no-insert-timestamp'];
@@ -127,29 +142,45 @@ function compile(directory, headers) {
   execFileSync(compiler, [...common, '-municode', path.join(nativeSource, 'launcher.cc'), '-o', path.join(directory, names[1])], { stdio: 'inherit' });
   return { kind: 'mingw', compiler: path.basename(compiler), version: execFileSync(compiler, ['-dumpfullversion'], { encoding: 'utf8' }).trim() };
 }
-function build(arch = 'x64', { destinationRoot = outputRoot } = {}) {
-  assertArch(arch);
-  const source = fingerprint(), buildRecipe = recipe(), headers = nodeHeaders();
+function replaceRuntime(destinationRoot, arch, populate, { requireAudit = true } = {}) {
   fs.mkdirSync(destinationRoot, { recursive: true });
-  const temporary = fs.mkdtempSync(path.join(destinationRoot, '.compile-'));
+  const temporary = fs.mkdtempSync(path.join(destinationRoot, '.runtime-'));
   const directory = path.join(destinationRoot, arch), previous = `${directory}.previous-${crypto.randomUUID()}`;
   let movedPrevious = false;
   try {
+    populate(temporary);
+    verify(arch, { directory: temporary, requireAudit });
+    if (fs.existsSync(directory)) { fs.renameSync(directory, previous); movedPrevious = true; }
+    try { fs.renameSync(temporary, directory); }
+    catch (error) { if (movedPrevious) fs.renameSync(previous, directory); throw error; }
+    if (movedPrevious) fs.rmSync(previous, { recursive: true, force: true });
+    return directory;
+  } finally { fs.rmSync(temporary, { recursive: true, force: true }); }
+}
+function build(arch = 'x64', { destinationRoot = outputRoot } = {}) {
+  assertArch(arch);
+  const source = fingerprint(), buildRecipe = recipe(), headers = nodeHeaders();
+  return replaceRuntime(destinationRoot, arch, temporary => {
     const toolchain = compile(temporary, headers.directory);
-    for (const name of names) verifyPe(path.join(temporary, name), arch);
     if (source !== fingerprint() || buildRecipe !== recipe()) throw new Error('Windows process sources changed during compilation');
     const manifest = { version: 2, platform: 'win32', arch, napi: 8, source, recipe: buildRecipe,
       toolchain: { ...toolchain, headers: headers.version }, files: Object.fromEntries(names.map(name => [name, hash(fs.readFileSync(path.join(temporary, name)))])) };
     for (const name of fs.readdirSync(temporary)) if (!names.includes(name)) fs.unlinkSync(path.join(temporary, name));
     fs.writeFileSync(path.join(temporary, 'runtime.json'), JSON.stringify(manifest, null, 2) + '\n');
-    verify(arch, { directory: temporary });
-    if (fs.existsSync(directory)) { fs.renameSync(directory, previous); movedPrevious = true; }
-    try { fs.renameSync(temporary, directory); }
-    catch (error) { if (movedPrevious) fs.renameSync(previous, directory); throw error; }
-    if (movedPrevious) fs.rmSync(previous, { recursive: true, force: true });
-    console.info('[windows-process] compiled and verified', { arch, directory, toolchain: toolchain.kind });
-    return directory;
-  } finally { fs.rmSync(temporary, { recursive: true, force: true }); }
+  }, { requireAudit: process.platform === 'win32' || path.resolve(destinationRoot) === nativeSource });
+}
+function verifyPrebuilt(arch, directory = path.join(nativeSource, arch)) {
+  try {
+    return verify(arch, { directory });
+  } catch (error) {
+    throw new Error(`Windows 预编译文件校验失败：${error.message}。请恢复对应版本的文件，或在 Windows x64 上运行 npm run rebuild:windows-process 并提交更新。`, { cause: error });
+  }
+}
+function stagePrebuilt(arch, projectDir, destinationRoot) {
+  const source = verifyPrebuilt(arch, path.join(projectDir, 'electron/native/windows-process', arch));
+  return replaceRuntime(destinationRoot, arch, temporary => {
+    for (const name of [...names, 'runtime.json']) fs.copyFileSync(path.join(source, name), path.join(temporary, name));
+  });
 }
 const leases = new Map();
 async function prepareForPack(context) {
@@ -165,7 +196,17 @@ async function prepareForPack(context) {
   }
   const key = path.resolve(context.appOutDir);
   if (leases.has(key)) { lease.close();throw new Error('Duplicate Windows native packaging transaction'); }
-  try { build(arch, { destinationRoot }); leases.set(key, lease); }
+  try {
+    if (process.env.GITHUB_ACTIONS === 'true') {
+      if (process.platform !== 'win32') throw new Error('Windows release builds require a Windows runner for the SSE2 audit');
+      console.info('[windows-process] GitHub Actions: compiling from checked-out sources');
+      build(arch, { destinationRoot });
+    } else {
+      stagePrebuilt(arch, context.packager.projectDir, destinationRoot);
+      console.info('[windows-process] verified and staged checked-in binaries', arch);
+    }
+    leases.set(key, lease);
+  }
   catch (error) { lease.close();throw error; }
 }
 function releasePackLease(context) {
@@ -246,7 +287,13 @@ function smokePackaged(context) {
   console.info('[windows-process] packaged Electron load, descriptor removal, launcher and Job cleanup verified');
 }
 if (require.main === module) {
-  const args = process.argv.slice(2), arch = args.find(arg => arg !== '--verify') || 'x64';
-  console.log(args.includes('--verify') ? verify(arch) : build(arch));
+  const args = process.argv.slice(2), arch = args.find(arg => !arg.startsWith('--')) || 'x64';
+  assertArch(arch);
+  if (args.includes('--rebuild')) {
+    if (process.platform !== 'win32') throw new Error('Rebuild the checked-in runtime on Windows x64');
+    console.log(build(arch, { destinationRoot: nativeSource }));
+  } else {
+    console.log(verifyPrebuilt(arch));
+  }
 }
 module.exports = { verify, verifyPe, build, prepareForPack, verifyPackaged, smokePackaged, releasePackLease, outputRoot };

@@ -1948,8 +1948,8 @@ export class HeaderComponent implements OnInit, OnDestroy {
 
         break;
       case 'example-open':
-        if (this.isLoaded()) { // 只在已加载项目时检查
-          this.electronService.openNewInStance('/main/playground')
+        if (this.isLoaded()) {
+          this.electronService.openNewInStance('/main/playground');
         } else {
           this.router.navigate(['/main/playground']);
         }

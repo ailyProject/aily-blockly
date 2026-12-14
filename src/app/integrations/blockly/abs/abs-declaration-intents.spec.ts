@@ -1,4 +1,6 @@
-import { createAbsProjection, absJson } from './abs-identity-map';
+import { createAbsProjection, absJson, indexAbsAbi } from './abs-identity-map';
+import { splitAbsState } from './abs-full-state';
+import { assertAbsReadback } from './abs-readback';
 import { reconcileAbsDraft } from './abs-reconciler';
 import { compileAbsDeclarativeContract } from './abs-declarative-contracts';
 import { captureAbsVariableDeclarations } from './abs-declaration-intents';
@@ -63,6 +65,33 @@ describe('ordinary declarations prepare native models once', () => {
     expect(changed.workspace['variables']).toEqual(draft.workspace['variables']);
     expect(changed.added).toEqual([]); expect(changed.removed).toEqual([]);
     expect(changed.retained.length).toBe(5);
+  });
+  it('refreshes a full variable field state after a tracked rename without dropping other members', async () => {
+    const draft = await reconcileAbsDraft(await project(), source, options);
+    const assign = draft.workspace.blocks.blocks[0].inputs!['BODY'].block!.next!.block;
+    const getter = assign.inputs!['VALUE'].block!;
+    const compact = assign.fields!['VAR'] as { id: string };
+    const full = { ...compact, name: 'counter', type: '', opaque: { keep: true } };
+    assign.fields!['VAR'] = full;
+    const base = await project(draft.workspace, draft.contracts), before = absJson(base);
+    const name = 'counterValue';
+    const edits = [...splitAbsState(base.abs).program.matchAll(/\bcounter\b/g)]
+      .map(match => ({ start: match.index!, end: match.index! + match[0].length, text: name }));
+    expect(edits.length).toBe(3);
+    const candidate = edits.reduceRight((text, edit) => text.slice(0, edit.start) + edit.text + text.slice(edit.end), base.abs);
+    const renamed = await reconcileAbsDraft(base, candidate, { ...options, sourceEdits: [edits] });
+    const blocks = indexAbsAbi(renamed.workspace);
+    expect(renamed.workspace['variables']).toEqual([{ id: full.id, name, type: '' }]);
+    expect(blocks.get(assign.id)?.fields?.['VAR']).toEqual({ ...full, name });
+    expect(blocks.get(getter.id)?.fields?.['VAR']).toEqual(compact);
+    expect(renamed.added).toEqual([]); expect(renamed.removed).toEqual([]);
+    expect(absJson(base)).toBe(before);
+
+    const actual = structuredClone(renamed.workspace);
+    indexAbsAbi(actual).get(assign.id)!.fields!['VAR'] = { ...compact, opaque: full.opaque };
+    expect(() => assertAbsReadback(renamed.workspace, actual, {
+      fieldDefinition: (_type, field, id) => renamed.contracts.fields[id]?.[field],
+    })).not.toThrow();
   });
   it('deduplicates an agreeing explicit transition intent and refuses a different native type', async () => {
     const base = await project(), requestId = 'declaration-request-0001';

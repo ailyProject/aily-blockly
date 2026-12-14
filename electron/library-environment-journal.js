@@ -6,6 +6,7 @@ const { createHash, randomUUID } = require('node:crypto');
 const { rootAttachment, storageExecutor, observeStorageExecutor } = require('./project-file-lock-owner');
 const { createProjectFileAccess } = require('./project-file-access');
 const { environmentManifest, restoreEnvironmentManifest } = require('./library-manifest-input');
+const { historySourceRoots, planHistorySourceRollback, restoreHistorySourcePlan, recoveryConflict } = require('./library-history-local-sources');
 
 const digest = bytes => `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
 const stable = value => Array.isArray(value) ? value.map(stable) : value && typeof value === 'object'
@@ -28,6 +29,7 @@ const inputs = root => Object.fromEntries(inputNames.map(name => {
   return [name, stat ? raw(file) : null];
 }));
 const relevantPackage = environmentManifest;
+const localSourceRecoveryPackage = text => environmentManifest(text, { localSourceRecovery: true });
 const RETAINED_SETTLED_ARCHIVES = 5;
 function programSource(root, access = createProjectFileAccess(root, root)) {
   for (const directory of ['.aily', '.aily/abs-sync']) access.checkDirectory(path.join(root, directory));
@@ -115,13 +117,13 @@ function matchesOriginalProgram(root, access, original, actual) {
   return unchanged && (original['project.abs'] === actual['project.abs'] || matchesAuthorDraftProgram(root, access, actual));
 }
 
-/** An admitted successor may retain a different author draft from the one it
- * opened with. Check its immutable request and source snapshot under Main's lock. */
-function matchesNativeSuccessor(root, access, pointer, successor, actual) {
-  const ref = successor?.ref, requestId = ref?.request?.requestId;
-  if (successor?.kind !== 'native-admission' || ref?.request?.version !== 2
+/** A native admission may retain a separate author draft. Verify its
+ * immutable request and source snapshot under Main's lock. */
+function matchesNativeAdmission(root, access, pointer, ref, snapshotHash, actual, requireStageProtocol = false) {
+  const requestId = ref?.request?.requestId;
+  if (ref?.request?.version !== 2
     || typeof requestId !== 'string' || !/^pub2-[A-Za-z0-9][A-Za-z0-9._:-]{0,121}$/.test(requestId)
-    || ref.operationId !== pointer.id || successor.snapshotHash !== pointer.hash
+    || ref.operationId !== pointer.id || snapshotHash !== pointer.hash
     || !['pending', 'restored', 'completed'].includes(pointer.state) || !same(ref.attachment, access.attachment)) return false;
   const folder = path.join(root, '.aily/abs-sync/recoveries');
   const snapshotBytes = access.readRegular(path.join(folder, `operation-${pointer.id}.json`));
@@ -133,7 +135,8 @@ function matchesNativeSuccessor(root, access, pointer, successor, actual) {
     || !same(snapshot.nativeSave, ref.request) || !same(snapshot.attachment, ref.attachment) || !same(snapshot.executor, ref.executor)
     || index?.version !== 2 || index.kind !== 'native-save' || index.project !== root || index.operationId !== pointer.id
     || index.snapshotHash !== pointer.hash || !same(index.request, ref.request)
-    || !same(index.attachment, ref.attachment) || !same(index.executor, ref.executor)) return false;
+    || !same(index.attachment, ref.attachment) || !same(index.executor, ref.executor)
+    || requireStageProtocol && (snapshot.sourceStageVersion !== 1 || index.sourceStageVersion !== 1)) return false;
 
   const hash = value => typeof value === 'string' ? digest(value) : value === null ? null : undefined;
   const committed = pointer.sourceCommitted ?? snapshot.committed, disk = snapshot.disk;
@@ -364,6 +367,7 @@ class LibraryEnvironmentJournal {
     if (fs.existsSync(path.join(folder, 'checkpoint.json'))) throw fail('An original dependency request must be observed, never executed again.');
     const record = JSON.parse(JSON.stringify({ version: 1, requestId, project: root, attachment: rootAttachment(root), executor: storageExecutor(),
       request, before: inputs(root), state: state ?? null, createdAt: Date.now(), ...(submission ? { submission } : {}),
+      ...(request.localSources ? { localSourceDirectoryMode: 0o777 & ~process.umask() } : {}),
       ...(request.programRef ? { programSource: programSource(root), programPointer: programPointer(root) } : {}) }));
     if (request.programRef && (!same(request.programRef.attachment, record.attachment)
       || record.programPointer?.id !== request.programRef.operationId || record.programPointer?.state !== 'pending')) {
@@ -372,6 +376,18 @@ class LibraryEnvironmentJournal {
     if (!this.publishCheckpoint(root, record)) throw fail('An original dependency request must be observed, never executed again.');
     assertCurrent();
     const operation = { folder, record }; this.owned.set(root, operation); return operation;
+  }
+  assertHistorySourceAdmission(root, ref, historyEnvironmentDigest, assertCurrent) {
+    const access = createProjectFileAccess(root, root);
+    const actual = programSource(root, access), pointer = programPointer(root, access);
+    if (ref?.request?.operation !== 'history_restore' || ref.request.historyEnvironmentDigest !== historyEnvironmentDigest
+      || ref.executor?.hostPid !== storageExecutor().hostPid || observeStorageExecutor(ref.executor).state === 'exited'
+      || pointer?.version !== 1 || !/^[0-9a-f-]{36}$/.test(pointer.id || '') || pointer.id !== ref.operationId
+      || pointer.state !== 'pending' || !/^sha256:[0-9a-f]{64}$/.test(pointer.hash || '')
+      || !matchesNativeAdmission(root, access, pointer, ref, pointer.hash, actual)) {
+      throw fail('Local library sources must belong to the exact admitted History environment.');
+    }
+    assertCurrent();
   }
   beginAttempt(root, state, assertCurrent) {
     const original = this.owned.get(root); if (!original) throw fail('An environment attempt needs its original operation.');
@@ -412,7 +428,9 @@ class LibraryEnvironmentJournal {
         if (!relation || (!path.isAbsolute(relation) && relation !== '..' && !relation.startsWith(`..${path.sep}`))) throw fail('A linked package overlaps its recovery archive.');
         const destination = path.join(base, key);
         if (fs.statSync(logical).isDirectory()) fs.mkdirSync(destination);
-        Object.assign(record, { source, linked: stat.isSymbolicLink(), ...tree(logical, destination) });
+        const allowLinks = !operation.record.request.localSources || !relative.startsWith('local-libraries/');
+        if (!allowLinks && stat.isSymbolicLink()) throw fail('A canonical History library archive became linked.');
+        Object.assign(record, { source, linked: stat.isSymbolicLink(), ...tree(logical, destination, new Set(), allowLinks) });
         if (relative.startsWith('node_modules/.bin/') && stat.isSymbolicLink()) record.linkTarget = fs.readlinkSync(logical);
         if (stat.isSymbolicLink() && relative.startsWith('node_modules/') && !relative.startsWith('node_modules/.bin/')) {
           const internal = path.relative(root, source).replace(/\\/g, '/');
@@ -425,7 +443,7 @@ class LibraryEnvironmentJournal {
             }
           }
         }
-        if (!same(tree(logical), { hash: record.hash, entries: record.entries })) throw fail('Library source changed while it was being preserved.');
+        if (!same(tree(logical, undefined, new Set(), allowLinks), { hash: record.hash, entries: record.entries })) throw fail('Library source changed while it was being preserved.');
       }
       immutable(metadata, record); assertCurrent();
       if (!retained) fresh.set(relative, { destination: path.join(base, key), record });
@@ -435,10 +453,11 @@ class LibraryEnvironmentJournal {
   complete(root, assertCurrent, status = 'completed') {
     const operation = this.owned.get(root); if (!operation) return undefined;
     assertCurrent(); this.assertAttachment(root, operation.record); this.assertOriginal(operation);
-    const treeDirectory = path.join(operation.folder, 'trees');
+    const records = this.preservedTrees(operation);
+    this.historySourcePlans(root, operation, records, assertCurrent);
     const trees = [];
-    for (const name of fs.existsSync(treeDirectory) ? fs.readdirSync(treeDirectory).filter(name => name.endsWith('.json')) : []) {
-      const before = readRecord(path.join(treeDirectory, name)), logical = path.join(root, before.relative);
+    for (const { data: before } of records) {
+      const logical = path.join(root, before.relative);
       const stat = fs.lstatSync(logical, { throwIfNoEntry: false });
       const after = { relative: before.relative, exists: !!stat };
       if (stat) Object.assign(after, installedTree(logical, stat));
@@ -500,12 +519,46 @@ class LibraryEnvironmentJournal {
     }
     if (!retained) for (const attempt of this.attempts.get(root) || []) this.preserveInputWrites(root, writes, assertCurrent, attempt);
   }
+  preservedTrees(operation) {
+    const trees = path.join(operation.folder, 'trees');
+    return fs.existsSync(trees) ? fs.readdirSync(trees).filter(name => name.endsWith('.json')).map(file => ({
+      file, data: readRecord(path.join(trees, file)),
+    })) : [];
+  }
+  historySourcePlans(root, operation, records, assertCurrent) {
+    if (!operation.record.request.localSources) return new Map();
+    const access = createProjectFileAccess(root, root), plans = new Map();
+    const archiveRoot = path.join(operation.folder, 'trees');
+    if (records.length) access.checkDirectory(archiveRoot);
+    const directoryMode = operation.record.localSourceDirectoryMode ?? (0o777 & ~process.umask());
+    for (const [relative, changes] of historySourceRoots(operation.record.request.localSources)) {
+      assertCurrent();
+      const archived = records.find(entry => entry.data.relative === relative);
+      if (!archived) continue; // The original never writes a source before preserving its archive.
+      const { file, data } = archived, archive = path.join(archiveRoot, file.slice(0, -5)), target = path.join(root, relative);
+      if (file !== `${digest(relative).slice(7)}.json` || data.danglingTarget !== undefined || data.linked === true
+        || (data.exists && !same(tree(archive, undefined, new Set(), false), { hash: data.hash, entries: data.entries }))) {
+        throw recoveryConflict(relative);
+      }
+      let active = [];
+      try {
+        if (parentIsPhysical(root, relative, false) !== false && fs.lstatSync(target, { throwIfNoEntry: false })) {
+          active = tree(target, undefined, new Set(), false).entries;
+        }
+      } catch { throw recoveryConflict(relative); }
+      plans.set(relative, planHistorySourceRollback(access, relative, changes, data.entries ?? [], active,
+        archive, operation.folder, directoryMode));
+    }
+    return plans;
+  }
   restore(root, operation, assertCurrent) {
     assertCurrent(); this.assertAttachment(root, operation.record); this.assertOriginal(operation);
     for (const name of fs.readdirSync(operation.folder).filter(name => /^worker-\d+\.json$/.test(name))) {
       if (observeStorageExecutor(readRecord(path.join(operation.folder, name))).state !== 'exited') throw fail('An original dependency worker is still active or unknown.');
     }
     const current = inputs(root), before = operation.record.before;
+    const localSourceRecovery = operation.record.request.localSources !== undefined;
+    const packageInput = localSourceRecovery ? localSourceRecoveryPackage : relevantPackage;
     // Do not overwrite a competing manifest/lock. Build fingerprints may change
     // independently; restoring dependency metadata preserves their latest values.
     const desired = operation.record.request.effectiveFiles ?? operation.record.request.files;
@@ -516,10 +569,18 @@ class LibraryEnvironmentJournal {
         || file !== `${digest(JSON.stringify(record)).slice(7)}.json`) throw fail('A dependency input write proof changed.');
       planned.push(record);
     }
+    let actualPackage;
+    try { actualPackage = packageInput(current['package.json']); }
+    catch (error) { if (localSourceRecovery) throw recoveryConflict('package.json'); throw error; }
     const packageIntent = desired?.['package.json']?.content ?? planned.find(value => value.name === 'package.json'
-      && same(relevantPackage(value.content), relevantPackage(current['package.json'])))?.content;
-    const restoredPackage = restoreEnvironmentManifest(before['package.json'], packageIntent, current['package.json']);
+      && same(packageInput(value.content), actualPackage))?.content;
     const completed = fs.existsSync(path.join(operation.folder, 'result.json')) ? readRecord(path.join(operation.folder, 'result.json')) : undefined;
+    if (localSourceRecovery) {
+      const known = [before['package.json'], packageIntent, completed?.after?.['package.json'],
+        ...planned.filter(value => value.name === 'package.json').map(value => value.content)];
+      if (!known.some(value => value !== undefined && same(packageInput(value), actualPackage))) throw recoveryConflict('package.json');
+    }
+    const restoredPackage = restoreEnvironmentManifest(before['package.json'], packageIntent, current['package.json'], { localSourceRecovery });
     for (const name of inputNames.filter(name => name !== 'package.json' && name !== 'node_modules/.package-lock.json')) {
       const actual = name === 'package.json' ? relevantPackage(current[name]) : current[name];
       const original = name === 'package.json' ? relevantPackage(before[name]) : before[name];
@@ -528,14 +589,25 @@ class LibraryEnvironmentJournal {
       const ownWrite = planned.some(value => value.name === name && (actual === value.content
         || typeof actual === 'string' && value.content.startsWith(actual)));
       if (!same(actual, original) && (target === undefined || !same(actual, targetValue))
-        && actual !== completed?.after?.[name] && !ownWrite) throw fail('Dependency inputs changed after the checkpoint; both versions were retained.');
+        && actual !== completed?.after?.[name] && !ownWrite) {
+        if (operation.record.request.localSources) throw recoveryConflict(name);
+        throw fail('Dependency inputs changed after the checkpoint; both versions were retained.');
+      }
     }
     const trees = path.join(operation.folder, 'trees');
-    const records = fs.existsSync(trees) ? fs.readdirSync(trees).filter(name => name.endsWith('.json')).map(name => ({
-      file: name, data: readRecord(path.join(trees, name)),
-    })) : [];
+    const records = this.preservedTrees(operation);
+    const localSourcePlans = this.historySourcePlans(root, operation, records, assertCurrent);
     for (const { file, data } of records) {
       if (logicalRoot(data.relative) !== data.relative) throw fail('A retained package path changed.');
+      const sourcePlan = localSourcePlans.get(data.relative);
+      if (sourcePlan) {
+        restoreHistorySourcePlan(sourcePlan, operation.folder, assertCurrent);
+        const target = path.join(root, data.relative), stat = fs.lstatSync(target, { throwIfNoEntry: false });
+        if (!!stat !== data.exists || (stat && tree(target, undefined, new Set(), false).hash !== data.hash)) {
+          throw recoveryConflict(data.relative);
+        }
+        continue;
+      }
       assertCurrent(); parentIsPhysical(root, data.relative, data.exists);
       const target = path.join(root, data.relative), backup = path.join(trees, file.slice(0, -5));
       const dangling = data.danglingTarget !== undefined;
@@ -633,15 +705,29 @@ class LibraryEnvironmentJournal {
       requestId: value.record.requestId, programRef: value.record.request.programRef,
     }));
   }
-  currentMainCompleted(root, { folder, record }) {
+  currentMainFinished(root, { folder, record }) {
     const main = storageExecutor(), source = record.request.programRef.executor;
     if (main.hostPid !== main.storagePid || !same(record.executor, main)
       || source.hostPid !== main.hostPid || source.storagePid === main.storagePid
       || this.owned.get(root)?.record.requestId === record.requestId
       || this.attempts.get(root)?.some(attempt => path.dirname(path.dirname(attempt.folder)) === folder)
       || !fs.existsSync(path.join(folder, 'result.json'))) return false;
-    const completed = this.observe(root, record.requestId);
-    return completed.status === 'completed' && completed.current === true;
+    const completed = this.observe(root, record.requestId, { forRollback: true });
+    return completed.current === true && (completed.status === 'completed'
+      || (record.request.localSources !== undefined && completed.status === 'restored'));
+  }
+  restoreLinked(root, operation, assertCurrent) {
+    if (operation.record.request.localSources !== undefined) {
+      const existing = this.observe(root, operation.record.requestId, { forRollback: true });
+      if (['completed', 'restored'].includes(existing.status) && !existing.current) {
+        throw recoveryConflict('library environment');
+      }
+      if (existing.status === 'restored') {
+        assertCurrent();
+        return { state: operation.record.state };
+      }
+    }
+    return this.restore(root, operation, assertCurrent);
   }
   settleLinked(root, request, assertCurrent) {
     const operation = this.find(root, request?.requestId);
@@ -656,6 +742,9 @@ class LibraryEnvironmentJournal {
         throw fail('The committed program/environment attachment is no longer current.');
       }
       if (!fs.existsSync(path.join(operation.folder, 'result.json'))) throw fail('Program commit did not complete the original environment.');
+      if (operation.record.request.localSources !== undefined && this.observe(root, request.requestId).status !== 'completed') {
+        throw fail('The published program has no completed local library environment.');
+      }
       assertCurrent();
       immutable(resolution, { version: 1, requestId: request.requestId, status: 'retained', programRef: ref, current: observation.current === true });
       const result = this.observe(root, request.requestId); this.latest.set(root, result); return result;
@@ -671,7 +760,8 @@ class LibraryEnvironmentJournal {
         const published = successor?.kind === 'complete-published-successor' && /^sha256:[0-9a-f]{64}$/.test(saved?.committedHash || '')
           && saved.committedHash !== operation.record.programSource['.aily/abs-sync/committed.json'];
         if (successor?.version === 1 && same(successor.attachment, ref.attachment) && same(actual, stamped)
-          && (published || matchesNativeSuccessor(root, access, pointer, successor, actual))) {
+          && (published || successor.kind === 'native-admission'
+            && matchesNativeAdmission(root, access, pointer, successor.ref, successor.snapshotHash, actual))) {
           immutable(resolution, { version: 1, requestId: request.requestId, status: 'superseded', programRef: ref,
             successor, candidateApplied: false });
           return { ...this.observe(root, request.requestId), current: false, superseded: true };
@@ -680,7 +770,7 @@ class LibraryEnvironmentJournal {
       if (!original || pointer?.version !== 1 || pointer.id !== ref.operationId || pointer.id !== original.id
         || pointer.hash !== original.hash || !['pending', 'restored'].includes(pointer.state)
         || !matchesOriginalProgram(root, access, operation.record.programSource, actual)) throw fail('A newer source owner superseded the failed original environment operation.');
-      const restored = this.restore(root, operation, assertCurrent);
+      const restored = this.restoreLinked(root, operation, assertCurrent);
       if (!same(programSource(root), actual)) throw fail('The failed original source changed during environment restoration.');
       immutable(resolution, { version: 1, requestId: request.requestId, status: 'restored', programRef: ref, publication: 'NOT_COMMITTED' });
       return { ...this.observe(root, request.requestId), restoredState: restored.state };
@@ -691,7 +781,7 @@ class LibraryEnvironmentJournal {
       || !same(fact.originalExecutor, ref.executor) || fact.oldWriter?.state !== 'exited'
       || !/^sha256:[0-9a-f]{64}$/.test(fact.snapshotHash || '') || !source
       || observeStorageExecutor(ref.executor).state !== 'exited'
-      || (observeStorageExecutor(operation.record.executor).state !== 'exited' && !this.currentMainCompleted(root, operation))) {
+      || (observeStorageExecutor(operation.record.executor).state !== 'exited' && !this.currentMainFinished(root, operation))) {
       throw fail('The original source publication is still uncertain; its environment was retained.');
     }
     const expected = { 'project.abi': fact.saved?.abiHash, 'project.abs': fact.saved?.absHash,
@@ -699,12 +789,27 @@ class LibraryEnvironmentJournal {
       '.aily/abs-sync/operation.json': fact.saved?.operationPointerHash };
     const access = createProjectFileAccess(root, root);
     const actual = programSource(root, access), pointer = programPointer(root, access), original = operation.record.programPointer;
+    const retired = pointer?.state === 'completed' && fact.retiredBeforeSourceStage === true;
     if (!original || pointer?.version !== 1 || pointer.id !== ref.operationId || pointer.id !== original.id
-      || pointer.hash !== original.hash || pointer.hash !== fact.snapshotHash || !['pending', 'restored'].includes(pointer.state)
+      || pointer.hash !== original.hash || pointer.hash !== fact.snapshotHash || (!retired && !['pending', 'restored'].includes(pointer.state))
       || !same(actual, expected) || !matchesOriginalProgram(root, access, source, actual)) {
       throw fail('The unpublished source or recovery pointer changed after native observation.');
     }
-    const restored = this.restore(root, operation, assertCurrent);
+    if (retired) {
+      const environment = this.observe(root, request.requestId, { forRollback: true });
+      const recoveries = path.join(root, '.aily/abs-sync/recoveries');
+      const hasPublication = ['application-', 'application-commit-', 'application-result-'].some(prefix =>
+        access.readRegular(path.join(recoveries, `${prefix}${pointer.id}.json`)) !== null);
+      if (ref.request.operation !== 'project_save' || observation.state !== 'pending' || !same(observation.ref, ref)
+        || original.state !== 'pending' || !same(pointer, { ...original, state: 'completed' })
+        || actual['project.abs'] !== source['project.abs'] || hasPublication
+        || access.readRegular(path.join(root, '.aily/abs-sync/prepared.json')) !== null
+        || !environment.current || !['completed', 'restored'].includes(environment.status)
+        || !matchesNativeAdmission(root, access, pointer, ref, fact.snapshotHash, actual, true)) {
+        throw fail('The retired save no longer proves an unpublished original environment.');
+      }
+    }
+    const restored = this.restoreLinked(root, operation, assertCurrent);
     assertCurrent();
     if (!same(programSource(root), expected)) throw fail('The source changed while its environment was restored.');
     immutable(resolution, { version: 1, requestId: request.requestId, status: 'restored', programRef: ref,
@@ -722,7 +827,7 @@ class LibraryEnvironmentJournal {
     if (record.admission) this.assertAdmission(folder, record);
     return { folder, record };
   }
-  observe(root, requestId) {
+  observe(root, requestId, { forRollback = false } = {}) {
     const original = this.find(root, requestId);
     if (!original) return { status: 'unknown', requestId, current: false, candidateApplied: false };
     const { folder, record } = original;
@@ -734,8 +839,14 @@ class LibraryEnvironmentJournal {
     const actual = inputs(root), expected = result.after ?? record.before;
     const coderInstall = record.request.operation === 'library-change' && record.request.historyTracking === 'coder-install';
     const exact = coderInstall || record.request.operation === 'coder-history';
-    let current = Object.values(dependencyInputs).every(name => !exact && name === 'package.json'
-      ? same(relevantPackage(actual[name]), relevantPackage(expected[name])) : actual[name] === expected[name]);
+    const localSourceRecovery = record.request.localSources !== undefined && (forRollback || result.status === 'restored');
+    const packageInput = localSourceRecovery ? localSourceRecoveryPackage : relevantPackage;
+    let current = Object.values(dependencyInputs).every(name => {
+      if (exact || name !== 'package.json') return actual[name] === expected[name];
+      const expectedPackage = packageInput(expected[name]);
+      try { return same(packageInput(actual[name]), expectedPackage); }
+      catch (error) { if (localSourceRecovery) return false; throw error; }
+    });
     for (const value of result.trees ?? []) {
       if (logicalRoot(value.relative) !== value.relative) throw fail('Environment result path changed.');
       const logical = path.join(root, value.relative), stat = fs.lstatSync(logical, { throwIfNoEntry: false });

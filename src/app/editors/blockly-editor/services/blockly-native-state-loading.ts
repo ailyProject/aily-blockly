@@ -235,7 +235,9 @@ export function restoreNativeFields(block: Blockly.Block, values: Record<string,
           const current = block.getField(name);
           const options = current && serializeRuntimeFieldContract(current, values[name]).options;
           if (!options?.some(option => option[1] === values[name])) {
-            throw new AbsSyncError('ABS_FIELD_OPTION_INVALID', `Cannot restore native field: ${block.type}/${block.id}/${name}; requested option is unavailable after initialization.`, undefined, [], {
+            const received = JSON.stringify(values[name]);
+            const allowed = options?.slice(0, 24).map(option => option[1]);
+            throw new AbsSyncError('ABS_FIELD_OPTION_INVALID', `Cannot restore native field: ${block.type}/${block.id}/${name}; requested option ${received} is unavailable after initialization. Available values: ${JSON.stringify(allowed ?? [])}.`, undefined, [block.id], {
               blockType: block.type, field: name, received: values[name], allowedValues: options?.map(option => option[1]) ?? [],
               hint: 'Keep the matching initializer in this workspace and use an exact option it provides. Do not retry unchanged input.',
             });

@@ -1,4 +1,5 @@
 import { firstValueFrom, of } from 'rxjs';
+import { HttpHeaders, HttpResponse } from '@angular/common/http';
 import { CloudService } from './cloud.service';
 import { SKIP_CONNECTIVITY_RETRY } from '../../../interceptors/retry.interceptor';
 
@@ -83,6 +84,7 @@ describe('CloudService Coder category isolation', () => {
     expect(url).toMatch(/\/cloud\/sync$/);
     expect(body.get('category')).toBe('coder');
     expect(body.get('pid')).toBe('cloud-id');
+    expect(body.has('expectedArchiveSha256')).toBeFalse();
     expect(body.has('expectedArchiveRevision')).toBeFalse();
     expect(options.context).toBeUndefined();
     expect(JSON.parse(body.get('projectData'))).toEqual(projectData);
@@ -123,10 +125,36 @@ describe('CloudService Coder category isolation', () => {
       Object.assign(window, previous);
     }
   });
+
+  it('reads the owner archive by UUID and verifies its byte hash before extraction', async () => {
+    const blob = new Blob([new Uint8Array([0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c, 0x01])]);
+    const sha256 = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer())), value => value.toString(16).padStart(2, '0')).join('');
+    http.get.and.returnValue(of(new HttpResponse({ body: blob, headers: new HttpHeaders({ 'X-Archive-Sha256': sha256, 'X-Archive-Size': String(blob.size) }) })));
+    const extract = spyOn<any>(service, 'downloadAndExtractArchive').and.resolveTo('/extracted');
+    expect(await firstValueFrom(service.openVerifiedProjectArchive({ id: 42, uuid: 'project-uuid', archive_sha256: sha256 }, true)))
+      .toEqual({ path: '/extracted', archiveSha256: sha256 });
+    expect(http.get.calls.mostRecent().args).toEqual([
+      jasmine.stringMatching(/\/projects\/project-uuid\/archive$/),
+      { responseType: 'blob', observe: 'response', params: { expectedArchiveSha256: sha256 } },
+    ]);
+    http.get.and.returnValue(of(new HttpResponse({ body: blob, headers: new HttpHeaders({ 'X-Archive-Sha256': '0'.repeat(64), 'X-Archive-Size': String(blob.size) }) })));
+    await expectAsync(firstValueFrom(service.openVerifiedProjectArchive({ uuid: 'project-uuid' }, true))).toBeRejectedWithError('云工程归档校验失败，请重新打开');
+    expect(extract).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps teacher reads on the existing download endpoint', async () => {
+    const blob = new Blob([new Uint8Array([0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c])]);
+    http.get.and.returnValue(of(new HttpResponse({ body: blob })));
+    spyOn<any>(service, 'downloadAndExtractArchive').and.resolveTo('/student-archive');
+    const result = await firstValueFrom(service.openVerifiedProjectArchive({ id: 7, uuid: 'student-uuid' }, false));
+    expect(http.get.calls.mostRecent().args[0]).toMatch(/\/projects\/7\/download$/);
+    expect(result).toEqual({ path: '/student-archive', archiveSha256: jasmine.stringMatching(/^[0-9a-f]{64}$/) });
+  });
 });
 
 describe('CloudService downloaded ABI-only archives', () => {
   let previous: any, service: CloudService, files: Map<string, any>, directories: Set<string>;
+  let http: { get: jasmine.Spy };
   let includeMap: boolean;
   const temp = '/isolated-cloud-download', extracted = temp + '/extracted';
   const abi = '{"blocks":{"languageVersion":0,"blocks":[]}}';
@@ -155,17 +183,18 @@ describe('CloudService downloaded ABI-only archives', () => {
       if (includeMap) files.set(extracted + '/project.abs.map.json', map);
       return of({ type: 'close', code: 0 });
     }) };
-    service = new CloudService({} as any, command as any, { getZa7Path: async () => '7zz' } as any, {} as any, {} as any);
+    const blob = new Blob([new Uint8Array([0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c])]);
+    http = { get: jasmine.createSpy('get').and.returnValue(of(new HttpResponse({ body: blob }))) };
+    service = new CloudService(http as any, command as any, { getZa7Path: async () => '7zz' } as any, {} as any, {} as any);
     spyOn<any>(service, 'createTempDirectory').and.resolveTo(temp);
-    spyOn(service, 'downloadProject').and.returnValue(of(new Blob(['archive'])));
   });
   afterEach(() => Object.assign(window, previous));
 
-  it('preserves a legacy map before returning the downloaded project to either cloud import caller', async () => {
-    expect(await firstValueFrom(service.openProjectArchive('cloud-id'))).toEqual({
-      path: extracted, archiveSha256: jasmine.stringMatching(/^[0-9a-f]{64}$/),
-    });
-    expect(service.downloadProject).toHaveBeenCalledOnceWith('cloud-id');
+  it('preserves a legacy map before returning the verified downloaded project', async () => {
+    const result = await firstValueFrom(service.openVerifiedProjectArchive({ id: 'cloud-id' }, false));
+    expect(result.path).toBe(extracted);
+    expect(http.get).toHaveBeenCalledOnceWith(jasmine.stringMatching(/\/projects\/cloud-id\/download$/),
+      { responseType: 'blob', observe: 'response', params: {} });
     expect(files.get(extracted + '/project.abi')).toBe(abi);
     expect(files.has(extracted + '/project.abs.map.json')).toBeFalse();
     const backups = [...files.keys()].filter(name => name.includes('/.cloud-import-backup/'));
@@ -174,9 +203,8 @@ describe('CloudService downloaded ABI-only archives', () => {
 
   it('returns a current ABI-only cloud package without creating recovery files', async () => {
     includeMap = false;
-    expect(await firstValueFrom(service.openProjectArchive('new-cloud-id'))).toEqual({
-      path: extracted, archiveSha256: jasmine.stringMatching(/^[0-9a-f]{64}$/),
-    });
+    const result = await firstValueFrom(service.openVerifiedProjectArchive({ id: 'new-cloud-id' }, false));
+    expect(result.path).toBe(extracted);
     expect(files.get(extracted + '/project.abi')).toBe(abi);
     expect([...directories].some(name => name.includes('.cloud-import-backup'))).toBeFalse();
   });

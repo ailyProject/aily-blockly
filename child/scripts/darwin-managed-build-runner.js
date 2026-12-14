@@ -4,6 +4,7 @@ const { execFileSync, spawn } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const transientProcessProbeErrors = new Set(['EAGAIN', 'EBUSY', 'EINTR', 'ETIMEDOUT']);
 
 function readTag(filename, token) {
     let fd;
@@ -52,10 +53,20 @@ function groupExists(pid) {
 
 // A POSIX group is not a sandbox for custom recipes. Reject any still-visible
 // child that has moved to another group rather than claiming to have stopped it.
+function readProcessSnapshot() {
+    for (let attempt = 1; ; attempt++) {
+        try {
+            return execFileSync('/bin/ps', ['-axo', 'pid=,ppid=,pgid=,lstart='], {
+                encoding: 'utf8', timeout: 1000, maxBuffer: 4 * 1024 * 1024,
+            });
+        } catch (error) {
+            if (attempt === 3 || !transientProcessProbeErrors.has(error.code)) throw error;
+        }
+    }
+}
+
 function inspectGroup() {
-    const result = execFileSync('/bin/ps', ['-axo', 'pid=,ppid=,pgid=,lstart='], {
-        encoding: 'utf8', timeout: 1000, maxBuffer: 4 * 1024 * 1024,
-    });
+    const result = readProcessSnapshot();
     const processes = new Map();
     const childrenByParent = new Map();
     for (const line of result.trim().split('\n')) {
@@ -178,6 +189,7 @@ function groupKeeper() {
         child.once('error', error => console.error(error.message));
         child.once('close', code => finish(Number.isInteger(code) ? code : 1));
     });
+    send(process, { type: 'group-ready' });
 }
 
 function monitor(token, receiptPath) {
@@ -185,7 +197,8 @@ function monitor(token, receiptPath) {
         || typeof process.send !== 'function') {
         process.exit(1);
     }
-    let keeper, terminal, pendingExit, relays = 0, aborting = false;
+    let keeper, terminal, pendingExit, relays = 0, aborting = false, admitted = false;
+    const pendingInput = [];
     const interval = setInterval(() => {
         if (stopRequested()) stop();
     }, 50);
@@ -227,21 +240,32 @@ function monitor(token, receiptPath) {
     if (!process.connected) return stop();
     process.on('message', message => {
         if (aborting) return;
-        if (keeper) return send(keeper, { type: 'input', payload: message });
+        if (keeper) {
+            if (admitted) send(keeper, { type: 'input', payload: message });
+            else pendingInput.push(message);
+            return;
+        }
         if (stopRequested()) return stop();
-        // The original host sends this control message only after the binding
-        // is on disk. No build process is admitted without it.
-        writeTag(receiptPath + '.admitted', token);
         keeper = spawn(process.execPath, [__filename, 'keeper'], {
             detached: true, stdio: [0, 1, 2, 'ipc'], serialization: message.serialization,
         });
         keeper.on('message', event => {
+            if (event?.type === 'group-ready' && !aborting && !admitted) {
+                if (stopRequested()) return stop();
+                // Until the keeper verifies its group and receives this command,
+                // it cannot create the compiler or any of its children.
+                writeTag(receiptPath + '.admitted', token);
+                admitted = true;
+                send(keeper, { type: 'launch', command: message });
+                for (const payload of pendingInput) send(keeper, { type: 'input', payload });
+                pendingInput.length = 0;
+            }
             if (event?.type === 'group-ending') terminal = event;
             if (event?.type === 'output') forwardOutput(event.payload);
         });
         keeper.once('error', error => console.error(error.message));
         keeper.once('close', () => {
-            if (!keeper.pid) return finish(1, true);
+            if (!admitted) return finish(1, true);
             if (!terminal?.owned) return finish(1, false);
             const deadline = Date.now() + 4000;
             function observeDrain() {
@@ -253,7 +277,6 @@ function monitor(token, receiptPath) {
             }
             observeDrain();
         });
-        send(keeper, { type: 'launch', command: message });
     });
 }
 

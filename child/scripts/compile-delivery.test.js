@@ -617,9 +617,14 @@ test('capabilities queried once; malformed/old versions cannot enable strict del
         buildInputVerification: { schemaVersion: 1, command: 'verify-build-inputs', contextFileName: 'aily-build-input-context.json', scope: 'prepared-dependency-trees-and-sdk-tools' },
         sceneGraphProvenance: { schemaVersion: 1, cliOption: '--graph-semantic-revision' },
         verifiedLocalArchiveCache: { schemaVersion: 1, cliOption: '--verified-local-archive-cache' },
-        projectLibraryPaths: { schemaVersion: 1, cliOption: '--project-library-path' } } }) }; });
+        projectLibraryPaths: { schemaVersion: 1, cliOption: '--project-library-path' },
+        projectSketchSources: { schemaVersion: 1, cliOption: '--sketch-source-root' },
+        esp32BoardPartitions: { schemaVersion: 1, buildProperty: 'aily.partitions.board' } } }) }; });
 
-    assert.deepEqual(current, { artifact: true, debug: true, graph: true, inputs: true, workspace: true, packages: true, verification: true, verifiedLocalArchiveCache: true, projectLibraryPaths: true }); assert.equal(calls, 1);
+    assert.deepEqual(current, { artifact: true, debug: true, graph: true, inputs: true, workspace: true,
+        packages: true, verification: true, verifiedLocalArchiveCache: true, projectLibraryPaths: true,
+        projectSketchSources: true, esp32BoardPartitions: true });
+    assert.equal(calls, 1);
 
     calls = 0;
 

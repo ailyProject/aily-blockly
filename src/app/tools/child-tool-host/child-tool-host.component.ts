@@ -46,6 +46,7 @@ import { SerialService, type HostSerialPort } from '@domain/device/public-api';
 import { SubappActivityDockComponent } from '../../components/subapp-activity-dock/subapp-activity-dock.component';
 import { ChildToolNativeObserverComponent } from '../child-tool-native-observer/child-tool-native-observer.component';
 import { ChildToolBrowserSurfaceComponent } from '../child-tool-browser-surface/child-tool-browser-surface.component';
+import { isNewerVerifiedBlocklyChat } from '../subapp-runtime-version';
 import {
   type ChildAuthStateSnapshot,
   normalizeChildAuthStateSnapshot,
@@ -428,12 +429,11 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
     const preparedVersion = item?.updateStatus.ready === true || item?.updateStatus.state === 'ready'
       ? String(item.availableVersion || '').trim()
       : '';
+    const targetVersion = preparedVersion || installedVersion;
     const processRunning = this.hostStatus === 'ready' || this.hostStatus === 'starting';
     return this.subappRestartRequired
-      || (processRunning && !!runningVersion
-        && (preparedVersion
-          ? preparedVersion !== runningVersion
-          : !!installedVersion && installedVersion !== runningVersion));
+      || (processRunning && !!runningVersion && !!targetVersion && targetVersion !== runningVersion
+        && !isNewerVerifiedBlocklyChat(this.config, runningVersion, targetVersion));
   }
 
   ngOnInit(): void {
@@ -728,7 +728,8 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
       : String(itemBeforeRestart?.installedVersion || '').trim();
     if (!force && itemBeforeRestart
       && (itemBeforeRestart.updateStatus.ready === true
-        || itemBeforeRestart.updateStatus.state === 'ready')) {
+        || itemBeforeRestart.updateStatus.state === 'ready')
+      && !isNewerVerifiedBlocklyChat(this.config, this.childVersion, expectedVersion)) {
       await this.subappManager.installUpdate(itemBeforeRestart.id);
     }
     const updatedConfig = getChildToolConfig(this.resolvedToolId);
@@ -750,7 +751,8 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
     if (restartedStatus === 'ready') {
       await this.subappManager.refresh(false);
       const runningVersion = String(this.childVersion || '').trim();
-      if (expectedVersion && runningVersion !== expectedVersion) {
+      if (expectedVersion && runningVersion !== expectedVersion
+        && !isNewerVerifiedBlocklyChat(this.config, runningVersion, expectedVersion)) {
         this.subappRestartRequired = true;
         return {
           ok: false,
@@ -876,7 +878,8 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
     }
     this.refreshAiOperationNotice();
     const catalogItemAtOpen = this.subappManager.state.apps.find(item => item.toolId === config.id);
-    this.deferPreparedUpdateOnInitialLaunch = catalogItemAtOpen?.installed === true
+    const verifiesLocalChatRelease = this.isAilyChatTool() && !this.configService.isCoderProduct();
+    this.deferPreparedUpdateOnInitialLaunch = !verifiesLocalChatRelease && catalogItemAtOpen?.installed === true
       && catalogItemAtOpen.updatePolicy?.install === 'next-launch'
       && catalogItemAtOpen.updateStatus.state !== 'ready'
       && catalogItemAtOpen.updateStatus.ready !== true;
@@ -930,11 +933,11 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
     const preparedVersion = item?.updateStatus.ready === true || item?.updateStatus.state === 'ready'
       ? String(item.availableVersion || '').trim()
       : '';
+    const targetVersion = preparedVersion || installedVersion;
     const processRunning = this.hostStatus === 'ready' || this.hostStatus === 'starting';
     if (!item?.installed || !runningVersion || !processRunning) return;
-    this.subappRestartRequired = preparedVersion
-      ? preparedVersion !== runningVersion
-      : !!installedVersion && installedVersion !== runningVersion;
+    this.subappRestartRequired = !!targetVersion && targetVersion !== runningVersion
+      && !isNewerVerifiedBlocklyChat(this.config, runningVersion, targetVersion);
   }
 
   private applySubappUpdateProgress(progress: SubappInstallProgress | null): void {
@@ -1224,6 +1227,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
       this.log('iframe url prepared', this.sanitizeUrl(childToolUrl));
       this.iframeSrc = this.sanitizer.bypassSecurityTrustResourceUrl(childToolUrl);
       this.hostStatus = 'ready';
+      this.operationFailures.resolve('subapp.start', 'start-runtime', { toolId });
     } catch (error) {
       this.hostStatus = 'error';
       this.errorMessage = error instanceof Error ? error.message : String(error || '');

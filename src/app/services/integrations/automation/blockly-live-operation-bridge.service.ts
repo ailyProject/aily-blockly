@@ -8,7 +8,7 @@ import { Inject, Injectable, NgZone, Optional } from '@angular/core';
 import * as Blockly from 'blockly';
 import { ConfigService, ThemeService } from '@core/preferences/public-api';
 import { ElectronService } from '@core/platform/public-api';
-
+import { NoticeService } from '@core/app-shell/public-api';
 import {
   executeCoderProjectCreateOperation,
   getProjectApplicationName,
@@ -166,6 +166,7 @@ export class BlocklyLiveOperationBridgeService {
     private readonly simulatorHost: SimulatorHostProviderProductService,
     @Optional() private readonly projectFailureNotice?: BlocklyProjectFailureNoticeService,
     @Optional() private readonly coderEditor?: CodeEditorProProjectService,
+    @Optional() private readonly notices?: NoticeService,
   ) {}
 
   ensureInitialized(): void {
@@ -2306,6 +2307,7 @@ export class BlocklyLiveOperationBridgeService {
     }
 
     const projectPath = this.projectService.currentProjectPath;
+    const dismissFailure = this.notices?.captureFailureResolution(projectPath, 'libraries');
     const recovery = savedRecovery ? await this.projectService.reloadSavedRecoveryTarget(projectPath) : undefined;
 
     if (recovery && !recovery.ok) return { ...recovery, operation: 'library_runtime_sync', packages, removedPackages,
@@ -2336,6 +2338,13 @@ export class BlocklyLiveOperationBridgeService {
       && missingToolboxLibraries.length === 0
       && failedLibraries.length === 0
       && remainingRemovedLibraries.length === 0;
+
+    // AI library changes synchronize the runtime directly, bypassing toolbox retry.
+    if (ready && dismissFailure) {
+      const resolved = runtime.loadedLibraries.filter(name =>
+        runtime.toolboxLibraries.includes(name) && !runtime.failedLibraries.includes(name));
+      dismissFailure(new Set([...resolved, ...removedPackages]));
+    }
 
     return {
       ok: ready,

@@ -48,6 +48,32 @@ function resolveLibrariesPath(projectRoot) {
     return path.join(resolveCompileWorkspacePath(projectRoot), 'libraries');
 }
 
+/** Only authored, physical Coder source directories become sketch units.
+ * Local library directories still use the library resolver. */
+function resolveProjectSourceRoots(projectRoot, manifest, compileSourcePath) {
+    if (path.extname(compileSourcePath).toLowerCase() === '.ino') return [];
+    const workspace = manifest.arduinoSketch === true ? projectRoot : resolveCompileWorkspacePath(projectRoot);
+    const realWorkspace = fs.realpathSync(workspace);
+    const roots = new Set();
+    const declared = Array.isArray(manifest.sourceRoots) ? manifest.sourceRoots : [];
+    const protectedDirectories = new Set(['libraries', 'node_modules', 'data', 'examples', 'extras', 'test', 'tests', 'docs']);
+    for (const entry of [path.relative(workspace, path.dirname(compileSourcePath)) || '.', ...declared]) {
+        if (typeof entry !== 'string' || !entry.trim() || path.isAbsolute(entry) || path.win32.isAbsolute(entry)) continue;
+        const segments = entry.split(/[\\/]/).filter(segment => segment && segment !== '.');
+        if (segments.some(segment => segment.startsWith('.') || protectedDirectories.has(segment.toLowerCase()))) continue;
+        const target = path.join(workspace, ...segments);
+        try {
+            const canonical = fs.realpathSync(target);
+            if (path.relative(path.join(realWorkspace, ...segments), canonical) === '' && fs.statSync(canonical).isDirectory()) {
+                roots.add(target);
+            }
+        } catch (error) {
+            if (error.code !== 'ENOENT') throw error;
+        }
+    }
+    return [...roots];
+}
+
 function resolvePreprocessResultPath(projectRoot) {
     return path.join(resolveCompileWorkspacePath(projectRoot), 'preprocess.json');
 }
@@ -83,6 +109,7 @@ module.exports = {
     resolveCompileWorkspacePath,
     resolveCompileSourcePath,
     resolveLibrariesPath,
+    resolveProjectSourceRoots,
     resolvePreprocessResultPath,
     collectArduinoLibraryDirectories,
     resolveFrameworkBuildDir

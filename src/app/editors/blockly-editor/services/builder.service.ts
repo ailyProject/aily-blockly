@@ -83,10 +83,16 @@ export class _BuilderService {
 
   private isolatedBuilds(): boolean { return window['builder']?.isolatedBuildExecutionVersion === 1; }
 
-  private async prepareExecution(config: any, workspace?: PreparedBlocklyCode['sourceWorkspace'], operation: 'compile' | 'preprocess' = 'compile'): Promise<any> {
-    this.projectService.assertActiveProjectDirectory?.(config.currentProjectPath);
-
-    return this.isolatedBuilds() ? window['builder'].prepareBuildExecution(config, workspace, operation) : config;
+  private async prepareExecution(config: any, workspace: PreparedBlocklyCode['sourceWorkspace'],
+    operation: 'compile' | 'preprocess', assertCurrent: () => void): Promise<any> {
+    const prepare = () => {
+      assertCurrent();
+      this.projectService.assertActiveProjectDirectory?.(config.currentProjectPath);
+      return this.isolatedBuilds() ? window['builder'].prepareBuildExecution(config, workspace, operation) : config;
+    };
+    return window['builder']?.sharedBuildExecutionVersion === 1
+      ? this.builderService.runSharedBuildPreparation(config.currentProjectPath, prepare)
+      : prepare();
   }
 
   private async abandonPreparedPreprocess({ currentProjectPath, execution, sourceCapture }: any): Promise<void> {
@@ -752,10 +758,10 @@ export class _BuilderService {
 
       this.cancel(requestId);
     }, 'builder-compile-cancel');
-
-    this.actionService.listen('compile-reset', async (action) => {
+    this.actionService.listen('compile-reset', () => {
       this.passed = false;
       this.lastCode = "";
+      ++this.preprocessRunGeneration;
     }, 'builder-compile-reset');
 
     this.actionService.listen('preprocess-stop', async (action) => {
@@ -987,7 +993,12 @@ export class _BuilderService {
           return;
         }
 
-        // 构建配置对象
+        const assertCurrent = () => {
+          if (this.shouldCancelBackgroundPreprocess(runGeneration) || currentProjectPath !== this.projectService.currentProjectPath) {
+            throw new BlocklyCodePreparationInvalidatedError('Background preprocessing was superseded.');
+          }
+          assertFresh();
+        };
         const buildConfig = await this.prepareExecution({
           currentProjectPath,
           boardModule,
@@ -998,11 +1009,9 @@ export class _BuilderService {
           za7Path: this.platformService.za7,
           devmode: this.configService.data.devmode || false,
           partitionFilePath: this.electronService.pathJoin(currentProjectPath, 'partitions.csv')
-        }, sourceWorkspace, 'preprocess');
-
+        }, sourceWorkspace, 'preprocess', assertCurrent);
         if (buildConfig.execution?.operation === 'preprocess') unstartedExecution = buildConfig;
-
-        assertFresh();
+        assertCurrent();
 
         const writeConfigStartedAt = Date.now();
 
@@ -1694,6 +1703,7 @@ export class _BuilderService {
 
     this.noticeService.update({
       projectPath: this.projectService?.currentProjectPath,
+      failureKind: 'compile',
       title: this.t('FAILED_TITLE'),
       text: this.messageWithDuration(cleanErrorMessage, buildDuration),
       state: 'error',
@@ -1735,7 +1745,8 @@ export class _BuilderService {
     const simulation = graphSemanticRevision !== undefined || preparation.simulationDebug === true;
     let cloudBuild = this.isCloudBuild();
     const requestedProjectPath = this.projectService.currentProjectPath;
-
+    const dismissFailure = this.noticeService?.captureFailureResolution?.(requestedProjectPath, 'compile');
+    const successTimeout = preparation.source === 'ai' ? 3000 : 600000;
     if ((preparation.projectPath !== undefined && preparation.projectPath !== requestedProjectPath)
       || (preparation.clearCache && !preparation.projectPath)) {
       throw Object.assign(new Error('The requested Blockly build project is no longer active.'), { buildOutcome: 'not-started' });
@@ -1798,7 +1809,7 @@ export class _BuilderService {
         }
 
         const result = await this.generateAndWritePythonEntry();
-
+        if (projectCurrent()) dismissFailure?.();
         this.workflowService.finishBuild(true);
 
         return result;
@@ -2365,8 +2376,8 @@ export class _BuilderService {
                 this.cloudBuildUsesIsolatedWorkspace = isolatedCloudBuild;
                 this.buildCompleted = true;
                 this.buildPromiseReject = null;
-
-                this.safeUpdateNotice({ title: this.t('COMPLETE_TITLE'), text: state.text, state: 'done', progress: 100, setTimeout: 600000 });
+                dismissFailure?.();
+                this.safeUpdateNotice({ title: this.t('COMPLETE_TITLE'), text: state.text, state: 'done', progress: 100, setTimeout: successTimeout });
                 this.workflowService.finishBuild(true);
                 resolve(state);
 
@@ -2384,7 +2395,7 @@ export class _BuilderService {
               );
             }
 
-            const executionConfig = await this.prepareExecution(localConfig, buildWorkspace);
+            const executionConfig = await this.prepareExecution(localConfig, buildWorkspace, 'compile', assertCurrent);
 
             if (executionConfig.execution?.isolatedRecovery) {
               const message = '上一次编译的退出状态待确认，正在独立工作区重新编译。';
@@ -2776,7 +2787,8 @@ export class _BuilderService {
                       const displayTextWithTime = this.messageWithDuration(displayText, buildDuration);
 
                       // 安全更新UI
-                      this.safeUpdateNotice({ title: completeTitle, text: displayTextWithTime, state: 'done', setTimeout: 600000 });
+                      dismissFailure?.();
+                      this.safeUpdateNotice({ title: completeTitle, text: displayTextWithTime, state: 'done', setTimeout: successTimeout });
 
                       this.passed = true;
 
@@ -3484,8 +3496,7 @@ export class _BuilderService {
           currentProjectPath: project, boardModule, code, projectMacros, generatedArtifacts, buildRequestId: requestId,
           explicitPreprocess: true, appDataPath: window['path'].getAppDataPath(), za7Path: this.platformService.za7,
           devmode: this.configService.data.devmode || false,
-        }, sourceWorkspace, 'preprocess');
-
+        }, sourceWorkspace, 'preprocess', () => { assertCurrent(); assertFresh(); });
         assertCurrent();
         assertFresh();
 

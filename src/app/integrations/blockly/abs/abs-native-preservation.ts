@@ -1,5 +1,5 @@
 import { absJson } from './abs-json';
-import { resolveAbsFieldValue, type AbsFieldDefinition } from './abs-field-values';
+import { normalizeAbsSerializedField, resolveAbsFieldValue, type AbsFieldDefinition } from './abs-field-values';
 import { indexAbsBlockActivity } from './abs-block-activity';
 import { walkAbsRawSyntax, type AbsRawNode } from './abs-syntax-binding';
 import { readAbsSyntax } from './abs-syntax';
@@ -26,9 +26,13 @@ export function samePreservedAbsCall(before: AbsSyntaxNode, after: AbsSyntaxNode
   const call = (node: AbsSyntaxNode, peer: AbsSyntaxNode) => ({ type: node.type, disabled: node.disabled,
     fields: Object.fromEntries(Object.entries(node.fields).map(([name, token]) => {
       const definition = fields?.[name];
-      // A published dropdown may store a numeric-looking option as a string.
-      const value = definition?.type === 'field_dropdown' && !definition.symbol && !token.reference
-        && token.value !== peer.fields[name]?.value ? resolveAbsFieldValue(token, definition) : token.value;
+      let value = token.value;
+      if (definition && !definition.symbol && !token.reference && value !== peer.fields[name]?.value) {
+        // Blockly may serialize a numeric-looking dropdown key as a string
+        // and a legacy checkbox token as a boolean.
+        if (definition.type === 'field_dropdown') value = resolveAbsFieldValue(token, definition);
+        if (definition.type === 'field_checkbox' && !definition.preservedValue) value = normalizeAbsSerializedField(value, definition);
+      }
       return [name, { value, ...(token.reference ? { reference: token.reference } : {}) }];
     })),
     extra: Object.hasOwn(node, 'extraState') ? [node.extraState] : [],

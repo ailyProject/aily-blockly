@@ -39,6 +39,8 @@ import { MainUiAutomationService } from '@integration/automation/public-api';
 import { resolveSubappMoreMenuPosition } from './subapp-more-menu-layout';
 import type { SubappMoreMenuPosition } from './subapp-more-menu-layout';
 import { AILY_CODER_EDITOR_SUBAPP_ID } from '../../configs/required-subapp.config';
+import { getChildToolConfig } from '../../configs/tool.config';
+import { isNewerVerifiedBlocklyChat } from '../subapp-runtime-version';
 
 @Component({
   selector: 'app-app-store',
@@ -323,11 +325,11 @@ export class AppStoreComponent implements OnInit, AfterViewInit, OnDestroy {
       || app.subapp?.updateStatus.state === 'ready'
       ? String(app.subapp?.availableVersion || '').trim()
       : '';
+    const targetVersion = preparedVersion || installedVersion;
     return hasOpenUi
       && !!activeVersion
-      && (preparedVersion
-        ? activeVersion !== preparedVersion
-        : !!installedVersion && activeVersion !== installedVersion);
+      && !!targetVersion && activeVersion !== targetVersion
+      && !this.isRunningNewerVerifiedBlocklyChat(app, activeVersion, targetVersion);
   }
 
   toggleSubappMore(app: AppItem, event: Event): void {
@@ -853,12 +855,15 @@ export class AppStoreComponent implements OnInit, AfterViewInit, OnDestroy {
         : String(app.subapp?.installedVersion || '').trim();
       const restartedHost = result['host'] as Record<string, unknown> | undefined;
       const runningVersion = String(restartedHost?.['version'] || '').trim();
-      if (expectedVersion && runningVersion !== expectedVersion) {
+      const versionMismatch = !!expectedVersion && runningVersion !== expectedVersion;
+      const refreshChatRuntime = versionMismatch && app.id === 'aily-chat';
+      if (refreshChatRuntime) await this.subappManager.refresh(false);
+      if (versionMismatch && !this.isRunningNewerVerifiedBlocklyChat(app, runningVersion, expectedVersion)) {
         throw Object.assign(new Error(`子应用运行版本校验失败：应为 ${expectedVersion}，实际为 ${runningVersion || '未知'}`), {
           code: 'SUBAPP_RUNTIME_VERSION_MISMATCH',
         });
       }
-      await this.subappManager.refresh(false);
+      if (!refreshChatRuntime) await this.subappManager.refresh(false);
       await this.refreshSubappActiveVersion(app);
       this.message.success(this.translate.instant('APP_STORE.RESTART_SUCCESS', { name: app.name }));
     } catch (error) {
@@ -947,6 +952,13 @@ export class AppStoreComponent implements OnInit, AfterViewInit, OnDestroy {
       return localVersion.trim();
     }
     return this.activeSubappVersions.get(app.id) || '';
+  }
+
+  private isRunningNewerVerifiedBlocklyChat(app: AppItem, runningVersion: string, targetVersion: string): boolean {
+    if (app.id !== 'aily-chat') return false;
+    const runtimeConfig = this.childToolProcess.getRuntimeSnapshot(app.id).hostInfo?.runtimeConfig;
+    return isNewerVerifiedBlocklyChat(runtimeConfig, runningVersion, targetVersion)
+      || isNewerVerifiedBlocklyChat(getChildToolConfig(app.id), runningVersion, targetVersion);
   }
 
   private async refreshSubappActiveVersion(app: AppItem): Promise<void> {

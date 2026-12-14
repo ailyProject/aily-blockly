@@ -179,6 +179,62 @@ describe('ConfigService Aily Coder product mode', () => {
   });
 });
 
+describe('ConfigService Hub navigation', () => {
+  let service: ConfigService;
+
+  beforeEach(() => {
+    service = new ConfigService({} as any, {} as any, { isLoggedIn$: EMPTY, authSnapshot$: EMPTY, canUseCloudCompilation: false } as any);
+  });
+
+  it('uses the software edition for the public Hub homepage after a service region change', () => {
+    service.data = {
+      build_flavor: 'cn',
+      region: 'cn',
+      regions: {
+        cn: { hub_web: 'https://hub.aily.pro' },
+        localhost: { hub_web: 'http://localhost:4300' },
+      },
+    };
+
+    expect(service.getOfficialHubHomeUrl()).toBe('https://hub.yiyu.pro/');
+
+    service.data.region = 'localhost';
+    expect(service.getOfficialHubHomeUrl()).toBe('https://hub.yiyu.pro/');
+
+    service.data.build_flavor = 'global';
+    expect(service.getOfficialHubHomeUrl()).toBe('https://hub.aily.pro/');
+  });
+
+  it('uses the product identity instead of the development mode', () => {
+    service.data = {
+      build_flavor: 'global',
+      coder: { enabled: true },
+      developmentModePreference: 'coder',
+    };
+
+    expect(service.getHubWebUrl('/projects')).toBe('https://hub.aily.pro/projects?app=ailyblockly');
+
+    (service as any).runtimeBuildProduct = 'coder';
+    expect(service.getHubWebUrl('/projects')).toBe('https://hub.aily.pro/projects?app=ailycoder');
+  });
+
+  for (const [buildFlavor, origin] of [['cn', 'https://hub.yiyu.pro'], ['global', 'https://hub.aily.pro']] as const) {
+    it(`publishes on the ${buildFlavor} Hub even when using a custom service region`, () => {
+      service.data = {
+        build_flavor: buildFlavor,
+        region: 'localhost',
+        regions: { localhost: { hub_web: 'http://localhost:4300/' } },
+      };
+      const hubUrl = new URL(service.getHubWebUrl(`/publish?cloudProject=${encodeURIComponent('cloud & project')}`));
+
+      expect(hubUrl.origin).toBe(origin);
+      expect(hubUrl.pathname).toBe('/publish');
+      expect(hubUrl.searchParams.get('cloudProject')).toBe('cloud & project');
+      expect(hubUrl.searchParams.get('app')).toBe('ailyblockly');
+    });
+  }
+});
+
 describe('ConfigService ZIP download sources', () => {
   const domestic = 'https://blockly.yiyu.pro';
   const r2 = 'https://rs1.aily.pro';
