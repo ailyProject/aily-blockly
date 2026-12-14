@@ -72,6 +72,7 @@ export class ThemeService {
 
     // 设置 html 元素上的 data-theme 属性
     document.documentElement.setAttribute('data-theme', mode);
+    window['ipcRenderer']?.send('subapp-browser-theme', mode);
 
     // 切换 ng-zorro 主题样式表
     this.switchNzTheme(mode);

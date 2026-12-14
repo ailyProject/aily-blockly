@@ -4,6 +4,10 @@
 // compiler, Agent credentials, arbitrary IPC or localhost access is exposed.
 const { ipcRenderer } = require('electron');
 
+ipcRenderer.on('subapp-browser-theme', (_event, theme) => {
+    document.documentElement.dataset.ailyHostTheme = theme;
+});
+
 let windowTitle;
 
 ipcRenderer.on('subapp-browser-window-title', (_event, title, movable) => {

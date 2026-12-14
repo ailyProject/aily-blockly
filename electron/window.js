@@ -1245,6 +1245,10 @@ function registerWindowHandlers(mainWindow, options = {}) {
 
     registerSubappOwnerSupervisor(ipcMain, subappOwnerSupervisor);
 
+    mainWindow.webContents.ipc.on('subapp-browser-theme', (event, theme) => {
+        if (event.senderFrame === mainWindow.webContents.mainFrame) browserExecutionHost.setTheme(theme);
+    });
+
     const authRelay = new AilyHostAuthRelay({
         sendToRenderer: payload => mainWindow.webContents.send('child-tool-host-auth-request', payload),
         sendToProcess: sendCmdProcessMessage,

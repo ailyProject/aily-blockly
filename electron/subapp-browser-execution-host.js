@@ -535,6 +535,20 @@ class SubappBrowserExecutionHost {
         }
     }
 
+    setTheme(theme) {
+        if ((theme !== 'light' && theme !== 'dark') || this.theme === theme) return;
+
+        this.theme = theme;
+
+        for (const state of this.runtimes.values()) {
+            for (const view of state.views || []) {
+                if (!view.isDestroyed() && !view.webContents.isLoadingMainFrame()) {
+                    view.webContents.send('subapp-browser-theme', theme);
+                }
+            }
+        }
+    }
+
     async openView(input, { show = true, presentation = 'window', parent, bounds, visible = true,
         managedClose = false, projectName, movable = false } = {}) {
         input.guard();
@@ -573,6 +587,7 @@ class SubappBrowserExecutionHost {
             await this.bounded(win.loadURL(new URL(state.source.surfaces[input.surface], state.resourceBaseUrl).href),
                 'Browser View load', this.viewLoadTimeoutMs);
 
+            if (this.theme) win.webContents.send('subapp-browser-theme', this.theme);
             if (customTitleBar || movable) await win.webContents.insertCSS(SIMULATOR_TITLE_BAR_CSS);
             if (projectName && presentation === 'window') this.bindProjectWindowTitle(win, parent, projectName, customTitleBar && !movable);
 
