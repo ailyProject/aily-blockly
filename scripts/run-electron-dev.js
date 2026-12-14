@@ -1,4 +1,7 @@
 const { spawn } = require('child_process');
+const { existsSync } = require('node:fs');
+const path = require('node:path');
+const { resolveAilyAppDataPath, resolveAilyNpmPrefix } = require('../electron/appdata-path');
 const { prepareChildResources } = require('./prepare-child-resources');
 
 function isCoderDevMode(args = []) {
@@ -25,6 +28,20 @@ function createElectronDevLaunchOptions(args = [], environment = {}) {
 
 async function main() {
   const launch = createElectronDevLaunchOptions(process.argv.slice(2), process.env);
+  // Opt in by installing the simulator toolchain in this checkout's private prefix.
+  // Keep the installed subapps and the user's regular Builder independent.
+  const tools = path.resolve(__dirname, '../.aily/simulator-tools');
+  const builder = process.platform === 'win32' ? 'aily-builder.cmd' : 'bin/aily-builder';
+  const { env } = launch;
+
+  if (!launch.coderMode && !env.AILY_NPM_PREFIX && existsSync(path.join(tools, builder))) {
+    const appDataPath = resolveAilyAppDataPath({ env, config: require('../electron/config/config.json') });
+
+    env.AILY_SUBAPP_INSTALL_ROOT ||= path.join(resolveAilyNpmPrefix({ env, appDataPath }), 'app');
+    env.AILY_NPM_PREFIX = tools;
+    console.log('[electron-dev] simulator tools:', tools);
+  }
+
   await prepareChildResources({ development: true, includeCoder: launch.coderMode });
   const electronPath = require('electron');
 
