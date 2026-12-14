@@ -253,6 +253,30 @@ describe('Blockly service document boundary', () => {
     expect(publish).not.toHaveBeenCalled();
   });
 
+  it('does not replay a cut across pages or discard undo on a same-page operation', async () => {
+    const flush = () => new Promise<void>(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
+    const block = live.newBlock('text', 'moving');
+    const state = Blockly.serialization.blocks.save(block)!;
+    await flush();
+    live.clearUndo();
+    block.dispose(false);
+    await flush();
+    expect(live.getUndoStack().length).toBeGreaterThan(0);
+    expect(service.switchPage('one')).toBeFalse();
+    service.closePage('two');
+    expect(live.getUndoStack().length).toBeGreaterThan(0);
+    service.openPage('two');
+    expect(live.getUndoStack()).toEqual([]);
+    Blockly.serialization.blocks.append(state, live, { recordUndo: true });
+    await flush();
+    expect(live.getUndoStack().length).toBeGreaterThan(0);
+    service.switchPage('one');
+    live.undo(false);
+    live.undo(false);
+    expect(live.getBlockById('moving')).toBeNull();
+    expect(service.getProjectDocument().pages[1].content.blocks.blocks[0].id).toBe('moving');
+  });
+
   it('round trips native procedure definitions and page-owned calls across actual page switches', () => {
     const refresh = spyOn(internal.workspaceVisualRefreshRequestSubject, 'next').and.callThrough();
     const input = source();

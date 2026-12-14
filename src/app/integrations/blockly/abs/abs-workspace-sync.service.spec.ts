@@ -13,7 +13,7 @@ import type { AbsSourceEdit } from './abs-edit-provenance';
 import { absJson, createAbsProjection, hashAbsText, indexAbsSyntax } from './abs-identity-map';
 import { parseAbsSyntax } from './abs-syntax';
 import { normalizeAbsSerializedWorkspace } from './abs-serialized-workspace';
-import { composeBlocklyPage, replaceBlocklyPageWorkspace } from '../../../editors/blockly-editor/services/blockly-project-model';
+import { BlocklyProjectModelError, composeBlocklyPage, replaceBlocklyPageWorkspace } from '../../../editors/blockly-editor/services/blockly-project-model';
 import { BlocklyProjectRevision } from '../../../editors/blockly-editor/services/blockly-project-revision';
 import { BlocklyWorkspaceEditGate } from '../../../editors/blockly-editor/services/blockly-workspace-edit-lease';
 import { _ProjectService } from '../../../editors/blockly-editor/services/project.service';
@@ -5310,6 +5310,44 @@ describe('v2 actual workspace generation coordinator', () => {
       editor.getProjectAbiForSave = (document = editor.captureProjectSnapshot().document) => document;
       project.rememberLoadedProject(scope.projectKey, disk.get('project.abi')!, editor.captureProjectSnapshot().document);
     };
+    for (const mode of ['manual', 'background', 'ambiguous', 'pending', 'still invalid'] as const) {
+      it(`checks duplicate ID recovery before publication (${mode})`, async () => {
+        savedCanvas(); await service.prepareWorkspaceModeMigration(); rememberSavedCanvas();
+        roots().setFieldValue('latest edit', 'TEXT');
+        if (mode === 'pending') disk.set('prepared.json', 'other writer');
+        const before = [...disk];
+        const capture = editor.captureProjectSnapshot;
+        let invalid = true;
+        editor.captureProjectSnapshot = owner => {
+          if (invalid) throw new BlocklyProjectModelError('BLOCKLY_DUPLICATE_ID', 'duplicate', ['conflict']);
+          return capture(owner);
+        };
+        const apply = jasmine.createSpy('repair').and.callFake(() => {
+          expect(held).toBeTrue(); expect(gate.busy).toBeTrue();
+          invalid = mode === 'still invalid';
+          return 1;
+        });
+        editor.inspectBlockIdentityRecovery = owner => {
+          gate.assertAvailable(owner);
+          return { issues: [], snapshot: '', apply: mode === 'ambiguous' ? undefined : apply };
+        };
+        const request = { version: 2 as const, requestId: `pub2-${crypto.randomUUID()}`, operation: 'project_save' as const };
+        expect(await project.hasUnsavedChanges()).toBeTrue();
+        expect(apply).not.toHaveBeenCalled();
+        const saving = project.save(scope.projectKey, request, mode === 'background');
+        if (mode === 'manual' || mode === 'background') {
+          expect((await saving).projectSaved).toBeTrue();
+          const receipt = (await service.observeNativeSave(scope.projectKey, request))!.saveReceipt;
+          expect(receipt.requestId).toBe(request.requestId);
+          expect(receipt.state).toBe('completed');
+          expect(JSON.parse(disk.get('project.abi')!).pages[0].content.blocks.blocks[0].fields.TEXT).toBe('latest edit');
+        } else {
+          await expectAsync(saving).toBeRejectedWith(jasmine.objectContaining({ code: 'BLOCKLY_DUPLICATE_ID' }));
+          expect([...disk]).toEqual(before);
+        }
+        expect(apply).toHaveBeenCalledTimes(mode === 'ambiguous' || mode === 'pending' ? 0 : 1);
+      });
+    }
     for (const [key, background] of [['project.abs', false], ['project.abs.map.json', false], ['project.abs.map.json', true]] as const) {
       it(`saves unsaved Working and retains invalid ${key} bytes (${background ? 'background' : 'foreground'})`, async () => {
         savedCanvas(); await service.prepareWorkspaceModeMigration(); rememberSavedCanvas();

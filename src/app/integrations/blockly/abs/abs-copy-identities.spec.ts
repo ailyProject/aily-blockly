@@ -1,5 +1,5 @@
 import * as Blockly from 'blockly';
-import { prepareBlockCopyIdentities, registerProjectBlockPaster } from '../../../editors/blockly-editor/services/blockly-copy-identities';
+import { isolateFlyoutBlockIds, prepareBlockCopyIdentities, registerProjectBlockPaster } from '../../../editors/blockly-editor/services/blockly-copy-identities';
 import { collectProjectBlockLocations } from '@domain/project/project-data/public-api';
 
 describe('project clipboard identity boundary', () => {
@@ -62,13 +62,52 @@ describe('project clipboard identity boundary', () => {
         { type: 'copy_identity_owner', message0: 'value %1', args0: [{ type: 'input_value', name: 'VALUE' }], previousStatement: null, nextStatement: null },
       ]);
       element = document.createElement('div'); element.style.cssText = 'width:600px;height:400px'; document.body.appendChild(element);
-      workspace = Blockly.inject(element, { toolbox: undefined });
+      workspace = Blockly.inject(element, { toolbox: { kind: 'flyoutToolbox', contents: [] } });
       release = registerProjectBlockPaster(workspace, serialized);
       Blockly.serialization.blocks.append(state(), workspace);
     });
     afterEach(() => {
       release(); workspace.dispose(); element.remove(); delete Blockly.Blocks['copy_identity_number']; delete Blockly.Blocks['copy_identity_owner'];
       Blockly.Events.setRecordUndo(previousUndo); Blockly.Events.setGroup(previousGroup);
+    });
+    it('allocates new IDs for repeated native flyout clones even while a default is covered', async () => {
+      const restore = isolateFlyoutBlockIds(workspace);
+      const flyout = workspace.getFlyout()!;
+      try {
+        flyout.show([{ kind: 'block', type: 'copy_identity_owner', inputs: { VALUE: {
+          shadow: { type: 'copy_identity_number', fields: { NUM: 1500 } },
+        } } }]);
+        const template = flyout.getWorkspace().getTopBlocks(false)[0];
+        const create = (): Blockly.BlockSvg => {
+          const clone = (template.getDragStrategy() as any).getTargetBlock();
+          clone.setDragging(false);
+          return clone;
+        };
+        const first = create();
+        const connection = first.getInput('VALUE')!.connection!;
+        const hidden = connection.targetBlock()!.id;
+        const actual = workspace.newBlock('copy_identity_number', 'cover');
+        actual.initSvg();
+        connection.connect(actual.outputConnection!);
+        await flushEvents();
+        workspace.clearUndo();
+        Blockly.Events.setGroup(true);
+        const second = create();
+        Blockly.Events.setGroup(false);
+        await flushEvents();
+        const secondShadow = second.getInputTargetBlock('VALUE')!.id;
+        expect(first.id).not.toBe(template.id);
+        expect(new Set([template.getInputTargetBlock('VALUE')!.id, hidden, secondShadow]).size).toBe(3);
+        expect(connection.getShadowState()!.id).toBe(hidden);
+        expect(new Set(ids(serialized())).size).toBe(ids(serialized()).length);
+        workspace.undo(false);
+        expect(workspace.getBlockById(second.id)).toBeNull();
+        workspace.undo(true);
+        expect(workspace.getBlockById(second.id)!.getInputTargetBlock('VALUE')!.id).toBe(secondShadow);
+        actual.outputConnection!.disconnect();
+        expect(connection.targetBlock()!.id).toBe(hidden);
+        expect(connection.targetBlock()!.getFieldValue('NUM')).toBe(1500);
+      } finally { restore(); }
     });
     it('uses the same paste boundary for repeated copies and keeps default ownership on unplug', () => {
       const original = workspace.getBlockById('parent')!;

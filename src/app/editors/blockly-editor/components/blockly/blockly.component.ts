@@ -49,7 +49,7 @@ const BLOCKLY_LOCALES: Record<SupportedLanguageCode, any> = {
 import './plugins/toolbox-search/src/index';
 import './blockly-native-registrations';
 import { installBlocklyWorkspaceDelete } from '../../utils/blockly-workspace-delete';
-import { registerProjectBlockPaster } from '../../services/blockly-copy-identities';
+import { isolateFlyoutBlockIds, registerProjectBlockPaster } from '../../services/blockly-copy-identities';
 import { batchBlocklyDragRenders } from '../../utils/blockly-drag-render-batch';
 import { bindBlocklyPointerBoundary } from '../../utils/blockly-pointer-boundary';
 import './plugins/stable-comment-icon';
@@ -283,6 +283,7 @@ installBlocklyWorkspaceDelete();
 })
 export class BlocklyComponent implements OnInit, AfterViewInit, OnDestroy {
   private releaseProjectBlockPaster?: () => void;
+  private releaseFlyoutBlockIds?: () => void;
   private releaseDragRenderBatch?: () => void;
   private releasePointerBoundary?: () => void;
   @ViewChild(BlocklyWorkspacePagesComponent, { static: true }) workspacePaneComponent!: BlocklyWorkspacePagesComponent;
@@ -623,6 +624,7 @@ export class BlocklyComponent implements OnInit, AfterViewInit, OnDestroy {
 
   ngOnDestroy(): void {
     this.releasePointerBoundary?.();
+    this.releaseFlyoutBlockIds?.();
     this.releaseDragRenderBatch?.();
     this.minimap?.dispose();
     this.minimap = null;
@@ -909,6 +911,7 @@ export class BlocklyComponent implements OnInit, AfterViewInit, OnDestroy {
         this.applyBlocklySounds();
         this.releasePointerBoundary = bindBlocklyPointerBoundary(this.workspace);
         this.releaseDragRenderBatch = batchBlocklyDragRenders(this.workspace);
+        this.releaseFlyoutBlockIds = isolateFlyoutBlockIds(this.workspace);
         this.workspace.setViewportRendering(this.configData.blockly.viewportRendering !== false);
         this.workspacePaneComponent.blocklyHostElement.addEventListener('pointerdown', this.onWorkspacePointerDownBound, true);
       });

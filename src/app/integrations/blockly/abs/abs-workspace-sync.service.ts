@@ -30,7 +30,7 @@ import { assertAbsProcedureModelIntents } from './abs-procedure-model-intents';
 import { BlocklyService, BlocklyProjectDocument } from '../../../editors/blockly-editor/services/blockly.service';
 import { _ProjectService, type OwnedBlocklyDocumentMutation } from '../../../editors/blockly-editor/services/project.service';
 import { BlocklyWorkspaceEditLease, fenceBlocklyWorkspaceInput } from '../../../editors/blockly-editor/services/blockly-workspace-edit-lease';
-import { composeBlocklyPage, replaceBlocklyPageWorkspace, assertBlocklyDocumentIdentities } from '../../../editors/blockly-editor/services/blockly-project-model';
+import { composeBlocklyPage, replaceBlocklyPageWorkspace, assertBlocklyDocumentIdentities, BlocklyProjectModelError } from '../../../editors/blockly-editor/services/blockly-project-model';
 import { getActiveProjectGenerator, getActiveProjectGeneratorRevision } from '../../../editors/blockly-editor/services/blockly-generator-runtime.service';
 import { projectDataRuntime, ProjectDataRuntime, cloneBlocklyJson, projectSaveOutcomeError, materializeGenericProjectDataValues,
   type AilyDataRef, type BlocklySaveAsSnapshot, type ProjectCopySnapshot } from '@domain/project/public-api';
@@ -38,7 +38,7 @@ import { assertAbsContractsCompatible } from './abs-contract-compatibility';
 import { inspectAbsDraft, canInspectAbsDraft, AbsDraftReadiness } from './abs-draft-readiness';
 import { absProgramDocument, orderAbsSharedRoots, retainAbsRootLayout, sameAbsProgram } from './abs-program-state';
 import { createAbsProjectSnapshotGuard } from './abs-project-snapshot-guard';
-import { AbsBaselineStore, AbsDiskSnapshot, AbsPublishResult, absBaselineKey, type AbsCommittedProgramSnapshot, type AbsHistoryAuthorTarget, type AbsMergedAuthorObservation, type AbsSyncStoragePort, type AbsViewResolutionRecord } from './abs-baseline-store';
+import { AbsBaselineStore, AbsDiskSnapshot, AbsPublishResult, absBaselineKey, type AbsCommittedProgramSnapshot, type AbsHistoryAuthorTarget, type AbsMergedAuthorObservation, type AbsSyncStorageAccess, type AbsSyncStoragePort, type AbsViewResolutionRecord } from './abs-baseline-store';
 import { openAbsHostStorage } from './abs-host-storage';
 import { absJson, assertAbsBaselineContext, assertCurrentAbsProjection, createAbsProjection, hashAbsText } from './abs-identity-map';
 import { AbsProjection, AbsProjectionContracts, AbsSyncError, type AbsIdentityMap } from './abs-state';
@@ -186,6 +186,12 @@ export class AbsWorkspaceSyncService {
     return observeNativePublication(port, project, identity, { originalTargetPid, viewRevision, input: request.input });
   }
 
+  private async identityRepairPending(port: AbsSyncStoragePort, storage: AbsSyncStorageAccess, path: string) {
+    const lockedPort = { ...port, read: (key: string) => storage.read(key) };
+    return await storage.read('prepared.json') !== null
+      || !!await new AbsOperationJournal(lockedPort, port.attachment?.root ?? path).inspect();
+  }
+
   /** Edit the exact live canvas, without opening a document publication or
    * relying on an invalid snapshot as rollback authority. */
   recoverBlockIdentities(path: string, action: 'inspect' | 'repair', token?: string) {
@@ -195,9 +201,7 @@ export class AbsWorkspaceSyncService {
       const guard = () => { context.assertCurrent(); lease.assertCurrent(); };
       const port = await openAbsHostStorage(path, guard);
       return port.withLock(async storage => {
-        const lockedPort = { ...port, read: (key: string) => storage.read(key) };
-        const pending = await storage.read('prepared.json') !== null
-          || !!await new AbsOperationJournal(lockedPort, port.attachment?.root ?? path).inspect();
+        const pending = await this.identityRepairPending(port, storage, path);
         guard();
         const plan = this.editor.inspectBlockIdentityRecovery(lease);
         if (action === 'repair') {
@@ -249,7 +253,26 @@ export class AbsWorkspaceSyncService {
       const original = await journal.findDocumentSave(identity, context.assertCurrent);
       if (original) return { original: await application.observeNativeSave(identity, context.assertCurrent), project, identity, port };
       if (repairMirrors) await port.retireMalformedPointers?.(true);
-      const before = this.editor.captureProjectSnapshot(lease);
+      let before: ReturnType<BlocklyService['captureProjectSnapshot']>;
+      try {
+        before = this.editor.captureProjectSnapshot(lease);
+      } catch (error) {
+        // Only an unbound native save may repair the live canvas. Never retry
+        // publication or substitute a different document for an owned input.
+        if (!repairMirrors || request.input || !(error instanceof BlocklyProjectModelError)
+          || error.code !== 'BLOCKLY_DUPLICATE_ID') throw error;
+        const repaired = await port.withLock(async storage => {
+          if (await this.identityRepairPending(port, storage, path)) return false;
+          context.assertCurrent();
+          lease.assertCurrent();
+          const plan = this.editor.inspectBlockIdentityRecovery(lease);
+          if (!plan.apply) return false;
+          this.blockIdentityOffer = undefined;
+          return plan.apply() > 0;
+        });
+        if (!repaired) throw error;
+        before = this.editor.captureProjectSnapshot(lease);
+      }
       if (computation) await this.yieldBackgroundSave();
       const guard = this.atRevision(context.assertCurrent, lease, before);
       if (repairMirrors && !computation) store = new AbsBaselineStore(port, context.scope, true);

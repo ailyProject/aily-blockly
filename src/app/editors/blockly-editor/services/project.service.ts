@@ -205,7 +205,16 @@ export class _ProjectService {
     const context = this.captureSaveContext(this.currentProjectPath);
     context.assertCurrent();
     await projectDataRuntime.flushPending(); context.assertCurrent();
-    const { document, revision } = this.blocklyService.captureProjectSnapshot();
+    let snapshot: ReturnType<BlocklyService['captureProjectSnapshot']>;
+    try {
+      snapshot = this.blocklyService.captureProjectSnapshot();
+    } catch (error) {
+      // Autosave and close check for edits before requesting a save. Treat
+      // duplicate IDs as unsaved and leave any repair to the locked writer.
+      if (error instanceof BlocklyProjectModelError && error.code === 'BLOCKLY_DUPLICATE_ID') return true;
+      throw error;
+    }
+    const { document, revision } = snapshot;
     const path = `${this.currentProjectPath}/project.abi`;
     const diskText = window['fs'].readFileSync(path, 'utf8');
     const memory = this.blocklyService.normalizeProjectAbi(this.blocklyService.getProjectAbiForSave(document));
