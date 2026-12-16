@@ -1,11 +1,12 @@
 import { BehaviorSubject, Subject } from 'rxjs';
 import { canonicalProjectJsonStringify } from '@domain/project/project-document/public-api';
-import { BlocklyProjectDocument, BlocklyWorkspaceViewState, normalizeBlocklyViewState } from './blockly-project-model';
+import { BlocklyProjectDocument, BlocklyViewportForUnsavedCheck, BlocklyWorkspaceViewState,
+  captureBlocklyViewportForUnsavedCheck, sameBlocklyViewportForUnsavedCheck } from './blockly-project-model';
 
 const contentText = ({ pages, $ailyProjectData, ...document }: BlocklyProjectDocument): string =>
   canonicalProjectJsonStringify({ ...document, pages: pages.map(({ viewState, ...page }) => page) });
-const viewText = (view: BlocklyWorkspaceViewState | undefined): string =>
-  canonicalProjectJsonStringify(view && normalizeBlocklyViewState(view));
+type Viewport = BlocklyViewportForUnsavedCheck | undefined;
+type ObservedViewport = { anchor: Viewport; latest: Viewport };
 
 /** Lightweight change hints. Save/close/Agent verification still uses the authoritative
  * persistence checks. Ordinary edits and viewport events never capture a project. */
@@ -14,8 +15,8 @@ export class BlocklyProjectDirtyState {
   readonly activity = new Subject<void>();
   private baseline?: string;
   private baselineDocumentText?: string;
-  private views = new Map<string, string>();
-  private observedViews = new Map<string, string>();
+  private views = new Map<string, Viewport>();
+  private observedViews = new Map<string, ObservedViewport>();
   private observedContent?: string;
   private dirtyViews = new Set<string>();
   private contentDirty = false;
@@ -41,7 +42,7 @@ export class BlocklyProjectDirtyState {
     this.reset();
     this.setBaseline(document);
     this.observedContent = this.baseline;
-    this.observedViews = new Map(this.views);
+    this.resetObservedViews();
     this.checkpoint = this.undoHead();
   }
 
@@ -63,20 +64,19 @@ export class BlocklyProjectDirtyState {
   private setBaseline(document: BlocklyProjectDocument): void {
     this.baseline = contentText(document);
     this.baselineDocumentText = canonicalProjectJsonStringify(document);
-    this.views = new Map(document.pages.map(page => [page.id, viewText(page.viewState)]));
+    this.views = new Map(document.pages.map(page => [page.id, captureBlocklyViewportForUnsavedCheck(page.viewState)]));
   }
 
   viewport(pageId: string, view: BlocklyWorkspaceViewState | undefined): void {
     if (this.baseline === undefined) return;
-    const next = viewText(view);
-    const moved = this.observedViews.get(pageId) !== next;
-    this.observedViews.set(pageId, next);
-    if (this.views.get(pageId) === next) this.dirtyViews.delete(pageId);
-    else this.dirtyViews.add(pageId);
+    const { observation, dirty, edited } = this.inspectViewport(pageId, view);
+    this.observedViews.set(pageId, observation);
+    if (dirty) this.dirtyViews.add(pageId);
+    else this.dirtyViews.delete(pageId);
     this.publish();
     // Repeated resize/restore events at the same position are not new edits.
     // Every actual pan/zoom restarts idle saving, even when already dirty.
-    if (moved && this.changed.value) this.activity.next();
+    if (edited && this.changed.value) this.activity.next();
   }
 
   edited(recordUndo: boolean): void {
@@ -105,29 +105,53 @@ export class BlocklyProjectDirtyState {
     try {
       const document = this.capture();
       const content = contentText(document);
-      let edited = content !== this.observedContent;
+      const contentEdited = content !== this.observedContent;
       this.observedContent = content;
       this.contentDirty = content !== this.baseline;
-      const currentViews = new Map<string, string>();
-      this.dirtyViews.clear();
-      for (const page of document.pages) {
-        const view = viewText(page.viewState);
-        currentViews.set(page.id, view);
-        if (this.observedViews.get(page.id) !== view) edited = true;
-        if (this.views.get(page.id) !== view) this.dirtyViews.add(page.id);
-      }
-      this.observedViews = currentViews;
+      const viewportEdited = this.observeViews(document);
       this.pending = false;
       if (!this.contentDirty) this.checkpoint = this.undoHead();
       this.publish();
       // Hydration and save readbacks also invalidate. Only a changed, unsaved
       // document should start another save, never an unchanged readback.
-      if (edited && this.changed.value) this.activity.next();
+      if ((contentEdited || viewportEdited) && this.changed.value) this.activity.next();
     } catch {
       // A busy/quarantined workspace cannot establish a clean baseline.
       // A later transaction or edit will retry; do not spin on a broken project.
       this.contentDirty = true; this.publish();
     }
+  }
+
+  private observeViews(document: BlocklyProjectDocument): boolean {
+    let edited = false;
+    const current = new Map<string, ObservedViewport>();
+    const dirtyViews = new Set<string>();
+    for (const page of document.pages) {
+      const observation = this.inspectViewport(page.id, page.viewState);
+      current.set(page.id, observation.observation);
+      if (observation.edited) edited = true;
+      if (observation.dirty) dirtyViews.add(page.id);
+    }
+    this.observedViews = current;
+    this.dirtyViews = dirtyViews;
+    return edited;
+  }
+
+  private inspectViewport(pageId: string, view: BlocklyWorkspaceViewState | undefined) {
+    const latest = captureBlocklyViewportForUnsavedCheck(view);
+    const previous = this.observedViews.get(pageId);
+    const dirty = !sameBlocklyViewportForUnsavedCheck(this.views.get(pageId), latest);
+    const exactChange = previous?.latest?.exact !== latest?.exact || previous?.latest?.scrollX !== latest?.scrollX
+      || previous?.latest?.scrollY !== latest?.scrollY;
+    // Keep the last meaningful pan as an anchor so small steps can accumulate.
+    // Crossing the saved tolerance also counts, even near that previous anchor.
+    const edited = exactChange && (!sameBlocklyViewportForUnsavedCheck(previous?.anchor, latest)
+      || dirty && !this.dirtyViews.has(pageId));
+    return { observation: { anchor: edited ? latest : previous?.anchor, latest }, dirty, edited };
+  }
+
+  private resetObservedViews(): void {
+    this.observedViews = new Map([...this.views].map(([id, view]) => [id, { anchor: view, latest: view }]));
   }
 
   /** Reuse canonical bytes already produced for code/save/Agent work. This
@@ -136,7 +160,7 @@ export class BlocklyProjectDirtyState {
     if (this.baselineDocumentText === undefined || documentText !== this.baselineDocumentText) return;
     this.contentDirty = false; this.dirtyViews.clear(); this.pending = false;
     this.observedContent = this.baseline;
-    this.observedViews = new Map(this.views);
+    this.resetObservedViews();
     clearTimeout(this.timer); this.timer = undefined;
     this.checkpoint = this.undoHead();
     this.publish();

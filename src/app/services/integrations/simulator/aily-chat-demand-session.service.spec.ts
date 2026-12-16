@@ -196,6 +196,20 @@ describe('AilyChatDemandSessionService', () => {
     ]);
   });
 
+  it('gives Chat a compatible-field migration path only after a verified board rollback', async () => {
+    const harness = createHarness();
+    const evidence = { operation: 'board-switch', projectPath: '/tmp/project', stage: 'environment-publication',
+      title: '切换开发板失败', message: 'Invalid field option', code: 'ABS_FIELD_OPTION_INVALID', detail: 'PIN: 13' };
+    await harness.service.repairOperation({ ...evidence,
+      target: { boardName: '@aily-project/board-xiao', environmentRolledBack: true } });
+    expect(harness.sentMessages[0]['prompt']).toContain('两板通用的表达式');
+    expect(harness.sentMessages[0]['prompt']).toContain('@aily-project/board-xiao');
+    expect(harness.sentMessages[0]['allowOperationRepair']).toBeUndefined();
+    const uncertain = createHarness();
+    await uncertain.service.repairOperation(evidence);
+    expect(uncertain.sentMessages[0]['prompt']).not.toContain('两板通用的表达式');
+  });
+
   it('requires the Chat serial-release question before spending the original retry', async () => {
     const harness = createHarness({ autoRespond: false });
     const retry = jasmine.createSpy('resume original flash').and.resolveTo({ ok: true });

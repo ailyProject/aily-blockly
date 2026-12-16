@@ -225,6 +225,51 @@ for (const exitedOwner of [false, true]) test(
     await main.historyDiscard(ctx.root, { token: next.token });
   },
 );
+
+test('cold recovery restores only the exact unpublished environment after an older editor discarded its save', async t => {
+  const ctx = await fixture(t, { authorDraft: '# Original author draft\n', exitedOwner: true });
+  const main = new LibraryDependencies();
+  const file = name => path.join(ctx.root, name);
+  const pointerPath = file('.aily/abs-sync/operation.json');
+  const originalPending = fs.readFileSync(pointerPath, 'utf8');
+  await ctx.operations.finish(ctx.ref.operationId, guard);
+  const retired = fs.readFileSync(pointerPath, 'utf8');
+  assert.deepEqual(JSON.parse(retired), { ...JSON.parse(originalPending), state: 'completed' });
+  assert.equal(await ctx.operations.inspectUnpublishedDocumentSave(ctx.ref, guard), null);
+  await ctx.exitOriginal();
+
+  const observation = await ctx.applications.observeNativeSave(ctx.request, guard);
+  assert.equal(observation.state, 'pending');
+  const unpublishedSource = await ctx.operations.inspectUnpublishedDocumentSave(ctx.ref, guard);
+  assert.equal(unpublishedSource?.retiredBeforeSourceStage, true);
+  const recovery = { requestId: ctx.environmentId, programRef: ctx.ref, observation, unpublishedSource };
+  const blocked = { code: 'LIBRARY_ENVIRONMENT_UNCERTAIN' };
+  const metadata = '.aily/abs-sync/recoveries/';
+  for (const prefix of ['application-', 'application-commit-', 'application-result-']) {
+    const publication = file(`${metadata}${prefix}${ctx.ref.operationId}.json`);
+    fs.writeFileSync(publication, '{}');
+    assert.equal(await ctx.operations.inspectUnpublishedDocumentSave(ctx.ref, guard), null);
+    await assert.rejects(main.settleLinkedEnvironment(ctx.root, recovery), blocked);
+    fs.unlinkSync(publication);
+  }
+
+  fs.writeFileSync(file('project.abs'), '# A later author draft\n');
+  assert.equal(await ctx.operations.inspectUnpublishedDocumentSave(ctx.ref, guard), null);
+  await assert.rejects(main.settleLinkedEnvironment(ctx.root, recovery), blocked);
+  fs.writeFileSync(file('project.abs'), '# Original author draft\n');
+  fs.writeFileSync(file('package.json'), JSON.stringify({ ...JSON.parse(ctx.desired), projectConfig: { board: 'competing' } }));
+  await assert.rejects(main.settleLinkedEnvironment(ctx.root, recovery), blocked);
+  fs.writeFileSync(file('package.json'), ctx.desired);
+  assert.deepEqual(await main.pendingEnvironment(ctx.root), [{ requestId: ctx.environmentId, programRef: ctx.ref }]);
+  const sourceFiles = ['project.abi', 'project.abs', 'project.abs.map.json', '.aily/abs-sync/committed.json', '.aily/abs-sync/operation.json'];
+  const originalSource = sourceFiles.map(name => fs.readFileSync(file(name)));
+  assert.equal((await main.settleLinkedEnvironment(ctx.root, recovery)).environment.status, 'restored');
+  assert.equal((await main.settleLinkedEnvironment(ctx.root, recovery)).environment.status, 'restored');
+  assert.equal(fs.readFileSync(file('package.json'), 'utf8'), ctx.original);
+  assert.deepEqual(sourceFiles.map(name => fs.readFileSync(file(name))), originalSource);
+  assert.deepEqual(await main.pendingEnvironment(ctx.root), []);
+});
+
 test('original board recovery cannot settle another input, executor or a missing request', async t => {
   const ctx = await fixture(t);
   await failNative(ctx);

@@ -3,7 +3,7 @@ import { collectProjectBlocks } from '@domain/project/project-data/public-api';
 import { assertAbsReadback } from '../../../integrations/blockly/abs/abs-readback';
 import { sameAbsProgram } from '../../../integrations/blockly/abs/abs-program-state';
 import type { AbsAbiBlock, AbsAbiWorkspace } from '../../../integrations/blockly/abs/abs-state';
-import { BlocklyProjectDocument, composeBlocklyPage } from './blockly-project-model';
+import { BlocklyProjectDocument, composeBlocklyPage, sameBlocklyDocumentForUnsavedCheck } from './blockly-project-model';
 import { projectBuildDocument } from './blockly-project-revision';
 
 const same = (a: unknown, b: unknown) => a === undefined || b === undefined
@@ -139,7 +139,7 @@ export class BlocklyProjectCleanState {
       throw Object.assign(new Error('project.abi changed outside this editor; review or reload the project before closing.'),
         { code: 'ABS_SAVED_ABI_CHANGED' });
     }
-    return !same(document, this.accepted.document);
+    return !sameBlocklyDocumentForUnsavedCheck(document, this.accepted.document);
   }
 
   /** Visiting an untouched page may add serialization defaults, but must never

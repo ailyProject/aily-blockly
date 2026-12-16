@@ -11,13 +11,17 @@ interface NativeGeneratedOutput {
 
 export interface NativeGenerationEvidence extends NativeGeneratedOutput {
   deferredUi: boolean;
-  afterGenerationUi?: NativeGeneratedOutput;
+  afterGenerationUi?: NativeGeneratedOutput & { reusedModels: string[] };
 }
 
 export function assertNativeGenerationStable(before: NativeGenerationEvidence, after: NativeGenerationEvidence): void {
   assertNativeOutputStable(before, after);
-  if (before.afterGenerationUi && after.afterGenerationUi) assertNativeOutputStable(before.afterGenerationUi, after.afterGenerationUi);
-  else if (before.afterGenerationUi || after.afterGenerationUi) {
+  if (before.afterGenerationUi && after.afterGenerationUi) {
+    if (absJson(before.afterGenerationUi.reusedModels) !== absJson(after.afterGenerationUi.reusedModels)) {
+      throw new AbsSyncError('ABS_MODEL_DECLARATION_CHANGED', 'Deferred UI work changed native model registrations during repeat generation.');
+    }
+    assertNativeOutputStable(before.afterGenerationUi, after.afterGenerationUi);
+  } else if (before.afterGenerationUi || after.afterGenerationUi) {
     throw new AbsSyncError('ABS_GENERATION_UNSTABLE', 'Independent native generations scheduled different UI work.');
   }
 }

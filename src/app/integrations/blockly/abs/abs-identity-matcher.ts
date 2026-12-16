@@ -152,9 +152,12 @@ export async function matchAbsIdentities(beforeText: string, afterText: string,
       hint: `${detail} Keep draft/generation. Do not change literals or apply interim deletions. Preserve stateful call tokens or clarify hidden state before retrying; block_info cannot resolve identity.`,
     });
   };
+  // Exact moves have already matched. A proven deletion cannot be a
+  // conflicting type-only edit. Identical relocations below still require proof.
+  const unresolved = (node: Node) => !evidence.deleted.has(node) && requiresIdentity(node);
   for (const pair of pairs()) {
     const [before, after] = pending(...pair), old = group(before, node => node.type);
-    for (const node of after) if (old.get(node.type)?.some(requiresIdentity)) ambiguous(node, 'repeated-owner-calls', old.get(node.type)!, after.filter(item => item.type === node.type));
+    for (const node of after) if (old.get(node.type)?.some(unresolved)) ambiguous(node, 'repeated-owner-calls', old.get(node.type)!, after.filter(item => item.type === node.type));
   }
   const old = group(oldNodes.filter(node => !used.has(node)), signature);
   for (const node of newNodes) {
@@ -164,7 +167,7 @@ export async function matchAbsIdentities(beforeText: string, afterText: string,
   // An unmatched owner can also hide changed descendants. Do not bypass their
   // state policy merely because the owner's identity was not retained.
   const remaining = group(oldNodes.filter(node => !used.has(node)), node => node.type);
-  for (const node of newNodes) if (!matches.has(node) && remaining.get(node.type)?.some(requiresIdentity)) {
+  for (const node of newNodes) if (!matches.has(node) && remaining.get(node.type)?.some(unresolved)) {
     ambiguous(node, 'unresolved-stateful-calls', remaining.get(node.type)!,
       newNodes.filter(item => !matches.has(item) && item.type === node.type));
   }

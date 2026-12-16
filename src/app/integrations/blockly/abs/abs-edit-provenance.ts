@@ -44,7 +44,15 @@ function removesStandaloneCall(source: string, edit: AbsSourceEdit, start: numbe
   const lineStart = source.lastIndexOf('\n', start - 1) + 1;
   const newline = source.indexOf('\n', start);
   const lineEnd = newline < 0 ? source.length : newline + 1;
-  return edit.start >= lineStart && edit.end <= lineEnd && /^[ \t]*$/.test(source.slice(lineStart, start));
+  const indent = source.slice(lineStart, start);
+  if (edit.start < lineStart || !/^[ \t]*$/.test(indent)) return false;
+  if (edit.end <= lineEnd) return true;
+
+  // A statement may own indented sections. Require one exact deletion
+  // through the parsed end, without consuming a sibling or the state trailer.
+  if (edit.start !== lineStart || edit.end !== end || (end !== source.length && source[end - 1] !== '\n')) return false;
+  const children = source.slice(lineEnd, end).trimEnd().split('\n');
+  return children.every(line => line.startsWith(indent) && /^[ \t]+\S/.test(line.slice(indent.length)));
 }
 
 /** Only unchanged call tokens (or verified literal tokens) carry identity. Diagnostics share the same

@@ -54,17 +54,56 @@ export function withNativeModelRegistrations<T>(realm: any, generator: Blockly.G
   }
 }
 
-/** Verify actual complete generation reproduces every prepared producer effect.
- * The ABI already owns all identities; registration must not create more models. */
-export function verifyNativeModelRegistrations<T>(realm: any, generator: Blockly.Generator,
-  expected: Array<AbsNativeModelDeclaration & { ownerId: string }>, workspace: Blockly.Workspace, action: () => T): T {
-  const seen = new Set<string>();
-  const active = workspace.getAllBlocks(false).filter(block => {
-    for (let current: Blockly.Block | null = block; current; current = current.getSurroundParent()) if (!current.isEnabled()) return false;
-    return true;
-  });
+type ExpectedModel = AbsNativeModelDeclaration & { ownerId: string };
+
+function activeOwner(block: Blockly.Block): boolean {
+  for (let current: Blockly.Block | null = block; current; current = current.getSurroundParent()) if (!current.isEnabled()) return false;
+  return true;
+}
+
+/** Scope proof to one complete ABI in one disposable realm. A generator may
+ * register its model once per block instance, then schedule a UI task that
+ * requires a second workspaceToCode. Each fresh realm must still prove every
+ * registration on its first generation, independently of model preparation. */
+export function createNativeModelVerifier(realm: any, generator: Blockly.Generator,
+  expected: ExpectedModel[], workspace: Blockly.Workspace) {
+  const active = workspace.getAllBlocks(false).filter(activeOwner);
   const contracts = captureNativeInitializerContracts(generator, active.map(block => block.type));
-  const result = withNativeModelRegistrations(realm, generator, (block, name, type) => {
+  const owners = expected.map(effect => ({
+    effect, owner: workspace.getBlockById(effect.ownerId), handler: generator.forBlock[effect.blockType],
+    model: workspace.getVariableMap().getVariableById(effect.id),
+  }));
+  let verified = false;
+  return <T>(action: () => T) => {
+    const { output, seen, visited, registered } = observeNativeGeneration(realm, generator, expected, workspace, contracts, action);
+    contracts.assertCurrent();
+    const reused: string[] = [];
+    for (const { effect, owner, handler, model } of owners) {
+      if (!owner || workspace.getBlockById(effect.ownerId) !== owner || owner.type !== effect.blockType || !activeOwner(owner)
+        || handler !== generator.forBlock[effect.blockType] || !visited.has(owner)
+        || !model || workspace.getVariableMap().getVariableById(effect.id) !== model
+        || model.getName() !== effect.name || model.getType() !== effect.type) {
+        throw new AbsSyncError('ABS_MODEL_DECLARATION_CHANGED', 'Complete generation changed a prepared initializer or its active model.');
+      }
+      if (seen.has(effect.id)) continue;
+      // Never carry a partial, renamed or retyped registration forward. A loop
+      // must bind its own counter on every visit, without using the helper.
+      if (!verified || effect.kind === 'loop' || registered.has(owner)) {
+        throw new AbsSyncError('ABS_MODEL_DECLARATION_CHANGED', 'Complete generation did not reproduce a prepared initializer. Keep its active, connected declaration in the candidate.');
+      }
+      reused.push(effect.id);
+    }
+    verified = true;
+    return { output, reused };
+  };
+}
+
+function observeNativeGeneration<T>(realm: any, generator: Blockly.Generator,
+  expected: ExpectedModel[], workspace: Blockly.Workspace,
+  contracts: ReturnType<typeof captureNativeInitializerContracts>, action: () => T) {
+  const seen = new Set<string>(), visited = new Set<Blockly.Block>(), registered = new Set<Blockly.Block>();
+  const output = withNativeModelRegistrations(realm, generator, (block, name, type) => {
+    registered.add(block);
     const named = expected.filter(item => item.name.toLowerCase() === String(name).toLowerCase());
     const effect = named.find(item => item.type === type);
     if (!effect) {
@@ -89,6 +128,7 @@ export function verifyNativeModelRegistrations<T>(realm: any, generator: Blockly
     }
     seen.add(effect.id);
   }, action, block => {
+    visited.add(block);
     const effect = expected.find(item => item.kind === 'loop' && item.ownerId === block.id);
     if (!effect) return;
     const variable = nativeLoopVariable(block)?.getVariable();
@@ -98,9 +138,5 @@ export function verifyNativeModelRegistrations<T>(realm: any, generator: Blockly
     }
     seen.add(effect.id);
   });
-  contracts.assertCurrent();
-  if (expected.some(item => !seen.has(item.id))) {
-    throw new AbsSyncError('ABS_MODEL_DECLARATION_CHANGED', 'Complete generation did not reproduce a prepared initializer. Keep its active, connected declaration in the candidate.');
-  }
-  return result;
+  return { output, seen, visited, registered };
 }

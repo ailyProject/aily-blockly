@@ -78,6 +78,7 @@ describe('live Blockly identity recovery', () => {
   it('rechecks the latest unsaved fields before changing the editor and keeps the full repaired document', () => {
     const current = source(), gate = new BlocklyWorkspaceEditGate(), lease = gate.acquire();
     const editor: BlocklyService = Object.create(BlocklyService.prototype);
+    const refresh = spyOn(editor, 'requestCodeViewerRefresh');
     Object.assign(editor, { _workspace: workspace, workspaceEditGate: gate, projectDocumentSchemaVersion: current.schemaVersion,
       documentMetadata: { preferredTheme: 'dark' }, pagesSubject: new BehaviorSubject(current.pages),
       activePageIdSubject: new BehaviorSubject(current.activePageId),
@@ -93,7 +94,9 @@ describe('live Blockly identity recovery', () => {
       expect(() => stale.apply!()).toThrowError(/changed before identity repair/);
       expect(connection.getShadowState()!.id).toBe('original');
       expect(() => editor.getProjectDocument(lease)).toThrowError(BlocklyProjectModelError);
+      expect(refresh).not.toHaveBeenCalled();
       expect(editor.inspectBlockIdentityRecovery(lease).apply!()).toBe(1);
+      expect(refresh).toHaveBeenCalledOnceWith(true);
       const document = editor.getProjectDocument(lease);
       expect(document['preferredTheme']).toBe('dark');
       expect(document.pages[1]).toEqual(current.pages[1]);

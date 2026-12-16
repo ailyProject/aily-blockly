@@ -251,6 +251,30 @@ describe('editor unsaved-state resource and lifecycle boundary', () => {
     expect(projectDataRuntime.getPrepared).not.toHaveBeenCalled();
   });
 
+  for (const acknowledged of [false, true]) it(`uses the same viewport tolerance in close/save checks (acknowledged=${acknowledged})`, async () => {
+    const view = document.pages[0].viewState = { scale: 1, scrollX: 409, scrollY: 120, future: { offset: 0.25 } };
+    const saved = structuredClone(document);
+    const diskBefore = disk = JSON.stringify(saved);
+    if (acknowledged) service.rememberLoadedProject('D:/project', diskBefore, saved);
+
+    view.scrollX = 408.5; view.scrollY = 120.5; revision++;
+    expect(await service.hasUnsavedChanges()).toBeFalse();
+    if (acknowledged) {
+      expect(service.hasUnsavedChangesAtLoadedAbi('D:/project', diskBefore, document)).toBeFalse();
+      expect(service.readSavedAbiRecipe('D:/project')).toBe(diskBefore);
+    }
+    view.scrollX = 408; revision++;
+    expect(await service.hasUnsavedChanges()).toBeTrue();
+    view.scrollX = 408.5; view.scale = 1.000001; revision++;
+    expect(await service.hasUnsavedChanges()).toBeTrue();
+    view.scale = 1; view.future.offset = 0.251; revision++;
+    expect(await service.hasUnsavedChanges()).toBeTrue();
+    view.future.offset = 0.25;
+    document.pages[0].content.blocks.blocks[0].fields.TEST = 'changed'; revision++;
+    expect(await service.hasUnsavedChanges()).toBeTrue();
+    expect(disk).toBe(diskBefore);
+  });
+
   it('offers ordinary dirty saving for layout-only external drift but never ignores actual external code', async () => {
     const originalDisk = disk;
     service.rememberLoadedProject('D:/project', disk, structuredClone(document));
