@@ -87,6 +87,15 @@ describe('Uploader command lifecycle during project close', () => {
     };
   }
 
+  it('reports a boot identity failure before the managed upload starts', fakeAsync(() => {
+    const f = startProgressUpload();
+    output.error(Object.assign(new Error('native boot diagnostic'), { code: 'BUILD_BOOT_ID_UNAVAILABLE' }));
+    flushMicrotasks();
+    expect(f.outcome.result).toEqual(jasmine.objectContaining({ code: 'BUILD_BOOT_ID_UNAVAILABLE',
+      text: 'BLOCKLY_EDITOR.BUILD.BOOT_ID_UNAVAILABLE', uploadStarted: false, uploadOutcome: 'not-started' }));
+    expect(service.noticeService.update.calls.mostRecent().args[0].detail).toContain('native boot diagnostic');
+  }));
+
   it('reports an occupied physical serial port instead of the uploader exit code', fakeAsync(() => {
     const f = startProgressUpload();
     f.emit("A fatal error occurred: Could not open COM1, the port is busy or doesn't exist.",

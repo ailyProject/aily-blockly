@@ -2432,7 +2432,15 @@ export class BlocklyLiveOperationBridgeService {
       throw Object.assign(new Error('Prepared firmware upload requires a verified local Blockly build.'),
         { code: 'PREPARED_FIRMWARE_UNAVAILABLE' });
     }
-    if (firmware) requirePreparedBuildExecution(project, firmware);
+    const verifyPrepared = async () => {
+      throwIfUploadCancelled(signal);
+      try { await requirePreparedBuildExecution(project, firmware!, signal); }
+      finally { throwIfUploadCancelled(signal); }
+      if (!current()) {
+        throw Object.assign(new Error('The active Blockly project changed during verification.'), { code: 'BUILD_ARTIFACT_STALE' });
+      }
+    };
+    if (firmware) await verifyPrepared();
     await this.projectService.ensureBlocklyLibraryRuntimeReady(project);
     const requestedPort = typeof params['port'] === 'string' ? params['port'].trim() : undefined;
     let uploadDispatched = false;
@@ -2449,7 +2457,7 @@ export class BlocklyLiveOperationBridgeService {
           throw Object.assign(new Error('Save the changed Blockly program before uploading its firmware.'), reuseExisting
             ? { code: 'PROJECT_REUSABLE_FIRMWARE_REQUIRED', requiresSave: true } : { code: 'BUILD_ARTIFACT_STALE' });
         }
-        if (firmware) requirePreparedBuildExecution(project, firmware);
+        if (firmware) await verifyPrepared();
       }
       if (!selection.selected?.name) {
         return {

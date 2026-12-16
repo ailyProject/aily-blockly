@@ -118,6 +118,166 @@ describe('Blockly compile and upload handoff', () => {
     buildRequestId: 'prepared-build', inputDigest: 'a'.repeat(64), abiHash: 'sha256:' + 'b'.repeat(64),
   } as const;
 
+  const shared = { ...firmware, layout: 'shared', logicalProjectPath: '/project', currentProjectPath: '/project',
+    buildPath: '/project/.build', preprocessPath: '/project/.temp/preprocess.json' };
+
+  it('shows cancellable progress, cancels only this verification and ignores an old stop on the next upload', fakeAsync(() => {
+    const f = uploadFixture();
+    const notice = f.uploader.noticeService = new NoticeService({ update() {} } as any);
+    f.uploader.uploaderBleService = { cancel() {} };
+    let finish!: (value: unknown) => void, fail!: (error: Error) => void;
+    const resolve = jasmine.createSpy('resolve').and.callFake(() => new Promise((yes, no) => { finish = yes; fail = no; }));
+    const cancel = jasmine.createSpy('cancel').and.callFake(() => fail(new Error('worker stopped')));
+    Object.assign(window['builder'], { isolatedBuildExecutionVersion: 1, sharedBuildExecutionVersion: 1,
+      resolveBuildExecution: resolve, cancelUploadVerification: cancel });
+    let result: any;
+    f.run().then(value => result = value);
+    tick(120);
+    const id = resolve.calls.mostRecent().args[2];
+    expect(id).toMatch(/^[a-f0-9-]{36}$/);
+    expect(notice.data.text).toBe('BLOCKLY_EDITOR.UPLOAD.CHECKING_FIRMWARE');
+    const stop = notice.data.stop!;
+    stop();
+    tick();
+    expect(cancel).toHaveBeenCalledOnceWith(id);
+    expect(result).toEqual(jasmine.objectContaining({ code: 'PROJECT_UPLOAD_CANCELLED', uploadStarted: false }));
+    expect(f.events).toEqual([]);
+    expect(f.builder.isUploading).toBeFalse();
+    expect(notice.data.isCancellationNotice).toBeTrue();
+
+    f.run();
+    tick(120);
+    expect(resolve.calls.mostRecent().args[2]).not.toBe(id);
+    stop();
+    expect(cancel).toHaveBeenCalledTimes(1);
+    finish(shared);
+    tick();
+    expect(f.events).toEqual(['upload']);
+    expect(notice.data).toBeNull();
+  }));
+
+  for (const change of ['project', 'settings', 'workspace', 'blocks', 'page', 'inputs']) {
+    it(`stops before launch when ${change} changes during a background verification`, fakeAsync(() => {
+      const f = uploadFixture();
+      const editor = f.builder.blocklyService;
+      let current = true;
+      f.project.captureCurrentProjectGuard = () => () => current;
+      let finish!: (value: unknown) => void;
+      const resolve = jasmine.createSpy('resolve').and.callFake(() => new Promise(yes => { finish = yes; }));
+      Object.assign(window['builder'], { isolatedBuildExecutionVersion: 1, sharedBuildExecutionVersion: 1, resolveBuildExecution: resolve });
+      let result: any;
+      f.run().then(value => result = value);
+      tick();
+      expect(resolve).toHaveBeenCalledTimes(1);
+      if (change === 'project') current = false;
+      if (change === 'settings') f.builder.configService.getCompileSettingsKey = () => 'new-settings';
+      if (change === 'workspace') editor.workspace = {};
+      if (change === 'blocks') editor.captureBuildSnapshot = () => ({ revision: 2 });
+      if (change === 'page') editor.getActivePageId = () => 'new-page';
+      if (change === 'inputs') f.project.getRuntimeBoardModule = () => 'different-board';
+      finish(shared);
+      tick();
+      expect(result).toEqual(jasmine.objectContaining({ code: 'BUILD_SOURCE_STALE', uploadStarted: false,
+        text: 'BLOCKLY_EDITOR.BUILD.SOURCE_STALE.' + change }));
+      expect(f.events).toEqual([]);
+      expect(f.builder.isUploading).toBeFalse();
+    }));
+  }
+
+  it('releases the editor queue before verification and tolerates an unmapped runtime board', async () => {
+    const f = uploadFixture();
+    f.project.getRuntimeBoardModule = () => undefined;
+    let inQueue = false;
+    f.builder.runWithInteractiveProjectCode = async (_workspace: unknown, consume: any) => {
+      inQueue = true;
+      try { return await consume(f.prepared, () => {}); }
+      finally { inQueue = false; }
+    };
+    window['builder'].canReuseBlocklyUpload.and.callFake(async (config: any) => {
+      expect(inQueue).toBeFalse();
+      expect(config.boardModule).toBe('@aily-project/board-test');
+      return true;
+    });
+    await f.run();
+    expect(f.events).toEqual(['upload']);
+  });
+
+  it('does not publish an upload failure when an OTA lookup is cancelled', fakeAsync(() => {
+    const f = uploadFixture();
+    const failure = spyOn(f.uploader, 'handleUploadError');
+    f.uploader.uploaderBleService = { authorizeDevice: async () => {}, cancel() {} };
+    f.uploader.serialService.currentPortInfo = { type: 'ble' };
+    f.uploader.workflowService.startUpload = () => true;
+    let fail!: (error: Error) => void;
+    const lookup = jasmine.createSpy('lookup').and.callFake(() => new Promise((_, no) => { fail = no; }));
+    const cancel = jasmine.createSpy('cancel').and.callFake(() => fail(new Error('worker stopped')));
+    Object.assign(window['builder'], { isolatedBuildExecutionVersion: 1,
+      resolveBuildExecution: async () => ({ ...firmware, buildPath: '/private/.build' }),
+      resolveBuildExecutionInWorker: lookup, cancelUploadVerification: cancel });
+    let result: any;
+    f.run().then(value => result = value);
+    tick();
+    f.uploader.cancel();
+    tick();
+    expect(cancel).toHaveBeenCalledOnceWith(lookup.calls.mostRecent().args[1]);
+    expect(result.code).toBe('PROJECT_UPLOAD_CANCELLED');
+    expect(failure).not.toHaveBeenCalled();
+    expect(f.builder.isUploading).toBeFalse();
+  }));
+
+  it('compiles on a worker miss and rechecks the new receipt without a synchronous lookup', async () => {
+    const f = uploadFixture();
+    const resolve = jasmine.createSpy('resolve').and.returnValues(Promise.resolve(null), Promise.resolve(shared));
+    Object.assign(window['builder'], { isolatedBuildExecutionVersion: 1, sharedBuildExecutionVersion: 1, resolveBuildExecution: resolve });
+    f.builder.build.and.callFake(async () => { f.events.push('build'); return { buildInput: firmware }; });
+    await f.run();
+    expect(f.events).toEqual(['build', 'upload']);
+    expect(resolve).toHaveBeenCalledTimes(2);
+    for (const args of resolve.calls.allArgs()) expect(args[1].code).toBe(f.prepared.code);
+  });
+
+  it('keeps the boot identity diagnosis when a build requested by Upload cannot start', async () => {
+    const f = uploadFixture();
+    f.builder.passed = false;
+    f.builder.build.and.rejectWith({ code: 'BUILD_BOOT_ID_UNAVAILABLE', fullStdErr: 'native diagnostic' });
+    const result = await f.run();
+    expect(result).toEqual(jasmine.objectContaining({ code: 'BUILD_BOOT_ID_UNAVAILABLE',
+      text: 'BLOCKLY_EDITOR.BUILD.BOOT_ID_UNAVAILABLE', uploadStarted: false, uploadOutcome: 'not-started' }));
+    expect(f.events).toEqual([]);
+  });
+
+  for (const stop of [true, false]) {
+    it(`waits for the shared BLE read to release its lease and blocks stale firmware (${stop ? 'cancel' : 'edit'})`, fakeAsync(() => {
+      const f = uploadFixture();
+      const uploadFirmware = jasmine.createSpy('send');
+      f.uploader.serialService.currentPortInfo = { type: 'ble' };
+      f.uploader.uploaderBleService = { authorizeDevice: async () => {}, findFirmwareFile: () => 'sketch.bin',
+        uploadFirmware, cancel() {} };
+      f.uploader.workflowService.startUpload = () => true;
+      let finish!: () => void;
+      const read = jasmine.createSpy('read').and.callFake(() => new Promise(yes => { finish = () => yes(new Uint8Array(2)); }));
+      const resolve = jasmine.createSpy('resolve').and.resolveTo(shared);
+      const cancel = jasmine.createSpy('cancel');
+      Object.assign(window['builder'], { isolatedBuildExecutionVersion: 1, sharedBuildExecutionVersion: 1,
+        resolveBuildExecution: resolve, readSharedBuildFirmware: read, cancelUploadVerification: cancel });
+      let result: any;
+      f.run().then(value => result = value);
+      tick();
+      expect(read).toHaveBeenCalledOnceWith(shared, 'sketch.bin');
+      expect(resolve).toHaveBeenCalledTimes(1);
+      if (stop) f.uploader.cancel();
+      else f.builder.blocklyService.captureBuildSnapshot = () => ({ revision: 2 });
+      tick();
+      expect(cancel).not.toHaveBeenCalled();
+      expect(result).toBeUndefined();
+      finish();
+      tick();
+      expect(result.code).toBe(stop ? 'PROJECT_UPLOAD_CANCELLED' : 'BUILD_SOURCE_STALE');
+      expect(uploadFirmware).not.toHaveBeenCalled();
+      expect(f.builder.isUploading).toBeFalse();
+    }));
+  }
+
   it('passes the exact live-verified shared firmware to BLE even when a newer receipt points to the same directory', async () => {
     const f = uploadFixture();
     const selected = { ...firmware, layout: 'shared', logicalProjectPath: '/project', currentProjectPath: '/project',
@@ -299,6 +459,26 @@ describe('Blockly compile and upload handoff', () => {
     });
     return { bridge, selectSerialPort, upload, inspect, ensureReady };
   }
+
+  it('cancels a pending prepared firmware inspection before admitting the runtime or serial port', fakeAsync(() => {
+    const f = preparedUploadBridge([{ name: 'COM99', type: 'serial' }]);
+    const controller = new AbortController();
+    let fail!: (error: Error) => void;
+    const inspect = jasmine.createSpy('inspect').and.callFake(() => new Promise((_, no) => { fail = no; }));
+    const cancel = jasmine.createSpy('cancel').and.callFake(() => fail(new Error('worker stopped')));
+    Object.assign(window['builder'], { inspectBuildExecutionInWorker: inspect, cancelUploadVerification: cancel });
+    let error: any;
+    f.bridge.executeProjectUpload({ preparedFirmware: firmware }, controller.signal).catch(value => error = value);
+    tick();
+    controller.abort();
+    tick();
+    expect(cancel).toHaveBeenCalledOnceWith(inspect.calls.mostRecent().args[2]);
+    expect(f.inspect).not.toHaveBeenCalled();
+    expect(error.code).toBe('PROJECT_UPLOAD_CANCELLED');
+    expect(f.ensureReady).not.toHaveBeenCalled();
+    expect(f.selectSerialPort).not.toHaveBeenCalled();
+    expect(f.upload).not.toHaveBeenCalled();
+  }));
 
   it('rejects unverified prepared firmware before runtime or port admission', async () => {
     const f = preparedUploadBridge([{ name: 'COM99', type: 'serial' }]);
@@ -673,6 +853,16 @@ describe('Blockly compile and upload handoff', () => {
     };
     return { service, files, command, start };
   }
+
+  it('keeps the original no-start code and diagnostic while localizing a boot identity failure', async () => {
+    const f = compileFixture();
+    const { result } = await f.start();
+    f.command.error(Object.assign(new Error('native boot diagnostic'), {
+      code: 'BUILD_BOOT_ID_UNAVAILABLE', buildOutcome: 'not-started',
+    }));
+    expect(await result).toEqual(jasmine.objectContaining({ state: 'error', text: 'BLOCKLY_EDITOR.BUILD.BOOT_ID_UNAVAILABLE',
+      code: 'BUILD_BOOT_ID_UNAVAILABLE', buildOutcome: 'not-started', fullStdErr: jasmine.stringMatching('native boot diagnostic') }));
+  });
 
   it('captures the Blockly build guard after the selected backend replaces the old dependency session', async () => {
     const fixture = compileFixture();

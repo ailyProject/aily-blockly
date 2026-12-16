@@ -1,8 +1,8 @@
 'use strict';
 const { prepareBuildExecution, pruneTerminalPreprocessInputs, abandonPreparedPreprocess, inspectBlocklyCompileProof,
-    clearSharedBuildCache, resolveBuildExecution } = require('./build-execution-workspace');
+    clearSharedBuildCache, resolveBuildExecution, inspectBuildExecution } = require('./build-execution-workspace');
 const { requiresIsolatedBuildRecovery } = require('./build-workspace-lease');
-process.once('message', ({ config, workspace, operation, action, shared, projectPath, preserveSketch }) => {
+process.once('message', ({ config, workspace, operation, action, shared, projectPath, buildRequestId, reference, filename, preserveSketch }) => {
     const abandoning = action === 'abandon-preprocess';
     const inspecting = action === 'inspect-compile-proof';
     const checkingCoderUpload = action === 'check-coder-upload';
@@ -17,7 +17,12 @@ process.once('message', ({ config, workspace, operation, action, shared, project
         else if (inspecting) result = { ok: true, proof: inspectBlocklyCompileProof(config) };
         else if (abandoning) result = { ok: true, abandoned: abandonPreparedPreprocess(config) };
         else if (clearing) result = { ok: true, result: clearSharedBuildCache(projectPath, { preserveSketch }) };
-        else if (resolving) result = { ok: true, execution: resolveBuildExecution(projectPath) };
+        else if (resolving) result = { ok: true, execution: resolveBuildExecution(projectPath, config), checkedLiveInputs: !!config };
+        else if (action === 'inspect-build-execution') result = { ok: true, inspection: inspectBuildExecution(projectPath, buildRequestId) };
+        else if (action === 'read-shared-firmware') {
+            const { readSharedBuildFirmware } = require('./shared-build-firmware');
+            result = { ok: true, bytes: readSharedBuildFirmware(reference, filename) };
+        }
         else if (checkingRecovery) result = { ok: true, required: !!needsRecovery(projectPath) };
         else {
             const isolatedRecovery = !!needsRecovery(config?.currentProjectPath);
