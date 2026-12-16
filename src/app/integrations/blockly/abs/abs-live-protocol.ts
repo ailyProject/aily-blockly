@@ -68,6 +68,11 @@ export function rejectAbsLiveRequest(operation: string, input: Record<string, an
       throw new AbsSyncError('ABS_PROTOCOL_REQUIRED', 'Legacy projection is retired; capture the current Working view using the current tools.',
         undefined, [], { reason: 'legacy-projection-retired' });
     }
+    if (Object.hasOwn(input, 'probeOnly') && (operation !== 'abs_validate' || input['probeOnly'] !== true
+      || typeof input['abs'] !== 'string'
+      || Object.keys(input).some(key => !['version', 'requestId', 'candidate', 'workingCandidate', 'abs', 'probeOnly'].includes(key)))) {
+      throw new AbsSyncError('ABS_REQUEST_INVALID', 'An isolated probe accepts only inline ABS and its exact Working candidate.');
+    }
     if (operation === 'abs_validate') { assertGenerationCandidate(input); requireCurrentWriter(input['workingCandidate']); }
     if (operation === 'abs_apply') {
       const receipt = readGenerationApplyValidation(input);

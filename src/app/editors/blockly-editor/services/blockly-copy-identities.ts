@@ -28,6 +28,32 @@ export function prepareBlockCopyIdentities<T>(state: T, occupied: ReadonlySet<st
   return block;
 }
 
+/**
+ * Native flyout clicks and drags bypass the clipboard. Blockly serializes the
+ * preview with IDs, including shadows that may later be covered and disappear
+ * from getBlockById(). Give previews a per-flyout namespace and discard only
+ * those IDs before Blockly records creation events and caches shadow state.
+ */
+export function isolateFlyoutBlockIds(workspace: Blockly.WorkspaceSvg): () => void {
+  const preview = workspace.getFlyout()?.getWorkspace();
+  if (!preview) return () => {};
+  const prefix = `flyout:${preview.id}:`;
+  const wrap = (target: Blockly.WorkspaceSvg, identity: (id?: string) => string | undefined) => {
+    const descriptor = Object.getOwnPropertyDescriptor(target, 'newBlock');
+    const create = target.newBlock;
+    target.newBlock = function(type, id) {
+      return create.call(this, type, identity(id));
+    };
+    return () => {
+      if (descriptor) Object.defineProperty(target, 'newBlock', descriptor);
+      else Reflect.deleteProperty(target, 'newBlock');
+    };
+  };
+  const releasePreview = wrap(preview, () => prefix + Blockly.utils.idGenerator.genUid());
+  const releaseProject = wrap(workspace, id => id?.startsWith(prefix) ? undefined : id);
+  return () => { releaseProject(); releasePreview(); };
+}
+
 const workspaces = new WeakMap<Blockly.WorkspaceSvg, () => unknown>();
 let registered: Blockly.clipboard.BlockPaster | undefined;
 let copyBoundaryInstalled = false;

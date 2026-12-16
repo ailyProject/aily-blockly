@@ -38,6 +38,37 @@ describe('lightweight project title dirty state', () => {
     expect(activity).toHaveBeenCalledTimes(4); expect(state.changed.value).toBeTrue();
   }));
 
+  it('keeps the title clean after native half-pixel relayout and detects a deliberate pan or zoom', fakeAsync(() => {
+    const activity = jasmine.createSpy('activity'); state.activity.subscribe(activity);
+    const view = document.pages[0].viewState;
+    view.scrollX = 409; view.scrollY = -81;
+    state.remember(document);
+    view.scrollX = 408.5; view.scrollY = -80.5;
+    state.viewport('one', view); state.invalidate(); tick(200);
+    expect(state.changed.value).toBeFalse();
+    expect(activity).not.toHaveBeenCalled();
+
+    // Two individually small moves away from the saved origin still form a real pan.
+    view.scrollX = 408;
+    state.viewport('one', view);
+    expect(state.changed.value).toBeTrue();
+    expect(activity).toHaveBeenCalledTimes(1);
+    view.scrollX = 408.5;
+    state.viewport('one', view);
+    expect(state.changed.value).toBeFalse();
+    view.scrollX = 408.4;
+    state.viewport('one', view);
+    state.viewport('one', view);
+    expect(state.changed.value).toBeTrue();
+    expect(activity).toHaveBeenCalledTimes(2);
+    view.scrollX = 409; view.scrollY = -81;
+    state.viewport('one', view);
+    expect(state.changed.value).toBeFalse();
+    view.scale = 1.000001;
+    state.viewport('one', view);
+    expect(state.changed.value).toBeTrue();
+  }));
+
   it('starts idle saving only for changed model snapshots, not hydration or save readbacks', fakeAsync(() => {
     const activity = jasmine.createSpy('activity'); state.activity.subscribe(activity);
     state.acceptHydration(fixture()); state.invalidate(); tick(200);

@@ -5,9 +5,16 @@ import type { NoticeOptions } from '@shared/public-api';
 
 export type { NoticeOptions } from '@shared/public-api';
 
+type ProjectWarning = { notice: NoticeOptions; owner?: string };
+
 function canRetainWarning(notice: NoticeOptions): boolean {
   return (notice.state === 'error' || notice.state === 'warn') && notice.allowAiProcess !== false
     && !!(notice.detail || notice.onAiProcess);
+}
+
+function projectWarningDiagnosis(notice: NoticeOptions): NoticeOptions {
+  const { onAiProcess, onRetry, onRetryLocally, onClose, onRetain, stop, onSwitchToLocal, onSwitchToCloud, ...diagnosis } = notice;
+  return diagnosis;
 }
 
 /** Let the renderer paint before synchronous toolchain or firmware checks.
@@ -33,9 +40,10 @@ export class NoticeService {
 
   data: NoticeOptions;
   private owner: string | undefined;
+  private workspaceProjectPath: string | undefined;
   private readonly ownedNotices = new Map<string, NoticeOptions>();
   private readonly visibleWorkspaceNotice = signal<NoticeOptions | null>(null);
-  private readonly projectWarnings = signal(new Map<string, { notice: NoticeOptions; owner?: string }>());
+  private readonly projectWarnings = signal(new Map<string, ProjectWarning>());
   readonly workspaceNotice = this.visibleWorkspaceNotice.asReadonly();
 
   stateSubject = new Subject<NoticeOptions>();
@@ -63,6 +71,7 @@ export class NoticeService {
   }
 
   update(opts: NoticeOptions) {
+    if (this.retainOutsideWorkspace(opts)) return;
     this.owner = undefined;
     this.publish(opts);
   }
@@ -79,7 +88,7 @@ export class NoticeService {
   }
 
   updateOwned(owner: string, opts: NoticeOptions): boolean {
-    if (!owner) return false;
+    if (!owner || this.retainOutsideWorkspace(opts)) return false;
     this.ownedNotices.set(owner, opts);
     const keepsPanel = this.data?.state === 'doing' && (!this.data.preparationId || !!this.data.stop);
     if (keepsPanel && this.owner !== owner) return false;
@@ -160,6 +169,7 @@ export class NoticeService {
   }
 
   reopenProjectWarning(projectPath: string): void {
+    if (this.workspaceProjectPath !== undefined && projectPath !== this.workspaceProjectPath) return;
     const warning = this.projectWarnings().get(projectPath);
     if (!warning || this.workspaceNotice()) return;
     this.owner = warning.owner;
@@ -173,18 +183,51 @@ export class NoticeService {
   }
 
   changeWorkspaceProject(projectPath: string): void {
+    this.workspaceProjectPath = projectPath;
+    const active = this.data;
+    const departing = new Set<NoticeOptions>();
+    for (const [owner, notice] of this.ownedNotices) {
+      if (this.belongsToWorkspace(notice)) continue;
+      this.ownedNotices.delete(owner);
+      if (notice !== active) departing.add(notice);
+    }
+    const activeIsDeparting = active && !this.belongsToWorkspace(active);
+    if (activeIsDeparting) departing.add(active);
+
     const warnings = new Map(this.projectWarnings());
-    let activeWarning: NoticeOptions | undefined;
     for (const [path, { notice }] of warnings) {
       if (path === projectPath) continue;
-      if (notice === this.data) activeWarning = notice;
       // Actions were admitted by the previous project session. Keep its diagnosis
       // and exact log target until a new session reports the failure again.
-      const { onAiProcess, onRetry, onRetryLocally, onClose, onRetain, ...diagnosis } = notice;
-      warnings.set(path, { notice: diagnosis });
+      warnings.set(path, { notice: projectWarningDiagnosis(notice) });
     }
+    for (const notice of departing) this.retainDiagnosis(warnings, notice);
     this.projectWarnings.set(warnings);
-    if (activeWarning) this.finishWarningDismissal(activeWarning);
+    for (const notice of departing) notice.onRetain?.();
+    if (activeIsDeparting && this.data === active) {
+      this.hideWorkspaceNotice(active);
+      this.clear();
+    }
+  }
+
+  private belongsToWorkspace(notice: NoticeOptions): boolean {
+    return !notice.projectPath || this.workspaceProjectPath === undefined || notice.projectPath === this.workspaceProjectPath;
+  }
+
+  private retainOutsideWorkspace(notice: NoticeOptions): boolean {
+    if (this.belongsToWorkspace(notice)) return false;
+    const warnings = new Map(this.projectWarnings());
+    if (this.retainDiagnosis(warnings, notice)) this.projectWarnings.set(warnings);
+    notice.onRetain?.();
+    return true;
+  }
+
+  private retainDiagnosis(warnings: Map<string, ProjectWarning>, notice: NoticeOptions): boolean {
+    // A queued notice may not have been presented or associated with its log.
+    if (!notice.logTarget) this.associateLogTarget(notice);
+    if (!notice.projectPath || !canRetainWarning(notice)) return false;
+    warnings.set(notice.projectPath, { notice: projectWarningDiagnosis(notice) });
+    return true;
   }
 
   acknowledgeProjectSave(projectPath: string): void {
@@ -212,24 +255,8 @@ export class NoticeService {
   private publish(opts: NoticeOptions, writeLog = true): void {
     this.data = opts;
     opts['showDetail'] = false;
+    if (writeLog) this.associateLogTarget(opts);
 
-    const sendToLog = opts.sendToLog ?? true;
-    if (writeLog && sendToLog && opts.detail) {
-      opts.logTarget = this.logService.update({
-        title: opts.title,
-        detail: opts.detail,
-        state: opts.state,
-        mergeKey: `notice-${crypto.randomUUID()}`,
-      });
-    } else if (writeLog && opts.detail && !opts.logTarget) {
-      // 流式输出已经写入日志时，保留通知出现时的记录，而不是点击时的尾部。
-      const clean = (text: string | undefined) => (text || '').replace(/\x1b\[[\d;]*m/g, '').trim();
-      const details = [clean(opts.detail), clean(opts.text)].filter(Boolean);
-      opts.logTarget = [...(this.logService.list || [])].reverse().find(item => {
-        const detail = clean(item.detail);
-        return !!detail && details.some(expected => expected.includes(detail) || detail.includes(expected));
-      });
-    }
     const projectPath = opts.projectPath;
     const warning = projectPath ? this.projectWarnings().get(projectPath) : undefined;
     if (writeLog && projectPath && warning && warning.notice !== opts && canRetainWarning(opts) && opts.state === warning.notice.state
@@ -240,6 +267,26 @@ export class NoticeService {
       this.projectWarnings.set(warnings);
     }
     this.stateSubject.next(opts);
+  }
+
+  private associateLogTarget(opts: NoticeOptions): void {
+    const sendToLog = opts.sendToLog ?? true;
+    if (sendToLog && opts.detail) {
+      opts.logTarget = this.logService.update({
+        title: opts.title,
+        detail: opts.detail,
+        state: opts.state,
+        mergeKey: `notice-${crypto.randomUUID()}`,
+      });
+    } else if (opts.detail && !opts.logTarget) {
+      // 流式输出已经写入日志时，保留通知出现时的记录，而不是点击时的尾部。
+      const clean = (text: string | undefined) => (text || '').replace(/\x1b\[[\d;]*m/g, '').trim();
+      const details = [clean(opts.detail), clean(opts.text)].filter(Boolean);
+      opts.logTarget = [...(this.logService.list || [])].reverse().find(item => {
+        const detail = clean(item.detail);
+        return !!detail && details.some(expected => expected.includes(detail) || detail.includes(expected));
+      });
+    }
   }
 
   clear() {

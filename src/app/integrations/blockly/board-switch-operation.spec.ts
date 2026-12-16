@@ -67,4 +67,15 @@ describe('native board switch operation', () => {
     expect(result['recovery'].automaticRetry).toBeFalse();
     expect(f.ensure).not.toHaveBeenCalled();
   });
+  it('reports only an evidenced rollback and guides an incompatible field repair', async () => {
+    const f = fixture();
+    const diagnostic = { code: 'ABS_FIELD_OPTION_INVALID', message: 'PIN cannot use 13', blockIds: ['pin'] };
+    f.change.and.rejectWith(Object.assign(new Error(diagnostic.message), {
+      code: diagnostic.code, diagnostic, environmentRolledBack: true,
+    }));
+    const result = await switchProjectBoard({ boardName: target }, f.port);
+    expect(result).toEqual(jasmine.objectContaining({ ok: false, changed: false, stateMayHaveChanged: false, diagnostic,
+      recovery: { automaticRetry: false, action: 'resolve_incompatible_board_field' } }));
+    expect(f.ensure).not.toHaveBeenCalled();
+  });
 });

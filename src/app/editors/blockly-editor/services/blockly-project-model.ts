@@ -50,6 +50,45 @@ const copy = cloneBlocklyJson;
 const same = (a: unknown, b: unknown) => canonicalProjectJsonStringify(a) === canonicalProjectJsonStringify(b);
 const fail = (code: string, message: string, ids: string[] = []): never => { throw new BlocklyProjectModelError(code, message, ids); };
 
+export interface BlocklyViewportForUnsavedCheck {
+  scrollX?: number;
+  scrollY?: number;
+  exact: string;
+}
+
+export function captureBlocklyViewportForUnsavedCheck(view: BlocklyWorkspaceViewState | undefined): BlocklyViewportForUnsavedCheck | undefined {
+  if (view === undefined) return undefined;
+  const normalized = normalizeBlocklyViewState(view);
+  if (!normalized || typeof normalized !== 'object' || Array.isArray(normalized)) return { exact: canonicalProjectJsonStringify(normalized) };
+  const { scrollX, scrollY, ...fields } = normalized;
+  const x = Number.isFinite(scrollX) ? scrollX : undefined;
+  const y = Number.isFinite(scrollY) ? scrollY : undefined;
+  // Preserve unknown or missing coordinates, zoom and extension data exactly.
+  return { scrollX: x, scrollY: y, exact: canonicalProjectJsonStringify({ ...fields,
+    ...(x === undefined && Object.hasOwn(normalized, 'scrollX') ? { scrollX } : {}),
+    ...(y === undefined && Object.hasOwn(normalized, 'scrollY') ? { scrollY } : {}) }) };
+}
+
+/** Native scrollbar layout can move an untouched pan by half a CSS pixel.
+ * This comparison is for unsaved decisions only, not stored bytes or revisions. */
+export function sameBlocklyViewportForUnsavedCheck(a: BlocklyViewportForUnsavedCheck | undefined,
+  b: BlocklyViewportForUnsavedCheck | undefined): boolean {
+  if (!a || !b) return a === b;
+  const samePan = (before: number | undefined, after: number | undefined) =>
+    before === after || before !== undefined && after !== undefined && Math.abs(before - after) <= 0.5;
+  return a.exact === b.exact && samePan(a.scrollX, b.scrollX) && samePan(a.scrollY, b.scrollY);
+}
+
+/** Compare the saved and current models without treating native relayout as an edit. */
+export function sameBlocklyDocumentForUnsavedCheck(a: BlocklyProjectDocument, b: BlocklyProjectDocument): boolean {
+  if (a.pages.length !== b.pages.length || !a.pages.every((page, index) =>
+    sameBlocklyViewportForUnsavedCheck(captureBlocklyViewportForUnsavedCheck(page.viewState),
+      captureBlocklyViewportForUnsavedCheck(b.pages[index].viewState)))) return false;
+  const withoutViews = ({ pages, ...document }: BlocklyProjectDocument) => ({ ...document,
+    pages: pages.map(({ viewState, ...page }) => page) });
+  return same(withoutViews(a), withoutViews(b));
+}
+
 export function normalizeBlocklyWorkspace(value: any): any {
   return normalizeOwnedBlocklyWorkspace(value == null ? {} : copy(value));
 }
