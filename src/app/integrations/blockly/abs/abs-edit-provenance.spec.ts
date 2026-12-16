@@ -1,8 +1,9 @@
 import { createAbsProjection, indexAbsAbi } from './abs-identity-map';
 import { reconcileAbs } from './abs-reconciler';
-import { assertAbsSourceEdits, type AbsSourceEdits } from './abs-edit-provenance';
+import { assertAbsSourceEdits, inspectAbsSourceEdits, type AbsSourceEdits } from './abs-edit-provenance';
 import type { AbsAbiWorkspace, AbsProjectionContracts } from './abs-state';
 import { serializeAbsFailure } from './abs-diagnostics';
+import { parseAbsSyntax } from './abs-syntax';
 
 describe('batch ABS text-edit identity', () => {
   const project = (workspace: AbsAbiWorkspace, contracts?: AbsProjectionContracts) => createAbsProjection(workspace, { document: workspace,
@@ -90,6 +91,54 @@ describe('batch ABS text-edit identity', () => {
     expect(blocks.get('second')!.next!.block.id).toBe('serial');
     expect(blocks.get('serial')!.next!.block.id).toBe('new');
     expect(blocks.get('new')!.fields!['TEXT']).toBe('新说明');
+  });
+
+  for (const protectedCall of [false, true]) it(`separates a deleted branch from a new sibling, protected=${protectedCall}`, async () => {
+    const branch = (id: string, text: string) => ({ type: 'when', id, fields: { KEY: id }, icons: { comment: { text } },
+      inputs: { DO: { block: { type: 'emit', id: 'emit-' + id, fields: { VALUE: text } } } } });
+    const first = { ...branch('b', 'BOOT'), ...(protectedCall ? { deletable: false } : {}), next: { block: branch('r', 'RESET') } };
+    const base = await project({ blocks: { blocks: [{ type: 'container', id: 'root', inputs: { BODY: { block: first } } }] } }, {
+      fields: { root: {}, b: { KEY: { type: 'field_input' } }, r: { KEY: { type: 'field_input' } },
+        'emit-b': { VALUE: { type: 'field_input' } }, 'emit-r': { VALUE: { type: 'field_input' } } },
+      syntax: { root: [{ kind: 'statementInput', name: 'BODY' }],
+        b: [{ kind: 'field', name: 'KEY' }, { kind: 'statementInput', name: 'DO' }],
+        r: [{ kind: 'field', name: 'KEY' }, { kind: 'statementInput', name: 'DO' }],
+        'emit-b': [{ kind: 'field', name: 'VALUE' }], 'emit-r': [{ kind: 'field', name: 'VALUE' }] },
+    });
+    const start = base.abs.indexOf('    when("b")'), end = base.abs.indexOf('    when("r")');
+    const at = base.abs.indexOf('\n# @project-state:');
+    const sourceEdits = [[{ start, end, text: '' }, { start: at, end: at, text: '\n    when("h")\n        emit("HELP")' }]];
+    const result = reconcileAbs(base, apply(base.abs, sourceEdits), { sourceEdits, requireDeletionEvidence: true, newId: n => 'new-' + n.type });
+    if (protectedCall) {
+      await expectAsync(result).toBeRejectedWith(jasmine.objectContaining({ code: 'ABS_PROTECTED_BLOCK_MISSING' }));
+      return;
+    }
+    const saved = await result, blocks = indexAbsAbi(saved.workspace);
+    expect(saved.removed).toEqual(['b', 'emit-b']);
+    expect(saved.added).toEqual(['new-when', 'new-emit']);
+    expect(blocks.get('root')!.inputs!['BODY'].block!.id).toBe('r');
+    expect(blocks.get('r')!['icons']).toEqual({ comment: { text: 'RESET' } });
+    expect(blocks.get('r')!.next!.block.id).toBe('new-when');
+    expect(blocks.get('new-when')!['icons']).toBeUndefined();
+  });
+
+  for (const eol of ['\n', '\r\n']) it('requires an exact standalone multiline deletion with ' + JSON.stringify(eol), () => {
+    const header = '# ABS Schema: 2' + eol;
+    const body = ['when(KEY="b")', '    @DO:', '        emit(VALUE="BOOT")', ''].join(eol);
+    const sibling = 'when(KEY="r")';
+    const source = header + body + sibling;
+    const original = parseAbsSyntax(source);
+    const inspect = (start: number, end: number, text = '') => {
+      const edits = [[{ start, end, text }]];
+      return inspectAbsSourceEdits(source, apply(source, edits), original, [], edits).deleted;
+    };
+    const start = header.length, end = start + body.length;
+    expect([...inspect(start, end)]).toEqual([original[0]]);
+    expect(inspect(start, source.indexOf('    @DO:')).size).toBe(0);
+    expect(inspect(start, end - eol.length - 1).size).toBe(0);
+    expect(inspect(start, end + 1).size).toBe(0);
+    expect(inspect(start, end, 'when(KEY="h")' + eol).size).toBe(0);
+    expect(inspect(0, end).size).toBe(0);
   });
 
   it('retains an exact moved call across a tracked line deletion and insertion', async () => {
