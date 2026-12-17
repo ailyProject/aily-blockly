@@ -17,7 +17,17 @@
   !macro customInit
     ${If} ${Silent}
     ${AndIf} $ailySilentInstallDir != ""
-      StrCpy $INSTDIR $ailySilentInstallDir
+      ; Legacy scripts sometimes put switches after /D. NSIS turns e.g.
+      ; "Plain /allusers" into "Plain allusers". Only restore a directory
+      ; present verbatim in the arguments, keeping the builder value when
+      ; the next token after it is a long switch such as --updated.
+      ${StdUtils.GetAllParameters} $R0 0
+      ${StrContains} $R1 "/D=$ailySilentInstallDir" "$R0"
+      ${StrContains} $R2 "/D=$INSTDIR --" "$R0"
+      ${If} $R1 != ""
+      ${AndIf} $R2 == ""
+        StrCpy $INSTDIR $ailySilentInstallDir
+      ${EndIf}
     ${EndIf}
   !macroend
 
