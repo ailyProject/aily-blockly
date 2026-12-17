@@ -305,6 +305,105 @@ describe('Coder dependency installation and recovery', () => {
     expect(npm.application.updateNotice.calls.mostRecent().args[0].detail).toBe('postinstall failed');
   });
 
+  it('rechecks an externally repaired Coder project and clears the previous npm failure only after verification', async () => {
+    npm.installedOk.and.resolveTo(false);
+    npm.cmdService.runAsync.and.resolveTo({ code: 1, stderr: 'version unavailable' });
+    expect(await npm.ensureProjectAndBoardDeps('/project', undefined, session)).toBeFalse();
+    expect(lifecycle.getStatus('/project')).toBe('error');
+
+    const previousInventory = npm.getCloudDependencyWork(session);
+    npm.installedOk.calls.reset();
+    npm.installedOk.and.callFake(async () => {
+      expect(npm.getCloudDependencyWork(session)).not.toBe(previousInventory);
+      return true;
+    });
+    const refresh = jasmine.createSpy('refresh').and.callFake(async () => {
+      expect(lifecycle.getStatus('/project')).toBe('installing');
+      await project.syncCurrentBoardConfig(session);
+    });
+    expect(await npm.ensureProjectAndBoardDeps('/project', {
+      verifyInstalledProject: true, onBoardDepsSettled: refresh,
+    }, session)).toBeTrue();
+    expect(npm.installedOk).toHaveBeenCalledOnceWith('/project', session, jasmine.any(Object), true);
+    expect(npm.installBoardDeps).toHaveBeenCalledBefore(npm.application.materializeCoderProjectLibraries);
+    expect(npm.application.materializeCoderProjectLibraries).toHaveBeenCalledBefore(refresh);
+    expect(project.syncCurrentBoardConfig).toHaveBeenCalledOnceWith(session);
+    expect(lifecycle.getStatus('/project')).toBe('ready');
+    expect(project.getProjectDependencyBlockMessage('/project')).toBeUndefined();
+
+    // The next ordinary preparation must not replay the original failed command.
+    expect(await npm.ensureProjectAndBoardDeps('/project', undefined, session)).toBeTrue();
+    expect(npm.cmdService.runAsync).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves an incomplete post-install tree blocked until a manual retry runs normal installation', fakeAsync(() => {
+    lifecycle.setResult(session, false);
+    npm.installedOk.and.resolveTo(false);
+    const refresh = jasmine.createSpy('refresh');
+    let verified: boolean | undefined;
+    npm.ensureProjectAndBoardDeps('/project', { verifyInstalledProject: true, onBoardDepsSettled: refresh }, session)
+      .then((value: boolean) => { verified = value; });
+    flushMicrotasks();
+    expect(verified).toBeFalse();
+    expect(project.getProjectDependencyBlockMessage('/project')).toBe('NPM.DEPS_RETRY_REQUIRED');
+    expect(npm.cmdService.runAsync).not.toHaveBeenCalled();
+    expect(npm.installBoardDeps).not.toHaveBeenCalled();
+    expect(npm.application.materializeCoderProjectLibraries).not.toHaveBeenCalled();
+    expect(refresh).not.toHaveBeenCalled();
+
+    const failure = npm.application.updateNotice.calls.mostRecent().args[0];
+    expect(failure.state).toBe('error');
+    npm.installedOk.and.returnValues(Promise.resolve(false), Promise.resolve(true));
+    failure.onRetry();
+    flushMicrotasks();
+    expect(npm.cmdService.runAsync).toHaveBeenCalledTimes(1);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(lifecycle.getStatus('/project')).toBe('ready');
+  }));
+
+  for (const stage of ['platform', 'sources']) {
+    it(`retains the ${stage} gate and editor retry owner after a successful library inventory check`, async () => {
+      lifecycle.setResult(session, false);
+      const retry = jasmine.createSpy('editorRetry');
+      const refresh = jasmine.createSpy('refresh');
+      const failingStep = stage === 'platform' ? npm.installBoardDeps : npm.application.materializeCoderProjectLibraries;
+      failingStep.and.rejectWith(new Error(`${stage} unavailable`));
+      expect(await npm.ensureProjectAndBoardDeps('/project', {
+        verifyInstalledProject: true, onRetryInstall: retry, onBoardDepsSettled: refresh,
+      }, session)).toBeFalse();
+      expect(lifecycle.getStatus('/project')).toBe('error');
+      expect(failingStep).toHaveBeenCalledTimes(1);
+      expect(refresh).not.toHaveBeenCalled();
+      expect(retry).not.toHaveBeenCalled();
+      npm.application.updateNotice.calls.mostRecent().args[0].onRetry();
+      expect(retry).toHaveBeenCalledTimes(1);
+      expect(npm.cmdService.runAsync).not.toHaveBeenCalled();
+    });
+  }
+
+  it('rejects a late or replayed library verification after the same project is reopened', fakeAsync(() => {
+    lifecycle.setResult(session, false);
+    let finish!: (ok: boolean) => void;
+    npm.installedOk.and.returnValue(new Promise<boolean>(resolve => { finish = resolve; }));
+    const errors: string[] = [];
+    const verify = () => npm.ensureProjectAndBoardDeps('/project', { verifyInstalledProject: true }, session)
+      .catch((error: { code: string }) => errors.push(error.code));
+    verify();
+    flushMicrotasks();
+    lifecycle.cancel('/project');
+    lifecycle.release(session);
+    const replacement = lifecycle.ensure('/project');
+    lifecycle.setResult(replacement, false);
+    finish(true);
+    flushMicrotasks();
+    verify();
+    flushMicrotasks();
+    expect(errors).toEqual(['PROJECT_DEPENDENCY_CANCELLED', 'PROJECT_DEPENDENCY_CANCELLED']);
+    expect(npm.installedOk).toHaveBeenCalledTimes(1);
+    expect(npm.installBoardDeps).not.toHaveBeenCalled();
+    expect(lifecycle.getStatus('/project')).toBe('error');
+  }));
+
   it('does not retry a cancelled project or publish its late result into a replacement session', fakeAsync(() => {
     npm.installBoardDeps.and.rejectWith(new Error('download failed'));
     npm.ensureProjectAndBoardDeps('/project', undefined, session);

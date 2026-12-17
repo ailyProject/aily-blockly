@@ -1133,13 +1133,40 @@ export class BlocklyLiveOperationBridgeService {
       const agentContext = params['context'] && typeof params['context'] === 'object'
         ? params['context'] as Record<string, unknown>
         : {};
-      return this.subappAgentBridgeService.execute(params, undefined, {
+      const workspaceRoot = String(agentContext['workspaceRoot'] || '').trim();
+      const coderPath = agentContext['developmentMode'] === 'coder' && params['toolId'] === 'aily-coder-editor'
+        && params['tool'] === 'coder_library_install' && this.configService.isCoderProduct()
+        ? this.registeredCoderProjectPath(workspaceRoot) : undefined;
+      const recover = coderPath ? this.coderRuntime.captureLibraryInstallRecovery(coderPath) : undefined;
+      const response = await this.subappAgentBridgeService.execute(params, undefined, {
         sessionId: String(params['sessionId'] || '').trim(),
         ownerLeaseId: String(params['ownerLeaseId'] || '').trim(),
         toolCallId: String(params['requestId'] || '').trim(),
-        workspaceRoot: String(agentContext['workspaceRoot'] || '').trim(),
+        workspaceRoot,
         developmentMode: agentContext['developmentMode'] === 'coder' ? 'coder' : 'blockly',
       });
+      if (!recover || response['ok'] !== true || response['toolId'] !== 'aily-coder-editor'
+        || response['tool'] !== 'coder_library_install') return response;
+      const result = response['result'] as { ok?: boolean; library?: { ready?: boolean };
+        dependencyEnvironment?: { project?: string; status?: string; current?: boolean; attachment?: ProjectStorageAttachment } } | undefined;
+      if (result?.ok !== true || result.library?.ready !== true) return response;
+      // Only the completed install receipt authorizes recovery. Keep it intact for Agent history,
+      // even when the host cannot prepare the rest of the project.
+      const environment = result.dependencyEnvironment;
+      let ready = false;
+      try {
+        if (coderPath && environment?.status === 'completed' && environment.current === true
+          && typeof environment.project === 'string' && this.registeredCoderProjectPath(environment.project) === coderPath
+          && environment.attachment?.version === 1
+          && absJson(window['fs']?.captureProjectAttachment?.(coderPath)) === absJson(environment.attachment)) {
+          ready = await recover();
+        }
+      } catch {
+        // The project may have closed or changed backend while the install was running.
+      }
+      const projectDependencies = ready ? { ready } : { ready,
+        message: 'Library installation succeeded. Project dependencies are not confirmed. Check the current project and its dependency notice before building. Do not repeat the library install.' };
+      return { ...response, result: { ...result, projectDependencies } };
     }
     const requestedCoderPath = payload.path || this.projectService.currentProjectPath;
     if (this.projectService.getProjectMode(requestedCoderPath) === 'coder'

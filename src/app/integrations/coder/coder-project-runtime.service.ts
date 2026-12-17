@@ -97,6 +97,36 @@ export class CoderProjectRuntimeService implements CoderExecutionPort {
     return session?.injector.get(NpmService).hasPendingCoderDependencyPreparation(path) === true;
   }
 
+  /** Capture the failed opening before the library RPC. A later opening at the same path
+   * must never inherit the earlier operation's permission to retry preparation. */
+  captureLibraryInstallRecovery(path: string) {
+    const runtime = this.sessions.get(this.key(path));
+    const recoverable = () => this.projects.getProjectDependencyStatus(path) === 'error'
+      && !this.projects.getProjectPlatformDependencyFailure(path) && !this.projects.hasCoderCloudPreflightFailure(path)
+      && !this.projects.isProjectTransitionInProgress(path) && !this.projects.isLibraryMutationInProgress(path);
+    if (!runtime || runtime.busy || !recoverable()) return;
+    const project = runtime.project;
+    const session = project.getProjectDependencySession(path);
+    const current = project.captureCurrentProjectGuard();
+    const ownsSession = () => this.sessions.get(this.key(path)) === runtime && !session.signal.aborted && current();
+
+    return async () => {
+      // Refresh the root service's view so a background tab cannot replace the active manifest.
+      if (!ownsSession() || await this.projects.hasUnsavedLibraryChanges(path)
+        || !ownsSession() || runtime.busy || !recoverable()) return false;
+      project.assertProjectDependencySession(session);
+      const ready = await runtime.injector.get(NpmService).ensureProjectAndBoardDeps(path, {
+        verifyInstalledProject: true,
+        onBoardDepsSettled: async () => {
+          if (!ownsSession() || !await project.syncCurrentBoardConfig(session)) {
+            throw new Error('Coder board configuration did not synchronize');
+          }
+        },
+      }, session);
+      return ready && ownsSession() && this.projects.getProjectDependencyStatus(path) === 'ready';
+    };
+  }
+
   getSession(path: string): CoderProjectSession {
     const key = this.key(path);
     const existing = this.sessions.get(key);
