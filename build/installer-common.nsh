@@ -4,6 +4,22 @@
   Var ailyUpgradeInPlace
   Var ailyLegacyDesktopHandle
   Var ailyShortcutSchema
+  Var ailySilentInstallDir
+
+  ; NSIS reads the entire final /D= argument, including spaces. The builder
+  ; template has no InstallDir default, so this is empty without a native /D.
+  !macro preInit
+    StrCpy $ailySilentInstallDir $INSTDIR
+  !macroend
+
+  ; initMultiUser parses /D again via StdUtils, stopping at the first space.
+  ; Keep its registered/default path for upgrades without an explicit target.
+  !macro customInit
+    ${If} ${Silent}
+    ${AndIf} $ailySilentInstallDir != ""
+      StrCpy $INSTDIR $ailySilentInstallDir
+    ${EndIf}
+  !macroend
 
   ; A manually launched installer is also an upgrade when the selected target
   ; is the registered installation. Upstream disables preservation without
