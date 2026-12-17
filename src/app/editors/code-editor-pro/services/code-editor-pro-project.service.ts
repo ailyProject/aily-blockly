@@ -2,7 +2,7 @@ import { Injectable } from '@angular/core';
 import { ActionService, OperationFailureNoticeService } from '@core/app-shell/public-api';
 import { ProjectService, type ProjectCopySnapshot } from '@domain/project/public-api';
 import { CoderBuildInfoService } from '@domain/build/public-api';
-import { coderSourceFailure, runCoderSourceRequest, type CoderSourceEdit, type CoderSourceRequest, type CoderSourceResult } from './code-editor-pro-source';
+import { coderSourceFailure, runCoderSourceRequest, type CoderSourceCapabilities, type CoderSourceEdit, type CoderSourceRequest, type CoderSourceResult } from './code-editor-pro-source';
 
 export interface CodeEditorProPersistenceBridge {
   saveAll(): Promise<{ ok: boolean; message?: string; dirtyBefore?: number; dirtyAfter?: number }>;
@@ -10,6 +10,8 @@ export interface CodeEditorProPersistenceBridge {
   captureCopy?(): Promise<{ token: string; files: Array<{ path: string; bytes: Uint8Array }> }>;
   checkCopy?(token: string): Promise<void>;
   completeCopy?(token: string): Promise<void>;
+  sourceReady?(): boolean;
+  sourceCapabilities?(): CoderSourceCapabilities | undefined;
   source?(request: CoderSourceRequest): Promise<CoderSourceResult>;
 }
 
@@ -83,6 +85,42 @@ export class CodeEditorProProjectService {
 
   unregisterPersistenceBridge(path: string, bridge: CodeEditorProPersistenceBridge): void {
     if (this.persistenceBridges.get(this.key(path))?.bridge === bridge) this.persistenceBridges.delete(this.key(path));
+  }
+
+  workspaceReady(path: string): boolean {
+    return !!path && this.persistenceBridges.get(this.key(path))?.bridge.sourceReady?.() === true;
+  }
+
+  workspaceCapabilities(path: string): Record<string, { actions: string[]; formats: string[] }> {
+    const bridge = this.persistenceBridges.get(this.key(path))?.bridge;
+    if (!bridge?.source || !bridge.sourceReady?.() || typeof window['fs']?.coderWorkspace !== 'function') return {};
+    const caps = bridge.sourceCapabilities?.();
+    const text = { actions: ['read', 'commit', 'status'], formats: ['text/1'] };
+    return {
+      ...(caps?.fileProbe === 1 ? { 'coder.file': text } : {}),
+      ...(caps?.bufferEdit === 1 ? { 'coder.buffer': text } : {}),
+    };
+  }
+
+  async workspace(path: string, input: unknown, assertCurrent: () => void): Promise<Record<string, any>> {
+    const key = this.key(path), entry = this.persistenceBridges.get(key);
+    const resource = (input as { resource?: string })?.resource;
+    if (!entry?.bridge.source || !resource || !Object.prototype.hasOwnProperty.call(this.workspaceCapabilities(path), resource))
+      return coderSourceFailure('CODER_SOURCE_UNSUPPORTED', 'The current Coder editor does not support this resource.');
+    const capabilities = entry.bridge.sourceCapabilities?.();
+    const current = () => {
+      assertCurrent();
+      if (this.persistenceBridges.get(key) !== entry || capabilities !== entry.bridge.sourceCapabilities?.())
+        throw Object.assign(new Error('The Coder editor changed during the request.'), { code: 'CODER_SOURCE_TARGET_UNCONFIRMED' });
+    };
+    current();
+    return window['fs'].coderWorkspace(entry.path, input, current,
+      (request: CoderSourceRequest, settle: (value: CoderSourceResult) => void) => {
+        current();
+        void entry.bridge.source!(request).then(settle, () => settle({
+          ok: false, code: 'CODER_SOURCE_RESULT_UNKNOWN', commandDispatched: true, editOutcome: 'unknown',
+        }));
+      });
   }
 
   async source(path: string, input: { file: string; edit?: CoderSourceEdit }, assertCurrent: () => void): Promise<CoderSourceResult> {

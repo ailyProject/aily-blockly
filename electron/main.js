@@ -31,6 +31,7 @@ const { createProjectViewNavigation } = require('./project-view-navigation');
 const { createProjectCrashResume, readProjectCreateRecovery, readProjectNavigationRecovery } = require('./project-crash-resume');
 const { observeProjectWorkspaceMigration, replacePreparedWorkspaceMigration } = require('./project-workspace-mode');
 const { startCliBridge } = require("./cli-bridge");
+const { dispatchWorkspace } = require('./workspace-operation');
 const { routeLiveOperationProject, routeProjectReload, projectLifecycleRequestRejection } = require('./live-operation-project-routing');
 const { createProjectUploadReceipts } = require('./project-upload-receipts');
 let projectUploadReceipts;
@@ -1350,7 +1351,7 @@ async function queryCloudBuildAuth(request, signal) {
 }
 
 /** 处理来自 CLI 的命令 */
-async function handleCliBridgeCommand(action, payload, commandSignal) {
+async function handleCliBridgeCommand(action, payload, commandSignal, workspace) {
   const requestedPath = payload && typeof payload.path === 'string' ? payload.path : '';
   switch (action) {
     case 'coder-workspace-history': {
@@ -1443,6 +1444,10 @@ async function handleCliBridgeCommand(action, payload, commandSignal) {
     }
     case 'blockly-live-operation': {
       const operation = payload && payload.operation;
+      if (operation === 'workspace') {
+        return dispatchWorkspace(requestedPath, payload.params, (native, params, context) =>
+          handleCliBridgeCommand(action, { ...payload, operation: native, params }, commandSignal, context));
+      }
       if (operation === 'block_identity_recovery' && !path.isAbsolute(requestedPath)) {
         return { ok: false, operation, commandDispatched: false, code: 'ABS_REQUEST_INVALID',
           message: 'Block identity recovery requires the absolute path of the currently opened Blockly project.' };
@@ -1672,6 +1677,7 @@ async function handleCliBridgeCommand(action, payload, commandSignal) {
           operation,
           params: operation === 'project_upload' && cliParams?.uploadRequest
             ? Object.fromEntries(Object.entries(cliParams).filter(([name]) => name !== 'uploadRequest')) : cliParams,
+          ...(workspace ? { workspace } : {}),
           ...(nativeSaveWriter ? { nativeSaveWriter } : {}),
           ...(originalAdmissionAttachment ? { originalAdmissionAttachment } : {}),
           ...(payload.lifecycle !== undefined || saveLifecycle ? { lifecycle: payload.lifecycle ?? saveLifecycle } : {}),

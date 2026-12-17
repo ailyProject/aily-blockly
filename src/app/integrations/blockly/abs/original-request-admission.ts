@@ -48,12 +48,22 @@ type AdmissionRecord = {
 } & ReturnType<typeof nativeSaveCapability>;
 
 type ApplicationWriter = { version: 1; kind: 'validated-writer'; project: string; requestId: string;
-  candidateHash: string } & ReturnType<typeof nativeSaveCapability>;
+  candidateHash: string; validationHash?: string } & ReturnType<typeof nativeSaveCapability>;
 type SaveWriter = { version: 1; kind: 'admitted-save'; project: string; request: NativeSaveIdentity;
   viewRevision: number } & ReturnType<typeof nativeSaveCapability>;
 
 const exited = (observation: Awaited<ReturnType<NonNullable<AbsSyncStoragePort['observeExecutor']>>>) =>
   observation.state === 'exited' && ['system-restarted', 'process-exited', 'process-reused'].includes(observation.reason);
+
+// Preserve the original writer bytes for legacy clients. Workspace requests
+// bind all preparation output, including replacement intent and model IDs.
+async function workspaceValidationHash(validation: unknown): Promise<string | undefined> {
+  const digest = (validation as { changeEvidenceHash?: unknown } | undefined)?.changeEvidenceHash;
+  if (digest === undefined) return undefined;
+  if (typeof digest !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(digest))
+    throw admissionFault('The workspace change evidence digest is invalid.');
+  return hashAbsText(absJson(validation));
+}
 
 /** A rejection excludes an execution record. The exact immutable index of an
  * apply that never published its operation pointer may remain as metadata. */
@@ -131,13 +141,14 @@ export class OriginalRequestAdmissions {
     return record;
   }
 
-  /** Called by the original journal writer under its lock before it attempts
-   * to publish the pending operation pointer. */
-  async recordUnstartedApplication(input: { requestId: string; operationId: string; candidateHash: string;
+  /** Called only by the original journal writer under its lock after
+   * verifying that the pending operation pointer remains unpublished. */
+  async recordUnstartedApplication(input: { requestId: string; operationId: string; candidateHash: string; writerText: string;
     index: string | null }, guard: () => void, storage: AbsSyncStorageAccess): Promise<void> {
     const request = { operation: 'abs_apply' as const, requestId: input.requestId };
     const context = nativeSaveCapability(this.port), retained = await this.applicationWriter(input.requestId, storage);
     if (!retained || retained.writer.candidateHash !== input.candidateHash
+      || retained.text !== input.writerText
       || absJson(retained.writer.executor) !== absJson(context.executor)
       || await storage.read(await applicationRequestKey(input.requestId)) !== input.index) return;
     const key = await receiptKey(request);
@@ -178,8 +189,9 @@ export class OriginalRequestAdmissions {
     });
   }
 
-  async reserveApplication(requestId: string, candidateHash: string, guard: () => void) {
+  async reserveApplication(requestId: string, candidateHash: string, guard: () => void, validation?: unknown) {
     const request = { operation: 'abs_apply' as const, requestId };
+    const validationHash = await workspaceValidationHash(validation);
     const key = await applicationWriterKey(requestId);
     const context = nativeSaveCapability(this.port);
     return this.port.withLock(async storage => {
@@ -189,7 +201,7 @@ export class OriginalRequestAdmissions {
         throw admissionFault('The original application has already been settled or admitted.');
       const retained = await this.applicationWriter(requestId, storage);
       const writer: ApplicationWriter = { version: 1, kind: 'validated-writer', project: context.attachment.root, requestId,
-        candidateHash, ...context };
+        candidateHash, ...(validationHash ? { validationHash } : {}), ...context };
       if (retained ? absJson(retained.writer) !== absJson(writer) : !await storage.replace(key, null, absJson(writer)))
         throw admissionFault('The original application has a different validated writer.');
       guard();
@@ -198,11 +210,17 @@ export class OriginalRequestAdmissions {
 
   /** A newer renderer cannot acquire an old prepared request even if the
    * original transport returns late. Called under the first writer's lock. */
-  async assertApplicationWriter(requestId: string, candidateHash: string | undefined, storage: Pick<AbsSyncStorageAccess, 'read'>) {
+  async assertApplicationWriter(requestId: string, candidateHash: string | undefined,
+    storage: Pick<AbsSyncStorageAccess, 'read'>, validation?: unknown) {
+    const validationHash = await workspaceValidationHash(validation);
     const retained = await this.applicationWriter(requestId, storage);
-    if (retained && (candidateHash !== undefined && retained.writer.candidateHash !== candidateHash
+    if (!retained && validationHash !== undefined)
+      throw admissionFault('The workspace change has no original validated writer.');
+    if (retained && (candidateHash !== undefined && (retained.writer.candidateHash !== candidateHash
+      || retained.writer.validationHash !== validationHash)
       || absJson(retained.writer.executor) !== absJson(nativeSaveCapability(this.port).executor)))
       throw admissionFault('The original application belongs to a different validated writer or candidate.');
+    return retained?.text;
   }
 
   /** Read the legacy reservation. Missing evidence is distinct from a conflict. */
@@ -296,6 +314,7 @@ export class OriginalRequestAdmissions {
     nativeSaveCapability(writer);
     if (writer.version !== 1 || writer.kind !== 'validated-writer' || writer.project !== attachment.root
       || writer.requestId !== requestId || !/^sha256:[a-f0-9]{64}$/.test(writer.candidateHash)
+      || writer.validationHash !== undefined && !/^sha256:[a-f0-9]{64}$/.test(writer.validationHash)
       || absJson(writer.attachment) !== absJson(attachment))
       throw admissionFault('The validated writer does not belong to the original request or project.');
     return { text, writer };

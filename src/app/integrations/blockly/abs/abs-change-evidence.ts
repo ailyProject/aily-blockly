@@ -1,0 +1,84 @@
+import type { AbsProjectAttachment } from './abs-baseline-store';
+import type { AbsSourceEdit } from './abs-edit-provenance';
+import type { AbsGenerationBinding } from './abs-generation-protocol';
+import { absJson, hashAbsText } from './abs-identity-map';
+import { AbsSyncError } from './abs-state';
+
+/** Workspace v1 carries the captured projection and the actual changes.
+ * Session, fork, object-store and branch bookkeeping stays with the caller. */
+export interface AbsChangeEvidence {
+  version: 1;
+  base: {
+    document: string; abs: string; map: string; contracts: string;
+    scope: { kind: 'project' } | { kind: 'pages'; pageIds: string[] };
+    attachment: AbsProjectAttachment;
+    published: AbsGenerationBinding | null;
+  };
+  steps: Array<{ kind: 'splices'; edits: AbsSourceEdit[] } | { kind: 'replace'; source: string }>;
+}
+
+export interface AbsChangeCapture { evidence: AbsChangeEvidence; hash: string }
+
+function exact(value: unknown, keys: string[]) {
+  return !!value && typeof value === 'object' && !Array.isArray(value)
+    && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+}
+
+const invalid = (): never => { throw new AbsSyncError('ABS_REQUEST_INVALID', 'Invalid workspace change evidence.'); };
+
+function checkPublished(value: AbsGenerationBinding | null) {
+  if (value === null) return;
+  const hash = (item: unknown) => typeof item === 'string' && /^sha256:[a-f0-9]{64}$/.test(item);
+  if (!exact(value, ['generation', 'scope', 'abiHash', 'absHash', 'mapHash'])
+    || typeof value.generation !== 'string' || !/^[A-Za-z0-9_-]{1,96}$/.test(value.generation)
+    || !exact(value.scope, ['projectKey', 'pageId']) || typeof value.scope.projectKey !== 'string'
+    || typeof value.scope.pageId !== 'string' || !value.scope.pageId
+    || value.abiHash !== null && !hash(value.abiHash) || !hash(value.absHash) || !hash(value.mapHash)) invalid();
+}
+
+/** Detach before the first await. Only the digest is eligible for receipts,
+ * prepared-cache keys and durable application records. */
+export async function captureAbsChanges(value: unknown): Promise<AbsChangeCapture> {
+  if (!exact(value, ['version', 'base', 'steps'])) invalid();
+  const text = absJson(value), evidence = JSON.parse(text) as AbsChangeEvidence;
+  const { base, steps } = evidence;
+  if (evidence.version !== 1 || !Array.isArray(steps)
+    || !exact(base, ['document', 'abs', 'map', 'contracts', 'scope', 'attachment', 'published'])
+    || typeof base.document !== 'string' || typeof base.abs !== 'string' || typeof base.map !== 'string'
+    || typeof base.contracts !== 'string' || !base.attachment) invalid();
+  const scope = base.scope;
+  if (scope?.kind === 'pages') {
+    if (!exact(scope, ['kind', 'pageIds']) || !Array.isArray(scope.pageIds) || !scope.pageIds.length
+      || new Set(scope.pageIds).size !== scope.pageIds.length
+      || scope.pageIds.some(page => typeof page !== 'string' || !page)) invalid();
+  } else if (scope?.kind !== 'project' || !exact(scope, ['kind'])) invalid();
+  checkPublished(base.published);
+  for (const step of steps) {
+    if (step?.kind === 'replace') {
+      if (!exact(step, ['kind', 'source']) || typeof step.source !== 'string') invalid();
+    } else if (step?.kind !== 'splices' || !exact(step, ['kind', 'edits'])
+      || !Array.isArray(step.edits)
+      || step.edits.some(edit => !exact(edit, ['start', 'end', 'text']))) invalid();
+  }
+  return { evidence, hash: await hashAbsText(text) };
+}
+
+export function assertAbsChangeBinding(hash?: string, capture?: AbsChangeCapture) {
+  if (hash !== capture?.hash) {
+    throw new AbsSyncError('ABS_REQUEST_INVALID', 'The exact workspace change evidence must accompany its preparation receipt.');
+  }
+}
+
+/** Validate the envelope before admission. A mismatched duplicate must
+ * not consume the legitimate writer's ID by recording a refusal. */
+export async function assertWorkspaceApplyEvidence(validation: unknown, workspace?: { changeEvidence?: unknown },
+  source?: string): Promise<void> {
+  const { changeEvidenceHash: hash, candidate } = (validation ?? {}) as {
+    changeEvidenceHash?: string; candidate?: { hash: string; bytes: number };
+  };
+  if (workspace === undefined && hash === undefined) return;
+  if (!workspace || !Object.hasOwn(workspace, 'changeEvidence') || hash === undefined
+    || typeof source !== 'string' || candidate?.bytes !== new TextEncoder().encode(source).byteLength
+    || candidate.hash !== await hashAbsText(source)) invalid();
+  assertAbsChangeBinding(hash, await captureAbsChanges(workspace.changeEvidence));
+}

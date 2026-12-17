@@ -1,3 +1,8 @@
+export interface CoderSourceCapabilities {
+  fileProbe?: number;
+  bufferEdit?: number;
+}
+
 export interface CoderSourceEdit {
   expectedVersion: string;
   oldText: string;
@@ -7,6 +12,7 @@ export interface CoderSourceEdit {
 export interface CoderSourceRequest {
   file: string;
   deadlineAt: number;
+  probe?: true;
   edit?: CoderSourceEdit;
 }
 

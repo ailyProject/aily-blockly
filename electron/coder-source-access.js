@@ -19,18 +19,29 @@ function sourceAccess(project, file) {
   const access = createProjectFileAccess(root, project);
   const parts = file.split('/');
   const source = path.join(root, ...parts);
-  const checkPath = () => {
+  const checkPath = (create = false) => {
     access.checkRoot();
     let directory = root;
     for (const part of parts.slice(0, -1)) {
       directory = path.join(directory, part);
+      if (create) {
+        try { fs.mkdirSync(directory); }
+        catch (error) { if (error.code !== 'EEXIST') throw error; }
+      }
       access.checkDirectory(directory);
     }
   };
   const describe = stat => [stat.dev, stat.ino, stat.birthtimeNs, stat.ctimeNs, stat.mtimeNs, stat.size].join(':');
-  const version = () => {
-    checkPath();
-    const before = fs.lstatSync(source, { bigint: true });
+  const snapshot = (allowMissing = false) => {
+    let before;
+    try {
+      checkPath();
+      before = fs.lstatSync(source, { bigint: true });
+    } catch (error) {
+      if (!allowMissing || error.code !== 'ENOENT') throw error;
+      access.checkRoot();
+      return { bytes: null, version: 'missing', mode: 0o644 };
+    }
     if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1n)
       throw fail('CODER_SOURCE_PATH_INVALID', 'Only regular, unlinked source files are allowed.');
     if (before.size > BigInt(maxBytes)) throw fail('CODER_SOURCE_TOO_LARGE', 'The source exceeds the supported size.');
@@ -47,10 +58,10 @@ function sourceAccess(project, file) {
       if (length !== bytes.length || describe(fs.fstatSync(fd, { bigint: true })) !== expected
         || !after.isFile() || after.nlink !== 1n || describe(after) !== expected)
         throw fail('CODER_SOURCE_VERSION_CONFLICT', 'The source changed on disk.');
-      return createHash('sha256').update(expected).update(bytes).digest('hex');
+      return { bytes, version: createHash('sha256').update(expected).update(bytes).digest('hex'), mode: Number(before.mode & 0o777n) };
     } finally { fs.closeSync(fd); }
   };
-  return { access, version };
+  return { access, source, snapshot, checkPath, version: () => snapshot().version };
 }
 
 function captureCoderSourceVersion(project, file) {
@@ -78,4 +89,4 @@ async function withCoderSourceWrite(project, file, expectedVersion, assertCurren
   finally { lock?.release(); }
 }
 
-module.exports = { captureCoderSourceVersion, withCoderSourceWrite };
+module.exports = { maxBytes, sourceAccess, captureCoderSourceVersion, withCoderSourceWrite };
