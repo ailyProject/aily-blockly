@@ -50,6 +50,7 @@
 
   !ifndef BUILD_UNINSTALLER
 
+    !include "installer-links.nsh"
     !insertmacro ailyDirectoryCallbacks
 
     ; Only after directory confirmation may we lock or change existing links.

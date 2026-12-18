@@ -21,6 +21,18 @@
 
   Var ailySkipOldUninstall
 
+  Var ailyLinkDir
+  Var ailyPublicLinkDir
+  Var ailyLinkConflict
+  Var ailyMissingDir
+  Var ailyMissingConflict
+  Var ailyLinkAction
+  Var ailyLinkScope
+  Var ailyLinkAppId
+  Var ailyRetargetDir
+  Var ailyDesktopOldExe
+  Var ailyDesktopNewExe
+
   ; Pick a candidate for the directory page. It is only safe for unattended
   ; replacement after checking all the other locations and both executables.
   !macro ailyConsiderDir candidate
@@ -40,6 +52,7 @@
     StrCpy $ailySkipOldUninstall "false"
     StrCpy $ailyOldDir ""
     StrCpy $ailyOriginalDir ""
+    Call ailyFindInstallLinks
     ReadRegStr $R0 HKLM "${UNINSTALL_REGISTRY_KEY}" UninstallString
     ReadRegStr $R6 HKLM "${UNINSTALL_REGISTRY_KEY}" QuietUninstallString
     ReadRegStr $R7 HKLM "${UNINSTALL_REGISTRY_KEY}" DisplayIcon
@@ -53,6 +66,8 @@
     ${OrIf} $R0 != ""
     ${OrIf} $R6 != ""
     ${OrIf} $R7 != ""
+    ${OrIf} $ailyLinkDir != ""
+    ${OrIf} $ailyMissingDir != ""
     ${OrIf} ${FileExists} "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
       StrCpy $ailyUpgrade "true"
     ${ElseIf} ${isUpdated}
@@ -100,10 +115,23 @@
         StrCpy $R7 ""
       ${EndIf}
 
+      ; A per-user link can suggest a directory, but cannot authorize a
+      ; machine-wide install or the execution of an old uninstaller.
+      ${If} $ailyOriginalDir == ""
+      ${AndIf} $ailyLinkDir != ""
+      ${AndIf} $ailyPublicLinkDir == ""
+        StrCpy $ailyConfirmDir "true"
+      ${EndIf}
+      !insertmacro ailyConsiderDir $ailyLinkDir
+
       ; A missing record can be repaired. A contradictory record must not be
       ; silently overridden, even if only one of the copies still exists.
       ${If} $ailyOriginalDir == ""
       ${OrIfNot} ${FileExists} "$ailyOriginalDir\${UNINSTALL_FILENAME}"
+      ${OrIf} $ailyLinkConflict == "true"
+        StrCpy $ailyConfirmDir "true"
+      ${ElseIf} $ailyLinkDir != ""
+      ${AndIf} $ailyLinkDir != $ailyOriginalDir
         StrCpy $ailyConfirmDir "true"
       ${ElseIf} $R1 != ""
       ${AndIf} $R1 != $ailyOriginalDir

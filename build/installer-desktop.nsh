@@ -1,5 +1,5 @@
-; Both products install for all users. Own the public desktop entry, never the
-; current user's desktop. Builder normally recreates/removes links by name
+; Both products own only the standard public desktop entry. A moved link
+; can be repaired without owning it. Builder normally removes links by name
 ; when --keep-shortcuts is unavailable (e.g. a change of install directory).
 !include LogicLib.nsh
 !define DO_NOT_CREATE_DESKTOP_SHORTCUT
@@ -27,8 +27,6 @@ Var ailyDesktopOwned
 !else
   Var ailyLegacyDesktopHandle
   Var ailyShortcutSchema
-  Var ailyDesktopOldExe
-  Var ailyDesktopNewExe
 
   !macro ailyPrepareDesktop
     ReadRegDWORD $ailyShortcutSchema SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" AilyShortcutSchema
@@ -55,28 +53,19 @@ Var ailyDesktopOwned
       StrCpy $ailyLegacyDesktopHandle 0
     ${EndIf}
 
-    ; A personal link can be a moved shortcut or a deliberately distinct
-    ; launcher. Don't delete either user's link or the other users' entry.
+    Call ailyRepairDesktopLinks
     SetShellVarContext current
     StrCpy $0 "$DESKTOP\${SHORTCUT_NAME}.lnk"
     SetShellVarContext all
-    StrCpy $ailyDesktopOldExe ""
-    Call ailyReadDesktopLink
-    ${If} $4 == $appExe
-      DetailPrint "Existing personal desktop shortcut points to this installation."
-    ${ElseIf} $4 != ""
-      DetailPrint "Preserving a personal desktop shortcut with a different target."
-    ${EndIf}
 
     ${If} ${FileExists} "$newDesktopLink"
       ; An explicit 0 marks a pre-existing, unmanaged link. Older installers
       ; had no marker; require the exact executable of a verified installation.
       ${If} $ailyDesktopOwned != "0"
-      ${AndIf} $ailyOldDir != ""
-        StrCpy $ailyDesktopOldExe "$ailyOldDir\${APP_EXECUTABLE_FILENAME}"
+      ${AndIf} $ailyRetargetDir != ""
+        StrCpy $ailyDesktopOldExe "$ailyRetargetDir\${APP_EXECUTABLE_FILENAME}"
       ${EndIf}
       StrCpy $ailyDesktopOwned 0
-      StrCpy $ailyDesktopNewExe "$appExe"
       StrCpy $0 "$newDesktopLink"
       Call ailyReadDesktopLink
       ${If} $ailyDesktopOldExe != ""
@@ -141,32 +130,47 @@ Var ailyDesktopOwned
   ${EndIf}
 
   !ifndef BUILD_UNINSTALLER
-    ; Only change the known public entry after an explicit directory change.
-    ; Keep its launch options and custom icon/working directory intact.
+    ${If} $ailyLinkAction == "scan"
+      Call ailyConsiderLink
+      Goto releaseFile
+    ${EndIf}
     ${If} $4 != $ailyDesktopOldExe
       StrCpy $ailyDesktopOldExe ""
-    ${ElseIf} $ailyDesktopOldExe != ""
-    ${AndIf} $4 != $ailyDesktopNewExe
+      Goto releaseFile
+    ${EndIf}
+    ; Recheck the same loaded file before saving. Only a verified old
+    ; installation may own a legacy public link with no AppUserModelID.
+    Call ailyGetLinkAppId
+    ${If} $ailyLinkAppId != "${APP_ID}"
+      ${If} $ailyLinkAppId != ""
+      ${OrIf} $ailyLinkAction != "standard"
+      ${OrIf} $ailyRetargetDir != $ailyOldDir
+        StrCpy $ailyDesktopOldExe ""
+        Goto releaseFile
+      ${EndIf}
+    ${EndIf}
+    ${If} $4 != $ailyDesktopNewExe
       System::Call '$1->20(w "$ailyDesktopNewExe") i .r3' ; SetPath
       StrCmp $3 0 0 releaseFile
       System::Call '$1->8(w .r5, i ${NSIS_MAX_STRLEN}) i .r3' ; GetWorkingDirectory
       ${If} $3 == 0
-      ${AndIf} $5 == $ailyOldDir
+      ${AndIf} $5 == $ailyRetargetDir
         System::Call '$1->9(w "$INSTDIR") i .r3'
       ${EndIf}
       System::Call '$1->16(w .r5, i ${NSIS_MAX_STRLEN}, *i .r6) i .r3' ; GetIconLocation
       ${If} $3 == 0
         ${If} $5 == $ailyDesktopOldExe
           System::Call '$1->17(w "$ailyDesktopNewExe", i r6) i .r3'
-        ${ElseIf} $5 == "$ailyOldDir\resources\icon.ico"
+        ${ElseIf} $5 == "$ailyRetargetDir\resources\icon.ico"
           System::Call '$1->17(w "$INSTDIR\resources\icon.ico", i r6) i .r3'
         ${EndIf}
       ${EndIf}
       System::Call '$2->6(w r0, i 1) i .r3' ; IPersistFile::Save
       ${If} $3 == 0
         StrCpy $4 $ailyDesktopNewExe
+        System::Call 'shell32::SHChangeNotify(i 0x2000, i 5, w r0, p 0)'
       ${Else}
-        DetailPrint "Could not retarget the public desktop shortcut ($3)."
+        DetailPrint "Could not retarget desktop shortcut: $0 ($3)."
       ${EndIf}
     ${EndIf}
   !endif
