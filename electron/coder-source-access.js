@@ -31,7 +31,12 @@ function sourceAccess(project, file) {
       access.checkDirectory(directory);
     }
   };
-  const describe = stat => [stat.dev, stat.ino, stat.birthtimeNs, stat.ctimeNs, stat.mtimeNs, stat.size].join(':');
+  // Windows Electron may omit the volume in lstat. Bind the open handle
+  // to the physical project volume in that case and always version by handle.
+  const matchesFile = (named, handle) => named.isFile() && !named.isSymbolicLink()
+    && named.ino === handle.ino && named.birthtimeNs === handle.birthtimeNs
+    && (named.dev === handle.dev || (process.platform === 'win32' && named.dev === 0n
+      && String(handle.dev) === access.attachment?.identity.dev));
   const snapshot = (allowMissing = false) => {
     let before;
     try {
@@ -46,22 +51,24 @@ function sourceAccess(project, file) {
       throw fail('CODER_SOURCE_PATH_INVALID', 'Only regular, unlinked source files are allowed.');
     if (before.size > BigInt(maxBytes)) throw fail('CODER_SOURCE_TOO_LARGE', 'The source exceeds the supported size.');
     const fd = fs.openSync(source, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
-    const expected = describe(before);
     try {
       const read = fs.fstatSync(fd, { bigint: true });
-      if (!read.isFile() || read.nlink !== 1n || describe(read) !== expected)
+      const unchanged = stat => matchesFile(stat, read) && stat.nlink === 1n && stat.size === read.size
+        && stat.ctimeNs === read.ctimeNs && stat.mtimeNs === read.mtimeNs;
+      if (!read.isFile() || read.nlink !== 1n || !unchanged(before))
         throw fail('CODER_SOURCE_VERSION_CONFLICT', 'The source changed on disk.');
       const bytes = Buffer.alloc(Number(before.size));
       const length = fs.readSync(fd, bytes, 0, bytes.length, 0);
       checkPath();
       const after = fs.lstatSync(source, { bigint: true });
-      if (length !== bytes.length || describe(fs.fstatSync(fd, { bigint: true })) !== expected
-        || !after.isFile() || after.nlink !== 1n || describe(after) !== expected)
+      const end = fs.fstatSync(fd, { bigint: true });
+      if (length !== bytes.length || end.dev !== read.dev || !unchanged(end) || !unchanged(after))
         throw fail('CODER_SOURCE_VERSION_CONFLICT', 'The source changed on disk.');
+      const expected = [read.dev, read.ino, read.birthtimeNs, read.ctimeNs, read.mtimeNs, read.size].join(':');
       return { bytes, version: createHash('sha256').update(expected).update(bytes).digest('hex'), mode: Number(before.mode & 0o777n) };
     } finally { fs.closeSync(fd); }
   };
-  return { access, source, snapshot, checkPath, version: () => snapshot().version };
+  return { access, source, snapshot, checkPath, matchesFile, version: () => snapshot().version };
 }
 
 function captureCoderSourceVersion(project, file) {

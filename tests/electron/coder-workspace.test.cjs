@@ -60,6 +60,32 @@ test('new and existing files are published exactly once and duplicate status obs
   assert.equal(fs.existsSync(path.join(project, '.aily/project-files.write.lock')), false);
 });
 
+test('replacing an existing source with identical bytes invalidates its revision and never dispatches the stale edit', async t => {
+  const { project, target, call } = fixture(t);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, 'int count = 1;');
+  const first = await call('read');
+  assert.equal(first.ok, true, JSON.stringify(first));
+  fs.writeFileSync(target + '.replacement', first.text);
+  fs.renameSync(target + '.replacement', target);
+  const change = { text: 'int count = 2;' }, id = randomUUID();
+  const rejected = await call('commit', { baseRef: first.baseRef, change }, id);
+  assert.equal(rejected.code, 'CODER_SOURCE_VERSION_CONFLICT');
+  assert.equal(rejected.commandDispatched, false);
+  assert.equal((await call('status', {}, id)).workspace.outcome, 'notStarted');
+  assert.equal(fs.readFileSync(target, 'utf8'), first.text);
+  const next = await call('read');
+  assert.notEqual(next.baseRef, first.baseRef);
+  const requests = [randomUUID(), randomUUID()];
+  const replies = await Promise.all(requests.map(operationId => call('commit', { baseRef: next.baseRef, change }, operationId)));
+  assert.deepEqual(replies.map(reply => reply.workspace.outcome), ['committed', 'notStarted']);
+  assert.equal(replies[1].code, 'CODER_SOURCE_VERSION_CONFLICT');
+  assert.equal((await call('status', {}, requests[0])).workspace.current, 'matches');
+  assert.equal(fs.readFileSync(target, 'utf8'), change.text);
+  assert.deepEqual(fs.readdirSync(path.dirname(target)), ['main.cpp']);
+  assert.equal(fs.existsSync(path.join(project, '.aily/project-files.write.lock')), false);
+});
+
 test('dirty models, disk races, renderer changes and links cannot authorize file publication', async t => {
   const { project, target, state, call } = fixture(t);
   fs.mkdirSync(path.dirname(target), { recursive: true });

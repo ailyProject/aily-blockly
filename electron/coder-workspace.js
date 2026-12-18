@@ -107,7 +107,7 @@ function publish(source, before, text, guard, dispatch) {
   const verify = () => {
     source.checkPath();
     const stat = fs.lstatSync(temporary, { bigint: true });
-    if (!stat.isFile() || stat.dev !== owned.dev || stat.ino !== owned.ino) throw stale();
+    if (!source.matchesFile(stat, owned)) throw stale();
   };
   try {
     verify();

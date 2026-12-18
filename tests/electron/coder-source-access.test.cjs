@@ -1,9 +1,48 @@
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const { captureCoderSourceVersion, withCoderSourceWrite } = require('../../electron/coder-source-access');
+
+test('source revisions bind the open volume even when Windows lstat reports zero', t => {
+  const project = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'aily-source-volume-')));
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }));
+  const file = 'main.cpp', source = path.join(project, file), bytes = Buffer.from('int count = 1;');
+  fs.writeFileSync(source, bytes);
+  const fd = fs.openSync(source, 'r');
+  let opened;
+  try { opened = fs.fstatSync(fd, { bigint: true }); }
+  finally { fs.closeSync(fd); }
+  const named = fs.lstatSync(source, { bigint: true });
+  t.diagnostic(`${process.platform} Electron ${process.versions.electron ?? 'n/a'} lstat.dev=${named.dev} fstat.dev=${opened.dev}`);
+  const identity = [opened.dev, opened.ino, opened.birthtimeNs, opened.ctimeNs, opened.mtimeNs, opened.size].join(':');
+  const expected = createHash('sha256').update(identity).update(bytes).digest('hex');
+  const capture = () => captureCoderSourceVersion(project, file);
+  assert.deepEqual(capture(), { ok: true, version: expected });
+
+  const lstat = fs.lstatSync;
+  let device = 0n;
+  t.mock.method(fs, 'lstatSync', (name, options) => {
+    const stat = lstat(name, options);
+    if (name === source) stat.dev = device;
+    return stat;
+  });
+  if (process.platform === 'win32') assert.deepEqual(capture(), { ok: true, version: expected });
+  else if (opened.dev !== 0n) assert.equal(capture().code, 'CODER_SOURCE_VERSION_CONFLICT');
+  device = opened.dev + 1n;
+  assert.equal(capture().code, 'CODER_SOURCE_VERSION_CONFLICT');
+  device = named.dev;
+  const fstat = fs.fstatSync;
+  let reads = 0;
+  t.mock.method(fs, 'fstatSync', (handle, options) => {
+    const stat = fstat(handle, options);
+    if (stat.ino === opened.ino && ++reads === 2) stat.dev += 1n;
+    return stat;
+  });
+  assert.equal(capture().code, 'CODER_SOURCE_VERSION_CONFLICT');
+});
 
 test('versions existing project sources and rejects reassignment, aliases and inaccessible trees', async t => {
   const project = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'aily-coder-source-')));
