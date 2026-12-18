@@ -78,7 +78,7 @@ export async function checkWifiSdk(project: ProjectService, capability: WifiSdkC
   if (sdkStatus === 'runtime-check') reasons.push('构建信息不完整，需核验实际依赖。');
   if (sdkStatus === 'supported') reasons.push('SDK 组合匹配。');
   if (capability.runtimeAvailable == null) reasons.push('安装包未声明 Wi-Fi 收发通道，需在运行时核验。');
-  reasons.push('支持 STA 连接开放虚拟接入点 ' + capability.accessPoint.ssid + '，不支持 SmartConfig 配网或 SoftAP。');
+  reasons.push('STA 模式使用电脑当前网络，可直接填写项目的 Wi-Fi 名称和密码。暂不支持 SmartConfig 配网或 SoftAP。');
 
   return { requested, actual, status, sdkStatus, compileOnly, runtimeAvailable: capability.runtimeAvailable,
     message: `S3 Wi-Fi（${requested ? '当前程序' : '若使用 Wi-Fi'}）：${description}。\n${reasons.join(' ')}` };

@@ -45,6 +45,21 @@ async function createInstalledBridge(prepareLaunch, catalogId = 'serial-debugger
         for (const method of ['execute', 'listPorts', 'open', 'read', 'write', 'close', 'status', 'revokeOwner']) {
             wrapped[method] = bridge[method].bind(bridge);
         }
+        // SerialPort.list() on macOS omits pseudoterminals. Only expose the
+        // explicitly selected PTY, never every interactive shell on the host.
+        const pty = process.env.AILY_SIMULATOR_SERIAL_PTY;
+        if (catalogId === 'aily-simulator' && process.platform === 'darwin' && /^\/dev\/ttys[0-9]+$/u.test(pty)) {
+            wrapped.listPorts = async (request, ownerId) => {
+                const result = await bridge.listPorts(request, ownerId);
+                const file = fs.lstatSync(pty, { throwIfNoEntry: false });
+
+                if (!file?.isCharacterDevice() || file.uid !== process.getuid() || result.ports.some(port => port.portPath === pty)) return result;
+
+                const label = '虚拟串口 · ' + path.basename(pty);
+                return { ...result, ports: [...result.ports, { portPath: pty, label }] };
+            };
+        }
+
         wrapped.dispose = async () => {
             if (disposed) return;
             await bridge.dispose(); disposed = true; prepared.release();
