@@ -4682,12 +4682,27 @@ function registerSubappManagerHandlers(getMainWindow = () => null, handlerOption
 
     const registry = handlerOptions.browserExecutionRegistry;
 
+    // The running simulator already owns its installation. Select the same
+    // version without holding its update lock for the lifetime of a device.
+    const prepareSimulatorHardware = async () => {
+      const prepared = await defaultManager.prepareLaunch({ id: 'aily-simulator', deferPreparedUpdate: true });
+      const running = getRunningSubappConfig('aily-simulator');
+
+      if (!running || prepared.config.version !== running.version || prepared.config.packagePath !== running.packagePath) {
+        prepared.release();
+
+        throw new Error('Simulator hardware package differs from the running simulator');
+      }
+
+      return prepared;
+    };
+
     if (registry.localSerialRequireController && registry.installLocalSerialHost) {
       require('./subapp-local-serial-ipc').registerLocalSerialHandlers({
         ipcMain, getMainWindow,
         requireController: registry.localSerialRequireController,
         installHost: registry.installLocalSerialHost,
-        prepareLaunch: payload => defaultManager.prepareLaunch(payload),
+        prepareLaunch: prepareSimulatorHardware,
       });
     }
 
@@ -4696,7 +4711,7 @@ function registerSubappManagerHandlers(getMainWindow = () => null, handlerOption
 
       require('./subapp-network-main-ipc').registerConfiguredMainNetworkHostHandlers({
         ipcMain, app, dialog, MessageChannelMain, getMainWindow,
-        prepareLaunch: payload => defaultManager.prepareLaunch(payload),
+        prepareLaunch: prepareSimulatorHardware,
         requireController: registry.networkRequireController,
         installHost: registry.installNetworkHost,
         resolveOriginalOwnerNetworkControl: registry.resolveOriginalOwnerNetworkControl,
@@ -4708,11 +4723,7 @@ function registerSubappManagerHandlers(getMainWindow = () => null, handlerOption
 
       require('./subapp-gatt-main-ipc').registerMainGattHostHandlers({
         ipcMain, dialog, MessageChannelMain, getMainWindow,
-        // No renderer-selected package list: this private GATT composition
-        // always owns the same two normal installed selections under one lock.
-        prepareLaunch: () => defaultManager.prepareLaunchSet({
-          ids: ['aily-simulator', 'ble-debugger'], deferPreparedUpdate: true,
-        }),
+        prepareLaunch: prepareSimulatorHardware,
         requireController: registry.networkRequireController,
         installHost: registry.installGattHost,
         resolveOriginalOwnerBluetoothControl: registry.resolveOriginalOwnerBluetoothControl,

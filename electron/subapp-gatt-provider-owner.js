@@ -4,9 +4,9 @@ const { createMainConnectivityProviderOwner } = require('./subapp-connectivity-p
 const { createMainGattNativeChooser } = require('./subapp-gatt-native-chooser');
 const { loadInstalledMainGattComposition } = require('./subapp-gatt-installed-backend');
 
-/** Main owns both optional installed packages and the Native selection owner.
+/** Main owns the installed GATT modules and the Native selection owner.
  * The shared provider owns grants/drivers; the shared Main owner joins Runtime
- * detach and transport retirement before either installed holder is released. */
+ * detach and transport retirement before releasing the installed package selection. */
 function createMainGattProviderOwner({ prepareLaunch, MessageChannelMain, resolveOriginalOwnerBluetoothControl,
     dialog, getMainWindow, onBindingRetired, onBindingState, onDiagnostic,
     loadComposition = loadInstalledMainGattComposition,

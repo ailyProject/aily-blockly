@@ -64,25 +64,28 @@ async function loadInstalled(prepareLaunch, spec) {
     }
 }
 
-/** One opaque, Main-fixed normal selection protects both package roots. There
- * is no first-package cache or second installation-lock acquisition. Any late
- * return remains owned by this whole holder until its real release succeeds. */
-async function loadInstalledMainGattComposition(prepareLaunchSet) {
-    if (typeof prepareLaunchSet !== 'function') throw new TypeError('Normal installed package selection set is required');
+/** Main selects the simulator once for both modules. An explicitly supplied
+ * two-package selection still owns both of its original update locks. */
+async function loadInstalledMainGattComposition(prepareLaunch) {
+    if (typeof prepareLaunch !== 'function') throw new TypeError('Normal installed package selection is required');
     let prepared;
-    try { prepared = await prepareLaunchSet(); }
+    try { prepared = await prepareLaunch({ id: PROVIDER.catalogId, deferPreparedUpdate: true }); }
     catch (error) {
         if (error.retainedPreparedLaunchSet) error.retainedInstalledOwner = retainedHolder(error.retainedPreparedLaunchSet, null, {});
         throw error;
     }
     const holder = retainedHolder(prepared, null, {});
     try {
-        const launches = prepared.launches;
-        if (!Array.isArray(launches) || launches.length !== 2
-            || launches[0]?.id !== PROVIDER.catalogId || launches[1]?.id !== NATIVE.catalogId)
+        const { config, launches } = prepared;
+        if (!config && (!Array.isArray(launches) || launches.length !== 2
+            || launches[0]?.id !== PROVIDER.catalogId || launches[1]?.id !== NATIVE.catalogId))
             throw new Error('Installed GATT package selection set changed');
-        const provider = await readInstalledModule(launches[0].config, PROVIDER);
-        const native = await readInstalledModule(launches[1].config, NATIVE);
+
+        const provider = await readInstalledModule(config ?? launches[0].config, PROVIDER);
+        const native = config
+            ? await readInstalledModule(config, { ...NATIVE, catalogId: PROVIDER.catalogId, packageName: PROVIDER.packageName })
+            : await readInstalledModule(launches[1].config, NATIVE);
+
         return Object.freeze({ provider, native, release: holder.release });
     } catch (error) {
         try { await holder.release(); }

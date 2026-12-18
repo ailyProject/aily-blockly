@@ -12,14 +12,16 @@ function writeProtocols(value) {
 /** Uses the normal package manager's verified selection and update holder.
  * No renderer path, development-repository fallback, server or legacy serial
  * singleton participates in this resource acquisition. */
-async function createInstalledBridge(prepareLaunch) {
+async function createInstalledBridge(prepareLaunch, catalogId = 'serial-debugger') {
+    const packageName = catalogId === 'aily-simulator' ? '@aily-project/aily-simulator' : '@aily-project/subapp-serial-debugger';
+
     let prepared;
-    try { prepared = await prepareLaunch({ id: 'serial-debugger', deferPreparedUpdate: true }); }
+    try { prepared = await prepareLaunch({ id: catalogId, deferPreparedUpdate: true }); }
     catch (error) { throw Object.assign(error, { code: 'BRIDGE_UNAVAILABLE' }); }
     let bridge;
     try {
         const config = prepared.config;
-        if (config?.catalogId !== 'serial-debugger' || config.packageName !== '@aily-project/subapp-serial-debugger') throw new Error('Serial runtime package mismatch');
+        if (config?.catalogId !== catalogId || config.packageName !== packageName) throw new Error('Serial runtime package mismatch');
         const root = fs.realpathSync(config.packagePath);
         const manifest = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
         if (manifest.name !== config.packageName || manifest.version !== config.version) throw new Error('Serial runtime identity changed');
@@ -82,7 +84,7 @@ function registerLocalSerialHandlers({ ipcMain, getMainWindow, requireController
             };
             check(); return check;
         },
-        createBridge: createBridge || (() => createInstalledBridge(prepareLaunch)),
+        createBridge: createBridge || (() => createInstalledBridge(prepareLaunch, 'aily-simulator')),
         confirmOpen: confirmOpen || (async ({ toolId, device, command }) => {
             const { dialog } = require('electron');
             const main = getMainWindow();
