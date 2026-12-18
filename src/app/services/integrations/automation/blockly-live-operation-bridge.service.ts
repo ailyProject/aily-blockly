@@ -2321,15 +2321,25 @@ export class BlocklyLiveOperationBridgeService {
     const writing = payload.workspace ? payload.workspace.action === 'commit' : input?.edit;
     if (writing && this.projectService.getCoderOperation(project))
       return coderSourceFailure('CODER_SOURCE_EDITOR_BUSY', 'Wait for the current Coder build or upload before editing.');
+    let editorInvoked = false;
     const edit = async () => {
+      assertCurrent();
+      editorInvoked = true;
       if (payload.workspace) {
-        assertCurrent();
         return this.coderEditor!.workspace(project, { ...payload.workspace, params }, assertCurrent);
       }
       return this.coderEditor!.source(project, input!, assertCurrent);
     };
-    const result = writing ? await this.projectService.withProjectLifecycleAdmission(assertCurrent, edit) : await edit();
-    return { ...result, operation: 'coder_source', project, file: params?.['file'] };
+    try {
+      const result = writing ? await this.projectService.withProjectLifecycleAdmission(assertCurrent, edit) : await edit();
+      return { ...result, operation: 'coder_source', project, file: params?.['file'] };
+    } catch (error) {
+      // A lifecycle refusal precedes the native write journal. Once handed
+      // to the editor, the same error code cannot establish non-dispatch.
+      if (writing && !editorInvoked && (error as any)?.code === 'PROJECT_OPERATION_BUSY')
+        return coderSourceFailure('PROJECT_OPERATION_BUSY', error instanceof Error ? error.message : String(error));
+      throw error;
+    }
   }
 
   private async executeCoderProjectOperation(path: string, operation: string, params: ProjectBuildParameters,

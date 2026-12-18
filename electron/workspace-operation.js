@@ -1,7 +1,7 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
-const { isAbsolute, join } = require('node:path');
+const { isAbsolute, join, resolve } = require('node:path');
 const { tmpdir } = require('node:os');
 const { lstat, open } = require('node:fs/promises');
 const { constants } = require('node:fs');
@@ -69,7 +69,25 @@ async function readTransfer({ name, bytes, requestHash }) {
   } finally { await descriptor.close(); }
 }
 
-async function dispatchWorkspace(project, request, execute) {
+// The renderer holds a project lifecycle lease through editor validation and
+// publication. Queue only competing Coder commits, before taking that lease.
+// Reads and original-operation observations must remain independent.
+const coderWrites = new Map();
+function queueCoderWrite(project, signal, send) {
+  const path = resolve(project);
+  const key = process.platform === 'win32' ? path.toLowerCase() : path;
+  const previous = coderWrites.get(key) || Promise.resolve();
+  const run = () => signal?.aborted
+    ? { ok: false, commandDispatched: false, code: 'RENDERER_REQUEST_CANCELLED', message: 'The queued Coder edit was cancelled.' }
+    : send();
+  const task = previous.then(run, run);
+  coderWrites.set(key, task);
+  const clear = () => { if (coderWrites.get(key) === task) coderWrites.delete(key); };
+  void task.then(clear, clear);
+  return task;
+}
+
+async function dispatchWorkspace(project, request, execute, signal) {
   if (request?.version === 1 && record(request.transfer)) {
     try { request = await readTransfer(request.transfer); } catch { return invalid; }
   }
@@ -80,9 +98,13 @@ async function dispatchWorkspace(project, request, execute) {
   const operation = route(request);
   if (!operation) return invalid;
   const requestHash = createHash('sha256').update(JSON.stringify(request)).digest('hex');
-  const { workspaceResult, ...result } = await execute(operation, request.params,
+  const send = () => execute(operation, request.params,
     operation === 'coder_source' ? { resource, action, operationId, version: 1 } : { changeEvidence: request.changeEvidence });
-  const facts = resource === 'blockly.program' ? { ...workspaceResult, ...programResult(result, action, operationId) } : workspaceResult;
+  const coderWrite = operation === 'coder_source' && action === 'commit';
+  const { workspaceResult, ...result } = await (coderWrite ? queueCoderWrite(project, signal, send) : send());
+  const facts = resource === 'blockly.program' ? { ...workspaceResult, ...programResult(result, action, operationId) }
+    : coderWrite && !workspaceResult && result.ok === false && result.commandDispatched === false
+      ? { outcome: 'notStarted', writer: 'closed' } : workspaceResult;
   return { ...result, workspace: { outcome: 'unknown', current: 'unknown', writer: 'unknown',
     scope: resource === 'coder.buffer' ? 'buffer' : 'file', ...facts, version: 1, resource, action, operationId, requestHash } };
 }

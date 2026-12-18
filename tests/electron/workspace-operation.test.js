@@ -113,3 +113,58 @@ test('Coder requests bind original input and scope without selecting the Blockly
   assert.equal(result.workspace.scope, 'buffer');
   assert.equal(result.workspace.revision, 'editor-2');
 });
+
+test('only Coder commits to the same project queue, and a cancelled waiter never reaches the renderer', async () => {
+  const order = [];
+  const controller = new AbortController();
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const invoke = (id, { project = __dirname, resource = 'coder.file', action = 'commit', signal } = {}) =>
+    dispatchWorkspace(project, { version: 1, action, resource, operationId: randomUUID(), params: { file: id } },
+      async () => {
+        order.push(id);
+        if (id === 'first') await held;
+        return { ok: true };
+      }, signal);
+  const first = invoke('first');
+  const cancelled = invoke('cancelled', { signal: controller.signal });
+  const second = invoke('second', { resource: 'coder.buffer' });
+  const third = invoke('third');
+  controller.abort();
+  await Promise.all([invoke('read', { action: 'read' }), invoke('status', { action: 'status' }),
+    invoke('other', { project: __dirname + '/other' })]);
+  const beforeRelease = order.slice().sort();
+  release();
+  await Promise.all([first, second, third]);
+  assert.deepEqual(beforeRelease, ['first', 'other', 'read', 'status']);
+  assert.deepEqual(order.slice(-2), ['second', 'third']);
+  const refused = await cancelled;
+  assert.equal(refused.commandDispatched, false);
+  assert.equal(refused.workspace.outcome, 'notStarted');
+  assert.equal(refused.workspace.writer, 'closed');
+});
+
+test('Coder admission refusals are distinct from lost writes, failed status and later editor errors', async () => {
+  const request = { ...base, action: 'commit', resource: 'coder.file', params: { file: 'sketch/src/main.cpp' } };
+  const busy = { ok: false, code: 'PROJECT_OPERATION_BUSY' };
+  const unsent = { ...busy, commandDispatched: false };
+  const rejected = await dispatchWorkspace(__dirname, request, () => unsent);
+  assert.equal(rejected.code, busy.code);
+  assert.equal(rejected.workspace.operationId, requestId);
+  assert.equal(rejected.workspace.outcome, 'notStarted');
+  assert.equal(rejected.workspace.writer, 'closed');
+  assert.equal(rejected.workspace.current, 'unknown');
+  for (const result of [
+    await dispatchWorkspace(__dirname, { ...request, action: 'status' }, () => unsent),
+    await dispatchWorkspace(__dirname, request, () => busy),
+    await dispatchWorkspace(__dirname, request, () => ({ ...busy, commandDispatched: true, editOutcome: 'unknown' })),
+    await dispatchWorkspace(__dirname, request, () => ({ ...unsent, workspaceResult: { outcome: 'unknown', writer: 'unknown' } })),
+  ]) {
+    assert.equal(result.workspace.outcome, 'unknown');
+    assert.equal(result.workspace.writer, 'unknown');
+  }
+  const thrown = dispatchWorkspace(__dirname, request, () => { throw new Error('IPC interrupted'); });
+  const next = dispatchWorkspace(__dirname, { ...request, operationId: randomUUID() }, () => ({ ok: true }));
+  await assert.rejects(thrown, /IPC interrupted/);
+  assert.equal((await next).ok, true);
+});
