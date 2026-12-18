@@ -71,6 +71,20 @@
           StrCpy $ailyOriginalDir ""
         ${EndIf}
         StrCpy $INSTDIR $ailyOriginalDir
+        ${If} $ailyOriginalDir == ""
+          ; Mirror electron-builder's per-machine first-install suggestion.
+          ; Never treat this suggestion as a verified previous installation.
+          StrCpy $INSTDIR "$PROGRAMFILES"
+          !ifdef APP_64
+            ${If} ${RunningX64}
+              StrCpy $INSTDIR "$PROGRAMFILES64"
+            ${EndIf}
+          !endif
+          !ifdef MENU_FILENAME
+            StrCpy $INSTDIR "$INSTDIR\${MENU_FILENAME}"
+          !endif
+          StrCpy $INSTDIR "$INSTDIR\${APP_FILENAME}"
+        ${EndIf}
         ; With no usable uninstall command, a link previously created by
         ; this installer can still be identified by the registered EXE.
         ReadRegDWORD $R5 HKLM "${INSTALL_REGISTRY_KEY}" AilyDesktopOwned
@@ -114,7 +128,11 @@
 
     Function ailyDirectoryShow
       ${If} $ailyConfirmDir == "true"
-        SendMessage $mui.DirectoryPage.Text ${WM_SETTEXT} 0 "STR:$(ailyConfirmInstallDirectory)"
+        ${If} $ailyOriginalDir == ""
+          SendMessage $mui.DirectoryPage.Text ${WM_SETTEXT} 0 "STR:$(ailySuggestInstallDirectory)"
+        ${Else}
+          SendMessage $mui.DirectoryPage.Text ${WM_SETTEXT} 0 "STR:$(ailyConfirmInstallDirectory)"
+        ${EndIf}
       ${EndIf}
     FunctionEnd
   !macroend

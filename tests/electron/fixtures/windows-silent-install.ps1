@@ -66,24 +66,31 @@ function Test-Installation([string]$target, [string[]]$commands, [string]$fallba
             if ($shell.CreateShortcut($desktop).TargetPath -ne "$target\$Name.exe") { throw "Wrong desktop shortcut: $desktop" }
         }
         if ($TestDesktop) {
-            # The same failure on a visible desktop opens the normal directory page.
-            # On a service window station it must fail before replacing any files.
+            # Neither an inferred old folder nor the first-install default is
+            # permission to continue without an interactive confirmation.
             if (![Environment]::UserInteractive) {
                 $stamp = (Get-Item -LiteralPath "$target\$Name.exe").CreationTimeUtc
+                $command = (Get-ItemProperty $uninstall).UninstallString
                 Remove-ItemProperty -LiteralPath $key -Name InstallLocation
                 try {
-                    $process = Start-Process -FilePath $Installer -ArgumentList '--updated /S' -PassThru
-                    if (!$process.WaitForExit(30000)) {
-                        $process.Kill()
-                        throw 'Unattended update waited for an invisible prompt'
+                    foreach ($suggestion in 'previous', 'default') {
+                        if ($suggestion -eq 'default') {
+                            Remove-ItemProperty -LiteralPath $uninstall -Name UninstallString
+                        }
+                        $process = Start-Process -FilePath $Installer -ArgumentList '--updated /S' -PassThru
+                        if (!$process.WaitForExit(30000)) {
+                            $process.Kill()
+                            throw 'Unattended update waited for an invisible prompt'
+                        }
+                        if ($process.ExitCode -ne 1459 -or (Get-ItemProperty $key).InstallLocation -or
+                            (Get-Item -LiteralPath "$target\$Name.exe").CreationTimeUtc -ne $stamp) {
+                            throw "Unattended recovery did not stop safely, exit code $($process.ExitCode)"
+                        }
+                        Write-Output "Unattended update stopped with $($process.ExitCode) for the $suggestion folder"
                     }
-                    if ($process.ExitCode -ne 1459 -or (Get-ItemProperty $key).InstallLocation -or
-                        (Get-Item -LiteralPath "$target\$Name.exe").CreationTimeUtc -ne $stamp) {
-                        throw "Unattended recovery did not stop safely, exit code $($process.ExitCode)"
-                    }
-                    Write-Output "Missing InstallLocation stopped the unattended update with $($process.ExitCode)"
                 } finally {
                     Set-ItemProperty -LiteralPath $key -Name InstallLocation -Value $target
+                    Set-ItemProperty -LiteralPath $uninstall -Name UninstallString -Value $command
                 }
             }
 

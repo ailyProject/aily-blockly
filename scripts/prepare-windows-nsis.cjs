@@ -41,6 +41,14 @@ ailyConfirmInstallDirectory:
   zh_TW: |-
     無法確認原安裝位置。請核對或選擇更新目錄，按一下「安裝」繼續。取消將保留目前的安裝。
 
+ailySuggestInstallDirectory:
+  en: |-
+    We couldn't find the previous installation. The default folder is shown below. To update in place, browse to the original folder. Click Install to continue.
+  zh_CN: |-
+    未找到原安装位置，已填入默认目录。如果之前安装在其他位置，请点击“浏览”选择原目录。确认后点击“安装”。
+  zh_TW: |-
+    找不到原安裝位置，已填入預設資料夾。如果先前安裝在其他位置，請按一下「瀏覽」選擇原資料夾。確認後按一下「安裝」。
+
 ailyInstallCopyFailed:
   en: |-
     Could not write the application files to:
