@@ -169,6 +169,38 @@ function Test-DesktopUpgrade([string]$target, [string]$fallback, [string[]]$expe
     }
 }
 
+function Test-StaleDuplicate([string]$target, [string]$fallback) {
+    # Use a real installer shortcut so the product ID survives the edit.
+    # A user session with Explorer can clean up an ordinary personal copy.
+    $missing = "$root\Gone"
+    $publicHash = (Get-FileHash -LiteralPath $desktop).Hash
+    $sessionId = (Get-Process -Id $PID).SessionId
+    $hasShell = [Environment]::UserInteractive -and
+        (Get-Process -Name explorer -ErrorAction SilentlyContinue | Where-Object SessionId -eq $sessionId)
+    foreach ($arguments in '--custom-profile', '') {
+        Copy-Item -LiteralPath $desktop -Destination $personal
+        try {
+            $copy = $shell.CreateShortcut($personal)
+            $copy.TargetPath = "$missing\$Name.exe"
+            $copy.WorkingDirectory = $missing
+            $copy.IconLocation = "$missing\$Name.exe,0"
+            $copy.Arguments = $arguments
+            $copy.Save()
+            $personalHash = (Get-FileHash -LiteralPath $personal).Hash
+            Invoke-SilentInstaller $Installer '--updated /S'
+            Assert-Installed $target $fallback
+            if ((Get-FileHash -LiteralPath $desktop).Hash -ne $publicHash) { throw 'Changed active replacement link' }
+            if ($arguments -or !$hasShell) {
+                if ((Get-FileHash -LiteralPath $personal).Hash -ne $personalHash) { throw 'Changed protected duplicate' }
+            } elseif (Test-Path -LiteralPath $personal) {
+                throw 'Stale ordinary personal shortcut was not removed'
+            }
+        } finally {
+            if (Test-Path -LiteralPath $personal) { Remove-Item -LiteralPath $personal }
+        }
+    }
+}
+
 function Test-Installation([string]$target, [string[]]$commands, [string]$fallback, [switch]$TestDesktop) {
     New-Item -ItemType Directory -Path $root | Out-Null
     $foreignHash = $null
@@ -180,6 +212,7 @@ function Test-Installation([string]$target, [string[]]$commands, [string]$fallba
         }
         if ($TestDesktop) {
             if (![Environment]::UserInteractive) { Test-LocationRecovery $target $fallback }
+            Test-StaleDuplicate $target $fallback
 
             # A dangling copy must not take precedence over the active install.
             Copy-Item -LiteralPath $desktop -Destination $renamed

@@ -96,6 +96,15 @@ Var ailyDesktopOwned
         StrCpy $ailyDesktopOwned 1
       ${EndIf}
     ${EndIf}
+    ; Repair the shared entry first. Only a working, ordinary replacement
+    ; for all users can make a stale personal copy redundant.
+    ${If} $ailyRetargetDir != ""
+    ${AndIf} $ailyRetargetDir != $INSTDIR
+      Call ailyRepairPersonalLinks
+    ${ElseIf} $ailyMissingDir != ""
+    ${AndIf} $ailyDesktopOwned == 1
+      Call ailyRepairPersonalLinks
+    ${EndIf}
     WriteRegDWORD SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" AilyDesktopOwned $ailyDesktopOwned
     WriteRegDWORD SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" AilyShortcutSchema 1
   !macroend
@@ -132,6 +141,9 @@ Var ailyDesktopOwned
   !ifndef BUILD_UNINSTALLER
     ${If} $ailyLinkAction == "scan"
       Call ailyConsiderLink
+      Goto releaseFile
+    ${ElseIf} $ailyLinkAction == "verify"
+      Call ailyCheckPlainLink
       Goto releaseFile
     ${EndIf}
     ${If} $4 != $ailyDesktopOldExe

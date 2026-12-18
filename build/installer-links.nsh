@@ -142,6 +142,83 @@ Function ailyFindInstallLinks
   SetShellVarContext all
 FunctionEnd
 
+; Both the replacement and the duplicate must be ordinary launchers. Treat
+; failures and custom fields conservatively. $1 is the loaded IShellLinkW.
+Function ailyCheckPlainLink
+  Call ailyGetLinkAppId
+  StrCmp $ailyLinkAppId "${APP_ID}" 0 done
+  System::Call '$1->10(w .r5, i ${NSIS_MAX_STRLEN}) i.r3' ; arguments
+  StrCmp $3 0 0 done
+  StrCmp $5 "" 0 done
+  System::Call '$1->12(*i .r5) i.r3' ; hotkey
+  StrCmp $3 0 0 done
+  StrCmp $5 0 0 done
+  System::Call '$1->14(*i .r5) i.r3' ; show command
+  StrCmp $3 0 0 done
+  StrCmp $5 1 0 done
+  System::Call '$1->6(w .r5, i ${NSIS_MAX_STRLEN}) i.r3' ; description
+  StrCmp $3 0 0 done
+  StrCmp $5 "" +2
+  StrCmp $5 "${APP_DESCRIPTION}" 0 done
+  ${StdUtils.GetParentPath} $6 "$4"
+  System::Call '$1->8(w .r5, i ${NSIS_MAX_STRLEN}) i.r3'
+  StrCmp $3 0 0 done
+  StrCmp $5 "" +2
+  StrCmp $5 "$6" 0 done
+  System::Call '$1->16(w .r5, i ${NSIS_MAX_STRLEN}, *i .r6) i.r3'
+  StrCmp $3 0 0 done
+  StrCmp $6 0 0 done
+  StrCmp $5 "" +2
+  StrCmp $5 "$4" 0 done
+  ; IShellLinkDataList::GetFlags, including Run as administrator.
+  System::Call '$1->0(g "{45E2B4AE-B1C3-11D0-B92F-00A0C90312E1}", *p .r5) i.r3'
+  StrCmp $3 0 0 done
+  System::Call '$5->6(*i .r6) i.r3'
+  System::Call '$5->2()'
+  StrCmp $3 0 0 done
+  IntOp $6 $6 & 0x2000
+  StrCmp $6 0 0 done
+  StrCpy $ailyPlainLink "true"
+  done:
+FunctionEnd
+
+; A personal link can never authorize removal of a shared entry. Check both
+; standard filenames again after installation, before repairing moved links.
+Function ailyRemoveStaleDuplicate
+  StrCmp $ailyDesktopOwned 1 0 done
+  StrCmp $ailyMissingDir "" done
+  StrCmp $ailyMissingConflict "true" done
+  StrCmp $ailyLinkConflict "true" done
+  StrCmp $ailyMissingDir $INSTDIR done
+  IfFileExists "$appExe" 0 done
+  StrCpy $ailyLinkAction "verify"
+  StrCpy $ailyPlainLink ""
+  StrCpy $0 "$newDesktopLink"
+  Call ailyReadDesktopLink
+  StrCmp $4 "$appExe" 0 done
+  StrCmp $ailyPlainLink "true" 0 done
+  StrCpy $ailyPlainLink ""
+  StrCpy $0 "$DESKTOP\${SHORTCUT_NAME}.lnk"
+  StrCmp $0 "$newDesktopLink" done
+  Call ailyReadDesktopLink
+  StrCmp $4 "$ailyMissingDir\${APP_EXECUTABLE_FILENAME}" 0 done
+  StrCmp $ailyPlainLink "true" 0 done
+  ; A disconnected volume or access denied does not mean the file is gone.
+  StrCpy $5 $4 3
+  System::Call 'kernel32::GetDriveTypeW(w r5) i.r3'
+  StrCmp $3 3 0 done
+  System::Call 'kernel32::GetFileAttributesW(w r4) i.r3 ?e'
+  Pop $5
+  IntCmp $3 -1 0 done done
+  StrCmp $5 2 +2
+  StrCmp $5 3 0 done
+  System::Call 'kernel32::DeleteFileW(w r0) i.r3'
+  ${If} $3 != 0
+    System::Call 'shell32::SHChangeNotify(i 4, i 5, w r0, p 0)' ; SHCNE_DELETE
+  ${EndIf}
+  done:
+FunctionEnd
+
 ; SetShellVarContext changes folders, not privileges. Never save a user-owned
 ; link as administrator. If this session has no Explorer token, leave it alone.
 Function ailyRepairPersonalLinks
@@ -158,7 +235,12 @@ Function ailyRepairPersonalLinks
   System::Call 'kernel32::CloseHandle(p r1)'
   StrCmp $2 0 done
   SetShellVarContext current
-  Call ailyVisitLinks
+  Call ailyRemoveStaleDuplicate
+  ${If} $ailyRetargetDir != ""
+  ${AndIf} $ailyRetargetDir != $INSTDIR
+    StrCpy $ailyLinkAction "repair"
+    Call ailyVisitLinks
+  ${EndIf}
   SetShellVarContext all
   System::Call 'advapi32::RevertToSelf() i.r2'
   ${If} $2 == 0
@@ -186,7 +268,6 @@ Function ailyRepairDesktopLinks
   ${AndIf} $ailyRetargetDir != $INSTDIR
     StrCpy $ailyLinkAction "repair"
     Call ailyVisitLinks
-    Call ailyRepairPersonalLinks
   ${EndIf}
   StrCpy $ailyLinkAction "standard"
   StrCpy $ailyDesktopOldExe ""

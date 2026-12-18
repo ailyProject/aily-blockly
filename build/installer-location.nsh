@@ -29,6 +29,7 @@
   Var ailyLinkAction
   Var ailyLinkScope
   Var ailyLinkAppId
+  Var ailyPlainLink
   Var ailyRetargetDir
   Var ailyDesktopOldExe
   Var ailyDesktopNewExe
