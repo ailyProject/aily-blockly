@@ -19,58 +19,120 @@
   Var ailyConfirmDir
   Var ailyOriginalDir
 
+  Var ailySkipOldUninstall
+
+  ; Pick a candidate for the directory page. It is only safe for unattended
+  ; replacement after checking all the other locations and both executables.
+  !macro ailyConsiderDir candidate
+    ${If} $ailyOriginalDir == ""
+    ${AndIf} ${candidate} != ""
+    ${AndIf} ${FileExists} "${candidate}\${APP_EXECUTABLE_FILENAME}"
+      GetFullPathName $R4 "${candidate}"
+      ${If} $R4 == ${candidate}
+        StrCpy $ailyOriginalDir $R4
+      ${EndIf}
+    ${EndIf}
+  !macroend
+
   !macro ailyResolveInstallLocation
     StrCpy $ailyUpgrade "false"
     StrCpy $ailyConfirmDir "false"
+    StrCpy $ailySkipOldUninstall "false"
     StrCpy $ailyOldDir ""
+    StrCpy $ailyOriginalDir ""
     ReadRegStr $R0 HKLM "${UNINSTALL_REGISTRY_KEY}" UninstallString
+    ReadRegStr $R6 HKLM "${UNINSTALL_REGISTRY_KEY}" QuietUninstallString
+    ReadRegStr $R7 HKLM "${UNINSTALL_REGISTRY_KEY}" DisplayIcon
     ${StdUtils.GetParameter} $R1 "D" ""
+    ${If} $R1 != ""
+      ; customInit restored spaces in the path. Without /D the builder's
+      ; implicit Program Files default is not evidence of an installation.
+      StrCpy $R1 $INSTDIR
+    ${EndIf}
     ${If} $perMachineInstallationFolder != ""
     ${OrIf} $R0 != ""
+    ${OrIf} $R6 != ""
+    ${OrIf} $R7 != ""
     ${OrIf} ${FileExists} "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
       StrCpy $ailyUpgrade "true"
     ${ElseIf} ${isUpdated}
-      ; Keep explicit /D deployments to a new, empty target working.
+      ; NsisUpdater starts with --updated. Keep the legacy first-install
+      ; deployment form /S /D=<empty directory> --updated working.
+      ${StdUtils.GetAllParameters} $R2 0
+      StrCpy $R2 $R2 9
       ${If} $R1 == ""
+      ${OrIf} $R2 == "--updated"
+      ${OrIf} ${isForceRun}
         StrCpy $ailyUpgrade "true"
       ${EndIf}
     ${EndIf}
 
     ${If} $ailyUpgrade == "true"
-      ; An uninstaller registered on another drive is useful for suggesting
-      ; the directory, but must never run with a missing or conflicting key.
+      ; Prefer the running client, then the registered uninstall command.
+      !insertmacro ailyConsiderDir $R1
       Push $R0
       Call GetInQuotes
       Pop $R2
       ${StdUtils.GetParentPath} $R3 "$R2"
-      GetFullPathName $R4 "$R3"
-      ${If} $R3 != ""
-      ${AndIf} $R4 == $R3
-      ${AndIf} $R0 == '"$R3\${UNINSTALL_FILENAME}" /allusers'
-      ${AndIf} ${FileExists} "$R2"
-      ${AndIf} ${FileExists} "$R3\${APP_EXECUTABLE_FILENAME}"
-        StrCpy $ailyOldDir $R3
+      ${If} $R0 == '"$R3\${UNINSTALL_FILENAME}" /allusers'
+        !insertmacro ailyConsiderDir $R3
+        ${If} ${FileExists} "$R2"
+        ${AndIf} ${FileExists} "$R3\${APP_EXECUTABLE_FILENAME}"
+          GetFullPathName $R4 "$R3"
+          ${If} $R4 == $R3
+            StrCpy $ailyOldDir $R3
+          ${EndIf}
+        ${EndIf}
+      ${EndIf}
+      !insertmacro ailyConsiderDir $perMachineInstallationFolder
+      Push $R6
+      Call GetInQuotes
+      Pop $R2
+      ${StdUtils.GetParentPath} $R3 "$R2"
+      ${If} $R6 == '"$R3\${UNINSTALL_FILENAME}" /allusers /S'
+        !insertmacro ailyConsiderDir $R3
+      ${EndIf}
+      ; Only the builder's own executable icon identifies an installation.
+      ${StdUtils.GetParentPath} $R3 "$R7"
+      ${If} $R7 == "$R3\${APP_EXECUTABLE_FILENAME},0"
+        !insertmacro ailyConsiderDir $R3
+      ${Else}
+        StrCpy $R7 ""
       ${EndIf}
 
-      ; /D from a packaged client identifies the running copy. Older clients
-      ; pass no hint, so they still need the two registry records to agree.
-      ${If} $ailyOldDir == ""
-      ${OrIf} $perMachineInstallationFolder != $ailyOldDir
-      ${OrIf} $INSTDIR != $ailyOldDir
+      ; A missing record can be repaired. A contradictory record must not be
+      ; silently overridden, even if only one of the copies still exists.
+      ${If} $ailyOriginalDir == ""
+      ${OrIfNot} ${FileExists} "$ailyOriginalDir\${UNINSTALL_FILENAME}"
         StrCpy $ailyConfirmDir "true"
-        ; Prefer the running copy to stale machine-wide registration.
-        ${If} $R1 != ""
-        ${AndIf} ${FileExists} "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
-          StrCpy $ailyOriginalDir $INSTDIR
-        ${ElseIf} $ailyOldDir != ""
-          StrCpy $ailyOriginalDir $ailyOldDir
-        ${ElseIf} $perMachineInstallationFolder != ""
-        ${AndIf} ${FileExists} "$perMachineInstallationFolder\${APP_EXECUTABLE_FILENAME}"
-          StrCpy $ailyOriginalDir $perMachineInstallationFolder
-        ${Else}
-          StrCpy $ailyOriginalDir ""
-        ${EndIf}
-        StrCpy $INSTDIR $ailyOriginalDir
+      ${ElseIf} $R1 != ""
+      ${AndIf} $R1 != $ailyOriginalDir
+        StrCpy $ailyConfirmDir "true"
+      ${ElseIf} $perMachineInstallationFolder != ""
+      ${AndIf} $perMachineInstallationFolder != $ailyOriginalDir
+        StrCpy $ailyConfirmDir "true"
+      ${ElseIf} $R0 != ""
+      ${AndIf} $R0 != '"$ailyOriginalDir\${UNINSTALL_FILENAME}" /allusers'
+        StrCpy $ailyConfirmDir "true"
+      ${ElseIf} $R6 != ""
+      ${AndIf} $R6 != '"$ailyOriginalDir\${UNINSTALL_FILENAME}" /allusers /S'
+        StrCpy $ailyConfirmDir "true"
+      ${ElseIf} $R7 != ""
+      ${AndIf} $R7 != "$ailyOriginalDir\${APP_EXECUTABLE_FILENAME},0"
+        StrCpy $ailyConfirmDir "true"
+      ${EndIf}
+
+      ; The previous uninstaller reads the registry a second time. An
+      ; in-place repair must bypass it even when the directory is certain.
+      ${If} $ailyConfirmDir == "true"
+      ${OrIf} $ailyOldDir == ""
+      ${OrIf} $perMachineInstallationFolder != $ailyOldDir
+        StrCpy $ailySkipOldUninstall "true"
+      ${EndIf}
+      StrCpy $INSTDIR $ailyOriginalDir
+      ${If} $ailyConfirmDir != "true"
+        StrCpy $ailyOldDir $ailyOriginalDir
+      ${Else}
         ${If} $ailyOriginalDir == ""
           ; Mirror electron-builder's per-machine first-install suggestion.
           ; Never treat this suggestion as a verified previous installation.
@@ -111,8 +173,6 @@
           ${EndIf}
           SetSilent normal
         ${EndIf}
-      ${Else}
-        StrCpy $ailyOriginalDir $INSTDIR
       ${EndIf}
     ${EndIf}
     ClearErrors

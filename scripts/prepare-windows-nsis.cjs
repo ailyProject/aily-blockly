@@ -113,7 +113,7 @@ module.exports = function prepareWindowsNsis({ targetPresentableName }) {
     // it during recovery, even after the user confirms the destination.
     patchTemplate(directory, 'installSection.nsh', '74c4dbb4163cdd90ca4850b75d304e916235c882d6af7b5cdad63bffbc977072', text =>
       text.replace(/!insertmacro uninstallOldVersion SHELL_CONTEXT[\s\S]*?(?=SetOutPath \$INSTDIR)/, [
-        '${if} $ailyConfirmDir == "true"',
+        '${if} $ailySkipOldUninstall == "true"',
         '  ${if} $ailyUpgradeInPlace != "true"',
         '    StrCpy $keepShortcuts "false"',
         '  ${endif}',

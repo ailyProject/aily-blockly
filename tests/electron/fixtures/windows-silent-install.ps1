@@ -41,6 +41,61 @@ function Assert-Installed([string]$target, [string]$fallback) {
     if ($shell.CreateShortcut($menu).TargetPath -ne "$target\$Name.exe") { throw "Wrong Start menu shortcut: $menu" }
 }
 
+function Test-LocationRecovery([string]$target, [string]$fallback) {
+    $record = Get-ItemProperty $uninstall
+    $fields = 'UninstallString', 'QuietUninstallString', 'DisplayIcon'
+    $shortcut = (Get-FileHash -LiteralPath $desktop).Hash
+    try {
+        # An older client only sends --updated. Recover from the remaining
+        # machine records, including when both primary entries are missing.
+        foreach ($source in 'UninstallString', 'InstallLocation', 'QuietUninstallString', 'DisplayIcon', 'client') {
+            if ($source -ne 'InstallLocation') {
+                Remove-ItemProperty -LiteralPath $key -Name InstallLocation
+            }
+            foreach ($field in $fields) {
+                if ($field -ne $source) { Remove-ItemProperty -LiteralPath $uninstall -Name $field }
+            }
+            $arguments = '--updated /S'
+            if ($source -eq 'client') { $arguments += ' "/D=' + $target + '"' }
+            Invoke-SilentInstaller $Installer $arguments
+            Assert-Installed $target $fallback
+            $actual = Get-ItemProperty $uninstall
+            foreach ($field in $fields) {
+                if ($actual.$field -ne $record.$field) { throw "Failed to repair $field from $source" }
+            }
+            if ((Get-FileHash -LiteralPath $desktop).Hash -ne $shortcut) { throw "Changed desktop link for $source" }
+            Write-Output "Recovered original location from $source"
+        }
+
+        # A service cannot ask the user. Conflicting paths and an unknown
+        # location must stop before any changes to the installed application.
+        $stamp = (Get-Item -LiteralPath "$target\$Name.exe").CreationTimeUtc
+        foreach ($reason in 'conflict', 'unknown') {
+            if ($reason -eq 'conflict') {
+                Set-ItemProperty -LiteralPath $key -Name InstallLocation -Value $fallback
+            } else {
+                Remove-ItemProperty -LiteralPath $key -Name InstallLocation
+                foreach ($field in $fields) { Remove-ItemProperty -LiteralPath $uninstall -Name $field }
+            }
+            $before = (Get-ItemProperty $key).InstallLocation
+            $process = Start-Process -FilePath $Installer -ArgumentList '--updated /S' -PassThru
+            if (!$process.WaitForExit(30000)) {
+                $process.Kill()
+                throw 'Unattended update waited for an invisible prompt'
+            }
+            if ($process.ExitCode -ne 1459 -or (Get-ItemProperty $key).InstallLocation -ne $before -or
+                (Get-Item -LiteralPath "$target\$Name.exe").CreationTimeUtc -ne $stamp -or
+                (Test-Path -LiteralPath "$fallback\$Name.exe")) {
+                throw "Unattended recovery did not stop safely, exit code $($process.ExitCode)"
+            }
+            Write-Output "Unattended update stopped with $($process.ExitCode) for $reason"
+        }
+    } finally {
+        Set-ItemProperty -LiteralPath $key -Name InstallLocation -Value $target
+        foreach ($field in $fields) { Set-ItemProperty -LiteralPath $uninstall -Name $field -Value $record.$field }
+    }
+}
+
 function Test-DesktopUpgrade([string]$target, [string]$fallback, [string[]]$expected) {
     $before = @{}
     foreach ($link in $expected) { $before[$link] = (Get-FileHash -LiteralPath $link).Hash }
@@ -66,33 +121,7 @@ function Test-Installation([string]$target, [string[]]$commands, [string]$fallba
             if ($shell.CreateShortcut($desktop).TargetPath -ne "$target\$Name.exe") { throw "Wrong desktop shortcut: $desktop" }
         }
         if ($TestDesktop) {
-            # Neither an inferred old folder nor the first-install default is
-            # permission to continue without an interactive confirmation.
-            if (![Environment]::UserInteractive) {
-                $stamp = (Get-Item -LiteralPath "$target\$Name.exe").CreationTimeUtc
-                $command = (Get-ItemProperty $uninstall).UninstallString
-                Remove-ItemProperty -LiteralPath $key -Name InstallLocation
-                try {
-                    foreach ($suggestion in 'previous', 'default') {
-                        if ($suggestion -eq 'default') {
-                            Remove-ItemProperty -LiteralPath $uninstall -Name UninstallString
-                        }
-                        $process = Start-Process -FilePath $Installer -ArgumentList '--updated /S' -PassThru
-                        if (!$process.WaitForExit(30000)) {
-                            $process.Kill()
-                            throw 'Unattended update waited for an invisible prompt'
-                        }
-                        if ($process.ExitCode -ne 1459 -or (Get-ItemProperty $key).InstallLocation -or
-                            (Get-Item -LiteralPath "$target\$Name.exe").CreationTimeUtc -ne $stamp) {
-                            throw "Unattended recovery did not stop safely, exit code $($process.ExitCode)"
-                        }
-                        Write-Output "Unattended update stopped with $($process.ExitCode) for the $suggestion folder"
-                    }
-                } finally {
-                    Set-ItemProperty -LiteralPath $key -Name InstallLocation -Value $target
-                    Set-ItemProperty -LiteralPath $uninstall -Name UninstallString -Value $command
-                }
-            }
+            if (![Environment]::UserInteractive) { Test-LocationRecovery $target $fallback }
 
             # Simulate a user-created second launcher with custom arguments.
             $link = $shell.CreateShortcut($personal)
