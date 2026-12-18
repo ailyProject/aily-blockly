@@ -82,5 +82,23 @@ function createMainNetworkEndpointSelection({ resources, showChooser } = {}) {
     selections.add(selection);
     return selection;
 }
+// The default policy only selects the single built-in Internet resource.
+// Session ownership is still checked by the same Main boundary and provider.
+function createMainInternetSelection(endpointId) {
+    const endpointIds = Object.freeze([identifier(endpointId)]);
+    const selection = Object.freeze({
+        endpointIds,
+        async chooseEndpoints({ choices }, signal, requireCurrentAuthority) {
+            requireCurrentAuthority();
+            signal.throwIfAborted();
+            if (choices.length !== 1 || choices[0].endpointId !== endpointId) throw new Error('Internet resource changed');
+
+            return { outcome: 'selected', resourceIds: endpointIds };
+        },
+    });
+    selections.add(selection);
+    return selection;
+}
+
 function isMainNetworkEndpointSelection(value) { return !!value && selections.has(value); }
-module.exports = { createMainNetworkEndpointSelection, isMainNetworkEndpointSelection };
+module.exports = { createMainNetworkEndpointSelection, createMainInternetSelection, isMainNetworkEndpointSelection };

@@ -1,7 +1,7 @@
 'use strict';
 const path = require('node:path');
 const { CONFIG_FILE_NAME, readMainNetworkHostConfiguration } = require('./subapp-network-host-config');
-const { createMainNetworkEndpointSelection } = require('./subapp-network-endpoint-selection');
+const { createMainNetworkEndpointSelection, createMainInternetSelection } = require('./subapp-network-endpoint-selection');
 const { createMainNetworkNativeChooser } = require('./subapp-network-native-chooser');
 const { createMainNetworkHostBoundary } = require('./subapp-network-host-boundary');
 const { createMainNetworkProviderOwner } = require('./subapp-network-provider-owner');
@@ -20,11 +20,21 @@ function registerConfiguredMainNetworkHostHandlers({ ipcMain, app, dialog, getMa
     let host = null, providerOwner = null, disposed = false, unavailableReason = null;
     const ready = Promise.resolve().then(async () => {
         const protocol = await loadProtocol();
+        // An explicit policy (including disabled or malformed) takes precedence.
+        // Only absence of a policy selects the desktop's public Internet resource.
+        const endpointId = protocol.PUBLIC_INTERNET_ENDPOINT;
+        const internet = { internet: true, endpoints: [], routes: [{ endpointId, internet: true }] };
         let configuration = null;
-        try { configuration = await readMainNetworkHostConfiguration(configurationPath); }
+        try { configuration = await readMainNetworkHostConfiguration(configurationPath, internet); }
         catch { unavailableReason = 'invalid-normal-configuration'; onError(unavailableReason); }
-        const showChooser = createMainNetworkNativeChooser({ dialog, getMainWindow });
-        const selection = configuration && showChooser ? createMainNetworkEndpointSelection({ resources: configuration.resources, showChooser }) : null;
+
+        let selection = null;
+        if (configuration === internet) selection = createMainInternetSelection(endpointId);
+        else if (configuration) {
+            const showChooser = createMainNetworkNativeChooser({ dialog, getMainWindow });
+            if (showChooser) selection = createMainNetworkEndpointSelection({ resources: configuration.resources, showChooser });
+        }
+
         if (selection && typeof resolveOriginalOwnerNetworkControl === 'function' && typeof prepareLaunch === 'function' && typeof MessageChannelMain === 'function') {
             providerOwner = createMainNetworkProviderOwner({ prepareLaunch, configuration, MessageChannelMain, resolveOriginalOwnerNetworkControl,
                 onBindingState: state => {

@@ -65,11 +65,11 @@ function canonicalDnsName(value) {
     return typeof value === 'string' && value.length >= 1 && value.length <= 253 && value === value.toLowerCase()
         && value.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(label));
 }
-async function readMainNetworkHostConfiguration(configurationPath) {
+async function readMainNetworkHostConfiguration(configurationPath, missing = null) {
     if (typeof configurationPath !== 'string') throw new TypeError('Normal Main configuration path is required');
     let bytes;
     try { bytes = await fs.readFile(configurationPath); }
-    catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+    catch (error) { if (error.code === 'ENOENT') return missing; throw error; }
     return parseMainNetworkHostConfiguration(bytes);
 }
 module.exports = { CONFIG_FILE_NAME, parseMainNetworkHostConfiguration, readMainNetworkHostConfiguration };
