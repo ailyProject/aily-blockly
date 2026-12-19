@@ -49,6 +49,10 @@ export function rejectAbsLiveRequest(operation: string, input: Record<string, an
       return null;
     }
     assertGenerationRequest(input);
+    if (['abs_validate', 'abs_apply'].includes(operation)
+      && (Object.hasOwn(input, 'changeEvidence') || Object.hasOwn(input, 'changeEvidenceHash'))) {
+      throw new AbsSyncError('ABS_REQUEST_INVALID', 'Workspace change evidence is not an ABS operation parameter.');
+    }
     if (operation === 'abs_recovery' && input['action'] === 'candidate_capture') {
       readMergedAuthorSources(input['mergedAuthorSources']);
       if (input['replacementVersion'] !== undefined && typeof input['replacementVersion'] !== 'boolean')

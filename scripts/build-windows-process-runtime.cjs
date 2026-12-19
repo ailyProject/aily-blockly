@@ -236,6 +236,10 @@ function smokePackaged(context) {
     const owned = require(path.join(process.argv[1], 'app.asar/electron/owned-process.js'));
     const native = owned.runtime();
     assert(native, 'Packaged Windows native module did not load');
+    const system = require(path.join(process.argv[1], 'child/scripts/system-boot-id.js'));
+    const bootId = 'win32:' + native.binding.bootId();
+    assert(system.isSystemBootId(bootId), 'Packaged native boot identity is invalid');
+    assert.equal(system.getSystemBootId(), bootId);
 
     const descriptor = path.join(process.argv[2], process.pid + '.json');
     const instanceId = 'a'.repeat(32);

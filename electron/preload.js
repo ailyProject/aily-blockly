@@ -19,8 +19,8 @@ const { openProjectSyncStorageBridge, PROJECT_SYNC_STORAGE_VERSION } = require("
 const { rootAttachment, storageExecutor } = require('./project-file-lock-owner');
 const { selectProjectWorkspaceModeBridge } = require('./project-workspace-mode');
 const { copyProjectDirectory, copyCoderTemplateDirectory, copyRecoveryProjectDirectory, importProjectDirectory, isIndependentCoderCopy } = require("./project-file-copy");
-const { publishArduinoGeneratedCode, patchBuildMetadata, captureBuildSource, canReuseBlocklyUpload, canReuseCoderUpload, inspectBlocklyCompileProof, GENERATED_SOURCE_ARCHIVE_VERSION,
-    prepareBuildExecution, requiresIsolatedBuildRecovery, abandonPreparedPreprocess, resolveBuildExecution, resolveBuildExecutionInWorker, resolveBuildProjectPath, inspectBuildExecution, cancelBuildExecution,
+const { publishArduinoGeneratedCode, patchBuildMetadata, captureBuildSource, createUploadVerificationBridge, canReuseCoderUpload, inspectBlocklyCompileProof, GENERATED_SOURCE_ARCHIVE_VERSION,
+    prepareBuildExecution, requiresIsolatedBuildRecovery, abandonPreparedPreprocess, readSharedBuildFirmware, resolveBuildProjectPath, inspectBuildExecution, cancelBuildExecution,
     sharedBuildExecutionVersion, ISOLATED_BUILD_EXECUTION_VERSION } = require('./build-workspace-publication');
 const recoveryReceipts = require('./project-recovery-receipts').createProjectRecoveryReceipts(process.env.AILY_APPDATA_PATH);
 const saveIdentities = require('./project-save-identities').createProjectSaveIdentities(process.env.AILY_APPDATA_PATH);
@@ -637,24 +637,19 @@ contextBridge.exposeInMainWorld("electronAPI", {
     publishArduinoGeneratedCode,
     patchBuildMetadata,
     captureBuildSource,
-    canReuseBlocklyUpload: async config => canReuseBlocklyUpload(await withInstalledBlocklyBuildInputs(config)),
+    ...createUploadVerificationBridge(withInstalledBlocklyBuildInputs),
     canReuseCoderUpload,
     inspectBlocklyCompileProof: async config => inspectBlocklyCompileProof(await withInstalledBlocklyBuildInputs(config)),
     isolatedBuildExecutionVersion: ISOLATED_BUILD_EXECUTION_VERSION,
     ...(sharedBuildExecutionVersion === 1 ? {
       sharedBuildExecutionVersion,
       clearSharedBuildCache: (projectPath, options) => ipcRenderer.invoke('clear-shared-blockly-build', projectPath, options),
-      readSharedBuildFirmware: (execution, filename) => new Uint8Array(
-        require(require('./child-script-path').childScriptPath('shared-build-firmware.js')).readSharedBuildFirmware(execution, filename)),
+      readSharedBuildFirmware,
     } : {}),
     prepareBuildExecution: async (config, workspace, operation) =>
       prepareBuildExecution(await withInstalledBlocklyBuildInputs(config), workspace, operation),
     requiresIsolatedBuildRecovery,
     abandonPreparedPreprocess,
-    resolveBuildExecution: (projectPath, liveConfig) => liveConfig
-      ? withInstalledBlocklyBuildInputs({ ...liveConfig, currentProjectPath: projectPath }).then(config => resolveBuildExecution(projectPath, config))
-      : resolveBuildExecution(projectPath),
-    resolveBuildExecutionInWorker,
     resolveBuildProjectPath,
     inspectBuildExecution,
     cancelBuildExecution,
@@ -799,6 +794,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
     nativeSaveReceiptVersion: 2,
     projectProgramPublicationVersion: 1,
     captureProjectAttachment: (projectPath) => rootAttachment(realpathSync.native(projectPath)),
+    coderWorkspace: (projectPath, request, assertCurrent, send) =>
+      require('./coder-workspace').coderWorkspace(projectPath, request, assertCurrent, send),
     captureCoderSourceVersion: (projectPath, file) => require('./coder-source-access').captureCoderSourceVersion(projectPath, file),
     withCoderSourceWrite: (projectPath, file, version, assertCurrent, send) => require('./coder-source-access')
       .withCoderSourceWrite(projectPath, file, version, assertCurrent, send),

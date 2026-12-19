@@ -143,17 +143,19 @@ describe('Credit quota contract', () => {
     })).toBeUndefined();
   });
 
-  it('shows the Free balance with micros precision', () => {
-    expect(formatCreditQuota(normalizeAuthCreditSnapshot(payload)!, 'en-US')).toBe('29.99329/30 Credit');
-    expect(formatCreditQuota(normalizeAuthCreditSnapshot({ ...payload, available_micros: 1 })!, 'en-US'))
-      .toBe('0.000001/30 Credit');
-    expect(formatCreditQuota(normalizeAuthCreditSnapshot({ ...payload, available_micros: 0 })!, 'en-US'))
-      .toBe('0/30 Credit');
+  it('rounds only the available balance to at most three decimal places', () => {
+    const snapshot = normalizeAuthCreditSnapshot(payload)!;
+    expect(formatCreditQuota(snapshot, 'en-US')).toBe('29.993/30 Credit');
+    expect(formatCreditQuota({ ...snapshot, available_micros: 499 }, 'en-US')).toBe('0/30 Credit');
+    expect(formatCreditQuota({ ...snapshot, available_micros: 500 }, 'en-US')).toBe('0.001/30 Credit');
+    expect(formatCreditQuota({ ...snapshot, available_micros: 0 }, 'en-US')).toBe('0/30 Credit');
+    expect(formatCreditQuota({ ...snapshot, included_granted_micros: 30_123_456 }, 'en-US'))
+      .toBe('29.993/30.123456 Credit');
   });
 
   it('uses available balance without subtracting the hold a second time', () => {
     expect(formatCreditQuota(normalizeAuthCreditSnapshot({ ...payload, reserved_micros: 1_000_000 })!, 'en-US'))
-      .toBe('29.99329/30 Credit');
+      .toBe('29.993/30 Credit');
   });
 
   it('shows Pro infinity only as a display policy', () => {
@@ -183,12 +185,12 @@ describe('Credit quota contract', () => {
 
   it('prefers the current ledger plan over a stale profile plan', () => {
     expect(formatCreditQuota(normalizeAuthCreditSnapshot(payload)!, 'en-US', 'pro'))
-      .toBe('29.99329/30 Credit');
+      .toBe('29.993/30 Credit');
   });
 
   it('does not invent a denominator or reset time for a missing included bucket', () => {
     const snapshot = normalizeAuthCreditSnapshot({ ...payload, included_granted_micros: null, next_reset_at: null })!;
-    expect(formatCreditQuota(snapshot, 'en-US')).toBe('29.99329 Credit');
+    expect(formatCreditQuota(snapshot, 'en-US')).toBe('29.993 Credit');
     expect(snapshot.next_reset_at).toBeNull();
   });
 
@@ -544,10 +546,19 @@ describe('User center Credit rendering', () => {
   });
 
   it('renders the Credit snapshot instead of legacy benefits or service tier', () => {
-    expect(fixture.nativeElement.querySelector('.user-data .value').textContent).toContain('29.99329/30 Credit');
+    expect(fixture.nativeElement.querySelector('.user-data .value').textContent).toContain('29.993/30 Credit');
     expect(fixture.nativeElement.textContent).not.toContain('22/30');
     expect(fixture.componentInstance.isProPlanSubscriber).toBeFalse();
     expect(fixture.componentInstance.displayCreditResetDate).toContain('09/15');
+  });
+
+  it('rounds the displayed balance after a refresh without changing the snapshot', () => {
+    snapshots.next({ quotaInfoSnapshot: normalizeAuthQuotaInfoSnapshotPayload({
+      ...payload, available_micros: 297_502_668, included_granted_micros: 300_000_000,
+    }) });
+    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('.user-data .value').textContent.trim()).toBe('297.503/300 Credit');
+    expect(fixture.componentInstance.creditSnapshot?.available_micros).toBe(297_502_668);
   });
 
   it('updates the existing panel after a new snapshot and shows Pro infinity', () => {

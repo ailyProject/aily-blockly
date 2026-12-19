@@ -34,6 +34,79 @@ describe('shared project tools route by project mode', () => {
       execute: (operation: string, params = {}, path = '/coder') => service.executeOperation({ operation, params, path }) };
   }
 
+  let originalFs: any;
+  beforeEach(() => { originalFs = window['fs']; });
+  afterEach(() => { window['fs'] = originalFs; });
+
+  function installFixture() {
+    const f = fixture();
+    const request = { toolId: 'aily-coder-editor', tool: 'coder_library_install',
+      context: { developmentMode: 'coder', workspaceRoot: '/coder' } };
+    const attachment = { version: 1, root: '/coder', identity: { dev: '1', ino: '2', birthtimeNs: '3' } };
+    window['fs'] = { captureProjectAttachment: () => attachment };
+    const environment = { project: '/coder', status: 'completed', current: true, requestId: 'original', attachment };
+    const library = { ready: true };
+    const response = { ok: true, toolId: request.toolId, tool: request.tool,
+      result: { ok: true, library, dependencyEnvironment: environment } };
+    const recover = jasmine.createSpy('recover').and.resolveTo(true);
+    const capture = jasmine.createSpy('capture').and.returnValue(recover);
+    f.service.coderRuntime.captureLibraryInstallRecovery = capture;
+    f.service.configService.isCoderProduct = () => true;
+    const rpc = jasmine.createSpy('rpc').and.resolveTo(response);
+    f.service.subappAgentBridgeService = { execute: rpc };
+    return { request, response, environment, library, rpc, capture, recover,
+      install: () => f.execute('subapp_agent_call', request) };
+  }
+
+  it('waits for Coder dependency recovery and preserves the original install history receipt', async () => {
+    const f = installFixture();
+    const result = await f.install();
+    expect(f.capture).toHaveBeenCalledOnceWith('/coder');
+    expect(f.capture).toHaveBeenCalledBefore(f.rpc);
+    expect(f.rpc).toHaveBeenCalledBefore(f.recover);
+    expect(f.recover).toHaveBeenCalledTimes(1);
+    expect(result.result.projectDependencies.ready).toBeTrue();
+    expect(result.result.dependencyEnvironment).toBe(f.environment);
+    expect(result.result.library).toBe(f.library);
+  });
+
+  it('keeps install success distinct from a failed or unconfirmed project preparation', async () => {
+    const f = installFixture();
+    f.recover.and.rejectWith(new Error('old opening cancelled'));
+    const result = await f.install();
+    expect(result.ok).toBeTrue();
+    expect(result.result.library.ready).toBeTrue();
+    expect(result.result.dependencyEnvironment).toBe(f.environment);
+    expect(result.result.projectDependencies.ready).toBeFalse();
+    expect(result.result.projectDependencies.message).toContain('Do not repeat');
+    expect(f.rpc).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores unrelated RPCs and refuses stale, wrong-project or unsuccessful install receipts', async () => {
+    const f = installFixture();
+    f.request.context.developmentMode = 'blockly';
+    expect(await f.install()).toBe(f.response);
+    f.request.context.developmentMode = 'coder';
+    f.request.tool = 'coder_library_search';
+    expect(await f.install()).toBe(f.response);
+    expect(f.capture).not.toHaveBeenCalled();
+    f.request.tool = f.response.tool;
+    f.environment.current = false;
+    expect((await f.install()).result.projectDependencies.ready).toBeFalse();
+    f.environment.current = true;
+    f.environment.project = '/other';
+    expect((await f.install()).result.projectDependencies.ready).toBeFalse();
+    f.environment.project = '/coder';
+    f.environment.status = 'restored';
+    expect((await f.install()).result.projectDependencies.ready).toBeFalse();
+    f.environment.status = 'completed';
+    f.environment.attachment = { ...f.environment.attachment, root: '/replaced' };
+    expect((await f.install()).result.projectDependencies.ready).toBeFalse();
+    f.library.ready = false;
+    expect(await f.install()).toBe(f.response);
+    expect(f.recover).not.toHaveBeenCalled();
+  });
+
   it('reads board identity using Coder readiness even without Blockly state', async () => {
     const f = fixture();
     const result = await f.execute('get_board_config', { section: 'pins' });

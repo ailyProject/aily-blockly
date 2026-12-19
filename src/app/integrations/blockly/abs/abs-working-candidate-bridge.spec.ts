@@ -1,6 +1,7 @@
 import { absMapJson } from './abs-map-json';
 import { BlocklyLiveOperationBridgeService } from '@integration/automation/public-api';
 import { AbsGenerationToolsService } from './abs-generation-tools.service';
+import { assertWorkspaceApplyEvidence } from './abs-change-evidence';
 import { AbsWorkspaceSyncService } from './abs-workspace-sync.service';
 import { absJson, createAbsProjection, hashAbsText } from './abs-identity-map';
 import { AbsSyncError } from './abs-state';
@@ -45,9 +46,21 @@ describe('R3 Working candidate real bridge receipt composition', () => {
     const lock = jasmine.createSpy('no candidate re-archive').and.callFake(() => {
       throw new Error('A fixed immutable candidate must not start a legacy archive write');
     });
+    const executor = { version: 1, hostPid: 101, storagePid: 102, instanceId: 'bridge-test',
+      processIdentity: 'test-process', bootId: 'test-boot' };
     window['fs'] = { projectSyncStorageVersion: 2,
-      openProjectSyncStorage: async (_path: string, guard: () => void) => ({ attachment,
-        read: async (key: string) => { guard(); reads.push(key); return files.get(key) ?? null; }, withLock: lock }) } as any;
+      openProjectSyncStorage: async (_path: string, guard: () => void) => ({ attachment, executor,
+        read: async (key: string) => { guard(); reads.push(key); return files.get(key) ?? null; },
+        withLock: operation => new Promise((resolve, reject) => operation({
+          attachment, executor, read: async key => files.get(key) ?? null,
+          replace: async (key, expected, content) => {
+            guard();
+            if (!key.startsWith('recoveries/application-writer-')) return lock();
+            if (expected !== null || files.has(key)) return false;
+            files.set(key, content); return true;
+          },
+        }, result => result.ok ? resolve(result.value) : reject(result.error))),
+      }) } as any;
     const sync: any = Object.create(AbsWorkspaceSyncService.prototype);
     sync.context = () => ({ path: project, scope, assertCurrent: () => {} });
     let ready = false;
@@ -60,13 +73,60 @@ describe('R3 Working candidate real bridge receipt composition', () => {
     const tools = new AbsGenerationToolsService(sync);
     const bridge: any = Object.create(BlocklyLiveOperationBridgeService.prototype);
     bridge.absGenerationTools = tools;
-    bridge.projectService = { currentProjectPath: project,
+    bridge.projectService = { currentProjectPath: project, captureCurrentProjectGuard: () => () => true,
       ensureBlocklyLibraryRuntimeReady: jasmine.createSpy('actual runtime admission').and.callFake(async () => { ready = true; }),
       getBlocklyLibraryRuntimeFingerprint: jasmine.createSpy('runtime fingerprint').and.resolveTo(fingerprint) };
     bridge.ngZone = { runOutsideAngular: (run: () => unknown) => run() };
     bridge.emitLiveOperationProgress = () => {};
-    return { bridge, tools, sync, request, source: projection.abs, projection, workingCandidate, lock, reads };
+    const changeEvidence = { version: 1, base: { document: absJson(projection.document), abs: projection.abs,
+      map: absMapJson(projection.map), contracts: absJson(projection.contracts), scope: record.scope,
+      attachment, published: null }, steps: [] };
+    return { bridge, tools, sync, request, source: projection.abs, projection, workingCandidate, lock, reads, changeEvidence, files };
   }
+
+  it('prepares workspace evidence without any Agent history and binds the original reservation', async () => {
+    const f = await fixture();
+    f.files.clear();
+    const input = { ...f.request, abs: f.source }, workspace = { changeEvidence: f.changeEvidence };
+    const result = await f.bridge.executeAbsCandidateValidation(input, workspace);
+    expect(result.ok).withContext(JSON.stringify(result)).toBeTrue();
+    expect(result.receipt.changeEvidenceHash).toBe(await hashAbsText(absJson(f.changeEvidence)));
+    expect(result.receipt.changeEvidence).toBeUndefined();
+    const writer = JSON.parse([...f.files.values()][0]);
+    expect(writer.kind).toBe('validated-writer');
+    expect(writer.validationHash).toBe(await hashAbsText(absJson(result.receipt)));
+    const commit = { version: 2, requestId: f.request.requestId, abs: f.source, validation: result.receipt };
+    const incorrect = { changeEvidence: { ...f.changeEvidence, steps: [{ kind: 'replace', source: f.source }] } };
+    await assertWorkspaceApplyEvidence(result.receipt, workspace, f.source);
+    await expectAsync(assertWorkspaceApplyEvidence(result.receipt, workspace, f.source + 'changed')).toBeRejected();
+    for (const request of [undefined, {}, incorrect]) {
+      await expectAsync(assertWorkspaceApplyEvidence(result.receipt, request, f.source)).toBeRejected();
+      const rejected = await f.bridge.executeAbsApply(commit, undefined, request);
+      expect(rejected.code).toBe('ABS_REQUEST_INVALID');
+    }
+    expect(f.sync.applyGeneration).not.toHaveBeenCalled();
+    expect(f.reads).toEqual([]);
+  });
+
+  it('rejects missing or forged workspace evidence before reading history or preparing runtime', async () => {
+    const f = await fixture(), input = { ...f.request, abs: f.source }, base = f.changeEvidence.base;
+    for (const changeEvidence of [undefined, null, { ...f.changeEvidence, owner: 'unexpected' },
+      { ...f.changeEvidence, base: { ...base, attachment: { ...base.attachment, root: '/different' } } },
+      { ...f.changeEvidence, base: { ...base, scope: { kind: 'pages', pageIds: ['other'] } } },
+      { ...f.changeEvidence, base: { ...base, abs: base.abs + 'changed' } },
+      { ...f.changeEvidence, steps: [{ kind: 'replace', source: 'different' }] },
+      { ...f.changeEvidence, steps: [{ kind: 'splices', edits: [{ start: 0, end: 100000, text: '' }] }] }]) {
+      const rejected = await f.bridge.executeAbsCandidateValidation(input, { changeEvidence });
+      expect(rejected.ok).withContext(JSON.stringify(changeEvidence)).toBeFalse();
+    }
+    for (const forged of [{ changeEvidence: f.changeEvidence }, { changeEvidenceHash: await hashAbsText(absJson(f.changeEvidence)) }]) {
+      const rejected = await f.bridge.executeAbsCandidateValidation({ ...input, ...forged });
+      expect(rejected.code).toBe('ABS_REQUEST_INVALID');
+    }
+    expect(f.reads).toEqual([]);
+    expect(f.bridge.projectService.ensureBlocklyLibraryRuntimeReady).not.toHaveBeenCalled();
+    expect(f.sync.validateGeneration).not.toHaveBeenCalled();
+  });
 
   it('prepares runtime for a fixed ref and attaches the real bridge fingerprint without a legacy archive', async () => {
     const f = await fixture();

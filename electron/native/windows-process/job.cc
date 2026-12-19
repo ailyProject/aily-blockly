@@ -6,6 +6,7 @@
 #include <node_api.h>
 #include <windows.h>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -121,6 +122,35 @@ static napi_value identity(napi_env env,napi_callback_info info){
   HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);if(!process)return fail(env,"OpenProcessIdentity");FILETIME c,e,k,u;BOOL ok=GetProcessTimes(process,&c,&e,&k,&u);CloseHandle(process);if(!ok)return fail(env,"GetProcessTimes");
   auto value=std::to_string(((uint64_t)c.dwHighDateTime<<32)|c.dwLowDateTime);api.napi_create_string_utf8(env,value.c_str(),value.size(),&result);return result;
 }
+// SystemBootEnvironmentInformation starts with BootIdentifier. Keep the GUID
+// field order used by System.Guid so existing Job and workspace records match.
+static napi_value bootId(napi_env env, napi_callback_info) {
+  using Query = LONG (NTAPI *)(ULONG, PVOID, ULONG, PULONG);
+  const auto ntdll = GetModuleHandleW(L"ntdll.dll");
+  const auto queryInfo = ntdll ? reinterpret_cast<Query>(GetProcAddress(ntdll, "NtQuerySystemInformation")) : nullptr;
+  if (!queryInfo) {
+    api.napi_throw_error(env, "BOOT_QUERY_UNAVAILABLE", "NtQuerySystemInformation is unavailable");
+    return nullptr;
+  }
+
+  struct { GUID id; ULONGLONG tail[2]; } data = {};
+  ULONG returned = 0;
+  constexpr ULONG systemBootEnvironmentInformation = 90;
+  if (queryInfo(systemBootEnvironmentInformation, &data, sizeof(data), &returned) != 0 || returned < sizeof(GUID)) {
+    api.napi_throw_error(env, "BOOT_QUERY_FAILED", "Could not read the kernel boot identifier");
+    return nullptr;
+  }
+
+  const auto& id = data.id;
+  const auto* bytes = id.Data4;
+  char value[37];
+  std::snprintf(value, sizeof(value), "%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+    id.Data1, id.Data2, id.Data3, bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]);
+  napi_value result;
+  api.napi_create_string_utf8(env, value, NAPI_AUTO_LENGTH, &result);
+  return result;
+}
+
 static napi_value removeDescriptor(napi_env env,napi_callback_info info){
   napi_value args[3],result;size_t count=3;api.napi_get_cb_info(env,info,&count,args,nullptr,nullptr);bool removed=false;
   if(count!=3){api.napi_throw_error(env,nullptr,"Descriptor identity required");return nullptr;}
@@ -205,6 +235,6 @@ NAPI_MODULE_INIT(){
 #define LOAD(name) api.name=(decltype(api.name))GetProcAddress(host,#name);if(!api.name)return nullptr;
   APIS(LOAD)
 #undef LOAD
-  const struct{const char* name;napi_callback callback;} methods[]={{"create",create},{"openBuildJob",openBuildJob},{"buildHostState",buildHostState},{"query",query},{"terminate",terminate},{"release",release},{"identity",identity},{"removeDescriptor",removeDescriptor},{"archiveEmptyProjectLock",archiveEmptyProjectLock}};
+  const struct{const char* name;napi_callback callback;} methods[]={{"create",create},{"openBuildJob",openBuildJob},{"buildHostState",buildHostState},{"query",query},{"terminate",terminate},{"release",release},{"identity",identity},{"bootId",bootId},{"removeDescriptor",removeDescriptor},{"archiveEmptyProjectLock",archiveEmptyProjectLock}};
   for(auto method:methods){napi_value fn;api.napi_create_function(env,method.name,NAPI_AUTO_LENGTH,method.callback,nullptr,&fn);api.napi_set_named_property(env,exports,method.name,fn);}return exports;
 }

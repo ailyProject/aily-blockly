@@ -781,10 +781,86 @@ test('the asynchronous preload adapter captures inputs off the renderer thread a
     const pending = bridge.prepareBuildExecution(f.config);
     assert.equal(typeof pending.then, 'function');
     const config = await pending; complete(config);
-    assert.equal(bridge.canReuseBlocklyUpload(f.config), true);
+    const verifier = bridge.createUploadVerificationBridge(async config => config);
+    assert.equal(await verifier.canReuseBlocklyUpload(f.config), true);
     assert.equal(bridge.inspectBuildExecution(f.root, 'original-request').status, 'completed');
     f.put('project.abi', 'edited after host restart');
-    assert.equal(bridge.resolveBuildExecution(f.root), null);
+    assert.equal(verifier.resolveBuildExecution(f.root), null);
+});
+
+test('upload verification checks live inputs in a worker and keeps the exact build identity', async t => {
+    const f = sharedFixture(t);
+    const { createUploadVerificationBridge, readSharedBuildFirmware } = require('../electron/build-workspace-publication');
+    const bridge = createUploadVerificationBridge(async config => {
+        assert.equal(config.currentProjectPath, f.root);
+        return config;
+    });
+    const request = f.prepare('upload-live');
+    complete(request);
+    const original = bridge.resolveBuildExecution(f.root);
+    const pending = bridge.resolveBuildExecution(f.root, f.config, randomUUID());
+    assert.equal(typeof pending.then, 'function');
+    assert.deepEqual(await pending, original);
+    assert.deepEqual(await bridge.resolveBuildExecutionInWorker(f.root), original);
+    const inspection = await bridge.inspectBuildExecutionInWorker(f.root, 'upload-live', randomUUID());
+    assert.deepEqual(inspection.result, original);
+    assert.equal(inspection.buildInput.abiHash, request.execution.abiHash);
+    for (const changed of [{ code: 'edited canvas' }, { projectMacros: [] }, { generatedArtifacts: [] },
+        { boardModule: '@aily-project/board-different' }]) {
+        assert.equal(await bridge.resolveBuildExecution(f.root, { ...f.config, ...changed }), null);
+    }
+    assert.equal(await bridge.canReuseBlocklyUpload({ ...f.config, code: 'stale' }), false);
+    const firmware = path.join(original.buildPath, 'firmware.bin');
+    assert.deepEqual(Buffer.from(await readSharedBuildFirmware(original, firmware)), Buffer.from('trusted firmware'));
+    await assert.rejects(readSharedBuildFirmware({ ...original, executionId: randomUUID() }, firmware), { code: 'BUILD_ARTIFACT_STALE' });
+    f.put('node_modules/@aily-project/lib-test/src/library.h', 'changed library');
+    assert.equal(await bridge.canReuseBlocklyUpload(f.config), false);
+    assert.equal((await bridge.inspectBuildExecutionInWorker(f.root, 'upload-live')).result, undefined);
+});
+
+test('upload verification rejects an older worker that accepted the request but ignored live inputs', async t => {
+    const { createUploadVerificationBridge } = require('../electron/build-workspace-publication');
+    const bridge = createUploadVerificationBridge(async config => config);
+    t.mock.method(require('node:child_process'), 'fork', () => {
+        const worker = new (require('node:events').EventEmitter)();
+        worker.send = request => {
+            assert.equal(request.config.code, 'unsaved');
+            worker.emit('message', { ok: true, execution: { buildRequestId: 'old' } });
+        };
+        return worker;
+    });
+    await assert.rejects(bridge.canReuseBlocklyUpload({ currentProjectPath: '/project', code: 'unsaved' }),
+        /cannot verify live Blockly inputs/);
+});
+
+test('cancel one upload lookup before dependency resolution or during worker IO without touching another lookup', async t => {
+    const f = sharedFixture(t);
+    const { createUploadVerificationBridge } = require('../electron/build-workspace-publication');
+    complete(f.prepare('cancel-lookup'));
+    const id = randomUUID();
+    let release;
+    const wait = new Promise(resolve => { release = resolve; });
+    const bridge = createUploadVerificationBridge(async config => { await wait; return config; });
+    const cp = require('node:child_process');
+    const forkSpy = t.mock.method(cp, 'fork');
+    const pending = bridge.canReuseBlocklyUpload(f.config, id);
+    await assert.rejects(bridge.resolveBuildExecutionInWorker(f.root, id), /duplicate/);
+    bridge.cancelUploadVerification(id);
+    await assert.rejects(pending, { name: 'AbortError' });
+    release();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(forkSpy.mock.callCount(), 0);
+
+    const first = bridge.resolveBuildExecutionInWorker(f.root, id);
+    const worker = forkSpy.mock.calls[0].result;
+    const exited = new Promise(resolve => worker.once('exit', resolve));
+    const second = bridge.resolveBuildExecutionInWorker(f.root, randomUUID());
+    bridge.cancelUploadVerification(id);
+    await assert.rejects(first, { name: 'AbortError' });
+    await exited;
+    assert.equal(worker.killed, true);
+    assert.equal((await second).buildRequestId, 'cancel-lookup');
+    assert.equal(await bridge.canReuseBlocklyUpload(f.config, id), true);
 });
 
 test('the worker retires only the exact unstarted preprocess relinquished by its caller', async t => {

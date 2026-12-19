@@ -140,6 +140,98 @@ describe('original project admission settlement', () => {
     expect([...files.keys()].filter(key => key.startsWith('recoveries/operation-')).length).toBe(1);
   });
 
+  for (const failure of ['EIO', 'ABS_COMMIT_UNCERTAIN', 'published', 'missing-index', 'bad-snapshot',
+    'lost-writer', 'already-staged', 'read-error', 'receipt-error'] as const) {
+    it(`settles a live application pointer fault only for an intact unpublished prefix (${failure})`, async () => {
+      const key = await applicationRequestKey(requestId), source = applyParams().abs;
+      const candidateHash = await hashAbsText(source);
+      const withLock = port.withLock.bind(port);
+      const error = Object.assign(Error('operation pointer failed'), { code: failure === 'ABS_COMMIT_UNCERTAIN' ? failure : 'EIO' });
+      let faulted = false;
+      port = { ...port, withLock: operation => withLock(storage => operation({ ...storage,
+        read: async name => {
+          if (faulted && failure === 'read-error' && name === 'operation.json') throw Error('cannot inspect pointer');
+          return storage.read(name);
+        },
+        replace: async (...args) => {
+          if (failure === 'receipt-error' && args[0].startsWith('recoveries/admission-')) throw Error('cannot retain proof');
+          if (args[0] !== 'operation.json' || faulted) return storage.replace(...args);
+          faulted = true;
+          const id = JSON.parse(files.get(key)!).operationId;
+          if (failure === 'published') await storage.replace(...args);
+          if (failure === 'missing-index') files.delete(key);
+          if (failure === 'bad-snapshot') files.set(`recoveries/operation-${id}.json`, '{}');
+          if (failure === 'already-staged') files.set(`recoveries/application-${id}.json`, '{}');
+          if (failure === 'lost-writer') files.delete([...files.keys()].find(name => name.startsWith('recoveries/application-writer-'))!);
+          throw error;
+        },
+      })) };
+      const journal = new AbsOperationJournal(port, project), admissions = new OriginalRequestAdmissions(port, project);
+      const begin = () => journal.begin({ kind: 'abs-apply', document: {}, disk: { abi: null, abs: null, map: null },
+        candidate: { hash: candidateHash, source, generation: 'base' },
+        application: { requestId, validation: applyParams().validation } }, guard);
+      await admissions.reserveApplication(requestId, candidateHash, guard);
+      await expectAsync(begin()).toBeRejectedWith(error);
+      const receipt = await admissions.observe({ operation: 'abs_apply', requestId });
+      if (failure !== 'EIO' && failure !== 'ABS_COMMIT_UNCERTAIN') {
+        expect(receipt).toBeNull();
+        return;
+      }
+      expect(receipt).toEqual(jasmine.objectContaining({ code: 'ABS_APPLY_NOT_STARTED',
+        unstartedIndexHash: await hashAbsText(files.get(key)!) }));
+      const observation = await new AbsApplicationJournal(port, project).observe(requestId, guard, port.executor!.hostPid);
+      expect(observation.result).toEqual(jasmine.objectContaining({ code: 'ABS_APPLY_NOT_STARTED',
+        publication: { status: 'NOT_COMMITTED' }, applicationObservation: jasmine.objectContaining({ requestId, resultKnown: true }) }));
+      await expectAsync(begin()).toBeRejectedWith(jasmine.objectContaining({ code: 'ABS_APPLY_REQUEST_ALREADY_RECORDED' }));
+      expect(await port.read('operation.json')).toBeNull();
+    });
+  }
+
+  it('binds a workspace request ID to its entire validation without changing the legacy reservation', async () => {
+    const original = { ...applyParams().validation, changeEvidenceHash: hash };
+    const admissions = new OriginalRequestAdmissions(port, project);
+    await expectAsync(admissions.assertApplicationWriter(requestId, hash, port, original)).toBeRejected();
+    await admissions.reserveApplication(requestId, hash, guard, original);
+    const writer = await admissions.assertApplicationWriter(requestId, hash, port, original);
+    const altered = [
+      applyParams().validation,
+      { ...original, replacement: { version: 1, workingVersion: hash } },
+      { ...original, workingCandidate: { ...original.workingCandidate, id: crypto.randomUUID() } },
+      { ...original, libraryRuntimeFingerprint: '4'.repeat(64) },
+    ];
+    for (const validation of altered) {
+      await expectAsync(admissions.reserveApplication(requestId, hash, guard, validation)).toBeRejected();
+      await expectAsync(admissions.assertApplicationWriter(requestId, hash, port, validation)).toBeRejected();
+    }
+    expect(await admissions.assertApplicationWriter(requestId, hash, port, original)).toBe(writer);
+    const legacy = crypto.randomUUID();
+    await admissions.reserveApplication(legacy, hash, guard, applyParams().validation);
+    const raw = await admissions.assertApplicationWriter(legacy, hash, port);
+    expect(JSON.parse(raw!)).toEqual({ version: 1, kind: 'validated-writer', project, requestId: legacy,
+      candidateHash: hash, attachment: port.attachment, executor: port.executor });
+  });
+
+  it('rejects malformed duplicate workspace requests without consuming the reserved application ID', async () => {
+    const host = bridge(), candidate = applyParams(), candidateHash = await hashAbsText(candidate.abs);
+    const changeEvidence = { version: 1, base: { document: '{}', map: '{}', contracts: '{}', abs: candidate.abs,
+      published: null, attachment: port.attachment, scope: { kind: 'project' } }, steps: [] };
+    const validation = { ...candidate.validation, candidate: { hash: candidateHash, bytes: candidate.abs.length },
+      changeEvidenceHash: await hashAbsText(absJson(changeEvidence)) };
+    const params = { ...candidate, validation, workingCandidate: validation.workingCandidate };
+    const payload = { operation: 'abs_apply', path: project, params, workspace: { changeEvidence } };
+    const admissions = new OriginalRequestAdmissions(port, project);
+    await admissions.reserveApplication(requestId, candidateHash, guard, validation);
+    const reserved = [...files];
+    for (const duplicate of [{ ...payload, workspace: undefined },
+      { ...payload, params: { ...params, abs: 'different' } },
+      { ...payload, workspace: { changeEvidence: { ...changeEvidence, steps: [{ kind: 'replace', source: candidate.abs }] } } }]) {
+      expect((await host.execute(duplicate)).code).toBe('ABS_REQUEST_INVALID');
+      expect([...files]).toEqual(reserved);
+    }
+    expect((await host.execute(payload)).admission).toEqual({ requestId, status: 'NOT_STARTED' });
+    expect(host.executeAbsApply).not.toHaveBeenCalled();
+  });
+
   const stateRequest = () => ({ version: 2 as const, requestId, action: 'update' as const,
     expectedGeneration: 'prior-generation', changes: [{ blockId: 'existing-block', collapsed: true }] });
   const stateObservation = (state: ReturnType<typeof stateRequest>, originalTargetPid = 101) => ({

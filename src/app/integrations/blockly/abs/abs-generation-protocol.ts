@@ -20,6 +20,8 @@ export const ABS_FULL_REPLACEMENT_VERSION = 1;
 export interface AbsFullReplacementIntent { version: typeof ABS_FULL_REPLACEMENT_VERSION; workingVersion: string }
 export interface AbsGenerationCandidateRequest extends AbsGenerationRequest {
   workingCandidate?: WorkingCandidateRef;
+  /** Host-computed digest of the workspace change evidence, absent on legacy requests. */
+  changeEvidenceHash?: string;
   base: AbsGenerationBinding;
   candidate: { hash: string; bytes: number };
   createVariables?: AbsVariableCreation[];
@@ -82,6 +84,10 @@ export function assertGenerationProjectionRequest(value: any): void {
 }
 export function assertGenerationCandidate(value: any): asserts value is AbsGenerationCandidateRequest & Record<string, any> {
   assertGenerationRequest(value);
+  if (Object.hasOwn(value, 'changeEvidence') || Object.hasOwn(value, 'changeEvidenceHash')
+    && (!hash(value['changeEvidenceHash']) || !value['workingCandidate'])) {
+    throw new AbsSyncError('ABS_REQUEST_INVALID', 'Invalid workspace change evidence binding.');
+  }
   assertAbsVariableCreations(value['createVariables']);
   assertAbsSourceEdits(value['sourceEdits']);
   if (value['replacement'] !== undefined) {

@@ -207,6 +207,7 @@ function mainRouteFixture(sourceProject = '/source', transport = async () => ({ 
         return transport(...args);
       },
       ...require('../../../electron/live-operation-project-routing'),
+      ...require('../../../electron/workspace-operation'),
     };
   return { ...sourceFunctions(['handleCliBridgeCommand'], globals), calls };
 }

@@ -2,6 +2,7 @@ import { decodeAbsMap, absMapJson } from './abs-map-json';
 import { AbsSyncError, type AbsProjection, type AbsIdentityMap } from './abs-state';
 import { absJson, hashAbsText, validateAbsProjection } from './abs-identity-map';
 import type { AbsBaselineStore, AbsProjectAttachment, AbsSyncStoragePort } from './abs-baseline-store';
+import type { AbsChangeEvidence } from './abs-change-evidence';
 import type { AbsSourceEdit, AbsSourceEditOrigin, AbsSourceEdits } from './abs-edit-provenance';
 import { composeBlocklyPage } from '../../../editors/blockly-editor/services/blockly-project-model';
 import { splitAbsState } from './abs-full-state';
@@ -132,17 +133,73 @@ export async function readWorkingCandidate(ref: WorkingCandidateRef, port: AbsSy
     readCandidateObject(record.base.map, read), readCandidateObject(record.base.contracts, read),
   ]);
   if (chain[0].derivation?.kind !== 'capture' || chain[0].parent) fail('Candidate capture differs from its exact revision.');
+  const verified = await verifyCandidateChanges({ document: documentText, abs: baseAbs, map: mapText,
+    contracts: contractsText, published: record.base.published, scope: record.scope }, scope, source,
+    historyChanges(chain, read), chain.some(item => item.derivation.kind === 'replace'), originStore, proveAcceptedInput);
+  return { ref, record, ...verified };
+}
+
+type ReplayStep = { kind: 'replace' | 'capture' | 'fork'; source: string }
+  | { kind: 'splices'; edits: AbsSourceEdit[]; source?: string };
+
+async function* historyChanges(chain: CandidateRecord[], read: (hash: string) => Promise<string | null>): AsyncGenerator<ReplayStep> {
+  // Bounded prefetch avoids retaining every full source body in a long chain.
+  for (let offset = 0; offset < chain.length; offset += 4) {
+    const bodies = await Promise.all(chain.slice(offset, offset + 4).map(item => readCandidateObject(item.source, read)));
+    for (let at = 0; at < bodies.length; at++) {
+      const index = offset + at, derivation = chain[index].derivation, source = bodies[at];
+      if (!index) yield { kind: 'capture', source };
+      else if (derivation?.kind === 'fork') yield { kind: 'fork', source };
+      else if (derivation?.kind === 'replace' && derivation.mapping === 'unresolved') yield { kind: 'replace', source };
+      else if (derivation?.kind === 'splices') {
+        const edits = JSON.parse(await readCandidateObject(derivation.edits, read));
+        yield { kind: 'splices', edits, source };
+      } else fail('Invalid candidate ancestry derivation.');
+    }
+  }
+}
+
+/** No Agent storage access. The attachment is from an open Host project,
+ * and the optional store only verifies Host-published author input. */
+export async function verifyWorkspaceChanges(evidence: AbsChangeEvidence, attachment: AbsProjectAttachment | undefined,
+  scope: AbsIdentityMap['scope'], source: string, originStore?: PublishedStore,
+  proveAcceptedInput: typeof acceptedInputEditProof = acceptedInputEditProof) {
+  if (!attachment || absJson(attachment) !== absJson(evidence.base.attachment))
+    throw new AbsSyncError('ABS_CANDIDATE_ATTACHMENT_STALE', 'The candidate belongs to a different physical project.');
+  const steps = evidence.steps.map(step => step.kind !== 'splices' ? step :
+    { ...step, edits: [...step.edits].sort((a, b) => a.start - b.start || a.end - b.end) });
+  return verifyCandidateChanges(evidence.base, scope, source, steps,
+    evidence.steps.some(step => step.kind === 'replace'), originStore, proveAcceptedInput);
+}
+
+function replaySplices(before: string, edits: AbsSourceEdit[]): string {
+  let cursor = 0;
+  const pieces: string[] = [];
+  for (const edit of edits) {
+    if (!Number.isSafeInteger(edit.start) || !Number.isSafeInteger(edit.end) || edit.start < cursor
+      || edit.end < edit.start || edit.end > before.length || typeof edit.text !== 'string') fail('Invalid candidate splice relationship.');
+    pieces.push(before.slice(cursor, edit.start), edit.text);
+    cursor = edit.end;
+  }
+  pieces.push(before.slice(cursor));
+  return pieces.join('');
+}
+
+async function verifyCandidateChanges(base: Omit<AbsChangeEvidence['base'], 'attachment' | 'published'> & { published: unknown },
+  scope: AbsIdentityMap['scope'], source: string, steps: AsyncIterable<ReplayStep> | Iterable<ReplayStep>,
+  hasReplacement: boolean, originStore: PublishedStore | undefined, proveAcceptedInput: typeof acceptedInputEditProof) {
+  const { document: documentText, abs: baseAbs, map: mapText, contracts: contractsText } = base;
   let document: any, map: any, contracts: any;
   try { document = JSON.parse(documentText); map = decodeAbsMap(JSON.parse(mapText)); contracts = JSON.parse(contractsText); }
   catch { return fail('Frozen candidate projection is not JSON.'); }
   if (map.scope?.projectKey !== scope.projectKey || typeof map.scope?.pageId !== 'string'
-    || record.scope.kind === 'pages' && !record.scope.pageIds.includes(map.scope.pageId)) fail('Frozen candidate projection belongs to another project/page.');
+    || base.scope.kind === 'pages' && !base.scope.pageIds.includes(map.scope.pageId)) fail('Frozen candidate projection belongs to another project/page.');
   const baseline: AbsProjection = { document, workspace: composeBlocklyPage(document, map.scope.pageId), abs: baseAbs, map, contracts };
   await validateAbsProjection(baseline);
   const sourceState = splitAbsState(source).state, baseState = splitAbsState(baseAbs).state;
-  const needsOrigin = sourceState !== null && sourceState !== baseState || chain.some(item => item.derivation.kind === 'replace');
+  const needsOrigin = sourceState !== null && sourceState !== baseState || hasReplacement;
   let publishedOrigin: ReturnType<typeof readPublishedStateOrigin> | undefined;
-  const getPublishedOrigin = () => publishedOrigin ??= readPublishedStateOrigin(record.base.published, baseline, source, originStore);
+  const getPublishedOrigin = () => publishedOrigin ??= readPublishedStateOrigin(base.published, baseline, source, originStore);
   const stateOrigin = needsOrigin ? await getPublishedOrigin() : undefined;
   const readonlyStateOrigin = stateOrigin?.source;
   const allowedStates = [splitAbsState(baseAbs).state,
@@ -153,7 +210,7 @@ export async function readWorkingCandidate(ref: WorkingCandidateRef, port: AbsSy
   const restoreAccepted = async (body: string, fromCleanCapture: boolean) => {
     const accepted = await getPublishedOrigin();
     if (body === accepted?.acceptedInput && accepted.samePublishedIdentities) return proveAcceptedInput(baseline, body);
-    if (fromCleanCapture && record.base.published === null && baseState !== null && splitAbsState(body).state === null
+    if (fromCleanCapture && base.published === null && baseState !== null && splitAbsState(body).state === null
       && await matchesCanvasAcceptedInput(baseline, body, originStore)) return proveAcceptedInput(baseline, body);
     return undefined;
   };
@@ -166,41 +223,36 @@ export async function readWorkingCandidate(ref: WorkingCandidateRef, port: AbsSy
       batches.push(restored);
     }
   };
-  // Bounded prefetch avoids retaining every full source body in a long chain.
-  // The immutable records stay small; exact replay still checks every edge.
-  for (let offset = 0; offset < chain.length; offset += 4) {
-    const bodies = await Promise.all(chain.slice(offset, offset + 4).map(item => readCandidateObject(item.source, read)));
-    for (let at = 0; at < bodies.length; at++) {
-      const index = offset + at, item = chain[index], body = bodies[at];
-      if (!index) { if (body !== baseAbs) fail('Candidate capture source differs from its frozen base.'); }
-      else if (item.derivation?.kind === 'fork') { if (body !== previous) fail('Fork source differs from its original revision.'); }
-      else if (item.derivation?.kind === 'replace' && item.derivation.mapping === 'unresolved') {
-        if (body === previous) continue;
-        const stateEdit = exact ? readonlyStateReplacement(previous, body, allowedStates) : undefined;
-        if (stateEdit) { composeCandidateSplices(previous, [stateEdit], body); batches.push(stateEdit); }
-        else {
-          // A replacement can discard an untracked draft by restoring an exact
-          // trusted source. No edit from the discarded prefix can carry intent.
-          restore(body, body === baseAbs ? [] : await restoreAccepted(body, previous === baseAbs && !batches.length));
-        }
-      }
+  const sourceHashes = new Set([await hashAbsText(baseAbs)]);
+  for await (const step of steps) {
+    const body = step.kind === 'splices' && step.source === undefined ? replaySplices(previous, step.edits) : step.source!;
+    if (step.kind === 'capture') { if (body !== baseAbs) fail('Candidate capture source differs from its frozen base.'); }
+    else if (step.kind === 'fork') { if (body !== previous) fail('Fork source differs from its original revision.'); }
+    else if (step.kind === 'replace') {
+      if (body === previous) continue;
+      const stateEdit = exact ? readonlyStateReplacement(previous, body, allowedStates) : undefined;
+      if (stateEdit) { composeCandidateSplices(previous, [stateEdit], body); batches.push(stateEdit); }
       else {
-        if (item.derivation?.kind !== 'splices') return fail('Invalid candidate ancestry derivation.');
-        const edits = JSON.parse(await readCandidateObject(item.derivation.edits, read));
-        composeCandidateSplices(previous, [edits], body);
-        // Selecting the exact previously published author input can be recorded
-        // as a formatting splice. Re-anchor only the transition from the clean
-        // capture; later tracked edits still retain their own replacement intent.
-        const restored = previous === baseAbs && body !== baseAbs && !batches.length
-          ? await restoreAccepted(body, true) : undefined;
-        if (restored !== undefined) restore(body, restored);
-        else batches.push(edits);
+        // A replacement can discard an untracked draft by restoring an exact
+        // trusted source. No edit from the discarded prefix can carry intent.
+        restore(body, body === baseAbs ? [] : await restoreAccepted(body, previous === baseAbs && !batches.length));
       }
-      previous = body;
+    } else if (step.kind === 'splices') {
+      const edits = step.edits;
+      composeCandidateSplices(previous, [edits], body);
+      // Selecting the exact previously published author input can be recorded
+      // as a formatting splice. Re-anchor only the transition from the clean
+      // capture; later tracked edits still retain their own replacement intent.
+      const restored = previous === baseAbs && body !== baseAbs && !batches.length
+        ? await restoreAccepted(body, true) : undefined;
+      if (restored !== undefined) restore(body, restored);
+      else batches.push(edits);
     }
+    if (body !== previous) sourceHashes.add(await hashAbsText(body));
+    previous = body;
   }
   if (previous !== source) fail('Submitted source differs from its exact revision.');
-  return { ref, record, baseline, sourceHashes: new Set(chain.map(item => `sha256:${item.source.hash}`)),
+  return { baseline, sourceHashes,
     sourceEdits: exact ? composeCandidateSplices(sourceEditOrigin?.source ?? baseAbs, batches, source) : undefined,
     ...(exact && sourceEditOrigin ? { sourceEditOrigin } : {}),
     ...(readonlyStateOrigin !== undefined ? { readonlyStateOrigin } : {}) };

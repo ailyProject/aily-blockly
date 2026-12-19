@@ -7,6 +7,9 @@ import '../../../editors/blockly-editor/components/blockly/plugins/block-plus-mi
 import { AbsWorkspaceSyncService } from './abs-workspace-sync.service';
 import { AbsBaselineStore, AbsSyncStoragePort, AbsSyncStorageAccess, absBaselineKey } from './abs-baseline-store';
 import { AbsOperationJournal } from './abs-operation-journal';
+import { AbsApplicationJournal } from './abs-application-journal';
+import { OriginalRequestAdmissions } from './original-request-admission';
+import { observeWorkspaceCommit } from './abs-workspace-commit-proof';
 import { readWorkingCandidate } from './abs-working-candidate';
 import { acceptedInputEditProof } from './abs-accepted-input-edits';
 import type { AbsSourceEdit } from './abs-edit-provenance';
@@ -391,6 +394,83 @@ describe('v2 actual workspace generation coordinator', () => {
     expect(capture.publishedObservation.status).toBe('none'); expect([...disk]).toEqual(before);
     expect(editor.prepareProjectCode).not.toHaveBeenCalled(); expect(project.publishPreparedSaveOutputs).not.toHaveBeenCalled();
     expect(JSON.parse(capture.document).pages[1].custom).toEqual({ preserved: true }); expect(gate.busy).toBeFalse();
+  });
+
+  for (const mode of ['project-v1', 'overlay-v1']) {
+    it(`workspace v1 replays changes, commits and verifies the result without Agent history (${mode})`, async () => {
+      enableNative(); await baseline();
+      disk.set('workspace-mode.json', absJson({ version: 1, mode }));
+      const capture = await service.captureWorkingCandidate();
+      const { document, abs, map, contracts, attachment, published } = capture;
+      const start = abs.indexOf('before'), source = abs.replace('before', 'test change');
+      const changeEvidence = { version: 1, base: { document, abs, map, contracts, scope: capture.scope, attachment, published },
+        steps: [{ kind: 'splices', edits: [{ start, end: start + 6, text: '😀' }] },
+          { kind: 'splices', edits: [{ start, end: start + 2, text: 'test change' }] }] };
+      const requestId = crypto.randomUUID(), tools = new AbsGenerationToolsService(service);
+      const candidate = { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength };
+      const request = { version: 2, requestId, abs: source, candidate,
+        workingCandidate: { version: 1, id: crypto.randomUUID(), revisionHash: 'e'.repeat(64) } };
+      const read = spyOn(port, 'read').and.callThrough();
+      const check: any = await tools.execute('abs_validate', request, source, undefined, undefined, scope.projectKey, { changeEvidence });
+      expect(check.ok).withContext(JSON.stringify(check)).toBeTrue();
+      const validation = { ...check.receipt, libraryRuntimeFingerprint: 'a'.repeat(64) };
+      const guard = () => {}, admissions = new OriginalRequestAdmissions(port, scope.projectKey);
+      await admissions.reserveApplication(requestId, candidate.hash, guard, validation);
+      await expectAsync(admissions.assertApplicationWriter(requestId, candidate.hash, port)).toBeRejected();
+      // Discard the prepared cache and force a fresh merge over an unrelated user edit.
+      editor.workspace.getBlockById('child').setFieldValue('51', 'NUM');
+      const applied: any = await tools.execute('abs_apply', { version: 2, requestId, abs: source, validation },
+        source, undefined, undefined, scope.projectKey, { changeEvidence });
+      expect(applied.ok).withContext(JSON.stringify(applied)).toBeTrue();
+      expect(roots().getFieldValue('TEXT')).toBe('test change');
+      expect(editor.workspace.getBlockById('child').getFieldValue('NUM')).toBe(51);
+      const observed = await service.observeApplication(requestId);
+      expect(observed.receipt.changeEvidenceHash).toBe(await hashAbsText(absJson(changeEvidence)));
+      const current = await new AbsBaselineStore(port, scope).readCommittedSnapshot();
+      const saved = [...disk], lock = spyOn(port, 'withLock').and.callThrough();
+      const reopened = new AbsApplicationJournal({ ...port,
+        executor: { ...port.executor!, hostPid: 301, storagePid: 302, instanceId: 'new-reader' } }, scope.projectKey);
+      const cold = await reopened.observe(requestId, guard, port.executor!.hostPid);
+      expect(cold.result.receipt).toEqual(applied.receipt);
+      expect(cold.result.applicationObservation.current).toBeFalse();
+      for (const result of [applied, observed, cold.result]) {
+        expect(await observeWorkspaceCommit(result, scope.projectKey, guard))
+          .toEqual({ current: 'matches', acceptedSource: current!.projection.abs });
+      }
+      expect(lock).not.toHaveBeenCalled(); expect([...disk]).toEqual(saved);
+      expect(read.calls.allArgs().some(([key]) => key.startsWith('history-objects/'))).toBeFalse();
+      expect(saved.some(([key, text]) => key.startsWith('recoveries/') && text.includes('"changeEvidence":'))).toBeFalse();
+      const unknown = { current: 'unknown' as const };
+      expect(await observeWorkspaceCommit(applied, scope.projectKey, () => { throw Error('project moved'); })).toEqual(unknown);
+      disk.set('prepared.json', '{}');
+      expect(await observeWorkspaceCommit(applied, scope.projectKey, guard)).toEqual(unknown);
+      disk.delete('prepared.json');
+      const oldMap = disk.get('project.abs.map.json')!;
+      disk.set('project.abs.map.json', '{}');
+      expect(await observeWorkspaceCommit(applied, scope.projectKey, guard)).toEqual(unknown);
+      disk.set('project.abs.map.json', oldMap);
+      editor.workspace.getBlockById('child').setFieldValue('77', 'NUM');
+      expect((await service.exportGeneration({ save: true })).publication.status).toBe('COMMITTED');
+      expect(await observeWorkspaceCommit(applied, scope.projectKey, guard)).toEqual({ current: 'changed' });
+    });
+  }
+
+  it('workspace v1 replacement carries no implicit deletion authority', async () => {
+    editor.workspace.newBlock('math_number', 'retained-root').setFieldValue(91, 'NUM');
+    await baseline();
+    const capture = await service.captureWorkingCandidate([], true);
+    const { document, abs, map, contracts, attachment, published } = capture;
+    const source = splitAbsState(abs).program.replace(/^math_number\((?:NUM=)?91\)[^\S\r\n]*$/m, '');
+    const changeEvidence = { version: 1, base: { document, abs, map, contracts, scope: capture.scope, attachment, published },
+      steps: [{ kind: 'replace', source }] };
+    const before = [...disk], tools = new AbsGenerationToolsService(service);
+    const rejected = await tools.execute('abs_validate', { version: 2, requestId: crypto.randomUUID(), abs: source,
+      candidate: { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength },
+      workingCandidate: { version: 1, id: crypto.randomUUID(), revisionHash: 'e'.repeat(64) } },
+      source, undefined, undefined, scope.projectKey, { changeEvidence });
+    expect(rejected).toEqual(jasmine.objectContaining({ ok: false, code: 'ABS_DELETION_INTENT_REQUIRED' }));
+    expect([...disk]).toEqual(before);
+    expect(editor.workspace.getBlockById('retained-root')).not.toBeNull();
   });
 
   it('R3 frozen Working candidate survives an independent save and merges later unrelated Working edits', async () => {

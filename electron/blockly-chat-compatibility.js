@@ -19,6 +19,14 @@ function supportsBlocklyAbs(compatibility) {
     && Array.isArray(abs.publicMapSchemas) && [1, 2].every(schema => abs.publicMapSchemas.includes(schema));
 }
 
+// Starting the UI does not grant permission to write a project. Modern
+// clients negotiate individual resources after binding to a specific host.
+function supportsChatStartup(compatibility) {
+  const startup = compatibility?.startup;
+  return supportsBlocklyAbs(compatibility) || (compatibility?.version === 1
+    && startup?.version === 1 && startup.workspaceNegotiation === 1 && startup.limitedMode === true);
+}
+
 async function verifyBlocklyChatArtifact(packagePath, entries) {
   const plainFile = async relative => {
     const filename = path.join(packagePath, relative);
@@ -28,7 +36,7 @@ async function verifyBlocklyChatArtifact(packagePath, entries) {
   try {
     const manifest = JSON.parse(await plainFile('package.json'));
     if (manifest.name !== CHAT_PACKAGE || manifest.ailyPortable?.format !== 'js'
-      || manifest.ailyPortable.version !== 1 || !supportsBlocklyAbs(manifest.ailySubapp?.compatibility)) return null;
+      || manifest.ailyPortable.version !== 1 || !supportsChatStartup(manifest.ailySubapp?.compatibility)) return null;
 
     const receipt = JSON.parse(await plainFile(RECEIPT));
     if (receipt.version !== 1 || !isHash(receipt.inputHash) || !isHash(receipt.outputHash)
@@ -90,7 +98,7 @@ async function verifyBlocklyChatRuntime(
       const build = health.buildEvidence;
       const matchesBuild = build?.version === 1
         && build.inputHash === expected.inputHash && build.outputHash === expected.outputHash;
-      return supportsBlocklyAbs(health.compatibility) && (development || matchesBuild) ? 'verified' : 'incompatible';
+      return supportsChatStartup(health.compatibility) && (development || matchesBuild) ? 'verified' : 'incompatible';
     } catch {
       return 'unavailable';
     }
@@ -104,5 +112,5 @@ function chatCompatibilityError() {
   return fault('BLOCKLY_CHAT_INCOMPATIBLE', 'A compatible Chat package is currently unavailable for this Blockly installation.');
 }
 
-module.exports = { CHAT_ID, CHAT_PACKAGE, chatCompatibilityError, supportsBlocklyAbs,
+module.exports = { CHAT_ID, CHAT_PACKAGE, chatCompatibilityError, supportsBlocklyAbs, supportsChatStartup,
   verifyBlocklyChatArtifact, verifyBlocklyChatRuntime };

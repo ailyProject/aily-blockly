@@ -189,6 +189,31 @@ test('only a renderer command stopped before sending its original publication re
   assert.deepEqual(await timeout.handleCliBridgeCommand('blockly-live-operation', request), original);
 });
 
+test('Coder stop before renderer send closes only that writer, while a dispatched timeout remains unknown', async () => {
+  const project = path.resolve('active-coder');
+  const stop = new AbortController();
+  const host = mainRouteFixture(project, async (...args) => {
+    const [, , payload, , , , onDispatch] = args;
+    if (payload.params.file === 'stop.cpp') stop.abort();
+    return onDispatch(7) ?? { ok: false, errorCode: 'RENDERER_RESPONSE_TIMEOUT' };
+  });
+  const commit = (file, signal) => host.handleCliBridgeCommand('blockly-live-operation', {
+    path: project, operation: 'workspace', params: { version: 1, action: 'commit', resource: 'coder.file',
+      operationId: require('node:crypto').randomUUID(), params: { file } },
+  }, signal);
+  const stopped = commit('stop.cpp', stop.signal);
+  const queued = commit('queued.cpp', stop.signal);
+  const dispatched = commit('late.cpp');
+  for (const reply of await Promise.all([stopped, queued])) {
+    assert.equal(reply.commandDispatched, false);
+    assert.equal(reply.workspace.outcome, 'notStarted');
+  }
+  const late = await dispatched;
+  assert.equal(late.workspace.outcome, 'unknown');
+  assert.notEqual(late.commandDispatched, false);
+  assert.deepEqual(host.calls.map(call => call.params.file), ['stop.cpp', 'late.cpp']);
+});
+
 test('native save preparation reaches only the current physical view and precedes the first writer dispatch', async t => {
   const temp = fs.realpathSync.native(os.tmpdir());
   const directory = fs.realpathSync.native(fs.mkdtempSync(path.join(temp, 'aily-save-dispatch-')));

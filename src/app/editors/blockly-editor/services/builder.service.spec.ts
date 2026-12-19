@@ -52,6 +52,20 @@ describe('BuilderService isolated derived outputs', () => {
       }));
     });
   }
+  it('reads completed metadata in the worker and never copies a delayed result into another active build', async () => {
+    const config = execution();
+    service.activeExecutionConfig = config;
+    const current = service.projectService.currentPackageData;
+    window['builder'].inspectBuildExecution = jasmine.createSpy('sync').and.throwError('synchronous traversal');
+    window['builder'].inspectBuildExecutionInWorker = jasmine.createSpy('worker').and.resolveTo(inspect('completed')());
+    const pending = service.saveBuildInfo('D:/logical', 'success', '1', 'a'.repeat(64), true, { config });
+    service.activeExecutionConfig = execution();
+    await pending;
+    expect(window['builder'].inspectBuildExecutionInWorker).toHaveBeenCalledOnceWith('D:/logical', 'request-id');
+    expect(window['builder'].inspectBuildExecution).not.toHaveBeenCalled();
+    expect(service.projectService.currentPackageData).toBe(current);
+  });
+
   it('never substitutes a newer execution for a delayed metadata callback', async () => {
     const config = execution(); service.activeExecutionConfig = execution();
     window['builder'].inspectBuildExecution = inspect('completed');
