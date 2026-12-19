@@ -23,7 +23,11 @@ describe('static original-project protocol discovery', () => {
     const result = await service.execute({ operation: 'abs_protocol', path: '/original', params: { version: 1 } });
     expect(result).toEqual({ ok: true, operation: 'abs_protocol', project: '/original', protocol: {
       version: 1, generation: 2, absSchema: 2, legacyAbiWrites: false, workingCandidateVersion: 1, fullReplacementVersion: 1,
-      workspaceMode: 'overlay-v1', supportedWorkspaceModes: ['overlay-v1', 'project-v1'] } });
+      workspaceMode: 'overlay-v1', supportedWorkspaceModes: ['overlay-v1', 'project-v1'] },
+      capabilities: { workspace: { versions: [1], resources: {
+        'blockly.program': { formats: ['abs/2'], actions: ['read', 'check', 'commit', 'status', 'withdrawIfUnstarted'] },
+      } } },
+    });
     expect(service.projectService.getBlocklyProjectLoadStatus).not.toHaveBeenCalled();
     expect(service.projectService.isProjectTransitionInProgress).not.toHaveBeenCalled();
     expect(service.projectService.isLibraryMutationInProgress).not.toHaveBeenCalled();
