@@ -108,6 +108,60 @@ describe('Coder concurrent process integration', () => {
   function started(command: typeof commands[number]): void { command.output.next({ type: 'stdout', data: 'running\n', streamId: command.id }); }
   function finish(command: typeof commands[number]): void { command.output.next({ type: 'close', code: 0, streamId: command.id }); command.output.complete(); }
 
+  function failedOpening() {
+    const a = runtime.getSession('/a');
+    const controller = new AbortController();
+    const session = { projectPath: '/a', projectSessionId: 'original', signal: controller.signal };
+    const dirty = jasmine.createSpy('dirty').and.resolveTo(false);
+    const sync = jasmine.createSpy('sync').and.resolveTo(true);
+    Object.assign(a.project, {
+      getProjectDependencySession: () => session,
+      assertProjectDependencySession: () => controller.signal.throwIfAborted(), syncCurrentBoardConfig: sync,
+    });
+    project.hasUnsavedLibraryChanges = dirty;
+    project.isLibraryMutationInProgress = () => false;
+    project.getProjectDependencyStatus.and.returnValue('error');
+    const prepare = spyOn(a.injector.get(NpmService), 'ensureProjectAndBoardDeps')
+      .and.callFake(async (_path, options) => {
+        await options?.onBoardDepsSettled?.();
+        project.getProjectDependencyStatus.and.returnValue('ready');
+        return true;
+      });
+    return { a, controller, session, dirty, sync, prepare };
+  }
+
+  it('revalidates the original Coder opening after a library repair and uses its own board context', async () => {
+    const { prepare, session, sync } = failedOpening();
+    const recover = runtime.captureLibraryInstallRecovery('/a')!;
+    expect(prepare).not.toHaveBeenCalled();
+    expect(await recover()).toBeTrue();
+    expect(prepare).toHaveBeenCalledOnceWith('/a', jasmine.objectContaining({ verifyInstalledProject: true }), session);
+    expect(sync).toHaveBeenCalledOnceWith(session);
+    expect(runtime.captureLibraryInstallRecovery('/a')).toBeUndefined();
+    expect(commands).toEqual([]);
+  });
+
+  it('leaves busy, cloud and pinned platform failures with their original owners', () => {
+    const { a } = failedOpening();
+    a.busy = 'upload';
+    expect(runtime.captureLibraryInstallRecovery('/a')).toBeUndefined();
+    a.busy = null;
+    project.hasCoderCloudPreflightFailure.and.returnValue(true);
+    expect(runtime.captureLibraryInstallRecovery('/a')).toBeUndefined();
+    project.hasCoderCloudPreflightFailure.and.returnValue(false);
+    project.getProjectPlatformDependencyFailure.and.returnValue({ disposition: 'unavailable' });
+    expect(runtime.captureLibraryInstallRecovery('/a')).toBeUndefined();
+  });
+
+  it('does not discard manual changes or retry into a replacement opening', async () => {
+    const { dirty, controller, prepare } = failedOpening();
+    dirty.and.resolveTo(true);
+    expect(await runtime.captureLibraryInstallRecovery('/a')!()).toBeFalse();
+    dirty.and.callFake(async () => { controller.abort(); return false; });
+    expect(await runtime.captureLibraryInstallRecovery('/a')!()).toBeFalse();
+    expect(prepare).not.toHaveBeenCalled();
+  });
+
   it('reports the blocked pinned SDK without starting a build or granting a backend fallback', async () => {
     const dependencyFailure = { packageName: '@aily-project/sdk-esp32', version: '1.0.0', disposition: 'unavailable' };
     const builder = spyOn(runtime.getSession('/a').injector.get(BuilderService), 'build');

@@ -7,6 +7,7 @@ import { AbsSyncError } from './abs-state';
 import { absJson } from './abs-identity-map';
 import { serializeAbsFailure } from './abs-diagnostics';
 import { AbsApplicationFailure } from './abs-application-failure';
+import { assertAbsChangeBinding, captureAbsChanges } from './abs-change-evidence';
 import { AbsCandidateJournal, assertCandidateArchiveRequest } from './abs-candidate-journal';
 import { openAbsHostStorage } from './abs-host-storage';
 import { rejectAbsLiveRequest } from './abs-live-protocol';
@@ -109,7 +110,8 @@ export class AbsGenerationToolsService {
 
   async execute(operation: string, input: Record<string, any>, source?: string, onProgress?: (blocks: number, batches: number) => void,
     activateRecovery?: (path: string, assertCurrent: () => void) => Promise<{ project: string; activated: boolean }>, requestedProject?: string,
-    execution?: { archive?: { assertCurrent: () => void; prepareRuntime?: () => Promise<void> }; markApplyWriter?: () => void }) {
+    execution?: { archive?: { assertCurrent: () => void; prepareRuntime?: () => Promise<void> }; markApplyWriter?: () => void;
+      changeEvidence?: unknown }) {
     if (operation === 'abs_recovery' && input['action'] === 'observe_state') return this.observeBlockState(requestedProject, input);
     const rejected = rejectAbsLiveRequest(operation, input);
     if (rejected) return rejected;
@@ -222,28 +224,32 @@ export class AbsGenerationToolsService {
         throw new AbsSyncError('ABS_REQUEST_INVALID', 'Inspect or read the exact retained record. Recovery uses the current automatic project recovery path.');
       }
       if (typeof source !== 'string' || !source.trim()) throw new AbsSyncError('ABS_REQUEST_INVALID', 'Candidate source is empty.');
+      const changes = execution && Object.hasOwn(execution, 'changeEvidence')
+        ? await captureAbsChanges(execution.changeEvidence) : undefined;
       if (operation === 'abs_validate') {
         assertGenerationCandidate(params);
         const { probeOnly, ...candidate } = params;
-        const request = candidate.workingCandidate ? await this.sync.bindWorkingCandidate(source, candidate) : candidate;
+        const request = candidate.workingCandidate ? await this.sync.bindWorkingCandidate(source, candidate, changes) : candidate;
         if (execution?.archive) {
           await execution.archive.prepareRuntime?.();
           execution.archive.assertCurrent();
         }
         if (probeOnly === true) {
-          await this.sync.probeGeneration(source, request);
+          await this.sync.probeGeneration(source, request, changes);
           return { ok: true, operation, project: request.base.scope.projectKey, candidateApplied: false,
             probe: { version: 1, requestId: request.requestId, workingCandidate: request.workingCandidate,
+              ...(changes ? { changeEvidenceHash: changes.hash } : {}),
               candidate: request.candidate, scope: 'isolated-candidate', ok: true } };
         }
-        const { syntaxAdvice, ...prepared } = await this.sync.validateGeneration(source, request);
+        const { syntaxAdvice, ...prepared } = await this.sync.validateGeneration(source, request, true, changes);
         return { ok: true, operation, project: prepared.base.scope.projectKey, syntaxAdvice,
           receipt: { ...prepared, validation: { ok: true, scope: 'prepared-generation' } } };
       }
       if (operation !== 'abs_apply') throw new AbsSyncError('ABS_REQUEST_INVALID', 'Unknown ABS generation operation.');
       const validation = readGenerationApplyValidation(params);
+      assertAbsChangeBinding(validation.changeEvidenceHash, changes);
       const result = await this.sync.applyGeneration(source, validation.base.generation, { chunk: params['chunk'] === true, onProgress }, validation,
-        () => { execution?.markApplyWriter?.(); applyStarted = true; });
+        () => { execution?.markApplyWriter?.(); applyStarted = true; }, changes);
       const ok = result.publication.status === 'COMMITTED' && !result.requiresReload && result.appliedRevision !== undefined && !!result.evidence;
       return { ...result, ok, operation, project: validation.base.scope.projectKey,
         ...(ok ? { receipt: { ...validation, output: result.evidence,

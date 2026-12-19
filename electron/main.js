@@ -31,6 +31,7 @@ const { createProjectViewNavigation } = require('./project-view-navigation');
 const { createProjectCrashResume, readProjectCreateRecovery, readProjectNavigationRecovery } = require('./project-crash-resume');
 const { observeProjectWorkspaceMigration, replacePreparedWorkspaceMigration } = require('./project-workspace-mode');
 const { startCliBridge } = require("./cli-bridge");
+const { dispatchWorkspace } = require('./workspace-operation');
 const { routeLiveOperationProject, routeProjectReload, projectLifecycleRequestRejection } = require('./live-operation-project-routing');
 const { createProjectUploadReceipts } = require('./project-upload-receipts');
 let projectUploadReceipts;
@@ -1350,7 +1351,7 @@ async function queryCloudBuildAuth(request, signal) {
 }
 
 /** 处理来自 CLI 的命令 */
-async function handleCliBridgeCommand(action, payload, commandSignal) {
+async function handleCliBridgeCommand(action, payload, commandSignal, workspace) {
   const requestedPath = payload && typeof payload.path === 'string' ? payload.path : '';
   switch (action) {
     case 'coder-workspace-history': {
@@ -1443,6 +1444,10 @@ async function handleCliBridgeCommand(action, payload, commandSignal) {
     }
     case 'blockly-live-operation': {
       const operation = payload && payload.operation;
+      if (operation === 'workspace') {
+        return dispatchWorkspace(requestedPath, payload.params, (native, params, context) =>
+          handleCliBridgeCommand(action, { ...payload, operation: native, params }, commandSignal, context), commandSignal);
+      }
       if (operation === 'block_identity_recovery' && !path.isAbsolute(requestedPath)) {
         return { ok: false, operation, commandDispatched: false, code: 'ABS_REQUEST_INVALID',
           message: 'Block identity recovery requires the absolute path of the currently opened Blockly project.' };
@@ -1661,9 +1666,14 @@ async function handleCliBridgeCommand(action, payload, commandSignal) {
           mainWindow.webContents.send('cli-bridge:project-upload-stop', { requestId, rendererGeneration: generation, timedOut });
       } : undefined;
       if (stopUpload) releasePreparation = (generation, requestId) => stopUpload(generation, requestId, true);
+      const coderWrite = operation === 'coder_source' && workspace?.action === 'commit';
       const onDispatch = operation === 'project_create' ? generation => retainDispatchedProjectCreate(payload, generation)
         : durableNavigation || navigationRequest ? dispatchNavigation
-        : route.originalPublication ? () => { rendererSendStarted = true; } : undefined;
+        : route.originalPublication || coderWrite ? () => {
+          if (coderWrite && commandSignal?.aborted)
+            return { ok: false, commandDispatched: false, code: 'RENDERER_REQUEST_CANCELLED', message: 'The queued Coder edit was cancelled.' };
+          rendererSendStarted = true;
+        } : undefined;
       const dispatch = () => requestMainWindow(
         'cli-bridge:blockly-live-operation',
         'cli-bridge:blockly-live-operation:response',
@@ -1672,6 +1682,7 @@ async function handleCliBridgeCommand(action, payload, commandSignal) {
           operation,
           params: operation === 'project_upload' && cliParams?.uploadRequest
             ? Object.fromEntries(Object.entries(cliParams).filter(([name]) => name !== 'uploadRequest')) : cliParams,
+          ...(workspace ? { workspace } : {}),
           ...(nativeSaveWriter ? { nativeSaveWriter } : {}),
           ...(originalAdmissionAttachment ? { originalAdmissionAttachment } : {}),
           ...(payload.lifecycle !== undefined || saveLifecycle ? { lifecycle: payload.lifecycle ?? saveLifecycle } : {}),
@@ -1686,7 +1697,7 @@ async function handleCliBridgeCommand(action, payload, commandSignal) {
         ? await (projectUploadReceipts ??= createProjectUploadReceipts(process.env.AILY_APPDATA_PATH))
           .run(dir, cliParams.uploadRequest, cliParams, dispatch)
         : await dispatch();
-      if (route.originalPublication && !rendererSendStarted && result?.ok === false)
+      if ((route.originalPublication || coderWrite) && !rendererSendStarted && result?.ok === false)
         return { ...result, commandDispatched: false };
       if (durableNavigation && result?.navigationReceipt) {
         const id = payload.params.navigationRequest?.requestId, claim = dispatchedProjectNavigations.get(id);

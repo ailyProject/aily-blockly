@@ -3,8 +3,8 @@
   "platform": "win32",
   "arch": "x64",
   "napi": 8,
-  "source": "81db8ad6c15815b74f5b22940ec081337fdbdee1b6e5b5b1a54e17f13ff4b5ea",
-  "recipe": "de87d1edc22ca080dc9e90907b068e81b37a773948c059c3e4625c3cea75eb1a",
+  "source": "dd967e36609e50fe3fb64aef405cef1659b4b714649cc2e5f221e2c99949666e",
+  "recipe": "412c7ac173920f6d2e0f2238550a1d433940bf72a6ff7588a5d682912c9eef49",
   "toolchain": {
     "kind": "clang-cl",
     "compiler": "clang-cl.exe",
@@ -13,7 +13,7 @@
     "headers": "explicit-node-api-headers"
   },
   "files": {
-    "aily-job.node": "f903e8b1907de8b0120ba1d0b0ba215069ba69b9591f5dbd12d7aedeefed2252",
+    "aily-job.node": "d43b3d095265175b80628360e83213c0dc522bfe52d81b1474ea7a44ccfed45b",
     "aily-job-launcher.exe": "924d4ca2556c0d6f1dbe2d3e711e238c3cc0c42ebc05d223061601bfcd4260a2"
   }
 }

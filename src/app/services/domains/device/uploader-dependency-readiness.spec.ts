@@ -128,6 +128,21 @@ describe('Coder upload dependency preflight', () => {
     }
   });
 
+  it('retains the upload no-start code when the system boot identity is unavailable', async () => {
+    const result = { state: 'error', code: 'BUILD_BOOT_ID_UNAVAILABLE', text: 'Retry later.',
+      uploadStarted: false, uploadOutcome: 'not-started' };
+    uploader.isPythonProject = () => false;
+    uploader.projectService.isAilyCodeProject = () => false;
+    uploader.serialService = {};
+    uploader.translate = { instant: (key: string) => key };
+    uploader.application = { beginUploadPreparation: () => undefined, hasActionListener: () => true,
+      dispatchActionWithFeedback: async () => ({ success: false, data: { result } }) };
+    uploader.electronService = { isWindowFocused: () => true };
+    uploader.sendSerialResourceUploadSignal = async () => {};
+    await expectAsync(UploaderService.prototype['uploadCurrentProject'].call(uploader, undefined, () => {}))
+      .toBeRejectedWith(jasmine.objectContaining(result));
+  });
+
   it('preserves Blockly upload dispatch without invoking the Coder preflight', async () => {
     uploader.configService.isCoderProduct = () => false;
     uploader.npmService.assertCoderDependenciesReady.and.rejectWith(new Error('must not run'));

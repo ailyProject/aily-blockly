@@ -9,7 +9,7 @@ test('installer shortcut handle blocks legacy DeleteFile until released', {
   skip: process.platform !== 'win32',
 }, () => {
   const include = process.env.AILY_INSTALLER_INCLUDE
-    || path.resolve(__dirname, '../../build/installer-common.nsh');
+    || path.resolve(__dirname, '../../build/installer-desktop.nsh');
   const source = fs.readFileSync(include, 'utf8');
   const call = source.match(/CreateFileW\(w "[^"]+", i (0x[0-9a-f]+|\d+), i (\d+),/i);
   assert.ok(call, 'Cannot locate production shortcut handle parameters');

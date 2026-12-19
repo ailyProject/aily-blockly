@@ -496,14 +496,14 @@ export class AbsOperationJournal {
     return this.port.withLock(async storage => {
       assertCurrent();
       const admissions = input.application ? new OriginalRequestAdmissions(this.port, this.project) : undefined;
-      let requestKey: string | undefined;
+      let requestKey: string | undefined, writerText: string | undefined;
       if (input.application && admissions) {
         const { requestId } = input.application;
         if (await admissions.observe({ operation: 'abs_apply', requestId }, storage))
           throw new AbsSyncError('ABS_APPLY_REQUEST_ALREADY_RECORDED', 'The original apply request was rejected before starting.');
         requestKey = await applicationRequestKey(requestId);
         if (await storage.read(requestKey) !== null) throw applicationAlreadyIndexed();
-        await admissions.assertApplicationWriter(requestId, input.candidate?.hash, storage);
+        writerText = await admissions.assertApplicationWriter(requestId, input.candidate?.hash, storage, input.application.validation);
       }
       const previous = await this.previousOperation(storage, assertCurrent);
       const disk = await this.disk(storage);
@@ -521,31 +521,36 @@ export class AbsOperationJournal {
         : undefined;
       assertCurrent();
       markWriteAttempt?.();
+      let writing: 'snapshot' | 'index' | 'pointer' = 'snapshot';
       try {
         if (!await storage.replace(snapshotKey(id), null, text)) throw conflict();
+        writing = 'index';
         if (requestKey !== undefined && indexText !== undefined && !await storage.replace(requestKey, null, indexText))
           throw applicationAlreadyIndexed();
+        assertCurrent();
+        writing = 'pointer';
+        if (!await storage.replace(currentKey, previous === null ? null : await hashAbsText(previous),
+          absJson({ version: 1, id, hash, state: 'pending' }))) throw conflict();
       } catch (error) {
-        // begin() has not handed the operation to the program writer. The
-        // live original executor can settle before leaving this project lock.
-        if ((error as { code?: string })?.code === 'ABS_COMMIT_UNCERTAIN' && admissions && record.application
+        // No handoff to the canvas writer yet. An ordinary I/O error can
+        // leave the same durable prefix as a lost write acknowledgement.
+        // Require every acknowledged write, and an unchanged old pointer.
+        if (admissions && record.application && writerText
           && record.candidate && record.attachment && record.executor && requestKey && indexText) {
           try {
             assertCurrent();
             const snapshot = await storage.read(snapshotKey(id)), index = await storage.read(requestKey);
-            if ((snapshot === null || snapshot === text)
-              && (index === null || index === indexText && snapshot === text)
+            if ((snapshot === text || writing === 'snapshot' && snapshot === null)
+              && (index === null && writing !== 'pointer' || index === indexText && writing !== 'snapshot')
+              && await storage.read(stageKey(id)) === null && await this.hasNoResult(storage, id)
               && await storage.read(currentKey) === previous) {
               await admissions.recordUnstartedApplication({ requestId: record.application.requestId, operationId: id,
-                candidateHash: record.candidate.hash, index }, assertCurrent, storage);
+                candidateHash: record.candidate.hash, writerText, index }, assertCurrent, storage);
             }
           } catch { /* Keep the original error if the writer cannot prove settlement. */ }
         }
         throw error;
       }
-      assertCurrent();
-      if (!await storage.replace(currentKey, previous === null ? null : await hashAbsText(previous),
-        absJson({ version: 1, id, hash, state: 'pending' }))) throw conflict();
       return id;
     });
   }

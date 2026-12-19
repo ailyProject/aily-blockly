@@ -12,10 +12,11 @@ export function formatCreditQuota(
   // Product display policy only. The ledger and server admission remain finite.
   if (isProCreditPlan(snapshot?.subscription_plan ?? subscriptionPlan)) return '\u267e\ufe0f';
   if (!snapshot) return '--';
-  const format = new Intl.NumberFormat(locale, { maximumFractionDigits: 6 });
-  const available = format.format(snapshot.available_micros / 1_000_000);
+  const format = (micros: number, maximumFractionDigits: number) =>
+    (micros / 1_000_000).toLocaleString(locale, { maximumFractionDigits });
+  const available = format(snapshot.available_micros, 3);
   const granted = snapshot.included_granted_micros;
   return granted === null
     ? `${available} Credit`
-    : `${available}/${format.format(granted / 1_000_000)} Credit`;
+    : `${available}/${format(granted, 6)} Credit`;
 }

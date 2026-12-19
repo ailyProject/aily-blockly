@@ -25,7 +25,7 @@ import {
   CoderProjectSaveError,
   type CodeEditorProPersistenceBridge,
 } from './services/code-editor-pro-project.service';
-import { coderSourceFailure, type CoderSourceRequest, type CoderSourceResult } from './services/code-editor-pro-source';
+import { coderSourceFailure, type CoderSourceCapabilities, type CoderSourceRequest, type CoderSourceResult } from './services/code-editor-pro-source';
 import { CodeSuggestionHostBridgeService } from './services/code-suggestion-host-bridge.service';
 import { NpmService } from '@domain/dependencies/public-api';
 import { resolveActualBuildOutputs, type BuildArtifactV1 } from '../../utils/builder.utils';
@@ -217,6 +217,7 @@ export class CodeEditorFrameComponent implements OnInit, OnDestroy, AfterViewIni
   coderEmbedLoaderVisible = false;
   coderEmbedFrameReady = false;
   private coderWorkbenchReady = false;
+  private coderSourceCapabilities?: CoderSourceCapabilities;
   coderEmbedRevealing = false;
   coderLoadingStage: CoderLoadingStage = 'project';
   /** 内嵌 iframe 打开的本地工程根路径（Electron postMessage FS 断言用） */
@@ -281,6 +282,8 @@ export class CodeEditorFrameComponent implements OnInit, OnDestroy, AfterViewIni
       if (!result.ok) throw new Error(result.message || '副本已保存，原编辑器有新修改，已保留这些修改。');
     },
     source: request => this.requestCoderSource(request),
+    sourceReady: () => this.coderWorkbenchReady,
+    sourceCapabilities: () => this.coderSourceCapabilities,
   };
 
   /** Worker 内扩展通过 BroadcastChannel 请求访达/资源管理器高亮 */
@@ -590,6 +593,7 @@ export class CodeEditorFrameComponent implements OnInit, OnDestroy, AfterViewIni
     this.unregisterCoderEditorUpdateClient?.();
     this.unregisterCoderEditorUpdateClient = null;
     this.coderWorkbenchReady = false;
+    this.coderSourceCapabilities = undefined;
     this.embedHostResizeObserver?.disconnect();
     this.embedHostResizeObserver = undefined;
     window.removeEventListener('resize', this.onEmbedLayoutResize);
@@ -989,6 +993,7 @@ export class CodeEditorFrameComponent implements OnInit, OnDestroy, AfterViewIni
     const frame = this.coderEmbedFrame?.nativeElement;
     const root = this.coderEmbedWorkspaceRoot;
     this.coderWorkbenchReady = false;
+    this.coderSourceCapabilities = undefined;
     if (this.coderEmbedLoading) {
       this.coderLoadingStage = 'workbench';
     }
@@ -1028,6 +1033,7 @@ export class CodeEditorFrameComponent implements OnInit, OnDestroy, AfterViewIni
     this.coderEmbedLoaderVisible = false;
     this.coderEmbedFrameReady = false;
     this.coderWorkbenchReady = false;
+    this.coderSourceCapabilities = undefined;
     this.coderEmbedRevealing = false;
     this.coderReadyProtocolSupported = false;
     this.coderLoadingStage = 'project';
@@ -2319,6 +2325,7 @@ export class CodeEditorFrameComponent implements OnInit, OnDestroy, AfterViewIni
     const msg = ev.data as {
       channel?: string;
       version?: number;
+      sourceCapabilities?: CoderSourceCapabilities;
       id?: number;
       op?: string;
       payload?: Record<string, unknown>;
@@ -2373,6 +2380,9 @@ export class CodeEditorFrameComponent implements OnInit, OnDestroy, AfterViewIni
       ) {
         this.coderReadyProtocolSupported = true;
         this.coderWorkbenchReady = true;
+        const host = this.coderRuntimeHostInfo;
+        this.coderSourceCapabilities = msg.version === AILY_CODER_EDITOR_READY_PROTOCOL_VERSION
+          && host && ev.origin === new URL(host.url).origin ? msg.sourceCapabilities : undefined;
         this.coderRuntime.getSession(this.projectPath).editorReady = true;
         if (this.coderEmbedLoading) this.completeCoderEmbedLoading();
         // iframe load / host theme events can race with a language-triggered navigation.

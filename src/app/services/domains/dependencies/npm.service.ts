@@ -965,7 +965,7 @@ export class NpmService {
   async ensureProjectAndBoardDeps(
     projectPath: string,
     options?: { onRetryInstall?: () => void; onBoardDepsSettled?: () => void | Promise<void>;
-      onRetryLocally?: () => void | Promise<unknown> },
+      onRetryLocally?: () => void | Promise<unknown>; verifyInstalledProject?: boolean },
     session = this.prjService.getProjectDependencySession(projectPath),
   ): Promise<boolean> {
     const cloudInventory: { value?: CloudDependencyInventory } = {};
@@ -999,7 +999,7 @@ export class NpmService {
     const onRetryInstall = () => {
       if (this.isDependencySessionCurrent(session) && !pending.has(session)) {
         if (options?.onRetryInstall) options.onRetryInstall();
-        else void this.ensureProjectAndBoardDeps(projectPath, options, session).catch(() => {});
+        else void this.ensureProjectAndBoardDeps(projectPath, { ...options, verifyInstalledProject: false }, session).catch(() => {});
       }
     };
     const promise = this.prjService.runProjectDependencyTask(session, async () => {
@@ -1008,7 +1008,15 @@ export class NpmService {
       let platformFailure: PlatformDependencyFailure | undefined;
       try {
         // One owner reports completion; npm success alone does not unlock builds.
-        if (!await this.ensureProjectDependenciesInstalled(projectPath, {
+        if (options?.verifyInstalledProject) {
+          // A completed Coder library transaction owns the manifest and lockfile.
+          // Verify them in place so a second npm install cannot invalidate its history receipt.
+          this.invalidateCloudDependencyInventory(session);
+          const installed = await this.installedOk(projectPath, session, cloudInventory, true);
+          this.assertDependencySession(session);
+          if (!installed) throw new Error(this.translate.instant('NPM.DEPS_RETRY_REQUIRED'));
+          this.projectNpmFailures?.delete(session);
+        } else if (!await this.ensureProjectDependenciesInstalled(projectPath, {
           onRetryInstall, deferCoderSources: true, deferSuccessNotice: true, cloudInventory,
         }, session)) return false;
         this.assertDependencySession(session);

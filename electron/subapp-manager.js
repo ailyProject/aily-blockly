@@ -17,7 +17,7 @@ const { isRetiredUninstallName, retiredUninstallPrefix, runSubappVersionCleanup 
 const { resolveAilyNpmPrefix } = require('./appdata-path');
 const subappBinRouter = require('./subapp-bin-router');
 const { downloadFileWithProgress, fault, duration } = require('./subapp-download');
-const { CHAT_ID, CHAT_PACKAGE, chatCompatibilityError, supportsBlocklyAbs,
+const { CHAT_ID, CHAT_PACKAGE, chatCompatibilityError, supportsChatStartup,
   verifyBlocklyChatArtifact, verifyBlocklyChatRuntime } = require('./blockly-chat-compatibility');
 
 const INDEX_CACHE_FILE = 'subapp-index.json';
@@ -2795,7 +2795,7 @@ function createSubappManager(options = {}) {
     for (const [id, entry] of Object.entries(index)) {
       if (id === 'dev' || entry.app.enabled === false) continue;
       const refreshBlocklyChat = options.requireBlocklyChatCompatibility && id === CHAT_ID
-        && lastChatCompatibilityRefresh !== meta && supportsBlocklyAbs(entry.compatibility);
+        && lastChatCompatibilityRefresh !== meta && supportsChatStartup(entry.compatibility);
       if (!entry.update && !refreshBlocklyChat) continue;
       const installedState = readInstalledState(rootDir, entry);
       if (
@@ -2848,7 +2848,7 @@ function createSubappManager(options = {}) {
       try {
         const manifest = readJson(path.join(state.packagePath, 'package.json'));
         if (options.allowBlocklyChatDevelopment && state.development
-          && manifest.name === CHAT_PACKAGE && supportsBlocklyAbs(manifest.ailySubapp?.compatibility)) {
+          && manifest.name === CHAT_PACKAGE && supportsChatStartup(manifest.ailySubapp?.compatibility)) {
           return { ...state.config, blocklyChatFingerprint: { development: true } };
         }
         if (!portablePackageStatus(state.packagePath, manifest, options).portable) return null;
@@ -2951,7 +2951,7 @@ function createSubappManager(options = {}) {
       // A version-only catalog can resolve a new distribution for the same
       // version. Resolve it once per successful catalog refresh, never on
       // every launch, and stage it without interrupting the working runtime.
-      const checkRebuilt = regularInstall && entry.version === selected.version && supportsBlocklyAbs(entry.compatibility)
+      const checkRebuilt = regularInstall && entry.version === selected.version && supportsChatStartup(entry.compatibility)
         && (entry.dist ? entry.dist.integrity !== selectedIntegrity : meta.source === 'network');
       if (checkRebuilt && stillCurrent() && lastChatCompatibilityRefresh !== meta) {
         lastChatCompatibilityRefresh = meta;

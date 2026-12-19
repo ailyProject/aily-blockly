@@ -44,8 +44,14 @@ for (const packaged of [false, true]) {
     const childRoot = path.join(packaged ? resources : source, 'child');
     await packageBuildLockRuntime({ destination: childRoot, platform: process.platform, arch: process.arch });
     await fs.mkdir(path.join(childRoot, 'scripts'));
-    for (const name of ['native-file-lock.js', 'process-state.js', 'build-workspace-lease.js', 'system-boot-id.js']) {
+    for (const name of ['native-file-lock.js', 'process-state.js', 'build-workspace-lease.js', 'system-boot-id.js', 'build-process-identity.js']) {
       await fs.copyFile(path.join(__dirname, '../../child/scripts', name), path.join(childRoot, 'scripts', name));
+    }
+    if (process.platform === 'win32' && process.arch === 'x64') {
+      const binding = 'electron/native/windows-process/x64/aily-job.node';
+      const target = path.join(packaged ? appRoot + '.unpacked' : appRoot, binding);
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      await fs.copyFile(path.join(__dirname, '../..', binding), target);
     }
     const probe = `
       const assert = require('node:assert/strict');
@@ -64,8 +70,15 @@ for (const packaged of [false, true]) {
       for (const [name, exported] of JSON.parse(entries)) {
         assert.equal(typeof require(path.join(appRoot, 'electron', name))[exported], 'function', name);
       }
-      for (const name of ['native-file-lock.js', 'process-state.js', 'build-workspace-lease.js']) {
+      for (const name of ['native-file-lock.js', 'process-state.js', 'build-workspace-lease.js', 'system-boot-id.js', 'build-process-identity.js']) {
         assert.ok(require.cache[require.resolve(path.join(childRoot, 'scripts', name))], name);
+      }
+      if (process.platform === 'win32' && process.arch === 'x64') {
+        const nativeRoot = packaged === 'true' ? appRoot + '.unpacked' : appRoot;
+        const binding = require.resolve(path.join(nativeRoot, 'electron/native/windows-process/x64/aily-job.node'));
+        assert.equal(require.cache[binding], undefined, 'native boot probe must remain lazy during startup');
+        const bootId = require(path.join(childRoot, 'scripts/system-boot-id.js')).getSystemBootId();
+        assert.equal(bootId, 'win32:' + require.cache[binding].exports.bootId());
       }
       const { codeIdentity } = require(path.join(appRoot, 'electron/project-repair-environment.js'));
       // Acquire a real native handle through the production path resolver, not a
