@@ -1,4 +1,5 @@
 import { openAbsHostStorage } from './abs/abs-host-storage';
+import { observeNativeHead } from './abs/native-project-store';
 import { settleAbsProjectOpen } from './abs/abs-project-restart';
 import { observeRuntimePublication } from './abs/abs-runtime-publication-observation';
 import { AbsBaselineStore, type AbsSyncStoragePort } from './abs/abs-baseline-store';
@@ -51,12 +52,19 @@ export async function inspectEnvironmentSuccessor(io: AbsSyncStoragePort, projec
     const port = { ...io, read: (key: string) => access.read(key) }, root = io.attachment?.root ?? project;
     const journal = new AbsOperationJournal(port, root), store = new AbsBaselineStore(port, { projectKey: root, pageId: '' });
     guard();
-    const pointer = await access.read('operation.json'), head = await access.read('committed.json'), disk = await store.captureDisk(access);
+    const pointer = await access.read('operation.json');
     if (pointer === null || await access.read('prepared.json') !== null) return undefined;
     const location = await journal.inspectLocation();
+    const native = io.nativeProjectVersion === 1 && (location?.operation.nativeProjectVersion === 1 || await access.read('native-project.json') !== null);
+    const headKey = native ? 'native-project.json' : 'committed.json';
+    const head = await access.read(headKey);
+    const capture = async () => native ? { abi: await access.read('project.abi'), abs: null, map: null } : store.captureDisk(access);
+    const disk = await capture();
     let acceptedDisk: Promise<boolean> | undefined;
-    const verifyAcceptedDisk = () => acceptedDisk ??= store.readCommittedSnapshot().then(selected =>
-      selected?.projection.map.scope.projectKey === root && store.matchesAcceptedDisk(selected, disk));
+    const verifyAcceptedDisk = () => acceptedDisk ??= native
+      ? observeNativeHead(access, guard).then(selected => !!selected.generation && selected.abi === disk.abi)
+      : store.readCommittedSnapshot().then(selected =>
+        selected?.projection.map.scope.projectKey === root && store.matchesAcceptedDisk(selected, disk));
     let owner: { kind: string; ref?: NativeSaveOperationRef; snapshotHash?: string } | undefined;
     if (location?.operation.nativeSave && location.operation.project === root
       && location.operation.disk.abi === disk.abi && location.operation.disk.map === disk.map && location.operation.committed === head
@@ -74,8 +82,9 @@ export async function inspectEnvironmentSuccessor(io: AbsSyncStoragePort, projec
     const saved = { abiHash: await hash(disk.abi), absHash: await hash(disk.abs), mapHash: await hash(disk.map),
       committedHash: await hash(head), operationPointerHash: await hashAbsText(pointer) };
     guard();
-    if (await access.read('operation.json') !== pointer || await access.read('committed.json') !== head
-      || await access.read('prepared.json') !== null || absJson(await store.captureDisk(access)) !== absJson(disk)) return undefined;
+    if (await access.read('operation.json') !== pointer || await access.read(headKey) !== head
+      || native && await access.read('native-prepared.json') !== null
+      || await access.read('prepared.json') !== null || absJson(await capture()) !== absJson(disk)) return undefined;
     return { version: 1, attachment: io.attachment, ...owner, saved };
   });
 }

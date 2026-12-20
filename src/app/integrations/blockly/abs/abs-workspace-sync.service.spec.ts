@@ -535,6 +535,102 @@ describe('v2 actual workspace generation coordinator', () => {
     }, 90000);
   });
 
+  describe('NativeOwnership cold canvas', () => {
+    beforeEach(async () => {
+      enableNative();
+      const open = window['fs'].openProjectSyncStorage;
+      window['fs'].openProjectSyncStorage = async (path, guard) => ({ ...await open(path, guard), nativeProjectVersion: 1 });
+      const original = editor.captureProjectSnapshot().document, abi = absJson(original);
+      disk.set('project.abi', abi);
+      disk.set('workspace-mode.json', absJson({ version: 1, mode: 'project-v1' }));
+      for (const key of ['project.abs', 'project.abs.map.json', 'committed.json'])
+        unreadableMirrors.set(key, Uint8Array.of(0xff, 0xc3, 0x28));
+      const { restoreAbsProjectCaches } = await import('./abs-project-open');
+      expect(await restoreAbsProjectCaches({ ...port, nativeProjectVersion: 1 }, scope.projectKey, () => {},
+        { preferSavedAbi: true })).toBe(abi);
+      window['fs'].readFileSync = () => disk.get('project.abi');
+      editor.getProjectAbiForSave = (document = editor.captureProjectSnapshot().document) => document;
+      project.rememberLoadedProject(scope.projectKey, abi, original);
+      expect(disk.has('native-project.json')).toBeFalse();
+    });
+
+    afterEach(() => {
+      expect(unreadableMirrors.size).toBe(3);
+      expect(rawArchives.size).toBe(0);
+      expect(gate.busy).toBeFalse();
+    });
+
+    it('accepts one v2 change against a saved ABI before the first manual save and rejects replay chains', async () => {
+      const capture = await service.captureWorkingCandidate([], true);
+      const { document, abs, map, contracts, attachment } = capture;
+      const start = abs.indexOf('before'), source = abs.replace('before', 'native import');
+      const changeEvidence = { version: 2, base: { document, abs, map, contracts, scope: capture.scope, attachment, published: null },
+        steps: [{ kind: 'splices', edits: [{ start, end: start + 6, text: 'native import' }] }] };
+      const requestId = crypto.randomUUID(), tools = new AbsGenerationToolsService(service);
+      const candidate = { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength };
+      const request = { version: 2, requestId, abs: source, candidate,
+        workingCandidate: { version: 1, id: crypto.randomUUID(), revisionHash: 'e'.repeat(64) } };
+      const before = [...disk];
+      const rejected = await tools.execute('abs_validate', request, source, undefined, undefined, scope.projectKey,
+        { changeEvidence: { ...changeEvidence, steps: [...changeEvidence.steps, ...changeEvidence.steps] } });
+      expect(rejected).toEqual(jasmine.objectContaining({ ok: false, code: 'ABS_REQUEST_INVALID' }));
+      expect([...disk]).toEqual(before);
+      const check: any = await tools.execute('abs_validate', request, source, undefined, undefined, scope.projectKey, { changeEvidence });
+      expect(check.ok).withContext(JSON.stringify(check).slice(0, 1000)).toBeTrue();
+      const validation = { ...check.receipt, libraryRuntimeFingerprint: 'a'.repeat(64) };
+      const admissions = new OriginalRequestAdmissions(port, scope.projectKey);
+      await admissions.reserveApplication(requestId, candidate.hash, () => {}, validation);
+      editor.workspace.getBlockById('child').setFieldValue('51', 'NUM');
+      const applied: any = await tools.execute('abs_apply', { version: 2, requestId, abs: source, validation },
+        source, undefined, undefined, scope.projectKey, { changeEvidence });
+      expect(applied.ok).withContext(JSON.stringify(applied).slice(0, 1000)).toBeTrue();
+      expect(roots().getFieldValue('TEXT')).toBe('native import');
+      expect(editor.workspace.getBlockById('child').getFieldValue('NUM')).toBe(51);
+      expect(JSON.parse(disk.get('project.abi')!).pages[1].custom.preserved).toBeTrue();
+      expect(disk.has('native-project.json')).toBeTrue();
+      const observed = await service.observeApplication(requestId);
+      expect(observed.receipt.changeEvidenceHash).toBe(await hashAbsText(absJson(changeEvidence)));
+      expect(observed.receipt).toEqual(applied.receipt);
+    });
+
+    it('negotiates and previews a native replacement without bootstrapping a legacy projection', async () => {
+      const before = [...disk];
+      const protocol = await service.prepareWorkspaceModeMigration();
+      expect(protocol).toEqual(jasmine.objectContaining({ ok: true, protocol: jasmine.objectContaining({
+        workspaceModeBinding: { version: 2, attachment: port.attachment },
+      }) }));
+      const preview = await service.captureFullReplacementFromUi();
+      expect([...disk]).toEqual(before);
+      const result = await service.replaceFromUi(preview.source.replace('before', 'after'), preview.workingVersion);
+      expect(result.publication.status).toBe('COMMITTED');
+      expect(roots().getFieldValue('TEXT')).toBe('after');
+      expect(disk.has('native-project.json')).toBeTrue();
+      await expectAsync(service.replaceFromUi(preview.source, preview.workingVersion))
+        .toBeRejectedWith(jasmine.objectContaining({ code: 'ABS_REPLACEMENT_STALE' }));
+      expect(roots().getFieldValue('TEXT')).toBe('after');
+    });
+
+    it('leaves a pending native publication untouched while refusing a new preview', async () => {
+      disk.set('native-prepared.json', 'existing writer');
+      const before = [...disk];
+      await expectAsync(service.captureFullReplacementFromUi())
+        .toBeRejectedWith(jasmine.objectContaining({ code: 'ABS_TRANSACTION_PENDING' }));
+      expect([...disk]).toEqual(before);
+      expect(roots().getFieldValue('TEXT')).toBe('before');
+    });
+
+    it('publishes native save outputs and observes the saved canvas without ABS history', async () => {
+      const request = { version: 2 as const, requestId: `pub2-${crypto.randomUUID()}`, operation: 'project_save' as const };
+      const saved = await project.save(scope.projectKey, request);
+      expect(saved.projectSaved).toBeTrue();
+      expect(project.publishPreparedSaveOutputs).toHaveBeenCalledTimes(1);
+      const observed = await service.observeNativeSave(scope.projectKey, request);
+      expect(observed?.saveReceipt.state).toBe('completed');
+      expect(observed?.result?.['nativePersistence']).toEqual(jasmine.objectContaining({ verified: true }));
+      expect(await service.inspectHistoryProgram(false, true)).toEqual(jasmine.objectContaining({ canvasSaved: true }));
+    });
+  });
+
   for (const mode of ['project-v1', 'overlay-v1']) {
     it(`workspace v1 replays changes, commits and verifies the result without Agent history (${mode})`, async () => {
       enableNative(); await baseline();
@@ -6639,6 +6735,7 @@ describe('v2 actual workspace generation coordinator', () => {
       await baseline(); select();
       const previousRecord = [...disk].find(([key]) => key.startsWith('baselines/'))!;
       const migrated = await service.inspectHistoryProgram();
+      if ('abi' in migrated) throw new Error('This fixture requires a legacy ABS history projection.');
       expect(migrated.acceptedSource?.binding).toEqual(migrated.evidence.binding);
       expect(migrated.acceptedSource?.authorSource.pending).toBeFalse();
       expect(disk.get(previousRecord[0])).toBe(previousRecord[1]);

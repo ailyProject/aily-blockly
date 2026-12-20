@@ -14,6 +14,7 @@ import { observeRuntimePublication } from './abs-runtime-publication-observation
 import { AbsOperationJournal, type NativeSaveOperationRef } from './abs-operation-journal';
 import { prepareWorkspaceMigrationProof, verifyWorkspaceMigrationRecord } from './abs-workspace-migration';
 import { absWorkspaceProtocol } from './abs-workspace-protocol';
+import { commitNativeProject, nativeProjectEvidence, observeNativeHead, readNativeProject, type NativeProjectSnapshot } from './native-project-store';
 import { AbsApplicationJournal } from './abs-application-journal';
 import { nativeSaveIdentity, nativeSaveResult, nativeSaveObservationResponse } from './abs-native-save-result';
 import { observeNativePublication } from './abs-native-save-observation';
@@ -99,6 +100,19 @@ import type { AbsAcceptedSourceProof } from './abs-workspace-mode';
 
 type AbsExportOptions = { initialize?: boolean; expectedAbiHash?: string; publish?: boolean; rebind?: string;
   reuseCurrent?: boolean; preserveDraft?: string; synchronize?: boolean; save?: boolean };
+interface NativeHistoryProgram {
+  ok: true;
+  project: string;
+  programPublicationVersion: 1;
+  evidence: ReturnType<typeof nativeProjectEvidence>;
+  abi: string;
+  workingProgramChecked?: true;
+  workingRevision?: number;
+  canvasSaved?: boolean;
+  abs?: never;
+  acceptedSource?: never;
+}
+
 interface AbsDocumentSaveCheckpoint {
   journal: AbsOperationJournal;
   id: string;
@@ -255,7 +269,8 @@ export class AbsWorkspaceSyncService {
       const journal = new AbsOperationJournal(port, project), application = new AbsApplicationJournal(port, project);
       const original = await journal.findDocumentSave(identity, context.assertCurrent);
       if (original) return { original: await application.observeNativeSave(identity, context.assertCurrent), project, identity, port };
-      if (repairMirrors) await port.retireMalformedPointers?.(true);
+      const native = port.nativeProjectVersion === 1;
+      if (repairMirrors && !native) await port.retireMalformedPointers?.(true);
       let before: ReturnType<BlocklyService['captureProjectSnapshot']>;
       try {
         before = this.editor.captureProjectSnapshot(lease);
@@ -279,9 +294,13 @@ export class AbsWorkspaceSyncService {
       if (computation) await this.yieldBackgroundSave();
       const guard = this.atRevision(context.assertCurrent, lease, before);
       if (repairMirrors && !computation) store = new AbsBaselineStore(port, context.scope, true);
-      if (repairMirrors && await store.workspaceMode() === 'project-v1')
+      if (!native && repairMirrors && await store.workspaceMode() === 'project-v1')
         await this.ensureSavedProjection(context, store, guard, { retireCleanRuntimeRebuild: true });
-      const disk = repairMirrors ? await this.captureRepairableDisk(context, store, port, before.document, guard, {
+      const saved = native ? await readNativeProject(port, guard) : undefined;
+      const recipe = saved && this.project.readSavedAbiRecipe?.(path);
+      if (saved && recipe !== undefined && recipe !== saved.abi)
+        throw new AbsSyncError('ABS_DUAL_EDIT_CONFLICT', 'The saved project changed after this canvas opened. Both versions were kept.');
+      const disk = saved ? { abi: saved.abi, abs: null, map: null } : repairMirrors ? await this.captureRepairableDisk(context, store, port, before.document, guard, {
         repairLocation: () => computation ? computation.recoverLocation()
           : this.withoutViewChecks(() => recoverAbsLocationMetadata(port, context.scope, guard, store)),
       }) : await store.captureDisk();
@@ -289,7 +308,7 @@ export class AbsWorkspaceSyncService {
       const document = await materializeGenericProjectDataValues(before.document, {
         resolve: async <T>(ref: AilyDataRef) => { const value = await projectDataRuntime.resolve<T>(ref); guard(); return value; },
       });
-      const admitted = await journal.beginDocumentSave({ request: identity, document, disk }, guard, repairMirrors && !request.input);
+      const admitted = await journal.beginDocumentSave({ request: identity, document, disk }, guard, repairMirrors && !request.input, native);
       if (!admitted.created) return { original: await application.observeNativeSave(identity, context.assertCurrent), project, identity, port };
       const checkpoint: AbsDocumentSaveCheckpoint = { journal, id: admitted.ref.operationId, native: { ref: admitted.ref, application } };
       let transformed = false;
@@ -306,7 +325,7 @@ export class AbsWorkspaceSyncService {
           // Runtime replacement is an owned phase, not permission for a stale
           // root/workspace or a second editor operation to adopt this request.
           guard();
-          const historyDocument = history ? await this.prepareHistoryDocument(history, document, disk, store, guard) : undefined;
+          const historyDocument = history ? await this.prepareHistoryDocument(history, document, disk, store, guard, saved) : undefined;
           const target = historyDocument?.document;
           historyTarget = historyDocument?.authorTarget;
           transformed = true; storageGuard = assertOwner;
@@ -327,7 +346,7 @@ export class AbsWorkspaceSyncService {
           context = this.context(true);
           if (context.path !== path || context.workspace !== initialContext.workspace) assertOwner();
           storageGuard = context.assertCurrent;
-          store = await this.store(context);
+          store = await this.store(context, !native);
           if (target) await this.verifyHistoryDocument(target, context, lease);
         } else if (request.operation === 'blocks_tidy') {
           const roots = context.workspace.getTopBlocks(false);
@@ -345,7 +364,8 @@ export class AbsWorkspaceSyncService {
           finally { runtime.Events.setGroup(group); }
           guard(); // A layout change is allowed; a program/owner change is not.
         }
-        const outcome = await this.exportInContext(context, lease, store, { save: true }, undefined, checkpoint, computation, historyTarget);
+        const outcome = saved ? await this.saveNativeDocument(context, lease, port, saved, checkpoint, background)
+          : await this.exportInContext(context, lease, store, { save: true }, undefined, checkpoint, computation, historyTarget);
         if (outcome.publication.status !== 'COMMITTED' || outcome.requiresReload || !outcome.evidence) {
           throw Object.assign(new AbsSyncError('ABS_SAVE_INCOMPLETE', outcome.publication.error ?? 'The original native publication is not complete.'),
             { publication: outcome.publication, projectSaved: outcome.publication.abiSaved === true,
@@ -372,8 +392,8 @@ export class AbsWorkspaceSyncService {
           guard();
           if (runtimeChange) storageGuard = guard;
           const rollbackStore = runtimeChange ? new AbsBaselineStore(port, context.scope) : store;
-          const current = await rollbackStore.captureDisk();
-          if (absJson(current) !== absJson(disk) || await rollbackStore.inspectPending()) throw error;
+          const current = native ? { abi: await port.read('project.abi'), abs: null, map: null } : await rollbackStore.captureDisk();
+          if (absJson(current) !== absJson(disk) || (native ? await port.read('native-prepared.json') !== null : await rollbackStore.inspectPending())) throw error;
           const linked = runtimeChange
             ? await findLinkedProjectEnvironment(project, admitted.ref, guard) : undefined;
           const failure: NativeSaveResultFacts = { projectSaved: false, generatedCodePublished: false, partial: false,
@@ -444,8 +464,8 @@ export class AbsWorkspaceSyncService {
     return nativeSaveResult(prepared.project, prepared.identity, facts);
   }
 
-  async inspectHistoryProgram(checkWorking = false) {
-    if (checkWorking) {
+  async inspectHistoryProgram(checkWorking = false, verifyNativeCanvas = false) {
+    if (checkWorking || verifyNativeCanvas) {
       const context = this.context();
       return this.editor.runProjectOperation(async () => {
         context.assertCurrent();
@@ -462,7 +482,8 @@ export class AbsWorkspaceSyncService {
               throw error;
             }
           };
-          return await this.readHistoryProgram(context.path, guard, working.document);
+          return await this.readHistoryProgram(context.path, guard, working.document,
+            verifyNativeCanvas ? { revision: working.revision, checkWorking } : undefined);
         } finally { lease.release(); }
       });
     }
@@ -472,8 +493,71 @@ export class AbsWorkspaceSyncService {
     return this.readHistoryProgram(path, guard);
   }
 
-  private async readHistoryProgram(path: string, guard: () => void, working?: BlocklyProjectDocument) {
+  private async saveNativeDocument(context: ReturnType<AbsWorkspaceSyncService['context']>, lease: BlocklyWorkspaceEditLease,
+    port: AbsSyncStoragePort, saved: NativeProjectSnapshot, checkpoint: AbsDocumentSaveCheckpoint, background: boolean) {
+    return this.withoutViewChecks(async () => {
+      const owner = () => { context.assertCurrent(); lease.assertCurrent(); };
+      if (background) await this.yieldBackgroundSave();
+      const generated = await this.withViewChecks(() => this.editor.prepareProjectCode(owner, lease));
+      const snapshot = this.editor.captureProjectSnapshot(lease);
+      if (generated && generated.revision !== snapshot.revision)
+        throw new AbsSyncError('ABS_RUNTIME_CAPTURE_CHANGED', 'Prepared code no longer belongs to the current canvas.');
+      const atRevision = this.atRevision(context.assertCurrent, lease, snapshot);
+      atRevision();
+      // User edits after this capture stay dirty. Never publish a stale preview.
+      if (background) { lease.allowUserEdits?.(); await this.yieldBackgroundSave(); }
+      const guard = background ? owner : () => { atRevision(); };
+      const prepared = await this.project.prepareSave(snapshot.document, guard);
+      const { ref, application } = checkpoint.native!;
+      const generation = crypto.randomUUID();
+      const evidence = nativeProjectEvidence(context.scope, await hashAbsText(prepared.abiText), generation);
+      await commitNativeProject(port, { requestId: ref.request.requestId, generation, abi: prepared.abiText, expectedAbi: saved.abi,
+        beforeCommit: async access => {
+          const operation = JSON.parse(await access.read('operation.json') ?? '{}');
+          if (operation.id !== checkpoint.id || operation.state !== 'pending')
+            throw new AbsSyncError('ABS_TRANSACTION_CONFLICT', 'The native save no longer owns its original operation.');
+          await application.stageNativeSave({ ref, evidence, inputAbiHash: saved.abiHash }, guard, access);
+        },
+      }, guard);
+      if (!await application.sealNativeSave(ref, guard))
+        throw new AbsSyncError('ABS_COMMIT_UNCERTAIN', 'The original native project commit has not been sealed.');
+      await checkpoint.journal.finish(checkpoint.id, guard);
+      let derived = describeAbsDerivedOutputs(generated);
+      try {
+        const publishPreview = () => !background || this.editor.captureProjectSnapshot(lease).revision === snapshot.revision;
+        derived = attachAbsDerivedPublication(derived, await this.withViewChecks(() =>
+          this.project.publishPreparedSaveOutputs(context.path, prepared, generated ?? null, guard, { publishPreview })));
+      } catch (error) { derived = describeAbsDerivedOutputs(generated, { error }); }
+      const publication: AbsPublishResult = { native: true, status: 'COMMITTED', generation,
+        abiSaved: true, absMirrored: false, mapPublished: false };
+      return { publication, evidence, requiresReload: false, warnings: derived.warnings, derivedOutputs: derived.output };
+    });
+  }
+
+  private async readHistoryProgram(path: string, guard: () => void, working?: BlocklyProjectDocument,
+    canvas?: { revision: number; checkWorking: boolean }) {
     const port = await openAbsHostStorage(path, guard);
+    if (port.nativeProjectVersion === 1) {
+      const current = await observeNativeHead(port, guard);
+      if (!current.abi || !current.abiHash) throw new AbsSyncError('ABS_HISTORY_BASELINE_REQUIRED', 'History needs a saved native document.');
+      const document = JSON.parse(current.abi);
+      const comparison = { normalize: (value: unknown) => this.editor.normalizeProjectAbi(value),
+        resolve: <T>(ref: AilyDataRef) => projectDataRuntime.resolve<T>(ref), assertCurrent: guard };
+      const checkProgram = working && (!canvas || canvas.checkWorking);
+      if (checkProgram && !await sameAbsSavedProgram(document, working, comparison))
+        throw new AbsSyncError('ABS_HISTORY_PROGRAM_CHANGED', 'The Blockly program differs from the saved project.');
+      const canvasSaved = canvas && working ? await sameAbsSavedState(document, working, comparison) : undefined;
+      const latest = await observeNativeHead(port, guard);
+      if (latest.abi !== current.abi || latest.generation !== current.generation)
+        throw new AbsSyncError('ABS_HISTORY_BASELINE_STALE', 'The saved head changed during History inspection.');
+      guard();
+      const evidence = nativeProjectEvidence({ projectKey: path, pageId: document.activePageId ?? working?.activePageId ?? '' },
+        current.abiHash, current.generation);
+      const program: NativeHistoryProgram = { ok: true, project: path, programPublicationVersion: 1, evidence, abi: current.abi,
+        ...(checkProgram ? { workingProgramChecked: true as const } : {}),
+        ...(canvas ? { workingRevision: canvas.revision, canvasSaved } : {}) };
+      return program;
+    }
     const store = new AbsBaselineStore(port, { projectKey: path, pageId: '' });
     const snapshot = await store.readCommittedSnapshot(); guard();
     if (!snapshot || snapshot.abi === null) throw new AbsSyncError('ABS_HISTORY_BASELINE_REQUIRED', 'History requires an existing complete saved snapshot.');
@@ -504,6 +588,9 @@ export class AbsWorkspaceSyncService {
       let check = this.atRevision(context.assertCurrent, lease, working);
       const guard = () => { check(); };
       const port = await openAbsHostStorage(context.path, guard);
+      // Native projects bind to their physical attachment, including before
+      // the first save. Negotiation must never bootstrap or repair ABS files.
+      if (port.nativeProjectVersion === 1) return absWorkspaceProtocol(context.path, { version: 1 }, guard, port);
       await port.retireMalformedPointers?.(true);
       if (await store.workspaceMode() === 'project-v1') await this.ensureSavedProjection(context, store, guard);
       const protocol = await absWorkspaceProtocol(context.path, { version: 1 }, guard, port); guard();
@@ -661,9 +748,13 @@ export class AbsWorkspaceSyncService {
   }
 
   private async prepareHistoryDocument(request: AbsHistoryPublicationRequest<HistoryEnvironmentPlan>, working: unknown,
-    disk: AbsDiskSnapshot, store: AbsBaselineStore, guard: () => void): Promise<{ document: BlocklyProjectDocument; authorTarget: AbsHistoryAuthorTarget }> {
-    const saved = await store.readCommittedSnapshot(); guard();
-    if (!saved || saved.abi === null || absJson((await generationEvidence(saved.projection, saved.abi)).binding) !== absJson(request.history.expected)) {
+    disk: AbsDiskSnapshot, store: AbsBaselineStore, guard: () => void, native?: NativeProjectSnapshot): Promise<{ document: BlocklyProjectDocument; authorTarget: AbsHistoryAuthorTarget }> {
+    const saved = native ? null : await store.readCommittedSnapshot(); guard();
+    const binding = native?.abi && native.abiHash
+      ? nativeProjectEvidence({ projectKey: this.project.currentProjectPath, pageId: JSON.parse(native.abi).activePageId ?? '' },
+        native.abiHash, native.generation).binding
+      : saved?.abi ? (await generationEvidence(saved.projection, saved.abi)).binding : null;
+    if (!binding || absJson(binding) !== absJson(request.history.expected)) {
       throw new AbsSyncError('ABS_HISTORY_BASELINE_STALE', 'The saved head changed before history publication; the original Working document is retained.');
     }
     const decode = async (source: string, format?: 'abs' | 'abi') => {
@@ -691,7 +782,7 @@ export class AbsWorkspaceSyncService {
       || !await sameAbsSavedProgram(base, persisted, comparison)) {
       throw new AbsSyncError('ABS_HISTORY_PROGRAM_CHANGED', 'The Blockly program changed after this History checkpoint.');
     }
-    if (disk.abs !== saved.projection.abs) {
+    if (saved && disk.abs !== saved.projection.abs) {
       const currentHash = disk.abs === null ? null : await hashAbsText(disk.abs);
       let recognized = saved.authorSource?.hash === currentHash;
       if (recognized && disk.abs !== null && saved.authorSource?.disposition === 'preserved') {
@@ -758,7 +849,8 @@ export class AbsWorkspaceSyncService {
         lease.quarantine(reason);
       };
       assertContext();
-      if (!await verifyAbsLoadNormalization(store, input, context.scope)) {
+      const port = await openAbsHostStorage(context.path, assertContext);
+      if (port.nativeProjectVersion !== 1 && !await verifyAbsLoadNormalization(store, input, context.scope)) {
         return deferredAbsLoadNormalization(context.path, 'ABS_LOAD_NORMALIZATION_DEFERRED');
       }
       const snapshot = this.editor.captureProjectSnapshot(lease);
@@ -781,6 +873,16 @@ export class AbsWorkspaceSyncService {
           normalize: value => this.editor.normalizeProjectAbi(value),
           resolve: ref => projectDataRuntime.resolve(ref), assertCurrent: guard,
         })) return deferredAbsLoadNormalization(context.path, 'ABS_LOAD_NORMALIZATION_READBACK_CHANGED');
+        if (port.nativeProjectVersion === 1) {
+          const current = await readNativeProject(port, guard);
+          if (current.abi !== input.originalContent || current.generation !== input.expected.generation)
+            return deferredAbsLoadNormalization(context.path, 'ABS_LOAD_NORMALIZATION_DEFERRED');
+          const committed = await commitNativeProject(port, { requestId: crypto.randomUUID(),
+            expectedAbi: current.abi, abi: prepared.abiText }, guard);
+          guard();
+          this.project.rememberLoadedProject(context.path, prepared.abiText, snapshot.document, lease);
+          return { status: 'COMMITTED', abiText: prepared.abiText, generation: committed.generation };
+        }
         const runtime = captureAbsWorkspaceState(context.workspace, guard, context.definitions, assertContext);
         const compact = await this.compactDocument(snapshot.document, runtime.contracts, guard);
         generation = crypto.randomUUID();
@@ -890,10 +992,11 @@ export class AbsWorkspaceSyncService {
       const generated = await this.withViewChecks(() => this.editor.prepareProjectCode(context.assertCurrent, lease));
       const snapshot = this.editor.captureProjectSnapshot(lease);
       const assertRevision = this.atRevision(context.assertCurrent, lease, snapshot);
-      const runtime = captureAbsWorkspaceState(context.workspace, assertRevision, context.definitions,
+      const port = await openAbsHostStorage(path, context.assertCurrent);
+      const runtime = port.nativeProjectVersion === 1 ? null : captureAbsWorkspaceState(context.workspace, assertRevision, context.definitions,
         () => { context.assertCurrent(); lease.assertCurrent(); });
       const capture: AbsSaveAsCapture = { documentText: absJson(snapshot.document),
-        abiShapeText: absJson(this.editor.getProjectAbiForSave(snapshot.document)), contractsText: absJson(runtime.contracts), generated };
+        abiShapeText: absJson(this.editor.getProjectAbiForSave(snapshot.document)), contractsText: absJson(runtime?.contracts ?? {}), generated };
       assertRevision();
       let disposed = false;
       const assertContext = () => {
@@ -905,6 +1008,7 @@ export class AbsWorkspaceSyncService {
         catch { return false; }
       };
       return {
+        ...(port.nativeProjectVersion === 1 ? { nativeProjectVersion: 1 as const } : {}),
         publish: target => { assertContext(); return publishAbsSaveAs(target, capture, assertContext); },
         isCurrent, dispose: () => { disposed = true; },
         freezeForActivation: () => {
@@ -1627,9 +1731,10 @@ export class AbsWorkspaceSyncService {
   private async captureReplacementVersion(context: ReturnType<AbsWorkspaceSyncService['context']>, port: AbsSyncStoragePort,
     document: BlocklyProjectDocument, revision: number): Promise<string> {
     const store = new AbsBaselineStore(port, context.scope);
-    const disk = await store.captureDisk();
-    const published = await store.readCommittedSnapshot();
-    await this.assertDisk(store, disk, context.assertCurrent);
+    const native = port.nativeProjectVersion === 1;
+    const disk = native ? await store.captureNativeDisk() : await store.captureDisk();
+    const published = native ? null : await store.readCommittedSnapshot();
+    await this.assertDisk(store, disk, context.assertCurrent, native);
     return this.replacementVersion(context, port, document, revision, disk, published?.pointerHash ?? null);
   }
 
@@ -1756,7 +1861,7 @@ export class AbsWorkspaceSyncService {
     return this.run(async (context, lease, store) => {
       await this.withoutViewChecks(() => this.prepareGeneration(context, lease, store, source,
         request.base.generation, request, { probeOnly: true, changes, check }));
-    }, false, false, false, false, check);
+    }, false, false, false, false, check, changes?.evidence.version === 2);
   }
 
   validateGeneration(source: string, request: AbsGenerationCandidateRequest, allowNativeRecovery = true,
@@ -1796,7 +1901,7 @@ export class AbsWorkspaceSyncService {
       this.preparedValidation = { source, key: this.validationKey(result), requestKey, validation: result,
         expires: reuse ? cached!.expires : Date.now() + 30000, prepared };
       return result;
-    }, true, false, !request.workingCandidate, false, check);
+    }, true, false, !request.workingCandidate, false, check, changes?.evidence.version === 2);
   }
 
   private async prepareGeneration(context: ReturnType<AbsWorkspaceSyncService['context']>, lease: BlocklyWorkspaceEditLease,
@@ -1811,16 +1916,19 @@ export class AbsWorkspaceSyncService {
       const procedures = captureAbsBundledProcedures(context.definitions);
       const custom = captureAbsCustomFunctions(context.definitions);
       const blockContract = (type: string, extra?: unknown, fields?: Readonly<Record<string, unknown>>) => custom.get(type, extra) ?? procedures.get(type, extra) ?? shapes.get(type, extra, fields);
-      const expected = await store.captureDisk();
+      const port = binding?.workingCandidate || replacement ? await openAbsHostStorage(context.path, context.assertCurrent) : undefined;
+      const native = changes?.evidence.version === 2 || !!nativeReplacement && port?.nativeProjectVersion === 1;
+      const expected = native ? await store.captureNativeDisk() : await store.captureDisk();
       if (await store.inspectPending()) throw new AbsSyncError('ABS_TRANSACTION_PENDING', 'Recover or explicitly abandon the pending generation first.');
       const readDefinitions = context.definitions.withSynchronousRead ?? (<T>(read: () => T) => read());
-      const port = binding?.workingCandidate || replacement ? await openAbsHostStorage(context.path, context.assertCurrent) : undefined;
       const proveAcceptedInput: typeof acceptedInputEditProof = (baseline, input) =>
         readDefinitions(() => acceptedInputEditProof(baseline, input, shapes.get));
       const fixed = changes ? await verifyWorkspaceChanges(changes.evidence, port!.attachment, context.scope, source, store, proveAcceptedInput)
         : binding?.workingCandidate ? await readWorkingCandidate(binding.workingCandidate, port!, context.scope, source, store, proveAcceptedInput)
         : undefined;
-      const published = await store.readCommittedSnapshot(), committed = published?.projection ?? null;
+      if (!native && port?.nativeProjectVersion === 1 && await port.read('native-project.json') !== null)
+        throw new AbsSyncError('ABS_NATIVE_IMPORT_REQUIRED', 'This project uses native storage. Submit a versioned native import.');
+      const published = native ? null : await store.readCommittedSnapshot(), committed = published?.projection ?? null;
       if (committed && !fixed) assertCurrentAbsProjection(committed);
       if (!fixed && !nativeReplacement && !committed) throw new AbsSyncError('ABS_BASELINE_MISSING', 'An authoritative committed generation is required.');
       if (!fixed && !nativeReplacement && generation !== committed!.map.generation) throw new AbsSyncError('ABS_BASELINE_STALE', 'The candidate belongs to another generation.');
@@ -1870,7 +1978,7 @@ export class AbsWorkspaceSyncService {
         assertPreparing();
         if (replacement.workingVersion !== currentVersion || candidatePageId !== context.scope.pageId
           || fixed && !sameAbsProgram(compact, fixed.baseline.document)) throw this.staleReplacement();
-        if (expected.abs !== null && expected.abs !== committed?.abs
+        if (!native && expected.abs !== null && expected.abs !== committed?.abs
           && !(published?.workspaceMode === 'project-v1' && published.authorSource?.disposition === 'accepted'
             && published.authorSource.hash === await hashAbsText(expected.abs))) {
           throw new AbsSyncError('ABS_SOURCE_CONFLICT', 'An independent ABS draft must be preserved. Resolve the draft before replacing the canvas.');
@@ -1900,7 +2008,21 @@ export class AbsWorkspaceSyncService {
           return { ...contracts, fields: pick(contracts.fields), syntax: pick(contracts.syntax),
             selectors: pick(contracts.selectors), procedures: pick(contracts.procedures) };
         };
-        assertAbsContractsCompatible(retained(baseline.contracts), retained(rollback.contracts), rollback.state);
+        // A cold ABI projection uses named fields without the editor's
+        // runtime JS contracts. Never use those hints to weaken actual
+        // dropdown, variable, mutator or native readback validation.
+        if (changes?.evidence.version === 2 &&
+            Object.values(baseline.contracts.syntax ?? {}).every(args => args.every(arg => arg.kind === 'statementInput')) &&
+            !baseline.contracts.procedures && !baseline.contracts.selectors) {
+          for (const [id, fields] of Object.entries(baseline.contracts.fields)) {
+            const current = rollback.contracts.fields[id];
+            if (!current) continue;
+            for (const name of Object.keys(fields)) {
+              if (!Object.hasOwn(current, name))
+                throw new AbsSyncError('ABS_RUNTIME_CONTRACT_STALE', 'A selected field is unavailable.', undefined, [], { field: name, blockId: id });
+            }
+          }
+        } else assertAbsContractsCompatible(retained(baseline.contracts), retained(rollback.contracts), rollback.state);
       } else assertAbsContractsCompatible(baseline.contracts, rollback.contracts, rollback.state);
       assertPreparing();
       const functionSyntax = readDefinitions(() => custom.syntax(source, baseline.workspace));
@@ -2091,7 +2213,7 @@ export class AbsWorkspaceSyncService {
       orderAbsSharedRoots(materialized, before.document, candidate.contracts);
       this.assertRuntimeShape(context.definitions, rollback.state, materialized, candidate.contracts, blockContract, instances);
       await check.stage('verify', assertScope);
-      await this.assertDisk(store, expected, assertScope);
+      await this.assertDisk(store, expected, assertScope, native);
       // Code remains bound to the generation; layout follows the latest editor
       // snapshot, including moves made since export or during native preparation.
       const current = assertPreparing();
@@ -2124,7 +2246,7 @@ export class AbsWorkspaceSyncService {
         }
       }
       await check.stage('finalize', assertScope);
-      await this.assertDisk(store, expected, assertPreparing);
+      await this.assertDisk(store, expected, assertPreparing, native);
       return { expected, expectedPublished: published?.pointerHash ?? null, baselineSource: baseline.abs, baselineGeneration: baseline.map.generation,
         before: current, rollback, candidate, materialized, fullDocument, preparedModels, assertRuntimeCurrent, historyBase, mergedAuthor, mergedCandidate };
   }
@@ -2157,14 +2279,14 @@ export class AbsWorkspaceSyncService {
     }
     const assertCurrent = this.atRevision(() => { check.assertActive(); prepared.assertRuntimeCurrent(); context.assertCurrent(); }, lease, before);
     if (await store.inspectPending()) throw new AbsSyncError('ABS_TRANSACTION_PENDING', 'Recover the pending generation first.');
-    const published = await store.readCommittedSnapshot(), baseline = published?.projection;
+    const published = changes?.evidence.version === 2 ? null : await store.readCommittedSnapshot(), baseline = published?.projection;
     if ((published?.pointerHash ?? null) !== prepared.expectedPublished) {
       if (validation.workingCandidate) return prepare();
       throw new AbsSyncError('ABS_BASELINE_STALE', 'Published state changed after preparation.');
     }
     assertCurrent();
     if (!validation.workingCandidate && baseline?.map.generation !== generation) throw new AbsSyncError('ABS_BASELINE_STALE', 'Generation changed after validation.');
-    const expected = await store.captureDisk();
+    const expected = changes?.evidence.version === 2 ? await store.captureNativeDisk() : await store.captureDisk();
     assertCurrent();
     if (validation.replacement && expected.abs !== prepared.expected.abs) throw this.staleReplacement();
     // An Agent may persist these exact candidate bytes after validation. No
@@ -2178,7 +2300,7 @@ export class AbsWorkspaceSyncService {
     if (prepared.mergedAuthor !== undefined && expected.abs !== prepared.mergedAuthor)
       return prepare();
     if (baseline && !validation.workingCandidate) this.assertMirrors(baseline, expected, false);
-    await this.assertDisk(store, expected, assertCurrent);
+    await this.assertDisk(store, expected, assertCurrent, changes?.evidence.version === 2);
     // Layout may change while the disk checks await. Capture it only after the
     // final asynchronous boundary, just like a freshly prepared application.
     const current = assertCurrent();
@@ -2228,8 +2350,11 @@ export class AbsWorkspaceSyncService {
       const completeBefore = await materializeGenericProjectDataValues(before.document, {
         resolve: async <T>(ref: AilyDataRef) => { const value = await projectDataRuntime.resolve<T>(ref); guardOperation(); return value; },
       });
-      const journal = new AbsOperationJournal(await openAbsHostStorage(context.path, context.assertCurrent), context.path);
-      const operationId = await journal.begin({ kind: 'abs-apply', document: completeBefore, disk: expected,
+      const operationPort = await openAbsHostStorage(context.path, context.assertCurrent);
+      const journal = new AbsOperationJournal(operationPort, context.path);
+      const operationId = await journal.begin({ kind: 'abs-apply',
+        ...(changes?.evidence.version === 2 || nativeReplacement && operationPort.nativeProjectVersion === 1
+          ? { nativeProjectVersion: 1 as const } : {}), document: completeBefore, disk: expected,
         candidate: { source, generation: nativeReplacement ? baselineGeneration : generation, hash: await hashAbsText(source) },
         ...(validation ? { application: { requestId: validation.requestId, validation } } : {}) }, guardOperation, markWriteAttempt);
       const application = new AbsApplicationJournal(await openAbsHostStorage(context.path, context.assertCurrent), context.path);
@@ -2289,26 +2414,53 @@ export class AbsWorkspaceSyncService {
         const savedCompact = await this.compactDocument(applied.document, actual.contracts, assertApplied);
         const projection = await this.projection(savedCompact, actual.contracts, prepared.abiText, context.scope, assertApplied);
         const evidence = await generationEvidence(projection, prepared.abiText);
-        const projectTree = await store.workspaceMode() === 'project-v1';
-        await store.stage({ projection, mode: 'import', inputAbs: source, abi: prepared.abiText, expected,
-          ...(projectTree ? { authorIntent: 'candidate' as const } : {}),
-          ...(mergedAuthor === undefined ? {} : { mergedAuthor }) }, expectedPublished, { mergedCandidate });
-        assertApplied();
-        publication = await this.withoutViewChecks(() => store.commit(projection.map.generation, assertApplied, async (text, expectedHash, storage) => {
+        const port = await openAbsHostStorage(context.path, context.assertCurrent);
+        const native = changes?.evidence.version === 2 || !!nativeReplacement && port.nativeProjectVersion === 1;
+        if (native) {
+          // A native import writes only the accepted ABI and its resources.
+          // Retain the exact post-load source in the request receipt, never in
+          // the user-owned exchange file.
+          const nativePublication: AbsPublishResult = { native: true, status: 'COMMITTED',
+            generation: projection.map.generation, abiSaved: true, absMirrored: false, mapPublished: false };
+          const committed = await commitNativeProject(port, {
+            requestId: validation?.requestId ?? operationId, generation: projection.map.generation,
+            abi: prepared.abiText, expectedAbi: expected.abi,
+            beforeCommit: async storage => {
+              if (validation) await application.stage(operationId, validation, {
+                publication: nativePublication, appliedRevision: applied.revision, requiresReload: false,
+                evidence, abs: projection.abs, warnings: [],
+                derivedOutputs: { published: false, code: 'PROJECT_DERIVED_OUTPUT_PENDING' },
+                ...(historyBase ? { historyBase } : {}),
+              }, assertApplied, storage);
+              assertApplied();
+              commitStarted = true;
+            },
+          }, assertApplied);
+          if (committed.generation !== evidence.binding.generation || committed.abiHash !== evidence.binding.abiHash || !committed.abiSaved)
+            throw new AbsSyncError('ABS_COMMIT_UNCERTAIN', 'Native readback did not match the imported document.');
+          publication = nativePublication;
+        } else {
+          const projectTree = await store.workspaceMode() === 'project-v1';
+          await store.stage({ projection, mode: 'import', inputAbs: source, abi: prepared.abiText, expected,
+            ...(projectTree ? { authorIntent: 'candidate' as const } : {}),
+            ...(mergedAuthor === undefined ? {} : { mergedAuthor }) }, expectedPublished, { mergedCandidate });
           assertApplied();
-          if (text !== prepared.abiText || !await storage.replace('project.abi', expectedHash, text)) {
-            throw new AbsSyncError('ABS_ABI_COMMIT_CONFLICT', 'Prepared ABI changed before commit.');
-          }
-        }, async storage => {
-          if (validation) await application.stage(operationId, validation, {
-            publication: { status: 'COMMITTED', generation: projection.map.generation, abiSaved: true,
-              absMirrored: !projectTree || expected.abs === projection.abs || (mergedCandidate && expected.abs === source), mapPublished: true },
-            appliedRevision: applied.revision, requiresReload: false, evidence, abs: projection.abs,
-            warnings: ['The original derived-code publication was not observed; source application is independently verified.'],
-            derivedOutputs: { published: false, code: 'PROJECT_DERIVED_OUTPUT_PENDING' }, ...(historyBase ? { historyBase } : {}),
-          }, assertApplied, storage);
-          commitStarted = true;
-        }));
+          publication = await this.withoutViewChecks(() => store.commit(projection.map.generation, assertApplied, async (text, expectedHash, storage) => {
+            assertApplied();
+            if (text !== prepared.abiText || !await storage.replace('project.abi', expectedHash, text)) {
+              throw new AbsSyncError('ABS_ABI_COMMIT_CONFLICT', 'Prepared ABI changed before commit.');
+            }
+          }, async storage => {
+            if (validation) await application.stage(operationId, validation, {
+              publication: { status: 'COMMITTED', generation: projection.map.generation, abiSaved: true,
+                absMirrored: !projectTree || expected.abs === projection.abs || (mergedCandidate && expected.abs === source), mapPublished: true },
+              appliedRevision: applied.revision, requiresReload: false, evidence, abs: projection.abs,
+              warnings: ['The original derived-code publication was not observed; source application is independently verified.'],
+              derivedOutputs: { published: false, code: 'PROJECT_DERIVED_OUTPUT_PENDING' }, ...(historyBase ? { historyBase } : {}),
+            }, assertApplied, storage);
+            commitStarted = true;
+          }));
+        }
         if (!publication.abiSaved) {
           await restore();
           return { publication, requiresReload: false, warnings: [] };
@@ -2325,6 +2477,7 @@ export class AbsWorkspaceSyncService {
         const published = assertApplied();
         this.editor.publishAbsContext(projection, published.revision, context.assertCurrent);
         const outcome = { publication, appliedRevision: published.revision, requiresReload: false,
+          ...(native ? { abs: projection.abs } : {}),
           warnings: derived.warnings, derivedOutputs: derived.output, evidence,
           ...(publication.acceptedSource ? { acceptedSource: publication.acceptedSource } : {}),
           ...(historyBase ? { historyBase } : {}) };
@@ -3072,18 +3225,21 @@ export class AbsWorkspaceSyncService {
 
   releaseHistoryNavigation(_token: string): void { /* No cross-request writer lease exists in this protocol. */ }
 
-  private run<T>(operation: (context: ReturnType<AbsWorkspaceSyncService['context']>, lease: BlocklyWorkspaceEditLease, store: AbsBaselineStore, computation?: AbsBackgroundComputation) => Promise<T>, flush = true, allowPageChange = false, repairLocation = true, background = false, check?: AbsCheckRun): Promise<T> {
+  private run<T>(operation: (context: ReturnType<AbsWorkspaceSyncService['context']>, lease: BlocklyWorkspaceEditLease, store: AbsBaselineStore, computation?: AbsBackgroundComputation) => Promise<T>, flush = true, allowPageChange = false, repairLocation = true, background = false, check?: AbsCheckRun, detachedCheck = false): Promise<T> {
     const context = this.context(allowPageChange); // Before queueing, not when an old task eventually starts.
     return this.editor.runProjectOperation(async () => {
       context.assertCurrent();
       check?.assertActive();
-      const lease = background ? this.editor.acquireWorkspaceEditLease({ background: true }) : this.editor.acquireWorkspaceEditLease();
+      const lease = background || detachedCheck ? this.editor.acquireWorkspaceEditLease({ background: true }) : this.editor.acquireWorkspaceEditLease();
       let releaseLayout = () => undefined;
       let computation: AbsBackgroundComputation | undefined;
       try {
         const nativeStorage = await openAbsHostStorage(context.path, context.assertCurrent);
         context.assertCurrent(); lease.assertCurrent();
-        releaseLayout = fenceBlocklyWorkspaceBumps(context.workspace);
+        // Native checks prepare an isolated workspace. Leave the user's
+        // canvas interactive and let the revision guard reject changed input.
+        if (detachedCheck) lease.allowUserEdits?.();
+        else releaseLayout = fenceBlocklyWorkspaceBumps(context.workspace);
         if (background) {
           const allow = lease.allowUserEdits;
           lease.allowUserEdits = () => { allow?.(); releaseLayout(); };
@@ -3093,10 +3249,10 @@ export class AbsWorkspaceSyncService {
         check?.assertActive();
         context.assertCurrent(); lease.assertCurrent();
         let store: AbsBaselineStore;
-        if (background) {
+        if (background && nativeStorage.nativeProjectVersion !== 1) {
           const port = nativeStorage;
           computation = new AbsBackgroundComputation(port, context.scope, () => { context.assertCurrent(); lease.assertCurrent(); });
-          if (repairLocation) await computation.recoverLocation();
+          if (repairLocation && port.nativeProjectVersion !== 1) await computation.recoverLocation();
           store = computation.store(new AbsBaselineStore(port, context.scope));
         } else store = await this.store(context, repairLocation, nativeStorage);
         return await operation(context, lease, store, computation);
@@ -3136,7 +3292,7 @@ export class AbsWorkspaceSyncService {
     // Re-read exact bytes on every access, but validate a given immutable
     // generation only once within this operation, including working candidates.
     const store = new AbsBaselineStore(port, context.scope, true);
-    if (repairLocation) await this.withoutViewChecks(() => recoverAbsLocationMetadata(port, context.scope, context.assertCurrent, store));
+    if (repairLocation && port.nativeProjectVersion !== 1) await this.withoutViewChecks(() => recoverAbsLocationMetadata(port, context.scope, context.assertCurrent, store));
     context.assertCurrent(); return store;
   }
 
@@ -3173,8 +3329,8 @@ export class AbsWorkspaceSyncService {
     if (exporting && disk.abs !== baseline.abs) throw new AbsSyncError('ABS_SOURCE_CONFLICT', 'ABS contains an unapplied edit; export will not overwrite it.');
   }
 
-  private async assertDisk(store: AbsBaselineStore, expected: AbsDiskSnapshot, assertCurrent: () => void) {
-    const actual = await store.captureDisk(); assertCurrent();
+  private async assertDisk(store: AbsBaselineStore, expected: AbsDiskSnapshot, assertCurrent: () => void, native = false) {
+    const actual = native ? await store.captureNativeDisk() : await store.captureDisk(); assertCurrent();
     if (absJson(actual) !== absJson(expected)) throw new AbsSyncError('ABS_DISK_CONFLICT', 'Project files changed during candidate preparation.');
   }
 }

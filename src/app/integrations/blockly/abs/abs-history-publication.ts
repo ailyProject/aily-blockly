@@ -1,4 +1,5 @@
-import { assertGenerationCandidate, type AbsGenerationBinding } from './abs-generation-protocol';
+import { assertGenerationCandidate, assertGenerationRequest, type AbsGenerationBinding } from './abs-generation-protocol';
+import { isNativeProjectEvidence, type NativeProjectEvidence } from './native-project-store';
 import { absJson, hashAbsText } from './abs-identity-map';
 import { AbsSyncError } from './abs-state';
 import type { NativeSaveIdentity } from './abs-native-save-protocol';
@@ -17,7 +18,7 @@ export interface AbsHistoryPublicationRequest<Environment = HistoryEnvironmentIn
   requestId: string;
   history: {
     id: string;
-    expected: AbsGenerationBinding;
+    expected: AbsGenerationBinding | NativeProjectEvidence['binding'];
     base: { hash: string; bytes: number; source?: string; format?: 'abs' | 'abi' };
     candidate: { hash: string; bytes: number; format?: 'abs' | 'abi' };
     source?: string;
@@ -37,7 +38,14 @@ export async function readAbsHistoryPublication(input: any, requireSource: boole
     || Object.keys(history).some(key => !['id', 'expected', 'base', 'candidate', 'source', 'environment'].includes(key))) {
     throw new AbsSyncError('ABS_HISTORY_PUBLICATION_INVALID', 'History publication requires its original request and immutable target.');
   }
-  assertGenerationCandidate({ version: input.version, requestId: input.requestId,
+  if (isNativeProjectEvidence({ binding: history.expected })) {
+    assertGenerationRequest(input);
+    const binding = history.expected;
+    if (!/^[A-Za-z0-9_-]{1,96}$/.test(binding.generation) || typeof binding.scope?.projectKey !== 'string'
+      || !binding.scope.projectKey || typeof binding.scope?.pageId !== 'string'
+      || !/^sha256:[a-f0-9]{64}$/.test(history.candidate?.hash ?? '') || !Number.isSafeInteger(history.candidate?.bytes)
+      || history.candidate.bytes < 1) throw new AbsSyncError('ABS_HISTORY_PUBLICATION_INVALID', 'History needs a saved project binding and an exact target.');
+  } else assertGenerationCandidate({ version: input.version, requestId: input.requestId,
     base: history.expected, candidate: history.candidate });
   if (!/^sha256:[a-f0-9]{64}$/.test(history.base?.hash ?? '') || !Number.isSafeInteger(history.base?.bytes)
     || history.base.bytes < 1 || Object.keys(history.base).some(key => !['hash', 'bytes', 'source', 'format'].includes(key))

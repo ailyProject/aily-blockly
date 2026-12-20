@@ -36,6 +36,7 @@ import { parseToolLoadFailure } from '../../../utils/aily-builder-tool-load';
 import { appendProjectLog, type ProjectLogLevel } from '../../../utils/project-log.utils';
 import { writeBuildRequest, captureBuildRequestGuard, buildManifestForGuard, buildSourceStale } from '../../../utils/build-request.utils';
 import { BlocklyCodePreparationInvalidatedError, type PreparedBlocklyCode } from './prepared-project-code';
+import { assertBlocklyBuildSource } from './blockly-build-source';
 import { publishGeneratorMacros } from './prepared-generator-config';
 import { isBlocklyWorkspaceInteracting } from '../utils/blockly-performance';
 import { patchBuildMetadata, captureBuildSource } from '../../../utils/build-publication.utils';
@@ -296,6 +297,7 @@ export class _BuilderService {
       if (projectPath !== this.projectService.currentProjectPath || session !== projectDataRuntime.getSessionToken()) {
         throw buildSourceStale('project', 'Project changed before code capture.');
       }
+      assertBlocklyBuildSource(this.projectService, 'compile');
       if (sequence !== this.codePreparationSequence || workspace !== this.blocklyService.workspace) {
         throw buildSourceStale('workspace', 'Workspace changed before code capture.');
       }
@@ -1447,6 +1449,7 @@ export class _BuilderService {
       || (preparation.clearCache && !preparation.projectPath)) {
       throw Object.assign(new Error('The requested Blockly build project is no longer active.'), { buildOutcome: 'not-started' });
     }
+    assertBlocklyBuildSource(this.projectService, 'compile');
     if (
       graphSemanticRevision !== undefined
       && !/^[a-f0-9]{64}$/.test(graphSemanticRevision)

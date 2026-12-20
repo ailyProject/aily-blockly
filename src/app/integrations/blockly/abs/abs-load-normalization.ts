@@ -3,6 +3,7 @@ import { isDeferredProjectDataNormalization, type DeferredProjectDataNormalizati
 import { AbsBaselineStore, type AbsDiskSnapshot, type AbsSyncStoragePort } from './abs-baseline-store';
 import { absJson, hashAbsText } from './abs-identity-map';
 import type { AbsProjection } from './abs-state';
+import { readNativeProject } from './native-project-store';
 
 export interface AbsLoadNormalizationInput {
   readonly projectPath: string;
@@ -70,6 +71,17 @@ export async function prepareAbsLoadNormalization(
     return { outcome: deferredAbsLoadNormalization(projectPath, 'ABS_LOAD_NORMALIZATION_UNVERIFIED') };
   }
   try {
+    if (port.nativeProjectVersion === 1) {
+      const saved = await readNativeProject(port, assertCurrent);
+      if (saved.abi !== normalization.originalContent)
+        return { outcome: deferredAbsLoadNormalization(projectPath, 'ABS_LOAD_NORMALIZATION_DEFERRED') };
+      const input: AbsLoadNormalizationInput = Object.freeze({ projectPath, originalContent: normalization.originalContent,
+        persistedText: normalization.persistedText, assertCurrent,
+        expected: Object.freeze({ disk: Object.freeze({ abi: saved.abi, abs: null, map: null }),
+          pointerHash: null, generation: saved.generation }) });
+      preparedLoads.add(input);
+      return { input };
+    }
     const store = new AbsBaselineStore(port, { projectKey: projectPath, pageId: '' });
     const disk = await store.captureDisk(); assertCurrent();
     const committed = await store.inspectCommitted(); assertCurrent();

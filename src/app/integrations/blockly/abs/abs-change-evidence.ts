@@ -7,7 +7,9 @@ import { AbsSyncError } from './abs-state';
 /** Workspace v1 carries the captured projection and the actual changes.
  * Session, fork, object-store and branch bookkeeping stays with the caller. */
 export interface AbsChangeEvidence {
-  version: 1;
+  /** v2 contains one composed patch against the original snapshot. Never an
+   * Agent history, and never authority to publish project.abs or its map. */
+  version: 1 | 2;
   base: {
     document: string; abs: string; map: string; contracts: string;
     scope: { kind: 'project' } | { kind: 'pages'; pageIds: string[] };
@@ -42,7 +44,8 @@ export async function captureAbsChanges(value: unknown): Promise<AbsChangeCaptur
   if (!exact(value, ['version', 'base', 'steps'])) invalid();
   const text = absJson(value), evidence = JSON.parse(text) as AbsChangeEvidence;
   const { base, steps } = evidence;
-  if (evidence.version !== 1 || !Array.isArray(steps)
+  if (![1, 2].includes(evidence.version) || !Array.isArray(steps)
+    || evidence.version === 2 && (steps.length > 1 || base?.published !== null)
     || !exact(base, ['document', 'abs', 'map', 'contracts', 'scope', 'attachment', 'published'])
     || typeof base.document !== 'string' || typeof base.abs !== 'string' || typeof base.map !== 'string'
     || typeof base.contracts !== 'string' || !base.attachment) invalid();

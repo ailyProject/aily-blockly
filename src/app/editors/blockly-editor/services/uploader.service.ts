@@ -2,6 +2,7 @@ import { Injectable, inject } from "@angular/core";
 import { Observable } from 'rxjs';
 import { TranslateService } from '@ngx-translate/core';
 import { ProjectService } from "@domain/project/public-api";
+import { assertBlocklyBuildSource } from './blockly-build-source';
 
 import {
   SerialService,
@@ -394,6 +395,7 @@ export class _UploaderService {
     if (this.activeUpload || this.uploadInProgress || this.cloudUploadInProgress) {
       throw { state: 'warn', text: this.uploadT('BUSY_UPLOADING') };
     }
+    assertBlocklyBuildSource(this.projectService, 'upload');
 
     this.isErrored = false;
     this.cancelled = false;
@@ -431,6 +433,7 @@ export class _UploaderService {
           if (this.cancelled || !activationCurrent() || this.projectService.currentProjectPath !== projectPath
               || (initialCloud && !backendOperation.local) !== this.projectService.isCloudBuild()) throw new Error('Upload project, settings or activation changed or was cancelled.');
 
+          if (!active.started) assertBlocklyBuildSource(this.projectService, 'upload');
           if (initialCloud || cloud) this.projectService.assertProjectDependencySession(dependencySession);
           if (prepared && (prepared.projectPath !== projectPath || prepared.port !== this.serialService.currentPort
             || this.projectService.isAilyCodeProject(projectPath))) {
@@ -741,7 +744,8 @@ export class _UploaderService {
                   reject(error);
                   return;
                 }
-                const inputFailure = error?.code === 'BUILD_BOOT_ID_UNAVAILABLE' || error?.code === 'BUILD_SOURCE_STALE';
+                const inputFailure = error?.code === 'BUILD_BOOT_ID_UNAVAILABLE' || error?.code === 'BUILD_SOURCE_STALE'
+                  || error?.code === 'PROJECT_LOAD_FAILED';
                 const message = inputFailure ? this.uploadErrorText(error) : this.uploadT('BUILD_FAILED_CHECK_CODE');
                 this.handleUploadError(message, this.uploadT('BUILD_FAILED_TITLE'), buildErrorDetails);
                 reject({ state: 'error', text: message,
@@ -1611,6 +1615,7 @@ export class _UploaderService {
           state: 'error', text: message,
           ...(prepared && typeof error?.code === 'string' ? { code: error.code } : {}),
           ...(error?.code === 'BUILD_BOOT_ID_UNAVAILABLE' || error?.code === 'BUILD_SOURCE_STALE'
+            || error?.code === 'PROJECT_LOAD_FAILED' && !active.started
             ? { code: error.code, uploadStarted: false, uploadOutcome: 'not-started' } : {}),
           ...(resourceRecovery ? { resourceRecovery } : {}),
         });
@@ -1651,6 +1656,7 @@ export class _UploaderService {
   }
 
   private startNativeUpload(active: NonNullable<_UploaderService['activeUpload']>, deadline = 300000): void {
+    assertBlocklyBuildSource(this.projectService, 'upload');
     active.started = true;
     active.deadline = setTimeout(() => {
       if (this.activeUpload === active) this.cancel(UPLOAD_TIMEOUT);
@@ -2182,7 +2188,7 @@ export class _UploaderService {
         this._builderService.isUploading = false;
 
         this.workflowService.finishUpload(false, error.message);
-        reject({ state: 'error', text: error.message });
+        reject(error?.code === 'PROJECT_LOAD_FAILED' ? error : { state: 'error', text: error.message });
       }
     }).finally(() => {
       if (sharedRequestPath) {
@@ -2312,6 +2318,7 @@ export class _UploaderService {
       });
     };
 
+    assertBlocklyBuildSource(this.projectService, 'upload');
     try {
       const result = await this.uploaderBleService.uploadFirmware(firmware, {
         updateType: 'flash',

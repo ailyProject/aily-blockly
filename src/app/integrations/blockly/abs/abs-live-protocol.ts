@@ -59,7 +59,7 @@ export function rejectAbsLiveRequest(operation: string, input: Record<string, an
         throw new AbsSyncError('ABS_REQUEST_INVALID', 'Invalid full replacement version option.');
     }
     if (operation === 'abs_recovery' && input['action'] === 'history_inspect'
-      && input['checkWorking'] !== undefined && typeof input['checkWorking'] !== 'boolean') {
+      && ['checkWorking', 'verifyNativeCanvas'].some(key => input[key] !== undefined && typeof input[key] !== 'boolean')) {
       throw new AbsSyncError('ABS_REQUEST_INVALID', 'History Working inspection requires a boolean option.');
     }
     if (operation === 'abs_recovery' && input['action'] === 'reconcile_program') {

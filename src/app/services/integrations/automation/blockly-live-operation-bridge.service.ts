@@ -94,7 +94,7 @@ type BlocklyLiveOperationPayload = {
 };
 
 const programWorkspace = { versions: [1], resources: {
-  'blockly.program': { formats: ['abs/2'], actions: ['read', 'check', 'commit', 'status', 'withdrawIfUnstarted'], checkMode: 'staged-v1' },
+  'blockly.program': { formats: ['abs/2'], actions: ['read', 'check', 'commit', 'status', 'withdrawIfUnstarted'], checkMode: 'staged-v1', importMode: 'native-v1' },
 } };
 
 const PROJECT_MUTATIONS = new Set([
@@ -241,7 +241,9 @@ export class BlocklyLiveOperationBridgeService {
       this.ngZone.runOutsideAngular(() => { pulse = setTimeout(report, 5000); });
     try {
       payload.checkExecution?.onCheckProgress?.('admission');
-      const reportsCanvas = payload.operation === 'abs_apply'
+      const nativeInspection = payload.operation === 'abs_recovery' && payload.params?.['action'] === 'history_inspect'
+        && payload.params?.['verifyNativeCanvas'] === true;
+      const reportsCanvas = nativeInspection || payload.operation === 'abs_apply'
         || payload.operation === 'abs_recovery' && payload.params?.['action'] === 'candidate_capture';
       const originalView = reportsCanvas ? this.canvasScope(payload) : undefined;
       const observe = payload.workspace && (payload.operation === 'abs_apply'
@@ -255,7 +257,7 @@ export class BlocklyLiveOperationBridgeService {
       }
       if (originalView && result['ok'] === true) {
         const observed = this.canvasScope(payload);
-        const workingRevision = payload.operation === 'abs_apply'
+        const workingRevision = nativeInspection ? result['workingRevision'] : payload.operation === 'abs_apply'
           ? result['receipt']?.appliedRevision : result['capture']?.working?.revision;
         if (typeof result['project'] === 'string'
           && this.normalizePath(result['project']) === this.normalizePath(originalView.attachment.root)

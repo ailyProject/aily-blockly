@@ -3783,7 +3783,7 @@ export class ProjectService {
         // or treats its old project.abi as the current canvas.
         await window['fsp'].mkdir(path); reserved = true;
         assertCurrent();
-        if (mode === 'recovery') {
+        if (mode === 'recovery' || 'nativeProjectVersion' in snapshot && snapshot.nativeProjectVersion === 1) {
           if (typeof window['fs'].copyRecoveryProjectDirectory !== 'function') throw new Error('Recovery copy requires the matching Electron host.');
           window['fs'].copyRecoveryProjectDirectory(sourceProjectPath, path);
         } else window['fs'].copyProjectDirectory(sourceProjectPath, path);

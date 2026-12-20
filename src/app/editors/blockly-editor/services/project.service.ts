@@ -345,8 +345,10 @@ export class _ProjectService {
         const fs = window['fs'], abiPath = `${options.projectPath}/project.abi`;
         const disk = fs.readFileSync(abiPath, 'utf8');
         this.cleanState.compare(scope, disk, before);
+        const port = await openAbsHostStorage(options.projectPath, assertCurrent);
+        const native = port.nativeProjectVersion === 1;
         const sourceFiles = await captureProjectRecoveryFiles(options.projectPath,
-          ['project.abi', 'project.abs', 'project.abs.map.json'], assertCurrent);
+          native ? ['project.abi'] : ['project.abi', 'project.abs', 'project.abs.map.json'], assertCurrent);
         const materialized = await materializeGenericProjectDataValues(before, {
           resolve: async <T>(ref: AilyDataRef) => { const value = await projectDataRuntime.resolve<T>(ref); assertCurrent(); return value; },
         });
@@ -356,10 +358,10 @@ export class _ProjectService {
         const recoveryPath = `${directory}/library-runtime-${crypto.randomUUID()}.recovery.json`;
         // A detached, materialized document is recoverable even if a new library cannot load it.
         const documentText = JSON.stringify(materialized);
-        const port = await openAbsHostStorage(options.projectPath, assertCurrent);
         const journal = new AbsOperationJournal(port, options.projectPath);
         const id = await journal.begin({ kind: 'runtime-rebuild', document: materialized,
-          disk: { abi: sourceFiles.files['project.abi'], abs: sourceFiles.files['project.abs'], map: sourceFiles.files['project.abs.map.json'] } }, assertCurrent);
+          ...(native ? { nativeProjectVersion: 1 as const } : {}),
+          disk: { abi: sourceFiles.files['project.abi'], abs: sourceFiles.files['project.abs'] ?? null, map: sourceFiles.files['project.abs.map.json'] ?? null } }, assertCurrent);
         operation = { journal, id };
         fs.writeFileSync(recoveryPath, documentText, { encoding: 'utf8', flag: 'wx' });
         recovery = { project: options.projectPath, path: recoveryPath, documentText, sourceFiles, scope,

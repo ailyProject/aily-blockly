@@ -24,7 +24,7 @@ function route({ resource, action, operationId, params, changeEvidence }) {
       break;
     case 'check':
     case 'commit':
-      if (typeof params.abs === 'string' && !Object.hasOwn(params, 'absPath') && record(changeEvidence) && changeEvidence.version === 1 && record(params.workingCandidate))
+      if (typeof params.abs === 'string' && !Object.hasOwn(params, 'absPath') && record(changeEvidence) && [1, 2].includes(changeEvidence.version) && record(params.workingCandidate))
         return action === 'check' ? 'abs_validate' : 'abs_apply';
       break;
     case 'status':
