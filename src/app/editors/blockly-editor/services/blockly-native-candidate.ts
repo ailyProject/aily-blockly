@@ -85,6 +85,7 @@ async function evaluateNativeCandidatePass(request: NativeCandidateRequest, opti
         try {
           const reply = event.data;
           if (NATIVE_CANDIDATE_PHASES.includes(reply?.phase)) {
+            if (phase !== reply.phase && !abort.signal.aborted) options.onPhase?.(reply.phase);
             phase = reply.phase;
             timing.observe(reply);
             const replay = phase === 'replay' ? nativeReplayEvent(reply.replay) : undefined;

@@ -5,6 +5,7 @@ import type { AilyDataRef } from '@domain/project/project-data/public-api';
 import type { AbsNativeModelDeclaration } from '../../../integrations/blockly/abs/abs-native-model-declarations';
 import type { NativeGenerationEvidence } from './blockly-native-generation-evidence';
 import type { NativeGraphicsContext } from './blockly-native-graphics-context';
+import type { NativeCandidateProgress } from './blockly-native-progress';
 import type { AbsBlockConfiguration, AbsBlockConfigurationRequest } from '../../../integrations/blockly/abs/abs-configured-block';
 
 /** Data-only boundary. No host objects, functions, paths-to-load or filesystem APIs. */
@@ -75,6 +76,8 @@ export interface NativeCandidateResult {
 export interface NativeCandidateOptions {
   assertCurrent: () => void;
   signal?: AbortSignal;
+  /** Host-only observation of this evaluation's own private MessageChannel. */
+  onPhase?: NativeCandidateProgress;
   /** Explicit overall deadline; defaults to 10s per independent realm (at most
    * two realms for before/settled verification), not an unbounded retry budget. */
   timeoutMs?: number;

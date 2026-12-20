@@ -13,7 +13,9 @@ import { NativeUiTaskBudget, type NativeUiTaskKind } from './blockly-native-ui-b
  * never by a library name or by guessing that setTimeout means UI work. */
 export class NativeUiTasks {
   private readonly pending = new Map<number, { due: number; callback: () => unknown; kind: NativeUiTaskKind }>();
-  private readonly budget = new NativeUiTaskBudget();
+  private readonly budget: NativeUiTaskBudget;
+  private readonly sliceCallbacks: number;
+  private readonly dueGroups = new Map<number, Set<number>>();
   private sequence = 0;
   private now = 0;
   private forbidden = false;
@@ -23,7 +25,13 @@ export class NativeUiTasks {
   private reportedCallbacks = 0;
   private reportedAt = 0;
 
-  constructor(private readonly observe?: (timing: AbsNativeUiTiming) => void, private readonly clock = performance.now.bind(performance)) {}
+  constructor(private readonly observe?: (timing: AbsNativeUiTiming) => void, private readonly clock = performance.now.bind(performance),
+    serializedRoots = 0) {
+    this.budget = new NativeUiTaskBudget(serializedRoots);
+    // Keep the 8ms time slice for costly work. Thousands of cheap connection
+    // timers should not each pay for a clamped browser timeout every 8 calls.
+    this.sliceCallbacks = serializedRoots >= 512 ? 64 : 8;
+  }
 
   private report(force = false): void {
     if (!this.observe) return;
@@ -50,6 +58,7 @@ export class NativeUiTasks {
   private reject(error: string | Error): never {
     this.failure ??= typeof error === 'string' ? new Error(error) : error;
     this.pending.clear();
+    this.dueGroups.clear();
     try { this.report(true); } catch { /* Diagnostics never replace the original rejection. */ }
     throw this.failure;
   }
@@ -73,6 +82,8 @@ export class NativeUiTasks {
     catch (error) { return this.reject(error instanceof Error ? error : String(error)); }
     const id = -++this.sequence;
     this.pending.set(id, { due, callback, kind });
+    const group = this.dueGroups.get(due);
+    if (group) group.add(id); else this.dueGroups.set(due, new Set([id]));
     return id;
   }
   clear(id: number): void {
@@ -81,7 +92,15 @@ export class NativeUiTasks {
       try { this.budget.cancel(this.pending.get(id)?.kind); }
       catch (error) { return this.reject(error instanceof Error ? error : String(error)); }
     }
+    this.remove(id);
+  }
+  private remove(id: number): void {
+    const task = this.pending.get(id);
+    if (!task) return;
     this.pending.delete(id);
+    const group = this.dueGroups.get(task.due)!;
+    group.delete(id);
+    if (!group.size) this.dueGroups.delete(task.due);
   }
   /** Only the captured Blockly core queueRender implementation uses this scope.
    * Scheduled work still passes the finite queue and semantic readback checks. */
@@ -123,7 +142,7 @@ export class NativeUiTasks {
 
       while (this.pending.size) {
         this.drainNext();
-        if (this.pending.size && (++count >= 8 || this.clock() - sliceStarted >= 8)) {
+        if (this.pending.size && (++count >= this.sliceCallbacks || this.clock() - sliceStarted >= 8)) {
           this.report(true);
           this.assertClean(); assertCurrent();
           await yieldToHost();
@@ -144,11 +163,12 @@ export class NativeUiTasks {
   }
 
   private drainNext(): void {
-    // Equal due times retain insertion order, including nested work.
-    let selected: [number, { due: number; callback: () => unknown; kind: NativeUiTaskKind }] | undefined;
-    for (const entry of this.pending) if (!selected || entry[1].due < selected[1].due) selected = entry;
-    const [id, task] = selected!;
-    this.pending.delete(id); this.now = task.due;
+    // Thousands of parallel connection callbacks share one due time. Search
+    // only distinct times, keeping insertion order within each (including nested work).
+    let due = Infinity;
+    for (const time of this.dueGroups.keys()) if (time < due) due = time;
+    const id = this.dueGroups.get(due)!.values().next().value!, task = this.pending.get(id)!;
+    this.remove(id); this.now = task.due;
     try {
       this.budget.execute(task.kind);
       const started = this.observe ? this.clock() : 0;
@@ -161,7 +181,7 @@ export class NativeUiTasks {
       this.report();
     } catch (error) { return this.reject(error instanceof Error ? error : String(error)); }
   }
-  dispose(): void { this.disposed = true; this.pending.clear(); }
+  dispose(): void { this.disposed = true; this.pending.clear(); this.dueGroups.clear(); }
 }
 
 /** Exclude display labels/tooltips, but include empty sockets, option keys,

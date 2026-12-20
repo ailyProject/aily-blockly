@@ -396,6 +396,145 @@ describe('v2 actual workspace generation coordinator', () => {
     expect(JSON.parse(capture.document).pages[1].custom).toEqual({ preserved: true }); expect(gate.busy).toBeFalse();
   });
 
+  describe('staged ABS checks', () => {
+    const tools = () => new AbsGenerationToolsService(service);
+    const read = (onCheckProgress: (stage: string) => void) => tools().execute('abs_recovery',
+      { version: 2, action: 'candidate_capture', view: 'canvas', requestId: crypto.randomUUID() },
+      undefined, undefined, undefined, scope.projectKey, { onCheckProgress });
+
+    it('bounds full snapshots on a canvas-only read and detects changes at the final boundary', async () => {
+      const snapshots = spyOn(editor, 'captureProjectSnapshot').and.callThrough(), stages: string[] = [];
+      const result: any = await read(stage => stages.push(stage));
+      expect(result.ok).toBeTrue();
+      expect(stages).toEqual(['queue', 'snapshot', 'baseline', 'finalize']);
+      expect(snapshots.calls.count()).toBeLessThanOrEqual(4);
+      const stale: any = await read(stage => { if (stage === 'finalize') editor.mutateOtherPage(); });
+      expect(stale.code).toBe('ABS_REVISION_STALE');
+      expect(stale.capture).toBeUndefined();
+      expect(gate.busy).toBeFalse();
+    });
+
+    const edit = async (suffix = '') => {
+      const { document, abs, map, contracts, scope: pages, attachment, published } = await service.captureWorkingCandidate([], true);
+      const start = abs.indexOf('before'), source = abs.replace('before', 'stage edit') + suffix;
+      const edits = [{ start, end: start + 6, text: 'stage edit' }];
+      if (suffix) edits.push({ start: abs.length, end: abs.length, text: suffix });
+      const changeEvidence = { version: 1, base: { document, abs, map, contracts, scope: pages, attachment, published },
+        steps: [{ kind: 'splices', edits }] };
+      const candidate = { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength };
+      const request = { version: 2, requestId: crypto.randomUUID(), abs: source, candidate,
+        workingCandidate: { version: 1, id: crypto.randomUUID(), revisionHash: 'e'.repeat(64) } };
+      return (onCheckProgress: (stage: string) => void, checkSignal?: AbortSignal) =>
+        tools().execute('abs_validate', request, source, undefined, undefined, scope.projectKey,
+          { changeEvidence, onCheckProgress, checkSignal, checkChunk: true });
+    };
+
+    for (const stop of ['binding', 'queue', 'snapshot', 'merge', 'verify', 'finalize']) {
+      it('cancels at ' + stop + ' without publishing or poisoning the next check', async () => {
+        const controller = new AbortController(), check = await edit(), before = [...disk];
+        const result: any = await check(stage => { if (stage === stop) controller.abort(); }, controller.signal);
+        expect(result.code).withContext(JSON.stringify(result)).toBe('ABS_CHECK_CANCELLED');
+        expect(result.receipt).toBeUndefined();
+        expect(gate.busy).toBeFalse();
+        const stages: string[] = [];
+        const retry: any = await check(stage => stages.push(stage));
+        expect(retry.ok).withContext(JSON.stringify(retry)).toBeTrue();
+        expect(stages).toEqual(['binding', 'queue', 'baseline', 'snapshot', 'precheck', 'reconcile', 'merge', 'verify', 'finalize']);
+        expect(retry.receipt.checkSignal).toBeUndefined();
+        expect(retry.receipt.checkChunk).toBeUndefined();
+        expect([...disk]).toEqual(before);
+        expect(roots().getFieldValue('TEXT')).toBe('before');
+        expect(gate.busy).toBeFalse();
+      });
+    }
+
+    it('checks for silent concurrent edits after yielding and before returning a receipt', async () => {
+      const check = await edit(), before = [...disk];
+      const stale: any = await check(stage => { if (stage === 'finalize') roots().setFieldValue('user', 'TEXT'); });
+      expect(stale.code).toBe('ABS_REVISION_STALE');
+      expect(stale.receipt).toBeUndefined();
+      expect(roots().getFieldValue('TEXT')).toBe('user');
+      expect([...disk]).toEqual(before);
+      expect(gate.busy).toBeFalse();
+    });
+
+    it('stops native preparation inside the isolated realm and releases the canvas', async () => {
+      enableNative();
+      const check = await edit(), controller = new AbortController();
+      const Channel = window.MessageChannel;
+      spyOn(window, 'MessageChannel').and.callFake(function () {
+        const channel = new Channel();
+        channel.port1.addEventListener('message', () => controller.abort(), { once: true });
+        return channel;
+      });
+      const result: any = await check(() => {}, controller.signal);
+      expect(result.code).withContext(JSON.stringify(result)).toBe('ABS_CHECK_CANCELLED');
+      expect(document.querySelectorAll('[data-blockly-native-candidate]').length).toBe(0);
+      expect(gate.busy).toBeFalse();
+      expect(roots().getFieldValue('TEXT')).toBe('before');
+    });
+
+    it('reports only named phases of this isolated evaluation once across both native passes', async () => {
+      enableNative();
+      const check = await edit(), phases: string[] = [];
+      const result: any = await check(stage => phases.push(stage));
+      expect(result.ok).toBeTrue();
+      const native = phases.slice(phases.lastIndexOf('verify') + 1, -1);
+      expect(native).toEqual(['replay', 'load', 'resources', 'ui', 'generate', 'readback']);
+    });
+
+    for (const concurrent of [false, true]) it('reuses only identical native verification input, concurrent=' + concurrent, async () => {
+      enableNative();
+      const check = await edit('\nmath_number(NUM=998)\n');
+      if (concurrent) editor.workspace.getBlockById('child').setFieldValue('51', 'NUM');
+      const channels = spyOn(window, 'MessageChannel').and.callThrough();
+      const result: any = await check(() => {});
+      expect(result.ok).withContext(JSON.stringify(result).slice(0, 512)).toBeTrue();
+      // Two identity bindings, then two independent generator realms for
+      // each distinct ABI. A merged edit must run both verification passes again.
+      expect(channels.calls.count()).toBe(concurrent ? 6 : 4);
+      expect(gate.busy).toBeFalse();
+    });
+
+    it('reads, checks and applies a 5591-block project with 166 variables and thousands of SVG root timers', async () => {
+      enableNative();
+      Blockly.Events.disable();
+      try {
+        for (let i = editor.workspace.getAllBlocks(false).length; i < 5591; i++) {
+          const block = editor.workspace.newBlock('math_number', 'scale-' + i);
+          block.setFieldValue(i, 'NUM');
+          block.moveBy((i % 60) * 100, (1 + Math.floor(i / 60)) * 64);
+        }
+        for (let i = 0; i < 166; i++) editor.workspace.getVariableMap().createVariable('scaleVariable' + i, '', 'var-' + i);
+      } finally { Blockly.Events.enable(); }
+      await baseline();
+      disk.set('workspace-mode.json', absJson({ version: 1, mode: 'project-v1' }));
+      const snapshots = spyOn(editor, 'captureProjectSnapshot').and.callThrough();
+      const capture = await service.captureWorkingCandidate();
+      expect(snapshots.calls.count()).toBeLessThan(10);
+      const { document, abs, map, contracts, attachment, published } = capture;
+      const start = abs.indexOf('before'), source = abs.replace('before', 'large change');
+      const changeEvidence = { version: 1, base: { document, abs, map, contracts, scope: capture.scope, attachment, published },
+        steps: [{ kind: 'splices', edits: [{ start, end: start + 6, text: 'large change' }] }] };
+      const requestId = crypto.randomUUID(), candidate = { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength };
+      const request = { version: 2, requestId, abs: source, candidate,
+        workingCandidate: { version: 1, id: crypto.randomUUID(), revisionHash: 'e'.repeat(64) } };
+      const check: any = await tools().execute('abs_validate', request, source, undefined, undefined, scope.projectKey, { changeEvidence });
+      expect(check.ok).withContext(JSON.stringify(check).slice(0, 512)).toBeTrue();
+      expect(roots().getFieldValue('TEXT')).toBe('before');
+      const validation = { ...check.receipt, libraryRuntimeFingerprint: 'a'.repeat(64) };
+      await new OriginalRequestAdmissions(port, scope.projectKey).reserveApplication(requestId, candidate.hash, () => {}, validation);
+      const applied: any = await tools().execute('abs_apply', { version: 2, requestId, abs: source, validation },
+        source, undefined, undefined, scope.projectKey, { changeEvidence });
+      expect(applied.ok).withContext(JSON.stringify(applied).slice(0, 512)).toBeTrue();
+      expect(roots().getFieldValue('TEXT')).toBe('large change');
+      expect(editor.workspace.getAllBlocks(false).length).toBe(5591);
+      expect(editor.workspace.getVariableMap().getAllVariables().length).toBe(166);
+      expect((await service.captureWorkingCandidate()).abs).toContain('large change');
+      expect(gate.busy).toBeFalse();
+    }, 90000);
+  });
+
   for (const mode of ['project-v1', 'overlay-v1']) {
     it(`workspace v1 replays changes, commits and verifies the result without Agent history (${mode})`, async () => {
       enableNative(); await baseline();

@@ -66,13 +66,14 @@ export async function matchAbsIdentities(beforeText: string, afterText: string,
   const evidence = inspectAbsSourceEdits(beforeText, afterText, original, edited, sourceEdits, sourceEditOrigin);
   for (const [after, before] of evidence.matches) match(before, after);
 
+  const originalRoots = new Set(original), editedRoots = new Set(edited);
   const pairs = (): Array<[Node[], Node[]]> => {
     const result: Array<[Node[], Node[]]> = [[original, edited]];
     for (const [after, before] of matches) {
       for (const name of new Set([...Object.keys(before.inputs), ...Object.keys(after.inputs)])) {
         result.push([chain(before.inputs[name]), chain(after.inputs[name])]);
       }
-      if (original.includes(before) && edited.includes(after)) result.push([chain(before.next), chain(after.next)]);
+      if (originalRoots.has(before) && editedRoots.has(after)) result.push([chain(before.next), chain(after.next)]);
     }
     return result;
   };

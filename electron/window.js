@@ -904,6 +904,7 @@ function registerWindowHandlers(mainWindow, options = {}) {
     const stateController = options.windowStateController || createWindowStateController({ screen });
     registerSubappOwnerSupervisor(ipcMain, subappOwnerSupervisor);
     const authRelay = new AilyHostAuthRelay({
+        readAccessToken: options.readAccessToken,
         sendToRenderer: payload => mainWindow.webContents.send('child-tool-host-auth-request', payload),
         sendToProcess: sendCmdProcessMessage,
     });
@@ -912,7 +913,7 @@ function registerWindowHandlers(mainWindow, options = {}) {
         ? options.resolveRendererUrl
         : null;
     const onAuthResponse = (event, payload = {}) => {
-        if (event.sender !== mainWindow.webContents) return;
+        if (event.sender !== mainWindow.webContents || event.senderFrame !== event.sender.mainFrame) return;
         const relayId = typeof payload.relayId === 'string' ? payload.relayId.trim() : '';
         if (!relayId) return;
         authRelay.complete(relayId, payload.result);
@@ -922,6 +923,11 @@ function registerWindowHandlers(mainWindow, options = {}) {
             && payload.generation > 0
             && payload.generation === options.getRendererGeneration?.()) authRelay.rendererReady();
     };
+    const onAuthState = (event, data) => {
+        if (event.sender !== mainWindow.webContents || event.senderFrame !== event.sender.mainFrame) return;
+        authRelay.setAccount(data?.authenticated === true ? data.user?.id : undefined);
+    };
+    ipcMain.on('host-auth-state-changed', onAuthState);
     ipcMain.on('child-tool-host-auth-response', onAuthResponse);
     ipcMain.on('renderer-ready', onAuthReady);
     mainWindow.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
@@ -929,6 +935,7 @@ function registerWindowHandlers(mainWindow, options = {}) {
     });
     mainWindow.webContents.on('render-process-gone', () => authRelay.rendererUnavailable());
     mainWindow.once('closed', () => {
+        ipcMain.removeListener('host-auth-state-changed', onAuthState);
         ipcMain.removeListener('child-tool-host-auth-response', onAuthResponse);
         ipcMain.removeListener('renderer-ready', onAuthReady);
         authRelay.close();
