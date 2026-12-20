@@ -66,6 +66,32 @@ const CHILD_TOOL_PENDING_TOTAL_BYTES = 1024 * 1024;
 
 /** @type {Map<string, { hostInfo: any, streamId: string, messagePort: any, owners: Map<string, any>, releaseTimer: NodeJS.Timeout | null }>} */
 const childToolSessions = new Map();
+const chatIsolationSessions = new WeakSet();
+
+// Electron normally puts loopback frames on different ports in one renderer.
+// Ask Chromium to isolate only the registered Chat origin, so Blockly layout
+// and native import cannot monopolize the Chat frame's event loop.
+function installChatFrameIsolation(browserSession) {
+    if (chatIsolationSessions.has(browserSession)) return;
+    const filter = { urls: ['http://127.0.0.1/*', 'http://localhost/*'], types: ['subFrame'] };
+    browserSession.webRequest.onHeadersReceived(filter, (details, done) => {
+        const chat = childToolSessions.get('aily-chat');
+        if (!chat?.hostInfo?.url || chat.exit || !childToolHasOwnerId(chat, details.webContentsId)) return done({});
+        try {
+            if (new URL(details.url).origin !== new URL(chat.hostInfo.url).origin) return done({});
+        } catch {
+            return done({});
+        }
+        const responseHeaders = { ...details.responseHeaders };
+        for (const name of Object.keys(responseHeaders)) {
+            if (name.toLowerCase() === 'origin-agent-cluster') delete responseHeaders[name];
+        }
+        responseHeaders['Origin-Agent-Cluster'] = ['?1'];
+        done({ responseHeaders });
+    });
+    chatIsolationSessions.add(browserSession);
+}
+
 const { SubappOwnerSupervisor, registerSubappOwnerSupervisor } = require('./subapp-owner-supervisor');
 const subappOwnerSupervisor = new SubappOwnerSupervisor({
     resolveRuntime: (toolId, ownerId) => {
@@ -901,6 +927,7 @@ function terminateAilyProcess() {
 }
 
 function registerWindowHandlers(mainWindow, options = {}) {
+    installChatFrameIsolation(mainWindow.webContents.session);
     const stateController = options.windowStateController || createWindowStateController({ screen });
     registerSubappOwnerSupervisor(ipcMain, subappOwnerSupervisor);
     const authRelay = new AilyHostAuthRelay({

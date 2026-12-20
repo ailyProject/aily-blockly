@@ -6,6 +6,9 @@ export interface ChildAiRun {
   readonly running: true;
   readonly active: boolean;
   readonly phase: ChildAiRunPhase;
+  /** A background import or follow-up is pending. This only owns the
+   * notification and cannot grant an execution or workspace lock. */
+  readonly noticeOnly?: true;
 }
 
 export interface ChildAiRunOwner {
@@ -18,6 +21,7 @@ export interface ChildAiRunOwner {
 const text = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= 256;
 const phases = new Set(['running', 'reconnecting', 'stopping', 'settling']);
 const key = (run: Pick<ChildAiRun, 'sessionId' | 'turnId'>) => JSON.stringify([run.sessionId, run.turnId]);
+const canStop = (run: ChildAiRun) => !run.noticeOnly && run.phase !== 'stopping';
 
 /** One child connection owns one ordered, complete run snapshot. A visible
  * session is only a presentation preference, never an execution identity. */
@@ -36,7 +40,8 @@ export class ChildAiOperationState {
     this.bridgeInstanceId = '';
     this.revision = 0;
     this.visibleSessionId = null;
-    if (!preserveRuns) this.runs = [];
+    // On disconnect the new frame must explicitly reclaim pending notices.
+    this.runs = preserveRuns ? this.runs.filter(run => !run.noticeOnly) : [];
     this.snapshotKey = '';
     this.stopping.clear();
   }
@@ -54,10 +59,12 @@ export class ChildAiOperationState {
     for (const item of input['runs']) {
       if (!item || typeof item !== 'object' || !text(item.sessionId) || !text(item.turnId)
         || item.running !== true || typeof item.active !== 'boolean' || !phases.has(item.phase)
+        || item.noticeOnly !== undefined && (item.noticeOnly !== true || item.active)
         || owners.has(item.sessionId)) return { ok: false, code: 'AI_OPERATION_STATE_INVALID' };
       owners.add(item.sessionId);
       runs.push(Object.freeze({ sessionId: item.sessionId, turnId: item.turnId,
-        running: true, active: item.active, phase: item.phase }));
+        running: true, active: item.active, phase: item.phase,
+        ...(item.noticeOnly ? { noticeOnly: true as const } : {}) }));
     }
     if (this.bridgeInstanceId && input['bridgeInstanceId'] !== this.bridgeInstanceId) {
       return { ok: false, code: 'AI_OPERATION_BRIDGE_CHANGED' };
@@ -82,22 +89,24 @@ export class ChildAiOperationState {
     return { ...acknowledgement, applied: true };
   }
 
-  get hasRunning(): boolean { return this.runs.length > 0; }
+  get hasRunning(): boolean { return this.runs.some(run => !run.noticeOnly); }
   get hasActive(): boolean { return this.runs.some(run => run.active); }
   get awaitingSnapshot(): boolean { return this.hasRunning && !this.bridgeInstanceId; }
 
-  get selected(): { run: ChildAiRun; owner: ChildAiRunOwner; stopping: boolean } | undefined {
-    const run = this.runs.find(item => item.active && item.sessionId === this.visibleSessionId)
-      ?? this.runs.find(item => item.active)
-      ?? this.runs.find(item => item.sessionId === this.visibleSessionId) ?? this.runs[0];
+  get selected(): { run: ChildAiRun; owner: ChildAiRunOwner; stopping: boolean; canStop: boolean } | undefined {
+    // Keep Stop attached to a real turn when another tab only has a pending import.
+    const choices = this.hasRunning ? this.runs.filter(item => !item.noticeOnly) : this.runs;
+    const run = choices.find(item => item.active && item.sessionId === this.visibleSessionId)
+      ?? choices.find(item => item.active)
+      ?? choices.find(item => item.sessionId === this.visibleSessionId) ?? choices[0];
     return run ? { run, owner: { version: 2, bridgeInstanceId: this.bridgeInstanceId,
       sessionId: run.sessionId, turnId: run.turnId },
-      stopping: run.phase === 'stopping' || this.stopping.has(key(run)) } : undefined;
+      canStop: canStop(run), stopping: run.phase === 'stopping' || this.stopping.has(key(run)) } : undefined;
   }
 
   beginStop(owner: ChildAiRunOwner): boolean {
     if (!this.owns(owner) || this.stopping.has(key(owner))
-      || this.runs.some(run => key(run) === key(owner) && run.phase === 'stopping')) return false;
+      || !this.runs.some(run => key(run) === key(owner) && canStop(run))) return false;
     this.stopping.add(key(owner));
     return true;
   }
