@@ -41,9 +41,11 @@ export async function evaluateNativeCandidate(request: NativeCandidateRequest, o
 async function evaluateNativeCandidatePass(request: NativeCandidateRequest, options: NativeCandidateOptions): Promise<NativeCandidateResult> {
   const assertCurrent = () => { options.signal?.throwIfAborted(); options.assertCurrent(); };
   assertCurrent();
-  // Snapshot before the first await: callers cannot change the request during asset loading.
-  const detached = cloneNativeCandidateRequest(request);
-  assertSynchronousNativeCandidate(detached);
+  // evaluateNativeCandidate already owns a private snapshot taken before
+  // its first await. Pass-specific UI state is copied and postMessage clones
+  // the data again. The isolated realm never receives these references.
+  const detached = request;
+  assertSynchronousNativeCandidate(detached, true);
   const { perPassMs: timeoutMs } = nativeCandidateBudget(options.timeoutMs, 1);
   const abort = new AbortController();
   let phase: NativeCandidatePhase = 'asset';

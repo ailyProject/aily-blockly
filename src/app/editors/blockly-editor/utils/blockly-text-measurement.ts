@@ -5,50 +5,76 @@ const standardFields = new Set<Function>([
   Blockly.FieldNumber, Blockly.FieldDropdown, Blockly.FieldVariable,
 ]);
 
-/** Prime the existing, synchronous Blockly width cache before renderers start
- * interleaving SVG writes with computed-style reads. Use the first real field
- * for each key, matching the bundled Blockly text width cache.
- * Custom renderers/field subclasses retain their own measurement path.
- * Call only inside startTextWidthCache/stopTextWidthCache.
- */
-export function primeBlocklyTextWidths(workspace: Blockly.WorkspaceSvg): void {
-  const fields: Array<{ field: Blockly.Field; text: SVGTextElement }> = [];
-  for (const block of workspace.getAllBlocks(false)) {
-    for (const input of block.inputList) for (const field of input.fieldRow) {
-      if (!standardFields.has(field.constructor) || !field.isVisible()) continue;
-      // These are the bundled v13 built-ins, not arbitrary library internals.
-      const text = (field as any).textElement_ as SVGTextElement | null;
-      if (!text) continue;
-      if (field instanceof Blockly.FieldDropdown) {
-        // Image/HTML options use a different layout path.
-        if (typeof (field as any).selectedOption?.[0] !== 'string') continue;
-        // This is the class renderSelectedText adds before measuring. Apply all
-        // class writes before the read pass, so overridden fonts are respected.
-        text.classList.add('blocklyDropdownText');
+export function hasNativeTextMeasurement(field: Blockly.Field): boolean {
+  if (!standardFields.has(field.constructor)) return false;
+  const prototype = field.constructor.prototype;
+  return field.getSize === prototype.getSize && field.isVisible === prototype.isVisible &&
+    field.getText === prototype.getText && (field as any).getText_ === prototype.getText_ &&
+    (field as any).render_ === prototype.render_ && (field as any).getDisplayText_ === prototype.getDisplayText_ &&
+    (!(field instanceof Blockly.FieldDropdown) || typeof (field as any).selectedOption?.[0] === 'string');
+}
+
+interface Measurement {
+  content: string;
+  className: string;
+  size: string;
+  weight: string;
+  family: string;
+}
+
+/** Store font data, never a live CSSStyleDeclaration or a global Blockly cache,
+ * across frames. Use the first field in workspace order for each cache key. */
+export class BlocklyTextMeasurements {
+  private readonly probe = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+  private readonly widths = new Map<string, Measurement>();
+  private readonly byBlock = new Map<Blockly.BlockSvg, Measurement[]>();
+
+  *collect(blocks: readonly Blockly.BlockSvg[]): Generator<void> {
+    const fields: Array<{ block: Blockly.BlockSvg; field: Blockly.Field; text: SVGTextElement }> = [];
+    let count = 0;
+    for (const block of blocks) {
+      for (const input of block.inputList) for (const field of input.fieldRow) {
+        if (!hasNativeTextMeasurement(field) || !field.isVisible()) continue;
+        const text = (field as any).textElement_ as SVGTextElement | null;
+        if (!text) continue;
+        // renderSelectedText adds this class. Batch the writes before any reads.
+        if (field instanceof Blockly.FieldDropdown) text.classList.add('blocklyDropdownText');
+        fields.push({ block, field, text });
       }
-      fields.push({ field, text });
+      if (++count % 64 === 0) yield;
+    }
+    for (const { block, field, text } of fields) {
+      if (block.isDisposed() || field.getSourceBlock() !== block) continue;
+      const display = (field as any).getDisplayText_() as string;
+      const arrow = field instanceof Blockly.FieldDropdown ? (field as any).arrow?.textContent || '' : '';
+      const content = block.RTL ? arrow + display : display + arrow;
+      const className = text.getAttribute('class') || '';
+      const key = content + '\n' + className;
+      let measurement = this.widths.get(key);
+      if (!measurement) {
+        const style = getComputedStyle(text);
+        measurement = { content, className, size: style.fontSize, weight: style.fontWeight, family: style.fontFamily };
+        this.widths.set(key, measurement);
+      }
+      const group = this.byBlock.get(block);
+      if (group) group.push(measurement);
+      else this.byBlock.set(block, [measurement]);
+      if (++count % 64 === 0) yield;
     }
   }
-  // Snapshot all font values before measuring. getComputedStyle returns a live
-  // object, and the canvas helper's first call itself inserts a DOM element.
-  const measurements = new Map<string, {
-    content: string; className: string; size: string; weight: string; family: string;
-  }>();
-  for (const { field, text } of fields) {
-    const display = (field as any).getDisplayText_() as string;
-    // Text dropdown arrows are part of the measured <text>; SVG arrows are not.
-    const arrow = field instanceof Blockly.FieldDropdown ? (field as any).arrow?.textContent || '' : '';
-    const content = field.getSourceBlock()?.RTL ? arrow + display : display + arrow;
-    const className = text.getAttribute('class') || '';
-    const key = content + '\n' + className;
-    if (measurements.has(key)) continue;
-    const style = getComputedStyle(text);
-    measurements.set(key, { content, className, size: style.fontSize, weight: style.fontWeight, family: style.fontFamily });
+
+  /** Call only inside a synchronous startTextWidthCache / stopTextWidthCache pair. */
+  prime(block?: Blockly.BlockSvg): void {
+    for (const measurement of block ? this.byBlock.get(block) ?? [] : this.widths.values()) {
+      this.probe.textContent = measurement.content;
+      this.probe.setAttribute('class', measurement.className);
+      Blockly.utils.dom.getFastTextWidthWithSizeString(this.probe, measurement.size, measurement.weight, measurement.family);
+    }
   }
-  const probe = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-  for (const measurement of measurements.values()) {
-    probe.textContent = measurement.content;
-    probe.setAttribute('class', measurement.className);
-    Blockly.utils.dom.getFastTextWidthWithSizeString(probe, measurement.size, measurement.weight, measurement.family);
-  }
+}
+
+export function primeBlocklyTextWidths(workspace: Blockly.WorkspaceSvg): void {
+  const measurements = new BlocklyTextMeasurements();
+  for (const _ of measurements.collect(workspace.getAllBlocks(false))) { /* synchronous load */ }
+  measurements.prime();
 }

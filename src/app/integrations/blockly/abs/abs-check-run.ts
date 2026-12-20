@@ -40,7 +40,13 @@ export class AbsCheckRun {
   async stage(stage: Stage, assertCurrent?: () => void) {
     this.assertActive();
     this.report?.(stage);
-    await this.budget.checkpoint(stage);
+    await this.checkpoint(assertCurrent);
+  }
+
+  /** Scheduling is separate from progress. A yield cannot reset a deadline. */
+  async checkpoint(assertCurrent?: () => void) {
+    this.assertActive();
+    await this.budget.checkpoint();
     this.assertActive();
     assertCurrent?.();
   }

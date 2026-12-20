@@ -46,7 +46,7 @@ function backingLength(value: unknown): number | undefined {
 }
 
 /** Budget estimate only; it never rewrites, transfers or resolves request data. */
-export function nativeRequestFootprint(value: unknown): NativeRequestFootprint {
+export function nativeRequestFootprint(value: unknown, detached = false): NativeRequestFootprint {
   const buffers = new Map<ArrayBuffer, number>();
   let backingBytes = 0;
   const bufferId = (buffer: ArrayBufferLike, length = backingLength(buffer)): number => {
@@ -74,6 +74,12 @@ export function nativeRequestFootprint(value: unknown): NativeRequestFootprint {
       }
       return { $nativeBinaryBudget: [bufferId(buffer), offset, length] };
     }
+    // Structured clone restores local intrinsic prototypes, even for a
+    // foreign buffer with a forged prototype. The JSON graph contains tens of
+    // thousands of ordinary records. Avoid two throwing brand probes on each.
+    // Uncloned callers still require an intrinsic check for disguised buffers.
+    if (Array.isArray(member) || detached && member && typeof member === 'object'
+      && Object.getPrototypeOf(member) === Object.prototype) return member;
     const length = backingLength(member);
     if (length !== undefined) return { $nativeBinaryBudget: [bufferId(member, length)] };
     return member;

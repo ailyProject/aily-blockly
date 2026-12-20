@@ -1,9 +1,11 @@
 import * as Blockly from 'blockly';
+import 'blockly/blocks';
 import { BlocklyService } from './blockly.service';
 import { BlocklyDeclarativeBlockCatalog } from './blockly-declarative-block-catalog';
 import { BlocklyWorkspaceEditGate } from './blockly-workspace-edit-lease';
 import { BlocklyProjectDocument } from './blockly-project-model';
 import { getActiveProjectGenerator } from './blockly-generator-runtime.service';
+import { AbsReferenceContractCache } from '../../../integrations/blockly/abs/abs-reference-contract-cache';
 
 describe('cooperative project opening', () => {
   let host: HTMLDivElement, workspace: Blockly.WorkspaceSvg, service: BlocklyService;
@@ -38,6 +40,112 @@ describe('cooperative project opening', () => {
       getActivePage: () => stored.pages[0], finishActivePageLoad: published });
   });
   afterEach(() => { workspace.dispose(); host.remove(); delete Blockly.Blocks[type]; });
+
+  const literalProject = (): BlocklyProjectDocument => ({
+    schemaVersion: 3, activePageId: 'one', openedPageIds: ['one'], sharedModel: { procedureBlocks: [] },
+    pages: [{ id: 'one', title: 'One', content: { blocks: { blocks: [
+      { type: 'text_print', id: 'root', x: 30, y: 20, inputs: { TEXT: {
+        block: { type: 'math_number', id: 'number', fields: { NUM: 12 } },
+      } } },
+      { type: 'text', id: 'word', x: 350, y: 40, fields: { TEXT: 'before' } },
+    ] } } }, { id: 'two', title: 'Two', content: { blocks: { blocks: [
+      { type: 'math_number', id: 'reserve', x: 70, y: 100, fields: { NUM: 270 } },
+    ] } } }],
+  });
+  const changeLiterals = (project: BlocklyProjectDocument) => {
+    const next = structuredClone(project);
+    const roots = next.pages[0].content.blocks.blocks;
+    roots.find(block => block.id === 'root').inputs.TEXT.block.fields.NUM = 8765;
+    roots.find(block => block.id === 'word').fields.TEXT = '保持连接';
+    return next;
+  };
+
+  it('updates only native literals in place and performs a full load for rollback and reopen', async () => {
+    const lease = gate.acquire(), events = Blockly.Events.isEnabled();
+    try {
+      await service.loadProjectDocumentForOpen(literalProject(), lease, () => {});
+      const number = workspace.getBlockById('number')!, word = workspace.getBlockById('word')!;
+      const root = workspace.getBlockById('root')!;
+      const before = service.getProjectDocument(lease), original = structuredClone(before);
+      const after = changeLiterals(before);
+      await service.loadProjectDocumentSettled(after, lease, () => {}, undefined, before);
+      expect(workspace.getBlockById('number')).toBe(number);
+      expect(workspace.getBlockById('word')).toBe(word);
+      expect(root.getInputTargetBlock('TEXT')).toBe(number);
+      expect(number.getFieldValue('NUM')).toBe(8765);
+      expect(word.getFieldValue('TEXT')).toBe('保持连接');
+      expect(before).toEqual(original);
+      expect(service.getProjectDocument(lease)).toEqual(after);
+      expect(published).toHaveBeenCalledTimes(2);
+      expect(Blockly.Events.isEnabled()).toBe(events);
+      await service.loadProjectDocumentSettled(before, lease, () => {});
+      expect(number.isDisposed()).toBeTrue();
+      expect(service.getProjectDocument(lease)).toEqual(original);
+      const restored = workspace.getBlockById('number')!;
+      await service.loadProjectDocumentForOpen(after, lease, () => {});
+      expect(restored.isDisposed()).toBeTrue();
+    } finally { lease.release(); }
+  });
+
+  for (const kind of ['validator', 'hidden page', 'structure', 'shadow']) {
+    it(`keeps the complete native path when a literal change also involves ${kind}`, async () => {
+      const lease = gate.acquire();
+      try {
+        await service.loadProjectDocumentForOpen(literalProject(), lease, () => {});
+        const number = workspace.getBlockById('number')!;
+        const before = service.getProjectDocument(lease), after = changeLiterals(before);
+        if (kind === 'validator') number.getField('NUM')!.setValidator(() => null);
+        if (kind === 'hidden page') after.pages[1].content.blocks.blocks[0].fields.NUM++;
+        if (kind === 'structure') after.pages[0].content.blocks.blocks[1].id = 'different';
+        if (kind === 'shadow') after.pages[0].content.blocks.blocks.find(block => block.id === 'root')
+          .inputs.TEXT.shadow = { type: 'text', id: 'shadow', fields: { TEXT: 'fallback' } };
+        await service.loadProjectDocumentSettled(after, lease, () => {}, undefined, before);
+        expect(number.isDisposed()).toBeTrue();
+        expect(service.getProjectDocument(lease)).toEqual(after);
+      } finally { lease.release(); }
+    });
+  }
+
+  it('rejects a stale same-workspace checkpoint before touching a live field', async () => {
+    const lease = gate.acquire();
+    try {
+      await service.loadProjectDocumentForOpen(literalProject(), lease, () => {});
+      const before = service.getProjectDocument(lease);
+      workspace.getBlockById('root')!.data = 'unsaved external change';
+      await expectAsync(service.loadProjectDocumentSettled(changeLiterals(before), lease, () => {}, undefined, before))
+        .toBeRejectedWithError(/canvas changed/);
+      expect(workspace.getBlockById('root')!.data).toBe('unsaved external change');
+      expect(workspace.getBlockById('number')!.getFieldValue('NUM')).toBe(12);
+      expect(published).toHaveBeenCalledTimes(1);
+    } finally { lease.release(); }
+  });
+
+  for (const change of [false, true]) it(`checks the live canvas before the final publication (late change: ${change})`, async () => {
+    const lease = gate.acquire(), contracts = new AbsReferenceContractCache();
+    const hydrated = jasmine.createSpy('hydrated');
+    const remember = contracts.remember.bind(contracts);
+    spyOn(contracts, 'remember').and.callFake((...args) => {
+      remember(...args);
+      if (change) setTimeout(() => workspace.getBlockById('step0')!.setFieldValue('late change', 'TEXT'), 0);
+    });
+    Object.assign(service, {
+      finishActivePageLoad: BlocklyService.prototype['finishActivePageLoad'],
+      selectedBlockSubject: { next() {} }, selectedBlockIdsSubject: { next() {} },
+      closeWorkspaceBlockSearch() {}, getActivePageId: () => 'one', pageReferenceContracts: contracts,
+      projectPageHydrated: { next: hydrated }, mountExternalToolbox() {},
+      loadLibraryFinishedLoadingSubject: { next: published }, requestWorkspaceVisualRefresh() {},
+    });
+    const project = documentWith(1050);
+    project.pages[0].viewState = { scale: 1, scrollX: 0, scrollY: 0 };
+    try {
+      const load = service.loadProjectDocumentForOpen(project, lease, () => {});
+      if (change) await expectAsync(load).toBeRejectedWithError(/page changed/);
+      else await load;
+      expect(contracts.remember).toHaveBeenCalledTimes(1);
+      expect(hydrated).toHaveBeenCalledTimes(change ? 0 : 1);
+      expect(published).toHaveBeenCalledTimes(change ? 0 : 1);
+    } finally { lease.release(); }
+  });
 
   for (const size of [2, 1100]) for (const pinned of [false, true]) {
     it(`settles ${pinned ? 'open' : 'closed'} explicit comment coordinates before publishing ${size} blocks`, async () => {

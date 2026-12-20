@@ -1,5 +1,5 @@
 import { BlocklyProjectDocument, composeBlocklyPage } from '../../../editors/blockly-editor/services/blockly-project-model';
-import { AbsProjectionContracts, AbsSyncError, getAbsFieldDefinition } from './abs-state';
+import { AbsAbiBlock, AbsProjectionContracts, AbsSyncError, getAbsFieldDefinition } from './abs-state';
 import { absJson, indexAbsAbi } from './abs-identity-map';
 import { AbsSymbols } from './abs-symbols';
 import { getAbsProcedureReferences } from './abs-procedures';
@@ -10,9 +10,33 @@ export interface AbsPageReferenceContract {
   blockTypes: Readonly<Record<string, string>>;
   /** Instance-derived contracts may only be reused for this exact serialized block state. */
   blockStates?: Readonly<Record<string, string>>;
+  /** Absent on older contracts that store the full subtree at each node. */
+  blockStateFormat?: 'links-v1';
   /** Host-verified opaque serializers with no model references; referenced serializers need an adapter. */
   serializers: readonly string[];
   contracts: AbsProjectionContracts;
+}
+
+/** indexAbsAbi requires unique identities and visits every input block, shadow
+ * and next block. Store each node once and retain the exact edges at its parent.
+ * Only those indexed children may be replaced by IDs. All other keys, including
+ * opaque connection metadata and unindexed state, remain part of the proof. */
+export function absLinkedBlockState(block: AbsAbiBlock): string {
+  if (!block.inputs && !block.next?.block) return absJson(block);
+  if (Array.isArray(block.inputs) || Array.isArray(block.next) ||
+    (block.inputs && (typeof block.inputs !== 'object' || Object.values(block.inputs).some(Array.isArray)))) {
+    return absJson(block);
+  }
+  const state: Record<string, unknown> = { ...block };
+  if (block.inputs) {
+    state['inputs'] = Object.fromEntries(Object.entries(block.inputs).map(([name, input]) => [name, {
+      ...input,
+      ...(input.block && { block: input.block.id }),
+      ...(input.shadow && { shadow: input.shadow.id }),
+    }]));
+  }
+  if (block.next?.block) state['next'] = { ...block.next, block: block.next.block.id };
+  return absJson(state);
 }
 
 /** Validate unchanged pages before a shared-model edit can reach library callbacks. */
@@ -52,7 +76,8 @@ export function assertAbsProjectSharedChange(
         if (!Object.hasOwn(coverage.blockTypes, id) || coverage.blockTypes[id] !== block.type) {
           throw new AbsSyncError('ABS_SHARED_CONTRACT_REQUIRED', 'A shared or page block has no matching reference contract.', undefined, [id]);
         }
-        if (coverage.blockStates && coverage.blockStates[id] !== absJson(block)) {
+        if (coverage.blockStates && coverage.blockStates[id] !==
+          (coverage.blockStateFormat === 'links-v1' ? absLinkedBlockState(block) : absJson(block))) {
           throw new AbsSyncError('ABS_SHARED_CONTRACT_REQUIRED', 'A changed block requires a fresh instance reference contract.', undefined, [id]);
         }
         for (const [name, value] of Object.entries(block.fields ?? {})) {

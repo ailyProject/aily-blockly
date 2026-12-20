@@ -6,7 +6,7 @@ import { assertNativeRequestCapacity } from './blockly-native-request-capacity';
 import { readAbsBlockConfiguration } from '../../../integrations/blockly/abs/abs-configured-block';
 
 /** Validate the synchronous replay subset without rewriting library source. */
-export function assertSynchronousNativeCandidate(request: NativeCandidateRequest): void {
+export function assertSynchronousNativeCandidate(request: NativeCandidateRequest, detached = false): void {
   if (request.modelRequestId !== undefined && (request.abs === undefined || !/^[a-zA-Z0-9-]{16,80}$/.test(request.modelRequestId))) {
     throw new Error('Native model preparation requires an internal ABS request namespace.');
   }
@@ -30,7 +30,7 @@ export function assertSynchronousNativeCandidate(request: NativeCandidateRequest
       throw new Error('Native block inspection cannot be mixed with candidate program data.');
     }
   }
-  assertNativeRequestCapacity(request);
+  assertNativeRequestCapacity(request, detached);
   for (const [key, resource] of [['blocks', 'blocks'], ['identities', 'identities'], ['variables', 'variables'],
     ['creations', 'defaultCreations'], ['hostCalls', 'hostCalls'], ['values', 'resources']] as const) {
     if (Array.isArray(request[key])) assertNativeBudget(resource, request[key]!.length, 'request');

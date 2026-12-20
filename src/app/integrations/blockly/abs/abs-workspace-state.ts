@@ -76,6 +76,7 @@ function captureAbsWorkspaceStateNow(workspace: Blockly.Workspace, assertCurrent
   if (absJson(normalizeAbsSerializedWorkspace(runtime.serialization.workspaces.save(workspace))) !== original) {
     throw new AbsSyncError('ABS_RUNTIME_CAPTURE_CHANGED', 'Runtime contract getters changed the workspace.');
   }
+  assertCurrent();
   return { state, ...fields };
 }
 

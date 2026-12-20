@@ -2,7 +2,7 @@ import '../../../editors/blockly-editor/utils/blockly-legacy-library-compat';
 import * as Blockly from 'blockly';
 import { AbsAbiWorkspace, AbsSyncError } from './abs-state';
 import { absJson, indexAbsAbi } from './abs-identity-map';
-import { AbsPageReferenceContract } from './abs-project-references';
+import { AbsPageReferenceContract, absLinkedBlockState } from './abs-project-references';
 import { captureAbsRuntimeContracts } from './abs-runtime-contracts';
 import { captureAbsProcedureContracts } from './abs-runtime-procedures';
 import { getAbsProcedureReferences } from './abs-procedures';
@@ -27,16 +27,38 @@ const nativeGetVarModels = Blockly.Block.prototype.getVarModels;
 export function captureAbsPageReferenceContract(
   workspace: Blockly.Workspace, serialized: AbsAbiWorkspace, assertCurrent: () => void, definitions?: DeclarativeBlockSnapshot,
 ): AbsPageReferenceContract {
-  const capture = () => capturePageReferences(workspace, serialized, assertCurrent, definitions);
+  const capture = () => {
+    const steps = capturePageReferences(workspace, serialized, assertCurrent, definitions);
+    let step = steps.next();
+    while (!step.done) step = steps.next();
+    return step.value;
+  };
   // This read verifies the entire workspace again after library getters run.
   // Share declaration scans at the same boundaries instead of rescanning all
   // previously used types for every field and procedure in a large project.
   return definitions?.withSynchronousRead ? definitions.withSynchronousRead(capture) : capture();
 }
 
-function capturePageReferences(
+/** No declaration epoch, event toggle or native callback crosses a task
+ * boundary. The generator's final full save also runs on early exit. */
+export async function captureAbsPageReferenceContractSettled(
+  workspace: Blockly.Workspace, serialized: AbsAbiWorkspace, assertCurrent: () => void,
+  definitions: DeclarativeBlockSnapshot, pause: () => Promise<void>,
+): Promise<AbsPageReferenceContract> {
+  const steps = capturePageReferences(workspace, serialized, assertCurrent, definitions);
+  try {
+    for (;;) {
+      assertCurrent();
+      const step = definitions.withSynchronousRead ? definitions.withSynchronousRead(() => steps.next()) : steps.next();
+      if (step.done) return step.value;
+      await pause();
+    }
+  } finally { steps.return(undefined!); }
+}
+
+function* capturePageReferences(
   workspace: Blockly.Workspace, serialized: AbsAbiWorkspace, assertCurrent: () => void, definitions?: DeclarativeBlockSnapshot,
-): AbsPageReferenceContract {
+): Generator<void, AbsPageReferenceContract> {
   assertCurrent();
   definitions?.customFunctions?.prepareSerialization(workspace);
   const save = () => {
@@ -63,6 +85,17 @@ function capturePageReferences(
     for (const model of (serialized['variables'] ?? []) as any[]) {
       if (Object.keys(model).some(key => !['id', 'name', 'type'].includes(key))) fail('Variable model extensions need a reference adapter.');
     }
+    const blockStates: Record<string, string> = Object.create(null);
+    for (const [id, state] of states) {
+      const actual = actualStates.get(id);
+      const evidence = absLinkedBlockState(state);
+      if (!actual || absLinkedBlockState(actual) !== evidence) {
+        throw new AbsSyncError('ABS_REFERENCE_CAPTURE_CHANGED', 'Project snapshot does not match the actual instance state.', undefined, [id]);
+      }
+      blockStates[id] = evidence;
+    }
+    yield;
+    assertCurrent();
     const runtime = captureAbsRuntimeContracts(workspace, serialized, assertCurrent, definitions);
     const bundled = captureBundledProcedureRegistration(Blockly.Blocks);
     const procedures = captureAbsProcedureContracts(workspace, serialized, assertCurrent, definitions);
@@ -77,13 +110,12 @@ function capturePageReferences(
     }
     const symbols = new AbsSymbols(serialized, serialized, runtime.contracts);
     const blockTypes: Record<string, string> = Object.create(null);
-    const blockStates: Record<string, string> = Object.create(null);
     for (const [id, state] of states) {
       const block = workspace.getBlockById(id);
       if (!block) {
         fail('Serialized state has no identical live instance (including dormant shadows).', id);
       }
-      if (block!.type !== state.type || absJson(actualStates.get(id)) !== absJson(state)) {
+      if (block!.type !== state.type) {
         throw new AbsSyncError('ABS_REFERENCE_CAPTURE_CHANGED', 'Project snapshot does not match the actual instance state.', undefined, [id]);
       }
       if (Object.keys(state).some(key => !blockKeys.has(key))) fail('Uncovered block serializer extension.', id);
@@ -144,11 +176,10 @@ function capturePageReferences(
         fail('Block declares additional variable references requiring an adapter.', id);
       }
       blockTypes[id] = state.type;
-      blockStates[id] = absJson(state);
       assertCurrent();
       bundled.assertCurrent();
     }
-    return { complete: true, blockTypes, blockStates, serializers: [], contracts: runtime.contracts };
+    return { complete: true, blockTypes, blockStates, blockStateFormat: 'links-v1', serializers: [], contracts: runtime.contracts };
   } finally {
     assertCurrent();
     let current: string;

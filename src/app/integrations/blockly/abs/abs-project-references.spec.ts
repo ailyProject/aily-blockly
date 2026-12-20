@@ -1,5 +1,6 @@
-import { assertAbsProjectSharedChange, AbsPageReferenceContract } from './abs-project-references';
-import { BlocklyProjectDocument } from '../../../editors/blockly-editor/services/blockly-project-model';
+import { assertAbsProjectSharedChange, AbsPageReferenceContract, absLinkedBlockState } from './abs-project-references';
+import { BlocklyProjectDocument, composeBlocklyPage } from '../../../editors/blockly-editor/services/blockly-project-model';
+import { absJson, indexAbsAbi } from './abs-identity-map';
 
 describe('cross-page shared reference contracts', () => {
   const document = (): BlocklyProjectDocument => ({ schemaVersion: 3, activePageId: 'one', openedPageIds: ['one', 'two'],
@@ -43,6 +44,28 @@ describe('cross-page shared reference contracts', () => {
   it('permits removing an unused model with complete contracts and preserves ordinary JSON identities', () => {
     const after = document(); after.sharedModel.variables!.pop();
     expect(() => assertAbsProjectSharedChange(document(), after, 'one', coverage())).not.toThrow();
+  });
+  for (const linked of [false, true]) it(`verifies the exact nested state of a shared block (linked evidence: ${linked})`, () => {
+    const before = document();
+    before.sharedModel.procedureBlocks[0].inputs = {
+      BODY: { block: { id: 'step', type: 'literal', fields: { FIELD: 'first' } }, tracking: 42 },
+    };
+    const pages = coverage();
+    const proof = pages['two'];
+    proof.blockTypes = { ...proof.blockTypes, step: 'literal' };
+    proof.contracts.fields['step'] = { FIELD: { type: 'field_input' } };
+    const blocks = indexAbsAbi(composeBlocklyPage(before, 'two'));
+    if (linked) proof.blockStateFormat = 'links-v1';
+    proof.blockStates = Object.fromEntries([...blocks].map(([id, block]) => [id, linked ? absLinkedBlockState(block) : absJson(block)]));
+    const after = structuredClone(before);
+    after.sharedModel.variables!.pop();
+    expect(() => assertAbsProjectSharedChange(before, after, 'one', pages)).not.toThrow();
+    const input = after.sharedModel.procedureBlocks[0].inputs.BODY;
+    input.block.fields.FIELD = 'second';
+    expect(() => assertAbsProjectSharedChange(before, after, 'one', pages)).toThrowMatching(error => error.code === 'ABS_SHARED_CONTRACT_REQUIRED');
+    input.block.fields.FIELD = 'first';
+    input.tracking = 43;
+    expect(() => assertAbsProjectSharedChange(before, after, 'one', pages)).toThrowMatching(error => error.code === 'ABS_SHARED_CONTRACT_REQUIRED');
   });
   it('permits additive models only with verified unchanged references on populated pages', () => {
     const before = document(), after = document();

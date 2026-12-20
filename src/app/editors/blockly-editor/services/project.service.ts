@@ -778,7 +778,13 @@ export class _ProjectService {
       if (window['builder']?.isolatedBuildExecutionVersion === 1) {
         // Builds consume their captured inputs in private execution directories.
         // Saving a document must not acquire an older build's root-output lease.
+        // A large acknowledged snapshot, library manifest and code preview
+        // each perform their own integrity checks. Do not combine all three
+        // into one frame. The consumers recheck the current project on entry.
+        const large = prepared.documentText.length >= 256 * 1024;
+        if (large) await new Promise<void>(resolve => setTimeout(resolve, 0));
         await this.publishUsedLibraryManifest(path, JSON.parse(prepared.documentText), assertCurrent);
+        if (large) await new Promise<void>(resolve => setTimeout(resolve, 0));
         return await this.publishPreparedCode(path, generated, assertCurrent, options);
       }
       if (generated?.code !== null) await publishGeneratorMacros(path, generated?.projectMacros, assertCurrent);

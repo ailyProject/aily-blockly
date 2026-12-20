@@ -2,7 +2,9 @@ import { encodeAbsProjection, decodeAbsProjection } from './abs-map-json';
 import { stringifyProjectJson } from '@domain/project/project-document-json';
 import type { AbsBaselineStore, AbsSyncStorageAccess, AbsSyncStoragePort } from './abs-baseline-store';
 import type { AbsProjectionContext } from './abs-identity-map';
-import type { AbsAbiWorkspace, AbsProjection } from './abs-state';
+import { AbsSyncError, type AbsAbiWorkspace, type AbsProjection } from './abs-state';
+import { validateAbsProjection } from './abs-identity-map';
+import type { AbsStrictDocumentMergeOptions } from './abs-strict-document-merge';
 
 /** One background publication, with the same native storage authority as a foreground save. */
 export class AbsBackgroundComputation {
@@ -14,7 +16,7 @@ export class AbsBackgroundComputation {
   private commitAbi?: (text: string, hash: string | null, access: AbsSyncStorageAccess) => Promise<void>;
   private readonly ready: Promise<unknown>;
   private failed?: Error;
-  constructor(private readonly port: AbsSyncStoragePort, scope: AbsProjection['map']['scope'], private readonly assertCurrent: () => void, worker?: Worker) {
+  constructor(private readonly port: AbsSyncStoragePort | null, scope: AbsProjection['map']['scope'], private readonly assertCurrent: () => void, worker?: Worker) {
     this.worker = worker ?? new Worker(new URL('./abs-background.worker', import.meta.url), { type: 'module' });
     this.worker.onmessage = ({ data }) => {
       if (data.type === 'fatal') { this.dispose(new Error(data.error)); return; }
@@ -25,7 +27,10 @@ export class AbsBackgroundComputation {
       const task = this.pending.get(data.id); this.pending.delete(data.id);
       if (!task) return;
       try {
-        if (data.error) task.reject(Object.assign(new Error(data.error.message), data.error));
+        if (data.error?.name === 'AbsSyncError') {
+          const { code, message, range, blockIds, diagnostic } = data.error;
+          task.reject(new AbsSyncError(code, message, range, blockIds, diagnostic));
+        } else if (data.error) task.reject(Object.assign(new Error(data.error.message), data.error));
         else {
           let value = data.json === undefined ? undefined : JSON.parse(data.json);
           if (['projection', 'loadCommitted'].includes(task.method)) value = decodeAbsProjection(value, true);
@@ -36,7 +41,8 @@ export class AbsBackgroundComputation {
     };
     this.worker.onerror = event => this.dispose(new Error(event.message || 'Background save worker failed.'));
     this.worker.onmessageerror = () => this.dispose(new Error('Background save worker message could not be read.'));
-    this.ready = this.call('init', [scope, this.port.attachment]);
+    // Detached imports never receive storage authority, even via the I/O bridge.
+    this.ready = port ? this.call('init', [scope, port.attachment]) : Promise.resolve();
   }
   private call(method: string, args: unknown[]): Promise<any> {
     if (this.failed) return Promise.reject(this.failed);
@@ -61,6 +67,17 @@ export class AbsBackgroundComputation {
   projection(workspace: AbsAbiWorkspace, context: AbsProjectionContext): Promise<AbsProjection> {
     return this.invoke('projection', [workspace, context]);
   }
+  merge<T>(base: T, current: T, target: T, options: AbsStrictDocumentMergeOptions): Promise<T> {
+    return this.invoke('merge', [base, current, target, options]);
+  }
+  /** No renderer data is trusted as proof. Rebuild from the exact detached
+   * record, including the compact map, before accepting its identity claims. */
+  static async validate(projection: AbsProjection): Promise<void> {
+    if (projection.map.nodes?.length < 1000 || typeof Worker === 'undefined') return validateAbsProjection(projection);
+    const computation = new AbsBackgroundComputation(null, projection.map.scope, () => {});
+    try { await computation.invoke('validate', [encodeAbsProjection(projection)]); }
+    finally { computation.dispose(); }
+  }
   store(fallback: AbsBaselineStore): AbsBaselineStore {
     const proxy = Object.create(fallback);
     for (const method of ['captureDisk', 'inspectPending', 'inspectCommitted', 'loadCommitted', 'readDerivedAbi', 'stage', 'readArchivedDraft']) {
@@ -75,6 +92,8 @@ export class AbsBackgroundComputation {
   }
   private async handleIo({ id, method, args }: { id: number; method: string; args: any[] }) {
     try {
+      const port = this.port;
+      if (!port) throw new Error('Detached import has no project storage access.');
       let value: any;
       // Unlock must always run, even when a project switches or a guard rejects.
       if (method === 'unlock') {
@@ -86,7 +105,7 @@ export class AbsBackgroundComputation {
         if (method === 'lock') {
           const lockId = ++this.sequence;
           await new Promise<void>((resolve, reject) => {
-            const done = this.port.withLock(async access => {
+            const done = port.withLock(async access => {
               await Promise.resolve();
               this.assertCurrent();
               await new Promise<void>(release => { this.locks.set(lockId, { access, release, done }); resolve(); });
@@ -95,7 +114,7 @@ export class AbsBackgroundComputation {
           });
           value = lockId;
         } else if (method === 'read') {
-          const access = args[1] === undefined ? this.port : this.locks.get(args[1])?.access;
+          const access = args[1] === undefined ? port : this.locks.get(args[1])?.access;
           if (!access) throw new Error('Background read has no owned storage access.');
           value = await access.read(args[0]);
         } else if (method === 'replace') {
