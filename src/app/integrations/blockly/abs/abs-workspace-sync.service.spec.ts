@@ -560,6 +560,17 @@ describe('v2 actual workspace generation coordinator', () => {
       expect(gate.busy).toBeFalse();
     });
 
+    it('inspects the saved native ABI without initializing mirrors or settling a pending save', async () => {
+      const before = [...disk];
+      const result = await service.inspectGeneration();
+      expect(result.diagnostics).toEqual(jasmine.objectContaining({ nativeProjectVersion: 1, status: 'ready', issues: [] }));
+      expect([...disk]).toEqual(before);
+      disk.set('native-prepared.json', 'pending');
+      const pending = [...disk];
+      expect((await service.inspectGeneration()).diagnostics.issues).toEqual(['ABS_TRANSACTION_PENDING']);
+      expect([...disk]).toEqual(pending);
+    });
+
     for (const mode of ['current', 'target', 'stale', 'late', 'tampered', 'viewport']) {
       it('reviews only the overlapping native field and protects the rest of the canvas: ' + mode, async () => {
         const capture = await service.captureWorkingCandidate([], true);
@@ -7043,7 +7054,7 @@ describe('v2 actual workspace generation coordinator', () => {
       expect(capture.authorSource?.hash).toBe(await hashAbsText(draft)); expect(capture.accepted).toBeDefined();
       const inspected = await service.inspectGeneration();
       expect(inspected.diagnostics.issues).not.toContain('ABS_SOURCE_CONFLICT');
-      expect(inspected.diagnostics.authorSource?.pending).toBeTrue();
+      expect('authorSource' in inspected.diagnostics && inspected.diagnostics.authorSource?.pending).toBeTrue();
     });
     it('refreshes a clean author after UI changes without treating normalized and submitted source hashes as interchangeable', async () => {
       await baseline(); select();

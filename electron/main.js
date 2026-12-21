@@ -957,6 +957,7 @@ const { registerBleHandlers, registerWebBluetoothChooser } = require("./ble");
 const {
   buildSubappIndexUrl,
   registerSubappManagerHandlers,
+  resolveSubappRoot,
 } = require("./subapp-manager");
 const { shouldBeginRendererGeneration, createRendererCommandGate } = require("./renderer-lifecycle");
 const rendererCommandGate = createRendererCommandGate();
@@ -1757,6 +1758,7 @@ async function handleCliBridgeCommand(action, payload, commandSignal, workspace,
         }
       }
       if (operation === 'app_info' && result?.lifecycle?.version === 1) {
+        if (cliParams?.connectionOnly === true) result.subappInstallRoot = resolveSubappRoot();
         const active = result.lifecycle.sourceProject;
         if (active === null || ownsProjectNavigation(active)) {
           const viewId = projectCrashResumeController()?.viewIdentity(active);

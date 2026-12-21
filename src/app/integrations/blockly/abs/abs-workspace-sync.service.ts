@@ -118,7 +118,7 @@ interface AbsDocumentSaveCheckpoint {
   journal: AbsOperationJournal;
   id: string;
   native?: { ref: NativeSaveOperationRef; application: AbsApplicationJournal;
-    blockState?: (evidence: AbsGenerationEvidence) => NativeSaveBlockStateReceipt };
+    blockState?: (evidence: NativeSaveBlockStateReceipt['output']) => NativeSaveBlockStateReceipt };
 }
 
 export interface AbsWorkspaceSyncOutcome {
@@ -517,7 +517,8 @@ export class AbsWorkspaceSyncService {
           const operation = JSON.parse(await access.read('operation.json') ?? '{}');
           if (operation.id !== checkpoint.id || operation.state !== 'pending')
             throw new AbsSyncError('ABS_TRANSACTION_CONFLICT', 'The native save no longer owns its original operation.');
-          await application.stageNativeSave({ ref, evidence, inputAbiHash: saved.abiHash }, guard, access);
+          await application.stageNativeSave({ ref, evidence, inputAbiHash: saved.abiHash,
+            ...(checkpoint.native?.blockState ? { blockState: checkpoint.native.blockState(evidence) } : {}) }, guard, access);
         },
       }, guard);
       if (!await application.sealNativeSave(ref, guard))
@@ -1482,16 +1483,23 @@ export class AbsWorkspaceSyncService {
     return this.run(async (context, lease, store) => {
       const assertCurrent = () => { context.assertCurrent(); lease.assertCurrent(); };
       assertCurrent();
+      const publicationPort = await openAbsHostStorage(context.path, assertCurrent);
+      const native = publicationPort.nativeProjectVersion === 1;
+      // The single-use token binds the live workspace and the exact saved
+      // document. Exchange files do not authorize edits on native projects.
+      const saved = native ? await observeNativeHead(publicationPort, assertCurrent) : undefined;
+      const nativeDisk = saved && { abi: saved.abi, abs: null, map: null };
       if (request.action === 'inspect') {
         let committed: AbsProjection | null = null, baseline: { status: string; code?: string };
         let expectedCanvas: string | undefined;
         let assertInspection: (() => unknown) | undefined;
         try {
-          committed = await store.loadCommitted();
-          baseline = { status: committed ? 'committed' : 'missing' };
+          committed = native ? null : await store.loadCommitted();
+          baseline = { status: native ? 'native' : committed ? 'committed' : 'missing' };
           if (!committed) {
-            const disk = await store.captureDisk();
-            if (await store.inspectPending()) baseline = { status: 'unavailable', code: 'ABS_TRANSACTION_PENDING' };
+            const disk = nativeDisk ?? await store.captureDisk();
+            if (native ? await publicationPort.read('native-prepared.json') !== null : await store.inspectPending())
+              baseline = { status: 'unavailable', code: 'ABS_TRANSACTION_PENDING' };
             else if (disk.map !== null) baseline = { status: 'unavailable', code: 'ABS_INITIALIZATION_REQUIRED' };
             else {
               const snapshot = this.editor.captureProjectSnapshot(lease);
@@ -1520,7 +1528,6 @@ export class AbsWorkspaceSyncService {
           }), receipt: { version: 2, requestId: request.requestId, action: 'inspect', ...(expectedCanvas ? { expectedCanvas } : {}) } };
       }
       requireProjectProgramPublication();
-      const publicationPort = await openAbsHostStorage(context.path, assertCurrent);
       const publicationProject = publicationPort.attachment?.root ?? context.path;
       const identity = await blockStatePublicationIdentity(publicationProject, request);
       const statePublication = blockStatePublicationReference(request, identity);
@@ -1539,14 +1546,18 @@ export class AbsWorkspaceSyncService {
         return withPublication({ ok: false, operation: 'blocks_set_state', project: context.path, publication: { status: 'UNKNOWN' },
           code: 'ABS_BLOCK_STATE_PUBLICATION_PENDING', requestId: request.requestId, candidateApplied: false }, observed);
       }
-      const committed = await store.loadCommitted();
+      const committed = native ? null : await store.loadCommitted();
       if (committed ? request.expectedCanvas !== undefined || request.expectedGeneration !== committed.map.generation
         : request.expectedCanvas === undefined) {
         throw new AbsSyncError('ABS_BASELINE_STALE', 'Inspect current block states and use their exact generation or first-baseline canvas token before updating.');
       }
-      const expected = await store.captureDisk();
+      const expected = nativeDisk ?? await store.captureDisk();
+      const recipe = saved && this.project.readSavedAbiRecipe?.(context.path);
+      if (saved && recipe !== undefined && recipe !== saved.abi)
+        throw new AbsSyncError('ABS_DUAL_EDIT_CONFLICT', 'The saved project changed after this canvas opened. Both versions were kept.');
       if (committed && expected.abi === null) throw new AbsSyncError('ABS_BASELINE_MISSING', 'Save/export the current canvas before changing block state.');
-      if (await store.inspectPending()) throw new AbsSyncError('ABS_TRANSACTION_PENDING', 'Inspect and recover the pending generation before changing block state.');
+      if (native ? await publicationPort.read('native-prepared.json') !== null : await store.inspectPending())
+        throw new AbsSyncError('ABS_TRANSACTION_PENDING', 'Inspect and recover the pending generation before changing block state.');
       if (committed) this.assertMirrors(committed, expected, await store.workspaceMode() !== 'project-v1');
       else if (expected.map !== null) throw new AbsSyncError('ABS_INITIALIZATION_REQUIRED', 'An orphan map cannot authorize first-baseline state changes. Inspect project recovery.');
       assertCurrent();
@@ -1569,10 +1580,10 @@ export class AbsWorkspaceSyncService {
         assertAbsReadback(rollback, captureState());
       };
       const inputAbiHash = expected.abi === null ? null : await hashAbsText(expected.abi);
-      const stateReceipt = (output?: AbsGenerationEvidence) => ({ version: 2 as const, requestId: request.requestId, action: 'update' as const,
+      const stateReceipt = (output?: NativeSaveBlockStateReceipt['output']) => ({ version: 2 as const, requestId: request.requestId, action: 'update' as const,
         ...(request.expectedCanvas ? { expectedCanvas: request.expectedCanvas } : { expectedGeneration: request.expectedGeneration }),
         changes: request.changes, inputAbiHash, beforeStates: plan.beforeStates, states: operation.states(), ...(output ? { output } : {}) });
-      await this.assertDisk(store, expected, this.atRevision(context.assertCurrent, lease, before));
+      await this.assertDisk(store, expected, this.atRevision(context.assertCurrent, lease, before), native);
       let mutated = false;
       let checkpoint: AbsDocumentSaveCheckpoint | undefined;
       try {
@@ -1580,7 +1591,7 @@ export class AbsWorkspaceSyncService {
         const document = await materializeGenericProjectDataValues(before.document, {
           resolve: async <T>(ref: AilyDataRef) => { const value = await projectDataRuntime.resolve<T>(ref); guard(); return value; },
         });
-        const admitted = await journal.beginDocumentSave({ request: identity, document, disk: expected }, guard);
+        const admitted = await journal.beginDocumentSave({ request: identity, document, disk: expected }, guard, false, native);
         if (!admitted.created) {
           const observed = await applicationJournal.observeNativeSave(identity, assertCurrent);
           if (observed.state === 'completed') return withPublication(nativeSaveResult(publicationProject, identity, observed.result, observed.current), observed);
@@ -1594,7 +1605,8 @@ export class AbsWorkspaceSyncService {
         assertAbsReadback(plan.workspace, captureState());
         // The editor handles generation/model registration as it does for a
         // normal user state change. The save seal captures the resulting models.
-        const outcome = await this.exportInContext(context, lease, store, { save: true },
+        const outcome = saved ? await this.saveNativeDocument(context, lease, publicationPort, saved, checkpoint, false)
+          : await this.exportInContext(context, lease, store, { save: true },
           { expected, generation: committed?.map.generation ?? null }, checkpoint);
         if (outcome.publication.status === 'NOT_COMMITTED' && !outcome.publication.abiSaved) {
           restore();
@@ -1615,7 +1627,8 @@ export class AbsWorkspaceSyncService {
             projectSaved: false, partial: false, application: 'ROLLED_BACK', code: 'ABS_BLOCK_STATE_SAVE_INCOMPLETE',
             error: outcome.publication.error ?? 'The state change was restored and its original publication is durably not committed.' });
         }
-        const committedOutput = outcome.publication.status === 'COMMITTED' && !!outcome.evidence && typeof outcome.abs === 'string';
+        const committedOutput = outcome.publication.status === 'COMMITTED' && !!outcome.evidence &&
+          (native || ('abs' in outcome && typeof outcome.abs === 'string'));
         const partial = !committedOutput || outcome.requiresReload || outcome.derivedOutputs?.published === false;
         const receipt = stateReceipt(committedOutput ? outcome.evidence! : undefined);
         if (committedOutput) {
@@ -1640,12 +1653,12 @@ export class AbsWorkspaceSyncService {
           try {
             const observed = await applicationJournal.observeNativeSave(identity, assertCurrent);
             if (observed.state === 'completed' && observed.current && observed.result.publication.status === 'COMMITTED') {
-              const saved = await store.captureDisk(), current = this.editor.captureProjectSnapshot(lease);
+              const saved = native ? await store.captureNativeDisk() : await store.captureDisk(), current = this.editor.captureProjectSnapshot(lease);
               const guard = this.atRevision(context.assertCurrent, lease, current);
               if (saved.abi !== null && await sameAbsSavedState(JSON.parse(saved.abi), current.document, {
                 normalize: value => this.editor.normalizeProjectAbi(value),
                 resolve: ref => projectDataRuntime.resolve(ref), assertCurrent: guard,
-              }) && absJson(await store.captureDisk()) === absJson(saved)) {
+              }) && absJson(native ? await store.captureNativeDisk() : await store.captureDisk()) === absJson(saved)) {
                 guard();
                 return withPublication({ ...nativeSaveResult(publicationProject, identity, observed.result, true), sourceCommitted: true }, observed);
               }
@@ -1656,7 +1669,8 @@ export class AbsWorkspaceSyncService {
           application = 'UNKNOWN';
           try {
             assertCurrent();
-            if (!await store.inspectPending() && absJson(await store.captureDisk()) === absJson(expected)) {
+            if ((native ? !await publicationPort.read('native-prepared.json') : !await store.inspectPending()) &&
+              absJson(native ? await store.captureNativeDisk() : await store.captureDisk()) === absJson(expected)) {
               restore();
               application = 'ROLLED_BACK';
             }
@@ -2746,7 +2760,27 @@ export class AbsWorkspaceSyncService {
 
   async inspectGeneration() {
     const context = this.context();
-    const store = await this.store(context, false);
+    const port = await openAbsHostStorage(context.path, context.assertCurrent);
+    if (port.nativeProjectVersion === 1) {
+      // A native project can have a saved ABI before the first journaled save.
+      // Neither a legacy projection nor an exchange file is a baseline here.
+      const saved = await observeNativeHead(port, context.assertCurrent);
+      const issues: string[] = [];
+      if (await port.read('native-prepared.json') !== null) issues.push('ABS_TRANSACTION_PENDING');
+      else if (!saved.generation && await port.read('native-project.json') !== null) issues.push('NATIVE_PROJECT_CONFLICT');
+      if (!saved.abi) issues.push('ABS_SAVED_ABI_REQUIRED');
+      else {
+        try { JSON.parse(saved.abi); } catch { issues.push('ABS_ABI_INVALID'); }
+      }
+      const latest = await observeNativeHead(port, context.assertCurrent);
+      context.assertCurrent();
+      if (latest.abi !== saved.abi || latest.generation !== saved.generation)
+        throw new AbsSyncError('ABS_BASELINE_STALE', 'Native project changed during inspection. Inspect again.');
+      return { pending: null, diagnostics: { scope: context.scope, nativeProjectVersion: 1,
+        generation: saved.generation ?? undefined, issues, hashes: { abi: saved.abiHash, abs: null, map: null },
+        status: issues.length ? 'blocked' : 'ready' } };
+    }
+    const store = await this.store(context, false, port);
     const inspection = await inspectAbsGenerationForRecovery(store, context.scope)
       .catch(error => { context.assertCurrent(); throw error; });
     context.assertCurrent();

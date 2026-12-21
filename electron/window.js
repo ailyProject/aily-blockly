@@ -1404,6 +1404,13 @@ function registerWindowHandlers(mainWindow, options = {}) {
         return { success: true, state: readSubWindowState(normalizedWindowUrl) };
     };
 
+    ipcMain.on('child-app-host-ready', (event, toolId) => {
+        const win = BrowserWindow.fromWebContents(event.sender);
+        if (!win || win === mainWindow || win.isDestroyed() || typeof toolId !== 'string') return;
+        win.__childAppHostToolId = toolId;
+        win.emit('child-app-host-ready', toolId);
+    });
+
     const requestChildAppHostCommand = (windowUrl, command, timeoutMs = 120000) => {
         const normalizedWindowUrl = normalizeSubWindowUrl(windowUrl);
         const targetWindow = normalizedWindowUrl ? openWindows.get(normalizedWindowUrl) : null;
@@ -1416,12 +1423,15 @@ function registerWindowHandlers(mainWindow, options = {}) {
             const responseChannel = 'child-app-host-command-response';
             const finish = result => {
                 clearTimeout(timer);
+                clearTimeout(readyTimer);
                 ipcMain.removeListener(responseChannel, listener);
                 targetWindow.removeListener('closed', onClosed);
+                targetWindow.removeListener('child-app-host-ready', sendWhenReady);
                 resolve(result);
             };
             // A confirmed close can destroy the renderer before its IPC reply arrives.
             const onClosed = () => finish({ ok: command?.action === 'close' || command?.action === 'closeAll' });
+            let readyTimer;
             const timer = setTimeout(() => {
                 finish({ ok: false, message: `子应用宿主命令超时: ${command?.action || 'unknown'}` });
             }, timeoutMs);
@@ -1434,9 +1444,28 @@ function registerWindowHandlers(mainWindow, options = {}) {
                     : { ok: false, message: '子应用宿主返回了无效结果' });
             };
 
-            ipcMain.on(responseChannel, listener);
+            // A pooled BrowserWindow can exist before Angular has registered
+            // the controller. Deliver once, to this window and tool only.
+            const sendWhenReady = toolId => {
+                if (toolId !== command?.toolId) return;
+                targetWindow.removeListener('child-app-host-ready', sendWhenReady);
+                clearTimeout(readyTimer);
+                ipcMain.on(responseChannel, listener);
+                try {
+                    targetWindow.webContents.send('child-app-host-command', { requestId, command });
+                } catch (error) {
+                    finish({ ok: false, message: error.message, commandDispatched: false });
+                }
+            };
             targetWindow.once('closed', onClosed);
-            targetWindow.webContents.send('child-app-host-command', { requestId, command });
+            if (command?.toolId && targetWindow.__childAppHostToolId !== command.toolId) {
+                targetWindow.on('child-app-host-ready', sendWhenReady);
+                readyTimer = setTimeout(() => {
+                    finish({ ok: false, message: `子应用宿主尚未就绪: ${command.toolId}`, commandDispatched: false });
+                }, 8000);
+            } else {
+                sendWhenReady(command?.toolId);
+            }
         });
     };
 
@@ -1460,6 +1489,9 @@ function registerWindowHandlers(mainWindow, options = {}) {
      * @param {string} windowUrl
      */
     const attachSubWindowLifecycleListeners = (subWindow, windowUrl) => {
+        subWindow.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
+            if (isMainFrame && !isInPlace) delete subWindow.__childAppHostToolId;
+        });
         subWindow.on('focus', () => moveFocusedWindowToTop(subWindow));
         attachMacWindowCloseBridge(
             subWindow,

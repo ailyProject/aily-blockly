@@ -4685,6 +4685,20 @@ export class ProjectService {
     if (!outcome.projectSaved || outcome.partial) throw Object.assign(new Error(outcome.error || 'Board environment/source publication is incomplete.'), outcome,
       { ...(outcome.environmentRolledBack ? {} : { environment }), candidateApplied: false });
     if (!current()) throw new Error('Project changed after board source publication.');
+    // Publishing the document can also update ailyBlocklyUsedLibraries.
+    // Re-read this exact environment after those writes so the caller can
+    // verify the final manifest hash without relaxing dependency checks.
+    if (environment?.requestId && environment.hashes && typeof host.observeEnvironment === 'function') {
+      const observed = await host.observeEnvironment(project, { requestId: environment.requestId });
+      const final = observed?.environment;
+      if (!current() || final?.requestId !== environment.requestId || final.status !== 'completed'
+        || final.current !== true || final.candidateApplied !== false || final.project !== environment.project
+        || final.executor?.instanceId !== environment.executor?.instanceId || !final.hashes?.package) {
+        throw Object.assign(new Error('The original board environment changed during document publication.'),
+          { ...outcome, partial: true, environment, candidateApplied: false });
+      }
+      environment = final;
+    }
     return { ...outcome, environment, candidateApplied: false };
   }
 

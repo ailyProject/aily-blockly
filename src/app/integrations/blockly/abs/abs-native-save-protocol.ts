@@ -22,7 +22,7 @@ export interface NativeSaveStageInput {
 export interface NativeSaveBlockStateReceipt {
   version: 2; requestId: string; action: 'update'; expectedGeneration?: string; expectedCanvas?: string;
   changes: AbsBlockStateUpdateRequest['changes']; inputAbiHash: string | null;
-  beforeStates: AbsBlockState[]; states: AbsBlockState[]; output: AbsGenerationEvidence;
+  beforeStates: AbsBlockState[]; states: AbsBlockState[]; output: AbsGenerationEvidence | NativeProjectEvidence;
 }
 export interface NativeSaveCommittedFacts {
   projectSaved: boolean; generatedCodePublished: boolean; partial: boolean;

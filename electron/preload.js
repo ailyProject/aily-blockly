@@ -557,6 +557,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
     };
   })(),
   childAppHost: {
+    ready: (toolId) => ipcRenderer.send('child-app-host-ready', toolId),
     onCommand: (callback) => {
       const listener = (_event, payload = {}) => {
         callback(payload.command, payload.requestId);
