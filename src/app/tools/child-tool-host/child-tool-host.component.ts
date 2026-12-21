@@ -2338,13 +2338,15 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
       && (this.aiOperationVersion2 ? !!selected : this.aiLegacyRunning || this.ailyChatOperationActive);
     this.aiOperationNotice.update({
       running,
+      noticeOnly: selected?.run.noticeOnly,
       stopping: selected?.stopping ?? this.aiLegacyStopping,
       synchronizing,
       automationWriting: this.blocklyService.aiOperationWriting,
       recoveryRequired: this.blocklyService.isWorkspaceRecoveryRequired(),
       projectPath: this.projectService.currentProjectPath || '',
       executionKey: selected ? JSON.stringify(selected.owner) : legacySession,
-      ...(running && (selected || legacySession) ? { stop: () => { void this.requestAiOperationStop(selected?.owner, legacySession); } } : {}),
+      ...(running && (selected ? selected.canStop : legacySession)
+        ? { stop: () => { void this.requestAiOperationStop(selected?.owner, legacySession); } } : {}),
     }, refreshText);
   }
 

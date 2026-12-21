@@ -197,6 +197,7 @@ function mainRouteFixture(sourceProject = '/source', transport = async () => ({ 
 }) {
   const calls = [],
     globals = {
+      rendererGeneration: 7,
       fs: { existsSync: () => true },
       path,
       projectLock,
@@ -211,7 +212,7 @@ function mainRouteFixture(sourceProject = '/source', transport = async () => ({ 
     };
   return { ...sourceFunctions(['handleCliBridgeCommand'], globals), calls };
 }
-function mainRequestFixture(generation = 7) {
+function mainRequestFixture(generation = 7, manual = false) {
   const sent = [],
     ipcMain = new EventEmitter(),
     webContents = {
@@ -219,6 +220,7 @@ function mainRequestFixture(generation = 7) {
       isDestroyed: () => false,
       send(channel, value) {
         sent.push(value);
+        if (manual) return;
         setImmediate(() =>
           ipcMain.emit(
             'response',
@@ -229,6 +231,7 @@ function mainRequestFixture(generation = 7) {
       },
     };
   const globals = {
+    Date,
     rendererGeneration: generation,
     readyRendererGeneration: generation,
     RENDERER_STARTUP_WAIT_MS: 20,
@@ -240,7 +243,7 @@ function mainRequestFixture(generation = 7) {
   };
   return {
     ...sourceFunctions(['rendererCommandAvailability', 'requestMainWindow'], globals),
-    sent,
+    sent, ipcMain, webContents,
   };
 }
 module.exports = { bridgeFixture, mainRouteFixture, mainRequestFixture, readPureModule, sourceClass };

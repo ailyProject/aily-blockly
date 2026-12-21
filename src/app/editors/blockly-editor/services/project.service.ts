@@ -345,8 +345,10 @@ export class _ProjectService {
         const fs = window['fs'], abiPath = `${options.projectPath}/project.abi`;
         const disk = fs.readFileSync(abiPath, 'utf8');
         this.cleanState.compare(scope, disk, before);
+        const port = await openAbsHostStorage(options.projectPath, assertCurrent);
+        const native = port.nativeProjectVersion === 1;
         const sourceFiles = await captureProjectRecoveryFiles(options.projectPath,
-          ['project.abi', 'project.abs', 'project.abs.map.json'], assertCurrent);
+          native ? ['project.abi'] : ['project.abi', 'project.abs', 'project.abs.map.json'], assertCurrent);
         const materialized = await materializeGenericProjectDataValues(before, {
           resolve: async <T>(ref: AilyDataRef) => { const value = await projectDataRuntime.resolve<T>(ref); assertCurrent(); return value; },
         });
@@ -356,10 +358,10 @@ export class _ProjectService {
         const recoveryPath = `${directory}/library-runtime-${crypto.randomUUID()}.recovery.json`;
         // A detached, materialized document is recoverable even if a new library cannot load it.
         const documentText = JSON.stringify(materialized);
-        const port = await openAbsHostStorage(options.projectPath, assertCurrent);
         const journal = new AbsOperationJournal(port, options.projectPath);
         const id = await journal.begin({ kind: 'runtime-rebuild', document: materialized,
-          disk: { abi: sourceFiles.files['project.abi'], abs: sourceFiles.files['project.abs'], map: sourceFiles.files['project.abs.map.json'] } }, assertCurrent);
+          ...(native ? { nativeProjectVersion: 1 as const } : {}),
+          disk: { abi: sourceFiles.files['project.abi'], abs: sourceFiles.files['project.abs'] ?? null, map: sourceFiles.files['project.abs.map.json'] ?? null } }, assertCurrent);
         operation = { journal, id };
         fs.writeFileSync(recoveryPath, documentText, { encoding: 'utf8', flag: 'wx' });
         recovery = { project: options.projectPath, path: recoveryPath, documentText, sourceFiles, scope,
@@ -776,7 +778,13 @@ export class _ProjectService {
       if (window['builder']?.isolatedBuildExecutionVersion === 1) {
         // Builds consume their captured inputs in private execution directories.
         // Saving a document must not acquire an older build's root-output lease.
+        // A large acknowledged snapshot, library manifest and code preview
+        // each perform their own integrity checks. Do not combine all three
+        // into one frame. The consumers recheck the current project on entry.
+        const large = prepared.documentText.length >= 256 * 1024;
+        if (large) await new Promise<void>(resolve => setTimeout(resolve, 0));
         await this.publishUsedLibraryManifest(path, JSON.parse(prepared.documentText), assertCurrent);
+        if (large) await new Promise<void>(resolve => setTimeout(resolve, 0));
         return await this.publishPreparedCode(path, generated, assertCurrent, options);
       }
       if (generated?.code !== null) await publishGeneratorMacros(path, generated?.projectMacros, assertCurrent);

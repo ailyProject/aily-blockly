@@ -1,5 +1,6 @@
 import type { AbsDiskSnapshot, AbsProjectAttachment, AbsStorageExecutor, AbsSyncStoragePort } from './abs-baseline-store';
 import type { AbsGenerationEvidence } from './abs-generation-protocol';
+import type { NativeProjectEvidence } from './native-project-store';
 import type { ProjectPublicationOperation, ProjectSaveDiagnostic } from '@domain/project/public-api';
 import type { AbsBlockState, AbsBlockStateUpdateRequest } from './abs-block-state';
 import { absJson, hashAbsText } from './abs-identity-map';
@@ -15,18 +16,18 @@ export interface NativeSaveOperationRef {
   operationId: string; request: NativeSaveIdentity; attachment: AbsProjectAttachment; executor: AbsStorageExecutor;
 }
 export interface NativeSaveStageInput {
-  ref: NativeSaveOperationRef; evidence: AbsGenerationEvidence; inputAbiHash: string | null; appliedRevision?: number;
+  ref: NativeSaveOperationRef; evidence: AbsGenerationEvidence | NativeProjectEvidence; inputAbiHash: string | null; appliedRevision?: number;
   blockState?: NativeSaveBlockStateReceipt;
 }
 export interface NativeSaveBlockStateReceipt {
   version: 2; requestId: string; action: 'update'; expectedGeneration?: string; expectedCanvas?: string;
   changes: AbsBlockStateUpdateRequest['changes']; inputAbiHash: string | null;
-  beforeStates: AbsBlockState[]; states: AbsBlockState[]; output: AbsGenerationEvidence;
+  beforeStates: AbsBlockState[]; states: AbsBlockState[]; output: AbsGenerationEvidence | NativeProjectEvidence;
 }
 export interface NativeSaveCommittedFacts {
   projectSaved: boolean; generatedCodePublished: boolean; partial: boolean;
   publication: { status: 'COMMITTED'; generation: string; abiSaved: boolean; absMirrored: boolean; mapPublished: boolean; error?: string };
-  evidence: AbsGenerationEvidence; requiresReload: boolean; warnings?: readonly string[];
+  evidence: AbsGenerationEvidence | NativeProjectEvidence; requiresReload: boolean; warnings?: readonly string[];
   derivedOutputs?: Record<string, unknown>; dependencyState?: Record<string, unknown>; code?: string; error?: string;
   blockState?: NativeSaveBlockStateReceipt;
   acceptedSource?: AbsAcceptedSourceProof;
@@ -45,6 +46,7 @@ export type NativeSaveObservation = { state: 'not-found'; request: NativeSaveIde
   | { state: 'pending' | 'unknown'; ref?: NativeSaveOperationRef; code: string; publication: { status: 'UNKNOWN' } }
   | { state: 'completed'; ref: NativeSaveOperationRef; result: NativeSaveResultFacts; current: boolean };
 export interface NativeSaveSnapshot {
+  nativeProjectVersion?: 1;
   version: 1; id: string; project: string; kind: 'document-save'; document: unknown;
   disk: AbsDiskSnapshot; committed: string | null; nativeSave: NativeSaveIdentity;
   attachment: AbsProjectAttachment; executor: AbsStorageExecutor;

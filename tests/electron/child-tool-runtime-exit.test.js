@@ -99,6 +99,44 @@ test('confirmed termination broadcasts before registry removal when Node close a
   assert.equal(harness.messages.length, 2);
 });
 
+test('isolate only the live Chat frame for a registered owner, including after a runtime port change', () => {
+  const { api } = createHarness();
+  let calls = 0, receive;
+  const browserSession = { webRequest: { onHeadersReceived(filter, handler) {
+    calls++;
+    assert.deepEqual([...filter.types], ['subFrame']);
+    assert.deepEqual([...filter.urls], ['http://127.0.0.1/*', 'http://localhost/*']);
+    receive = handler;
+  } } };
+  api.installChatFrameIsolation(browserSession);
+  api.installChatFrameIsolation(browserSession);
+  assert.equal(calls, 1);
+  const responseHeaders = { 'Content-Type': ['text/html'], 'origin-agent-cluster': ['?0'] };
+  function headers(port, webContentsId = 1) {
+    let response;
+    receive({ url: `http://127.0.0.1:${port}/index.html`, webContentsId, responseHeaders }, result => {
+      response = result;
+    });
+    return response.responseHeaders;
+  }
+  assert.equal(headers(4100), undefined);
+  const chat = { hostInfo: { url: 'http://127.0.0.1:4100/?session=test' }, owners: new Map() };
+  acquireOwner(chat, 1, 'panel');
+  api.childToolSessions.set('aily-chat', chat);
+  assert.equal(headers(4101), undefined);
+  assert.equal(headers(4100, 2), undefined);
+  const isolated = headers(4100);
+  assert.deepEqual([...isolated['Origin-Agent-Cluster']], ['?1']);
+  assert.equal(isolated['origin-agent-cluster'], undefined);
+  assert.deepEqual(isolated['Content-Type'], ['text/html']);
+  assert.deepEqual(responseHeaders['origin-agent-cluster'], ['?0']);
+  chat.hostInfo.url = 'http://127.0.0.1:4101/';
+  assert.equal(headers(4100), undefined);
+  assert.ok(headers(4101));
+  chat.exit = { code: 0 };
+  assert.equal(headers(4101), undefined);
+});
+
 function createHarness() {
   const file = path.join(__dirname, '../../electron/window.js');
   const localRequire = createRequire(file);
@@ -117,7 +155,7 @@ function createHarness() {
   };
   const module = { exports: {} };
   vm.runInNewContext(fs.readFileSync(file, 'utf8') + `
-    module.exports.testApi = { childToolSessions, listChildToolSessions, isChildToolSessionAlive, stopChildToolSessionProcess, restartChildToolSession };
+    module.exports.testApi = { childToolSessions, listChildToolSessions, isChildToolSessionAlive, stopChildToolSessionProcess, restartChildToolSession, installChatFrameIsolation };
   `, {
     module,
     require: id => {
@@ -132,7 +170,7 @@ function createHarness() {
       };
       return localRequire(id);
     },
-    process, console, clearTimeout, setTimeout, __dirname: path.dirname(file),
+    process, console, URL, clearTimeout, setTimeout, __dirname: path.dirname(file),
   }, { filename: file });
   harness.api = module.exports.testApi;
   harness.register = streamId => {

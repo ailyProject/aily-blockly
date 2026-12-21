@@ -4,7 +4,7 @@ import { AILY_CLOUD_IGNORE_FILE } from '@domain/project/public-api';
 const excludedRootEntries = new Set([
   'node_modules', 'package-lock.json', 'project.7z', 'project.abi.backup', 'project.abs', 'project.abs.map.json',
 ]);
-const excludedCoderDotFiles = new Set(['.git', '.aily', '.temp', '.build', '.cache', '.pio']);
+const excludedCoderDotFiles = new Set(['.git', '.aily', '.temp', '.build', '.cache', '.pio', '.npmrc']);
 const excludedCoderSketchEntries = /^sketch\/(?:preprocess|library-cache|build-config|upload-config|target-compile|compile-preprocess-.*)\.json$/;
 const cloudIgnoreWriteTemporary = /^\.\.ailyignore\.[a-f0-9-]{36}\.tmp$/;
 

@@ -1,7 +1,7 @@
 import * as Blockly from 'blockly';
 import { createBrowserFrameBudget } from '@shared/public-api';
 import { withNativeStateLoading } from '../../../editors/blockly-editor/services/blockly-native-state-loading';
-import { primeBlocklyTextWidths } from '../../../editors/blockly-editor/utils/blockly-text-measurement';
+import { releaseChunkedBlocklyRender } from '../../../editors/blockly-editor/utils/blockly-chunk-render';
 import { withNativeFragmentRenders } from '../../../editors/blockly-editor/utils/blockly-native-render-batch';
 
 type BlockState = Blockly.serialization.blocks.State;
@@ -52,6 +52,31 @@ function takeFragment(source: BlockState, budget: number): {
   return { state, deferred, blockCount };
 }
 
+/** Hold just the already mounted part of the last complete page on screen.
+ * Never duplicate a non-virtualized graph, expose two sets of Blockly IDs,
+ * or keep another project's view around on open, restore or page switch. */
+export async function withPreviousAbsViewport<T>(workspace: Blockly.WorkspaceSvg, load: () => Promise<T>): Promise<T> {
+  const canvas = workspace.getCanvas();
+  const mounted = workspace.getViewportRenderer()?.getStats().mounted;
+  if (!mounted || mounted > 1024 || !canvas.isConnected) return load();
+  const still = canvas.cloneNode(true) as SVGGElement;
+  still.removeAttribute('id');
+  still.classList.remove('blocklyBlockCanvas');
+  still.setAttribute('aria-hidden', 'true');
+  still.setAttribute('inert', '');
+  still.setAttribute('data-abs-previous-viewport', '');
+  still.style.pointerEvents = 'none';
+  for (const child of Array.from(still.querySelectorAll('foreignObject,script,animate,set'))) child.remove();
+  for (const child of Array.from(still.querySelectorAll('[id],[data-id],[tabindex]'))) {
+    child.removeAttribute('id');
+    child.removeAttribute('data-id');
+    child.removeAttribute('tabindex');
+  }
+  canvas.after(still);
+  try { return await load(); }
+  finally { still.remove(); }
+}
+
 export async function loadAbsWorkspaceInChunks(
   abi: Record<string, any>,
   workspace: Blockly.WorkspaceSvg,
@@ -67,6 +92,13 @@ export async function loadAbsWorkspaceInChunks(
   }
 
   assertCurrent();
+  const replacingLargePage = workspace.rendered && workspace.getAllBlocks(false).length >= 1000;
+  if (replacingLargePage) {
+    // Keep the native serializers' clear/load ordering atomic. Do not combine
+    // recursive disposal with either the prior snapshot or the first new batch.
+    await new Promise<void>(resolve => setTimeout(resolve, 0));
+    assertCurrent();
+  }
   const pending: PendingFragment[] = (abi['blocks']?.blocks || [])
     .map((state: BlockState) => ({ state }))
     .reverse();
@@ -87,11 +119,16 @@ export async function loadAbsWorkspaceInChunks(
   const placeholder = canvas?.parentNode ? document.createComment('blockly-loading') : null;
   if (placeholder) canvas!.replaceWith(placeholder);
   const budget = createBrowserFrameBudget({ budgetMs: 16 });
+  let complete = false;
   try {
     Blockly.serialization.workspaces.load({
       ...abi,
       blocks: { ...abi['blocks'], blocks: [] },
     }, workspace);
+    if (replacingLargePage) {
+      await budget.checkpoint('abs.native-clear');
+      assertCurrent();
+    }
     while (pending.length > 0) {
       assertCurrent();
       let batchBlocks = 0;
@@ -138,14 +175,17 @@ export async function loadAbsWorkspaceInChunks(
       await budget.checkpoint('abs.native-load');
     }
     assertCurrent();
+    complete = true;
   } finally {
     if (placeholder) placeholder.replaceWith(canvas!);
-    Blockly.utils.dom.startTextWidthCache();
-    try {
-      // Read fonts before the final geometry pass, not between SVG writes.
-      if (workspace.rendered && workspace.getAllBlocks(false).length >= 1000) primeBlocklyTextWidths(workspace);
-    } finally {
-      try { release(); } finally { Blockly.utils.dom.stopTextWidthCache(); }
+    const blocks = complete && beginBatch && canvas?.isConnected ? workspace.getAllBlocks(false) : [];
+    if (blocks.length >= 1000) {
+      await releaseChunkedBlocklyRender(workspace, blocks, release, async () => {
+        await budget.checkpoint('abs.native-draw');
+        assertCurrent();
+      });
+    } else {
+      release();
     }
   }
   assertCurrent();

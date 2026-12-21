@@ -260,7 +260,8 @@ describe('CloudSpace project packaging and sync mode isolation', () => {
   }
 
   it('packages Coder without ABI or touching the Blockly data runtime', async () => {
-    for (const relative of ['sketch/.aily-component-library.json', 'sketch/.local-state/cache',
+    for (const relative of ['.npmrc', 'sketch/libraries/Local/.npmrc', '.npmrc.example',
+      'sketch/.aily-component-library.json', 'sketch/.local-state/cache',
       'sketch/preprocess.json', 'sketch/library-cache.json', 'sketch/target-compile.json',
       'sketch/compile-preprocess-original.json', '.build/cache', '.env.local', 'project.abs.map.json']) {
       files.set(`${root}/${relative}`, 'project file');
@@ -271,7 +272,7 @@ describe('CloudSpace project packaging and sync mode isolation', () => {
     expect(window['fs'].readFileSync).not.toHaveBeenCalledWith(`${root}/project.abi`, 'utf8');
     expect(component.message.error).not.toHaveBeenCalled();
     expect(new Set(packedEntries)).toEqual(new Set([
-      'package.json', 'sketch/.aily-component-library.json', 'sketch/libraries/Local/Local.h', 'sketch/src/main.cpp',
+      '.npmrc.example', 'package.json', 'sketch/.aily-component-library.json', 'sketch/libraries/Local/Local.h', 'sketch/src/main.cpp',
     ]));
   });
 
@@ -281,10 +282,10 @@ describe('CloudSpace project packaging and sync mode isolation', () => {
       const rules = [
         '# Project sync rules', '', 'build/', '/scratch.log', '**/*.private', '!notes/keep.private',
         'drafts/', '!drafts/keep.txt', '\\#local.txt', '\\!local.txt', '带空格 的文件.txt',
-        '/node_modules/', '!/node_modules/', 'package.json', 'project.abi', '.ailyignore', '',
+        '/node_modules/', '!/node_modules/', '!.npmrc', 'package.json', 'project.abi', '.ailyignore', '',
       ].join('\r\n');
       const omitted = ['build/bin', 'nested/build/bin', 'scratch.log', 'notes/drop.private', 'drafts/keep.txt',
-        '#local.txt', '!local.txt', '带空格 的文件.txt', 'node_modules/top.js'];
+        '#local.txt', '!local.txt', '带空格 的文件.txt', 'node_modules/top.js', '.npmrc', 'sketch/.npmrc'];
       const kept = ['nested/scratch.log', 'notes/keep.private', 'nested/node_modules/legacy.js',
         'README.md', 'notes/build', 'notes/保留 文件.txt', 'notes/ trailing-space.txt '];
       files.set(`${root}/.ailyignore`, rules);

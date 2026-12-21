@@ -7,6 +7,7 @@ import { sameAbsProgram } from './abs-program-state';
 import { AbsSyncError } from './abs-state';
 import { settleAbsProjectOpen } from './abs-project-restart';
 import { recoverAbsBaseline } from './abs-baseline-recovery';
+import { commitNativeProject, readNativeProject } from './native-project-store';
 
 /** The normal editor supports both single-workspace ABI and paged projects.
  * Recognition here only selects a read path. Native load still verifies the
@@ -45,6 +46,14 @@ export async function readSavedAbiAfterRecoveryFailure(port: Pick<AbsSyncStorage
 export async function restoreAbsProjectCaches(port: AbsSyncStoragePort, projectPath: string,
   assertCurrent: () => void, { preferSavedAbi = false } = {}): Promise<string | null> {
   await settleAbsProjectOpen(port, projectPath, assertCurrent);
+  if (port.nativeProjectVersion === 1) {
+    const current = await readNativeProject(port, assertCurrent);
+    if (readSavedBlocklyAbi(current.abi)) return current.abi;
+    if (current.abi !== null || await port.read('native-project.json') !== null)
+      throw new AbsSyncError('NATIVE_PROJECT_INVALID', 'The saved native project is invalid. Retain it for recovery.');
+    // A legacy ABS-only project is the only case where a public exchange
+    // document may be the initial source of the canvas.
+  }
   const lookup = new AbsBaselineStore(port, { projectKey: projectPath, pageId: '' });
   if (preferSavedAbi) {
     const abi = await port.read('project.abi');
@@ -64,14 +73,21 @@ export async function restoreAbsProjectCaches(port: AbsSyncStoragePort, projectP
       }
     }
   }
-  let expected = await lookup.captureDisk();
+  // During one-time native import an orphaned map is not proof of authorship.
+  // Use a verified private publication if present. Otherwise verify the complete
+  // public snapshot itself and leave every exchange file byte-for-byte intact.
+  const native = port.nativeProjectVersion === 1;
+  let expected = native
+    ? { abi: null, abs: null, map: null }
+    : await lookup.captureDisk();
   let committed: Awaited<ReturnType<AbsBaselineStore['inspectCommitted']>>;
   try { committed = await lookup.inspectCommitted(); }
   catch (error) {
-    if (!['ABS_BASELINE_CORRUPT', 'ABS_BASELINE_MISSING'].includes((error as any)?.code)) throw error;
+    if (native || !['ABS_BASELINE_CORRUPT', 'ABS_BASELINE_MISSING'].includes((error as any)?.code)) throw error;
     await recoverAbsBaseline(port, projectPath, assertCurrent);
     expected = await lookup.captureDisk(); committed = await lookup.inspectCommitted();
   }
+  if (native) expected.abs = committed?.projection.abs ?? await port.read('project.abs');
   if (!committed && expected.map !== null) {
     await recoverAbsBaseline(port, projectPath, assertCurrent);
     expected = await lookup.captureDisk(); committed = await lookup.inspectCommitted();
@@ -136,6 +152,15 @@ export async function restoreAbsProjectCaches(port: AbsSyncStoragePort, projectP
       throw new AbsSyncError('ABS_SOURCE_MISSING', 'Missing author ABS requires the exact verified saved ABI.');
     }
     const map = absMapJson(baseline.map);
+    if (port.nativeProjectVersion === 1) {
+      await commitNativeProject(port, { abi, requestId: crypto.randomUUID(), expectedAbi: null,
+        beforeCommit: async access => {
+          const pointer = await access.read('committed.json');
+          if (pointer === null || await hashAbsText(pointer) !== committed!.pointerHash)
+            throw new AbsSyncError('ABS_DISK_CONFLICT', 'Legacy source changed during recovery.');
+        } }, assertCurrent);
+      return abi;
+    }
     const assertSource = async (storage: Pick<AbsSyncStorageAccess, 'read'>) => {
       const pointer = await storage.read('committed.json');
       if (pointer === null || await hashAbsText(pointer) !== committed!.pointerHash
@@ -165,6 +190,14 @@ export async function restoreAbsProjectCaches(port: AbsSyncStoragePort, projectP
   const projection = await reconstructAbsProjection(decoded.workspace, { document, contracts: decoded.contracts,
     generation, baselineRef: absBaselineKey(generation), scope, savedAbiHash: await hashAbsText(absJson(JSON.parse(abi))) }, source);
   if (projection.abs !== source) throw new AbsSyncError('ABS_STATE_INVALID', 'The restored snapshot is not canonical.');
+  if (port.nativeProjectVersion === 1) {
+    await commitNativeProject(port, { abi, requestId: crypto.randomUUID(), expectedAbi: null,
+      beforeCommit: async access => {
+        if (await access.read('committed.json') !== null || await access.read('project.abs') !== source)
+          throw new AbsSyncError('ABS_DISK_CONFLICT', 'Legacy source changed during recovery.');
+      } }, assertCurrent);
+    return abi;
+  }
   const store = new AbsBaselineStore(port, scope);
   await store.stage({ projection, mode: 'import', inputAbs: expected.abs, abi, expected }, committed?.pointerHash ?? null);
   const result = await store.commit(generation, assertCurrent, async (text, hash, storage) => {

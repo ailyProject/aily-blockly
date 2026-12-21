@@ -28,7 +28,7 @@ export function absSyntaxOptions(
   }
   const fallbackValue = Symbol('fallback');
   const commonCache = new Map<string, unknown>();
-  const ordersCache = new Map<string, readonly AbsArgumentDefinition[] | undefined>();
+  const ordersCache = new Map<string, readonly AbsArgumentDefinition[] | undefined | typeof fallbackValue>();
   const states = new Map([...blocks].map(([id, block]) => [id, canonicalJsonStringify(block.extraState ?? null)]));
   const signatures = new Map([...blocks].filter(([id]) => contracts.procedures?.[id]?.family === 'custom-functions-v1')
     .map(([id, block]) => [id, canonicalJsonStringify(readableExtraState(block, contracts))]));
@@ -63,14 +63,21 @@ export function absSyntaxOptions(
       }
       const cacheKey = canonicalJsonStringify([type, state, selectors ?? null, selectors?.map(name =>
         Object.hasOwn(fields ?? {}, name) ? [name, fields![name]] : [name]) ?? null]);
-      if (ordersCache.has(cacheKey)) return ordersCache.get(cacheKey);
+      // A missing captured signature is also a stable lookup result. Only cache
+      // that decision: the live fallback can inspect non-selector fields.
+      if (ordersCache.has(cacheKey)) {
+        const order = ordersCache.get(cacheKey);
+        return order === fallbackValue ? fallback.argumentOrder?.(type, extraState, fields) : order;
+      }
       const remember = (order: readonly AbsArgumentDefinition[] | undefined) => { ordersCache.set(cacheKey, order); return order; };
       const ids = instances.get(type)?.filter(id => (states.get(id) === state || signatures.get(id) === state)
         && (!selectors || selectors.every(name => !Object.hasOwn(fields ?? {}, name)
           || canonicalJsonStringify(blocks.get(id)?.fields?.[name]) === canonicalJsonStringify(fields![name]))));
-      if (!ids?.length) return fallback.argumentOrder?.(type, extraState, fields);
-      const orders = ids.map(id => contracts.syntax?.[id]);
-      if (orders.every(order => order === undefined)) return fallback.argumentOrder?.(type, extraState, fields);
+      const orders = ids?.map(id => contracts.syntax?.[id]);
+      if (!orders?.length || orders.every(order => order === undefined)) {
+        ordersCache.set(cacheKey, fallbackValue);
+        return fallback.argumentOrder?.(type, extraState, fields);
+      }
       const first = JSON.stringify(orders[0]);
       if (orders.every(order => order !== undefined && JSON.stringify(order) === first)) return remember(orders[0]);
       if (selectors?.length && orders.every(order => order !== undefined)) {

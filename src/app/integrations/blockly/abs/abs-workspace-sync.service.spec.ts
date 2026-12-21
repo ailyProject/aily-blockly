@@ -396,6 +396,490 @@ describe('v2 actual workspace generation coordinator', () => {
     expect(JSON.parse(capture.document).pages[1].custom).toEqual({ preserved: true }); expect(gate.busy).toBeFalse();
   });
 
+  describe('staged ABS checks', () => {
+    const tools = () => new AbsGenerationToolsService(service);
+    const read = (onCheckProgress: (stage: string) => void) => tools().execute('abs_recovery',
+      { version: 2, action: 'candidate_capture', view: 'canvas', requestId: crypto.randomUUID() },
+      undefined, undefined, undefined, scope.projectKey, { onCheckProgress });
+
+    it('bounds full snapshots on a canvas-only read and detects changes at the final boundary', async () => {
+      const snapshots = spyOn(editor, 'captureProjectSnapshot').and.callThrough(), stages: string[] = [];
+      const result: any = await read(stage => stages.push(stage));
+      expect(result.ok).toBeTrue();
+      expect(stages).toEqual(['queue', 'snapshot', 'baseline', 'finalize']);
+      expect(snapshots.calls.count()).toBeLessThanOrEqual(4);
+      const stale: any = await read(stage => { if (stage === 'finalize') editor.mutateOtherPage(); });
+      expect(stale.code).toBe('ABS_REVISION_STALE');
+      expect(stale.capture).toBeUndefined();
+      expect(gate.busy).toBeFalse();
+    });
+
+    const edit = async (suffix = '') => {
+      const { document, abs, map, contracts, scope: pages, attachment, published } = await service.captureWorkingCandidate([], true);
+      const start = abs.indexOf('before'), source = abs.replace('before', 'stage edit') + suffix;
+      const edits = [{ start, end: start + 6, text: 'stage edit' }];
+      if (suffix) edits.push({ start: abs.length, end: abs.length, text: suffix });
+      const changeEvidence = { version: 1, base: { document, abs, map, contracts, scope: pages, attachment, published },
+        steps: [{ kind: 'splices', edits }] };
+      const candidate = { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength };
+      const request = { version: 2, requestId: crypto.randomUUID(), abs: source, candidate,
+        workingCandidate: { version: 1, id: crypto.randomUUID(), revisionHash: 'e'.repeat(64) } };
+      return (onCheckProgress: (stage: string) => void, checkSignal?: AbortSignal) =>
+        tools().execute('abs_validate', request, source, undefined, undefined, scope.projectKey,
+          { changeEvidence, onCheckProgress, checkSignal, checkChunk: true });
+    };
+
+    for (const stop of ['binding', 'queue', 'snapshot', 'merge', 'verify', 'finalize']) {
+      it('cancels at ' + stop + ' without publishing or poisoning the next check', async () => {
+        const controller = new AbortController(), check = await edit(), before = [...disk];
+        const result: any = await check(stage => { if (stage === stop) controller.abort(); }, controller.signal);
+        expect(result.code).withContext(JSON.stringify(result)).toBe('ABS_CHECK_CANCELLED');
+        expect(result.receipt).toBeUndefined();
+        expect(gate.busy).toBeFalse();
+        const stages: string[] = [];
+        const retry: any = await check(stage => stages.push(stage));
+        expect(retry.ok).withContext(JSON.stringify(retry)).toBeTrue();
+        expect(stages).toEqual(['binding', 'queue', 'baseline', 'snapshot', 'precheck', 'reconcile', 'merge', 'verify', 'finalize']);
+        expect(retry.receipt.checkSignal).toBeUndefined();
+        expect(retry.receipt.checkChunk).toBeUndefined();
+        expect([...disk]).toEqual(before);
+        expect(roots().getFieldValue('TEXT')).toBe('before');
+        expect(gate.busy).toBeFalse();
+      });
+    }
+
+    it('checks for silent concurrent edits after yielding and before returning a receipt', async () => {
+      const check = await edit(), before = [...disk];
+      const stale: any = await check(stage => { if (stage === 'finalize') roots().setFieldValue('user', 'TEXT'); });
+      expect(stale.code).toBe('ABS_REVISION_STALE');
+      expect(stale.receipt).toBeUndefined();
+      expect(roots().getFieldValue('TEXT')).toBe('user');
+      expect([...disk]).toEqual(before);
+      expect(gate.busy).toBeFalse();
+    });
+
+    it('stops native preparation inside the isolated realm and releases the canvas', async () => {
+      enableNative();
+      const check = await edit(), controller = new AbortController();
+      const Channel = window.MessageChannel;
+      spyOn(window, 'MessageChannel').and.callFake(function () {
+        const channel = new Channel();
+        channel.port1.addEventListener('message', () => controller.abort(), { once: true });
+        return channel;
+      });
+      const result: any = await check(() => {}, controller.signal);
+      expect(result.code).withContext(JSON.stringify(result)).toBe('ABS_CHECK_CANCELLED');
+      expect(document.querySelectorAll('[data-blockly-native-candidate]').length).toBe(0);
+      expect(gate.busy).toBeFalse();
+      expect(roots().getFieldValue('TEXT')).toBe('before');
+    });
+
+    it('reports only named phases of this isolated evaluation once across both native passes', async () => {
+      enableNative();
+      const check = await edit(), phases: string[] = [];
+      const result: any = await check(stage => phases.push(stage));
+      expect(result.ok).toBeTrue();
+      const native = phases.slice(phases.lastIndexOf('verify') + 1, -1);
+      expect(native).toEqual(['replay', 'load', 'resources', 'ui', 'generate', 'readback']);
+    });
+
+    for (const concurrent of [false, true]) it('reuses only identical native verification input, concurrent=' + concurrent, async () => {
+      enableNative();
+      const check = await edit('\nmath_number(NUM=998)\n');
+      if (concurrent) editor.workspace.getBlockById('child').setFieldValue('51', 'NUM');
+      const channels = spyOn(window, 'MessageChannel').and.callThrough();
+      const result: any = await check(() => {});
+      expect(result.ok).withContext(JSON.stringify(result).slice(0, 512)).toBeTrue();
+      // Two identity bindings, then two independent generator realms for
+      // each distinct ABI. A merged edit must run both verification passes again.
+      expect(channels.calls.count()).toBe(concurrent ? 6 : 4);
+      expect(gate.busy).toBeFalse();
+    });
+
+    it('reads, checks and applies a 5591-block project with 166 variables and thousands of SVG root timers', async () => {
+      enableNative();
+      Blockly.Events.disable();
+      try {
+        for (let i = editor.workspace.getAllBlocks(false).length; i < 5591; i++) {
+          const block = editor.workspace.newBlock('math_number', 'scale-' + i);
+          block.setFieldValue(i, 'NUM');
+          block.moveBy((i % 60) * 100, (1 + Math.floor(i / 60)) * 64);
+        }
+        for (let i = 0; i < 166; i++) editor.workspace.getVariableMap().createVariable('scaleVariable' + i, '', 'var-' + i);
+      } finally { Blockly.Events.enable(); }
+      await baseline();
+      disk.set('workspace-mode.json', absJson({ version: 1, mode: 'project-v1' }));
+      const snapshots = spyOn(editor, 'captureProjectSnapshot').and.callThrough();
+      const capture = await service.captureWorkingCandidate();
+      expect(snapshots.calls.count()).toBeLessThan(10);
+      const { document, abs, map, contracts, attachment, published } = capture;
+      const start = abs.indexOf('before'), source = abs.replace('before', 'large change');
+      const changeEvidence = { version: 1, base: { document, abs, map, contracts, scope: capture.scope, attachment, published },
+        steps: [{ kind: 'splices', edits: [{ start, end: start + 6, text: 'large change' }] }] };
+      const requestId = crypto.randomUUID(), candidate = { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength };
+      const request = { version: 2, requestId, abs: source, candidate,
+        workingCandidate: { version: 1, id: crypto.randomUUID(), revisionHash: 'e'.repeat(64) } };
+      const check: any = await tools().execute('abs_validate', request, source, undefined, undefined, scope.projectKey, { changeEvidence });
+      expect(check.ok).withContext(JSON.stringify(check).slice(0, 512)).toBeTrue();
+      expect(roots().getFieldValue('TEXT')).toBe('before');
+      const validation = { ...check.receipt, libraryRuntimeFingerprint: 'a'.repeat(64) };
+      await new OriginalRequestAdmissions(port, scope.projectKey).reserveApplication(requestId, candidate.hash, () => {}, validation);
+      const applied: any = await tools().execute('abs_apply', { version: 2, requestId, abs: source, validation },
+        source, undefined, undefined, scope.projectKey, { changeEvidence });
+      expect(applied.ok).withContext(JSON.stringify(applied).slice(0, 512)).toBeTrue();
+      expect(roots().getFieldValue('TEXT')).toBe('large change');
+      expect(editor.workspace.getAllBlocks(false).length).toBe(5591);
+      expect(editor.workspace.getVariableMap().getAllVariables().length).toBe(166);
+      expect((await service.captureWorkingCandidate()).abs).toContain('large change');
+      expect(gate.busy).toBeFalse();
+    }, 90000);
+  });
+
+  const enableNativeStorage = () => {
+    enableNative();
+    const open = window['fs'].openProjectSyncStorage;
+    window['fs'].openProjectSyncStorage = async (path, guard) => ({ ...await open(path, guard), nativeProjectVersion: 1 });
+    const original = editor.captureProjectSnapshot().document, abi = absJson(original);
+    disk.set('project.abi', abi);
+    return { original, abi };
+  };
+
+  describe('native storage with an unmarked workspace', () => {
+    beforeEach(async () => {
+      const { original, abi } = enableNativeStorage();
+      window['fs'].readFileSync = () => disk.get('project.abi');
+      editor.getProjectAbiForSave = (document = editor.captureProjectSnapshot().document) => document;
+      project.rememberLoadedProject(scope.projectKey, abi, original);
+      const before = [...disk];
+      const reply = await service.prepareWorkspaceModeMigration();
+      expect(reply).toEqual(jasmine.objectContaining({ ok: true, protocol: jasmine.objectContaining({
+        workspaceMode: 'overlay-v1', supportedWorkspaceModes: jasmine.arrayContaining(['project-v1']),
+      }), migrationDeferred: { version: 1, reason: 'saved-program-unavailable' } }));
+      expect('migration' in reply).toBeFalse();
+      expect([...disk]).toEqual(before);
+    });
+
+    const change = async (version: 1 | 2) => {
+      const { document, abs, map, contracts, attachment, published, scope: pages } =
+        await service.captureWorkingCandidate([], version === 2);
+      const start = abs.indexOf('before'), source = abs.replace('before', 'after');
+      const changeEvidence = { version, base: { document, abs, map, contracts, scope: pages, attachment, published },
+        steps: [{ kind: 'splices', edits: [{ start, end: start + 6, text: 'after' }] }] };
+      const requestId = crypto.randomUUID(), tools = new AbsGenerationToolsService(service);
+      const candidate = { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength };
+      const request = { version: 2, requestId, abs: source, candidate,
+        workingCandidate: { version: 1, id: crypto.randomUUID(), revisionHash: 'e'.repeat(64) } };
+      const check: any = await tools.execute('abs_validate', request, source, undefined, undefined, scope.projectKey, { changeEvidence });
+      if (!check.ok) return check;
+      const validation = { ...check.receipt, libraryRuntimeFingerprint: 'a'.repeat(64) };
+      await new OriginalRequestAdmissions(port, scope.projectKey).reserveApplication(requestId, candidate.hash, () => {}, validation);
+      return tools.execute('abs_apply', { version: 2, requestId, abs: source, validation },
+        source, undefined, undefined, scope.projectKey, { changeEvidence });
+    };
+
+    for (const version of [1, 2] as const) {
+      it('commits and reopens the first change using the v' + version + ' evidence format', async () => {
+        const applied = await change(version);
+        expect(applied.ok).withContext(JSON.stringify(applied).slice(0, 700)).toBeTrue();
+        expect(roots().getFieldValue('TEXT')).toBe('after');
+        expect(disk.get('project.abi')).toContain('after');
+        expect(disk.has('native-project.json')).toBe(version === 2);
+        for (const key of ['project.abs', 'project.abs.map.json', 'committed.json']) expect(disk.has(key)).toBe(version === 1);
+        if (version === 1) {
+          const saved = await new AbsBaselineStore(port, scope).readCommittedSnapshot();
+          expect(saved?.abi).toBe(disk.get('project.abi'));
+          expect(saved?.projection.abs).toBe(disk.get('project.abs'));
+          expect(absMapJson(saved!.projection.map)).toBe(disk.get('project.abs.map.json'));
+        }
+        const { restoreAbsProjectCaches } = await import('./abs-project-open');
+        const reopened = await restoreAbsProjectCaches({ ...port, nativeProjectVersion: 1 }, scope.projectKey, () => {},
+          { preferSavedAbi: true });
+        expect(reopened).toBe(disk.get('project.abi'));
+        editor.loadProjectDocument(JSON.parse(reopened!));
+        expect((await service.captureWorkingCandidate([], version === 2)).abs).toContain('after');
+      });
+    }
+
+    const inspect = (options = {}): Promise<any> => new AbsGenerationToolsService(service).execute('abs_recovery', {
+      version: 2, requestId: crypto.randomUUID(), action: 'history_inspect', ...options,
+    });
+    const restore = async (base: string, source: string, expected: any) => ({
+      version: 2, requestId: `pub2-${crypto.randomUUID()}`, action: 'history_publish',
+      history: { id: crypto.randomUUID(), expected,
+        base: { source: base, hash: await hashAbsText(base), bytes: new TextEncoder().encode(base).byteLength },
+        candidate: { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength }, source },
+    });
+    it('round trips pre-native History through inspection, undo, duplicate observation and redo', async () => {
+      const before = (await service.captureWorkingCandidate()).abs;
+      expect((await change(1)).ok).toBeTrue();
+      const after = disk.get('project.abs')!, tools = new AbsGenerationToolsService(service);
+      const snapshot = await inspect({ checkWorking: true });
+      expect(snapshot.workingProgramChecked).toBeTrue();
+      expect(snapshot.abs).toBe(after);
+      const undo = await restore(after, before, snapshot.evidence.binding);
+      const restored: any = await tools.execute('abs_recovery', undo);
+      expect(restored.result.publication.status).toBe('COMMITTED');
+      expect(roots().getFieldValue('TEXT')).toBe('before');
+      expect(disk.get('project.abi')).toContain('before');
+      const persisted = [...disk];
+      await tools.execute('abs_recovery', undo);
+      expect([...disk]).toEqual(persisted);
+      const current = await inspect();
+      expect(current.abs).toBe(disk.get('project.abs'));
+      expect(current.evidence.binding).toEqual(restored.result.evidence.binding);
+      const redone: any = await tools.execute('abs_recovery', await restore(before, after, current.evidence.binding));
+      expect(redone.result.publication.status).toBe('COMMITTED');
+      expect(roots().getFieldValue('TEXT')).toBe('after');
+      expect(disk.get('project.abi')).toContain('after');
+      expect(disk.get('project.abs')).toContain('TEXT="after"');
+      expect(disk.has('native-project.json')).toBeFalse();
+    });
+
+    it('keeps native History independent of legacy mirrors and rejects an unknown reader version', async () => {
+      expect((await change(1)).ok).toBeTrue();
+      const persisted = [...disk];
+      for (const key of ['project.abs', 'project.abs.map.json', 'committed.json']) unreadableMirrors.set(key, Uint8Array.of(0xff));
+      for (const options of [{ nativeProjectVersion: 1 }, { verifyNativeCanvas: true }]) {
+        const snapshot = await inspect(options);
+        expect(snapshot.abi).toBe(disk.get('project.abi'));
+        expect(snapshot.evidence.binding.kind).toBe('native-project');
+        expect(snapshot.abs).toBeUndefined();
+      }
+      expect((await inspect({ nativeProjectVersion: '1' })).code).toBe('ABS_REQUEST_INVALID');
+      expect([...disk]).toEqual(persisted);
+    });
+
+    it('refuses inspection and admission over a pending ABS writer without consuming the History request', async () => {
+      const before = (await service.captureWorkingCandidate()).abs;
+      expect((await change(1)).ok).toBeTrue();
+      const snapshot = await inspect(), undo = await restore(snapshot.abs, before, snapshot.evidence.binding);
+      const tools = new AbsGenerationToolsService(service);
+      disk.set('prepared.json', 'earlier writer');
+      const persisted = [...disk];
+      expect((await inspect()).code).toBe('ABS_TRANSACTION_PENDING');
+      const blocked: any = await tools.execute('abs_recovery', undo);
+      expect(blocked.code).toBe('ABS_TRANSACTION_PENDING');
+      expect([...disk]).toEqual(persisted);
+      expect(roots().getFieldValue('TEXT')).toBe('after');
+      disk.delete('prepared.json');
+      const retry: any = await tools.execute('abs_recovery', undo);
+      expect(retry.result.publication.status).toBe('COMMITTED');
+      expect(roots().getFieldValue('TEXT')).toBe('before');
+    });
+
+    it('keeps the completed legacy History receipt but clears current after native takeover', async () => {
+      const before = (await service.captureWorkingCandidate()).abs;
+      expect((await change(1)).ok).toBeTrue();
+      const snapshot = await inspect(), undo = await restore(snapshot.abs, before, snapshot.evidence.binding);
+      const tools = new AbsGenerationToolsService(service);
+      const saved: any = await tools.execute('abs_recovery', undo);
+      expect(saved.publicationObservation.current).toBeTrue();
+      for (const marker of ['native-prepared.json', 'native-project.json']) {
+        disk.set(marker, 'newer writer');
+        const persisted = [...disk];
+        for (const action of ['history_observe', 'history_publish']) {
+          const reply: any = await tools.execute('abs_recovery', { ...undo, action });
+          expect(reply.saveReceipt.state).toBe('completed');
+          expect(reply.result.publication.status).toBe('COMMITTED');
+          expect(reply.result.evidence).toEqual(saved.result.evidence);
+          expect(reply.publicationObservation.current).toBeFalse();
+          expect(reply.result.absPersistence.verified).toBeFalse();
+          expect(reply.result.absPersistence.originalPublicationVerified).toBeTrue();
+        }
+        expect([...disk]).toEqual(persisted);
+        disk.delete(marker);
+      }
+    });
+
+    for (const marker of ['native-project.json', 'native-prepared.json']) {
+      it('rejects the legacy History request when the native writer takes ownership via ' + marker, async () => {
+        const before = (await service.captureWorkingCandidate()).abs;
+        expect((await change(1)).ok).toBeTrue();
+        const snapshot = await inspect(), undo = await restore(snapshot.abs, before, snapshot.evidence.binding);
+        disk.set(marker, 'competing writer');
+        const persisted = [...disk];
+        const result: any = await new AbsGenerationToolsService(service).execute('abs_recovery', undo);
+        expect(result.code).toBe('ABS_HISTORY_BASELINE_STALE');
+        expect([...disk]).toEqual(persisted);
+        expect(roots().getFieldValue('TEXT')).toBe('after');
+      });
+    }
+
+    it('keeps ordinary saves native and refuses a legacy edit after the first native save', async () => {
+      const request = { version: 2 as const, requestId: `pub2-${crypto.randomUUID()}`, operation: 'project_save' as const };
+      expect((await project.save(scope.projectKey, request)).projectSaved).toBeTrue();
+      expect(disk.has('native-project.json')).toBeTrue();
+      for (const key of ['project.abs', 'project.abs.map.json', 'committed.json']) expect(disk.has(key)).toBeFalse();
+      const before = [...disk];
+      expect(await change(1)).toEqual(jasmine.objectContaining({ ok: false, code: 'ABS_NATIVE_IMPORT_REQUIRED' }));
+      expect([...disk]).toEqual(before);
+      expect(roots().getFieldValue('TEXT')).toBe('before');
+    });
+  });
+
+  describe('NativeOwnership cold canvas', () => {
+    beforeEach(async () => {
+      const { original, abi } = enableNativeStorage();
+      disk.set('workspace-mode.json', absJson({ version: 1, mode: 'project-v1' }));
+      for (const key of ['project.abs', 'project.abs.map.json', 'committed.json'])
+        unreadableMirrors.set(key, Uint8Array.of(0xff, 0xc3, 0x28));
+      const { restoreAbsProjectCaches } = await import('./abs-project-open');
+      expect(await restoreAbsProjectCaches({ ...port, nativeProjectVersion: 1 }, scope.projectKey, () => {},
+        { preferSavedAbi: true })).toBe(abi);
+      window['fs'].readFileSync = () => disk.get('project.abi');
+      editor.getProjectAbiForSave = (document = editor.captureProjectSnapshot().document) => document;
+      project.rememberLoadedProject(scope.projectKey, abi, original);
+      expect(disk.has('native-project.json')).toBeFalse();
+    });
+
+    afterEach(() => {
+      expect(unreadableMirrors.size).toBe(3);
+      expect(rawArchives.size).toBe(0);
+      expect(gate.busy).toBeFalse();
+    });
+
+    it('inspects the saved native ABI without initializing mirrors or settling a pending save', async () => {
+      const before = [...disk];
+      const result = await service.inspectGeneration();
+      expect(result.diagnostics).toEqual(jasmine.objectContaining({ nativeProjectVersion: 1, status: 'ready', issues: [] }));
+      expect([...disk]).toEqual(before);
+      disk.set('native-prepared.json', 'pending');
+      const pending = [...disk];
+      expect((await service.inspectGeneration()).diagnostics.issues).toEqual(['ABS_TRANSACTION_PENDING']);
+      expect([...disk]).toEqual(pending);
+    });
+
+    for (const mode of ['current', 'target', 'stale', 'late', 'tampered', 'viewport']) {
+      it('reviews only the overlapping native field and protects the rest of the canvas: ' + mode, async () => {
+        const capture = await service.captureWorkingCandidate([], true);
+        const { document, abs, map, contracts, attachment } = capture;
+        const start = abs.indexOf('before'), source = abs.replace('before', 'from AI');
+        const evidence = { version: 2, base: { document, abs, map, contracts, scope: capture.scope, attachment, published: null },
+          steps: [{ kind: 'splices', edits: [{ start, end: start + 6, text: 'from AI' }] }] };
+        const requestId = crypto.randomUUID(), tools = new AbsGenerationToolsService(service);
+        const candidate = { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength };
+        const request = { version: 2, requestId, abs: source, candidate,
+          workingCandidate: { version: 1, id: crypto.randomUUID(), revisionHash: 'e'.repeat(64) } };
+        const check = (changeEvidence: any): Promise<any> => tools.execute('abs_validate', request, source,
+          undefined, undefined, scope.projectKey, { changeEvidence });
+        const saved = disk.get('project.abi');
+        roots().setFieldValue('manual', 'TEXT');
+        editor.workspace.getBlockById('child').setFieldValue('51', 'NUM');
+        const failure = await check(evidence);
+        expect(failure.code).withContext(JSON.stringify(failure).slice(0, 700)).toBe('ABS_DOCUMENT_MERGE_CONFLICT');
+        const { field, reason, workingVersion, resolutionKey, conflictValues, choiceAvailable } = failure.diagnostic;
+        expect(conflictValues).toEqual({ base: { present: true, value: 'before' }, current: { present: true, value: 'manual' },
+          target: { present: true, value: 'from AI' } });
+        expect(choiceAvailable).toBeTrue();
+        if (mode === 'viewport') editor.setViewState({ scale: 0.63, scrollX: 100, scrollY: 42 });
+        const live = await service.captureWorkingCandidate([], true, 'review');
+        expect(workingVersion).toBe(live.working.reviewVersion);
+        expect(live.working.replacementVersion).toBeUndefined();
+        expect(live.abs).toContain('manual');
+        expect(disk.get('project.abi')).toBe(saved);
+        const selected = { field, reason, choice: mode === 'current' ? 'current' : 'target',
+          resolutionKey: mode === 'tampered' ? 'sha256:' + '0'.repeat(64) : resolutionKey };
+        const changeEvidence = { ...evidence, review: { workingVersion, choices: [selected] } };
+        if (mode === 'stale') roots().setFieldValue('newer', 'TEXT');
+        request.requestId = crypto.randomUUID();
+        const validated = await check(changeEvidence);
+        if (mode === 'stale' || mode === 'tampered') {
+          expect(validated.code).withContext(JSON.stringify(validated).slice(0, 700)).toBe('ABS_MERGE_RESOLUTION_STALE');
+          expect(roots().getFieldValue('TEXT')).toBe(mode === 'stale' ? 'newer' : 'manual');
+          expect(disk.get('project.abi')).toBe(saved);
+          return;
+        }
+        expect(validated.ok).withContext(JSON.stringify(validated).slice(0, 700)).toBeTrue();
+        const validation = { ...validated.receipt, libraryRuntimeFingerprint: 'a'.repeat(64) };
+        await new OriginalRequestAdmissions(port, scope.projectKey).reserveApplication(request.requestId, candidate.hash, () => {}, validation);
+        if (mode === 'late') roots().setFieldValue('newer', 'TEXT');
+        const applied: any = await tools.execute('abs_apply', { version: 2, requestId: request.requestId, abs: source, validation },
+          source, undefined, undefined, scope.projectKey, { changeEvidence });
+        if (mode === 'late') {
+          expect(applied.code).toBe('ABS_MERGE_RESOLUTION_STALE');
+          expect(applied.publication.status).toBe('NOT_COMMITTED');
+          expect(roots().getFieldValue('TEXT')).toBe('newer');
+          expect(disk.get('project.abi')).toBe(saved);
+          return;
+        }
+        expect(applied.ok).withContext(JSON.stringify(applied).slice(0, 700)).toBeTrue();
+        expect(roots().getFieldValue('TEXT')).toBe(selected.choice === 'target' ? 'from AI' : 'manual');
+        expect(editor.workspace.getBlockById('child').getFieldValue('NUM')).toBe(51);
+        expect(disk.get('project.abi')).toContain(selected.choice === 'target' ? 'from AI' : 'manual');
+      });
+    }
+
+    it('accepts one v2 change against a saved ABI before the first manual save and rejects replay chains', async () => {
+      const capture = await service.captureWorkingCandidate([], true);
+      const { document, abs, map, contracts, attachment } = capture;
+      const start = abs.indexOf('before'), source = abs.replace('before', 'native import');
+      const changeEvidence = { version: 2, base: { document, abs, map, contracts, scope: capture.scope, attachment, published: null },
+        steps: [{ kind: 'splices', edits: [{ start, end: start + 6, text: 'native import' }] }] };
+      const requestId = crypto.randomUUID(), tools = new AbsGenerationToolsService(service);
+      const candidate = { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength };
+      const request = { version: 2, requestId, abs: source, candidate,
+        workingCandidate: { version: 1, id: crypto.randomUUID(), revisionHash: 'e'.repeat(64) } };
+      const before = [...disk];
+      const rejected = await tools.execute('abs_validate', request, source, undefined, undefined, scope.projectKey,
+        { changeEvidence: { ...changeEvidence, steps: [...changeEvidence.steps, ...changeEvidence.steps] } });
+      expect(rejected).toEqual(jasmine.objectContaining({ ok: false, code: 'ABS_REQUEST_INVALID' }));
+      expect([...disk]).toEqual(before);
+      const check: any = await tools.execute('abs_validate', request, source, undefined, undefined, scope.projectKey, { changeEvidence });
+      expect(check.ok).withContext(JSON.stringify(check).slice(0, 1000)).toBeTrue();
+      const validation = { ...check.receipt, libraryRuntimeFingerprint: 'a'.repeat(64) };
+      const admissions = new OriginalRequestAdmissions(port, scope.projectKey);
+      await admissions.reserveApplication(requestId, candidate.hash, () => {}, validation);
+      editor.workspace.getBlockById('child').setFieldValue('51', 'NUM');
+      const applied: any = await tools.execute('abs_apply', { version: 2, requestId, abs: source, validation },
+        source, undefined, undefined, scope.projectKey, { changeEvidence });
+      expect(applied.ok).withContext(JSON.stringify(applied).slice(0, 1000)).toBeTrue();
+      expect(roots().getFieldValue('TEXT')).toBe('native import');
+      expect(editor.workspace.getBlockById('child').getFieldValue('NUM')).toBe(51);
+      expect(JSON.parse(disk.get('project.abi')!).pages[1].custom.preserved).toBeTrue();
+      expect(disk.has('native-project.json')).toBeTrue();
+      const observed = await service.observeApplication(requestId);
+      expect(observed.receipt.changeEvidenceHash).toBe(await hashAbsText(absJson(changeEvidence)));
+      expect(observed.receipt).toEqual(applied.receipt);
+    });
+
+    it('negotiates and previews a native replacement without bootstrapping a legacy projection', async () => {
+      const before = [...disk];
+      const protocol = await service.prepareWorkspaceModeMigration();
+      expect(protocol).toEqual(jasmine.objectContaining({ ok: true, protocol: jasmine.objectContaining({
+        workspaceModeBinding: { version: 2, attachment: port.attachment },
+      }) }));
+      const preview = await service.captureFullReplacementFromUi();
+      expect([...disk]).toEqual(before);
+      const result = await service.replaceFromUi(preview.source.replace('before', 'after'), preview.workingVersion);
+      expect(result.publication.status).toBe('COMMITTED');
+      expect(roots().getFieldValue('TEXT')).toBe('after');
+      expect(disk.has('native-project.json')).toBeTrue();
+      await expectAsync(service.replaceFromUi(preview.source, preview.workingVersion))
+        .toBeRejectedWith(jasmine.objectContaining({ code: 'ABS_REPLACEMENT_STALE' }));
+      expect(roots().getFieldValue('TEXT')).toBe('after');
+    });
+
+    it('leaves a pending native publication untouched while refusing a new preview', async () => {
+      disk.set('native-prepared.json', 'existing writer');
+      const before = [...disk];
+      await expectAsync(service.captureFullReplacementFromUi())
+        .toBeRejectedWith(jasmine.objectContaining({ code: 'ABS_TRANSACTION_PENDING' }));
+      expect([...disk]).toEqual(before);
+      expect(roots().getFieldValue('TEXT')).toBe('before');
+    });
+
+    it('publishes native save outputs and observes the saved canvas without ABS history', async () => {
+      const request = { version: 2 as const, requestId: `pub2-${crypto.randomUUID()}`, operation: 'project_save' as const };
+      const saved = await project.save(scope.projectKey, request);
+      expect(saved.projectSaved).toBeTrue();
+      expect(project.publishPreparedSaveOutputs).toHaveBeenCalledTimes(1);
+      const observed = await service.observeNativeSave(scope.projectKey, request);
+      expect(observed?.saveReceipt.state).toBe('completed');
+      expect(observed?.result?.['nativePersistence']).toEqual(jasmine.objectContaining({ verified: true }));
+      expect(await service.inspectHistoryProgram(false, true)).toEqual(jasmine.objectContaining({ canvasSaved: true }));
+    });
+  });
+
   for (const mode of ['project-v1', 'overlay-v1']) {
     it(`workspace v1 replays changes, commits and verifies the result without Agent history (${mode})`, async () => {
       enableNative(); await baseline();
@@ -6500,6 +6984,7 @@ describe('v2 actual workspace generation coordinator', () => {
       await baseline(); select();
       const previousRecord = [...disk].find(([key]) => key.startsWith('baselines/'))!;
       const migrated = await service.inspectHistoryProgram();
+      if ('abi' in migrated) throw new Error('This fixture requires a legacy ABS history projection.');
       expect(migrated.acceptedSource?.binding).toEqual(migrated.evidence.binding);
       expect(migrated.acceptedSource?.authorSource.pending).toBeFalse();
       expect(disk.get(previousRecord[0])).toBe(previousRecord[1]);
@@ -6747,7 +7232,7 @@ describe('v2 actual workspace generation coordinator', () => {
       expect(capture.authorSource?.hash).toBe(await hashAbsText(draft)); expect(capture.accepted).toBeDefined();
       const inspected = await service.inspectGeneration();
       expect(inspected.diagnostics.issues).not.toContain('ABS_SOURCE_CONFLICT');
-      expect(inspected.diagnostics.authorSource?.pending).toBeTrue();
+      expect('authorSource' in inspected.diagnostics && inspected.diagnostics.authorSource?.pending).toBeTrue();
     });
     it('refreshes a clean author after UI changes without treating normalized and submitted source hashes as interchangeable', async () => {
       await baseline(); select();

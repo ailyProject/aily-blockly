@@ -24,3 +24,42 @@ it('retains the native publication lock until dispatched I/O settles after worke
   finish(true); await flush();
   expect(locked).toBeFalse(); expect(replies.some(message => message.id === 101)).toBeFalse();
 });
+
+describe('detached import computation', () => {
+  const scope = { projectKey: 'project', pageId: 'main' };
+  it('gives an import worker no storage bridge and preserves merge diagnostics', async () => {
+    const replies: any[] = [];
+    const diagnostic = { field: '/fields/VALUE', reason: 'concurrent-edit', choiceAvailable: true,
+      conflictValues: { base: { present: false }, current: { present: true, value: null }, target: { present: true, value: 3 } } };
+    const worker: any = { terminate() {}, postMessage: message => {
+      if (message.type !== 'call') { replies.push(message); return; }
+      expect(message.method).toBe('merge');
+      worker.onmessage({ data: { type: 'io', id: 100, method: 'lock', args: [] } });
+      worker.onmessage({ data: { type: 'result', id: message.id, error: {
+        name: 'AbsSyncError', code: 'ABS_DOCUMENT_MERGE_CONFLICT', message: 'conflict',
+        blockIds: ['one'], diagnostic: structuredClone(diagnostic),
+      } } });
+    } };
+    const computation = new AbsBackgroundComputation(null, scope, () => {}, worker);
+    try {
+      await expectAsync(computation.merge({}, {}, {}, {})).toBeRejectedWith(jasmine.objectContaining({
+        name: 'AbsSyncError', code: 'ABS_DOCUMENT_MERGE_CONFLICT', blockIds: ['one'],
+        diagnostic,
+      }));
+      expect(replies[0].error.message).toContain('no project storage access');
+    } finally { computation.dispose(); }
+  });
+
+  it('does not publish a detached result returned after switching projects', async () => {
+    let current = true;
+    const worker: any = { terminate() {}, postMessage: message => {
+      current = false;
+      worker.onmessage({ data: { type: 'result', id: message.id, json: '{}' } });
+    } };
+    const computation = new AbsBackgroundComputation(null, scope, () => {
+      if (!current) throw Error('stale project');
+    }, worker);
+    try { await expectAsync(computation.merge({}, {}, {}, {})).toBeRejectedWithError('stale project'); }
+    finally { computation.dispose(); }
+  });
+});

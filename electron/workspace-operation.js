@@ -24,7 +24,7 @@ function route({ resource, action, operationId, params, changeEvidence }) {
       break;
     case 'check':
     case 'commit':
-      if (typeof params.abs === 'string' && !Object.hasOwn(params, 'absPath') && record(changeEvidence) && changeEvidence.version === 1 && record(params.workingCandidate))
+      if (typeof params.abs === 'string' && !Object.hasOwn(params, 'absPath') && record(changeEvidence) && [1, 2].includes(changeEvidence.version) && record(params.workingCandidate))
         return action === 'check' ? 'abs_validate' : 'abs_apply';
       break;
     case 'status':
@@ -87,7 +87,74 @@ function queueCoderWrite(project, signal, send) {
   return task;
 }
 
-async function dispatchWorkspace(project, request, execute, signal) {
+// Only a validation can be detached. A status packet cannot dispatch work,
+// select another project, extend a stalled stage or start a publication.
+const checks = new Map();
+const checkFailure = (code, stage) => ({ ok: false, code, stage, operation: 'abs_validate',
+  candidateApplied: false, publication: { status: 'NOT_COMMITTED' } });
+function stagedCheck(project, generation, request, hash, start) {
+  const { operationId, checkControl } = request;
+  if (!Number.isSafeInteger(generation) || generation <= 0) return invalid;
+  const existing = checks.get(operationId);
+  if (existing) {
+    if (existing.project !== project || existing.generation !== generation || existing.hash !== hash) return invalid;
+    return existing.observe(checkControl?.command);
+  }
+  if (checkControl) return checkFailure('ABS_CHECK_EXPIRED');
+  // Never queue a second expensive validation behind a disconnected client
+  // checking the same immutable revision.
+  const revision = request.params.workingCandidate?.revisionHash;
+  for (const active of checks.values()) {
+    if (active.project !== project || active.generation !== generation || !revision || active.revision !== revision) continue;
+    if (!active.done) return checkFailure('ABS_CHECK_BUSY', active.stage);
+    if (active.stalled) return checkFailure('ABS_CHECK_STALLED', active.stage);
+  }
+  if (checks.size >= 32) {
+    for (const [id, job] of checks) if (job.done) { checks.delete(id); break; }
+    if (checks.size >= 32) return checkFailure('ABS_CHECK_BUSY');
+  }
+  const controller = new AbortController();
+  const started = Date.now();
+  let lastPoll = started, lastProgress = started, result;
+  const job = { project, generation, hash, revision, done: false, stage: 'dispatch', sequence: 0,
+    observe(command) {
+      if (command === 'cancel' && !job.done) stop('ABS_CHECK_CANCELLED');
+      lastPoll = Date.now();
+      return result || { ok: false, code: 'ABS_CHECK_RUNNING', operation: 'abs_validate',
+        checkProgress: { stage: job.stage, sequence: job.sequence, elapsedMs: lastPoll - started } };
+    },
+  };
+  const finish = value => {
+    if (job.done) return;
+    job.done = true;
+    job.stalled = value?.code === 'ABS_CHECK_STALLED';
+    result = value;
+    clearInterval(watch);
+    setTimeout(() => { if (checks.get(operationId) === job) checks.delete(operationId); }, 30000).unref();
+  };
+  const stop = code => {
+    finish(checkFailure(code, job.stage));
+    controller.abort();
+  };
+  const watch = setInterval(() => {
+    const now = Date.now();
+    if (now - lastPoll > 15000) stop('ABS_CHECK_ABANDONED');
+    else if (now - lastProgress > (job.sequence ? 45000 : 12000) || now - started > 600000) stop('ABS_CHECK_STALLED');
+  }, 1000);
+  watch.unref();
+  checks.set(operationId, job);
+  const progress = stage => {
+    if (job.done || stage === job.stage || !/^[a-z]{1,32}$/.test(stage)) return;
+    job.stage = stage;
+    job.sequence++;
+    lastProgress = Date.now();
+  };
+  Promise.resolve().then(() => start({ signal: controller.signal, progress }))
+    .then(finish, () => finish(checkFailure('ABS_CHECK_INTERRUPTED', job.stage)));
+  return job.observe();
+}
+
+async function dispatchWorkspace(project, request, execute, signal, generation) {
   if (request?.version === 1 && record(request.transfer)) {
     try { request = await readTransfer(request.transfer); } catch { return invalid; }
   }
@@ -95,13 +162,20 @@ async function dispatchWorkspace(project, request, execute, signal) {
   const { resource, action, operationId } = request;
   if ((operationId !== undefined || action !== 'read' || resource === 'blockly.program')
     && (typeof operationId !== 'string' || !/^[a-zA-Z0-9-]{16,80}$/.test(operationId))) return invalid;
-  const operation = route(request);
-  if (!operation) return invalid;
-  const requestHash = createHash('sha256').update(JSON.stringify(request)).digest('hex');
-  const send = () => execute(operation, request.params,
-    operation === 'coder_source' ? { resource, action, operationId, version: 1 } : { changeEvidence: request.changeEvidence });
+  const control = request.checkControl;
+  const staged = request.checkMode === 'staged-v1';
+  if (staged && (resource !== 'blockly.program' || action !== 'check')) return invalid;
+  if (control !== undefined && (!staged || !record(control) || !['observe', 'cancel'].includes(control.command)
+    || !/^[0-9a-f]{64}$/.test(control.requestHash) || Object.keys(request.params).length || request.changeEvidence !== undefined)) return invalid;
+  const operation = control ? undefined : route(request);
+  if (!operation && !control) return invalid;
+  const requestHash = control?.requestHash ?? createHash('sha256').update(JSON.stringify(request)).digest('hex');
+  const send = job => execute(operation, request.params,
+    operation === 'coder_source' ? { resource, action, operationId, version: 1 }
+      : { changeEvidence: request.changeEvidence, ...(staged && request.checkChunk === true ? { checkChunk: true } : {}) }, job);
   const coderWrite = operation === 'coder_source' && action === 'commit';
-  const { workspaceResult, ...result } = await (coderWrite ? queueCoderWrite(project, signal, send) : send());
+  const { workspaceResult, ...result } = await (staged ? stagedCheck(project, generation, request, requestHash, send)
+    : coderWrite ? queueCoderWrite(project, signal, send) : send());
   const facts = resource === 'blockly.program' ? { ...workspaceResult, ...programResult(result, action, operationId) }
     : coderWrite && !workspaceResult && result.ok === false && result.commandDispatched === false
       ? { outcome: 'notStarted', writer: 'closed' } : workspaceResult;

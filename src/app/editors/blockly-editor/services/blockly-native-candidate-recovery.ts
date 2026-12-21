@@ -27,10 +27,14 @@ function largeWorkspace(request: NativeCandidateRequest): boolean {
 export function createNativeCandidateRecovery(
   execute: (request: NativeCandidateRequest, options: NativeCandidateOptions) => Promise<NativeCandidateResult>,
   assertCurrent: () => void,
+  checkpoint?: () => Promise<void>,
 ) {
   let recovered = false;
   return async (request: NativeCandidateRequest): Promise<NativeCandidateResult> => {
     const snapshot = cloneNativeCandidateRequest(request);
+    // Private snapshot first. The complete live-state guard still runs
+    // immediately before dispatch, including after any scheduling boundary.
+    if (checkpoint) await checkpoint();
     assertCurrent();
     // Large complete workspaces need the existing recovery allowance up front.
     // Avoid discarding a healthy 10s run and repeating its full preparation.
@@ -38,7 +42,8 @@ export function createNativeCandidateRecovery(
     const large = largeWorkspace(snapshot);
     if (large) recovered = true;
     try {
-      return await execute(cloneNativeCandidateRequest(snapshot), { assertCurrent, ...(large ? { timeoutMs: 30000 } : {}) });
+      // No spare copy is needed once the retry allowance is consumed.
+      return await execute(recovered ? snapshot : cloneNativeCandidateRequest(snapshot), { assertCurrent, ...(large ? { timeoutMs: 30000 } : {}) });
     } catch (error) {
       if (error?.code !== 'ABS_NATIVE_TIMEOUT' || recovered) throw error;
       // A stale project, cancellation or changed program must not get another run.

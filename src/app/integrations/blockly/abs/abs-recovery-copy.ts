@@ -2,6 +2,8 @@ import { ProjectDataStore, type ProjectSaveOutcome, type PutProjectDataRequest }
 import { prepareBlocklySave, commitPreparedBlocklySave } from '../../../editors/blockly-editor/services/prepared-project-save';
 import type { BlocklyProjectDocument } from '../../../editors/blockly-editor/services/blockly-project-model';
 import type { ProjectRecoveryFiles } from '@shared/public-api';
+import { openAbsHostStorage } from './abs-host-storage';
+import { commitNativeProject } from './native-project-store';
 
 export interface AbsRecoveryCopyCapture {
   sourceProject: string;
@@ -32,6 +34,12 @@ export async function publishAbsRecoveryCopy(target: string, capture: AbsRecover
     version: 1, sourceProject: capture.sourceProject, ...capture.sourceFiles,
     ...(capture.retainedSourceFiles ? { retainedSourceFiles: capture.retainedSourceFiles } : {}),
   }), { flag: 'wx' });
+  const port = fs.projectSyncStorageVersion === 2 ? await openAbsHostStorage(target, assertCurrent) : null;
+  if (port?.nativeProjectVersion === 1) {
+    await commitNativeProject(port, { requestId: crypto.randomUUID(), abi: prepared.abiText, expectedAbi: expected }, assertCurrent);
+    return { projectSaved: true, generatedCodePublished: false, partial: true, code: 'PROJECT_RECOVERY_RUNTIME_REQUIRED',
+      error: 'The recovery project is saved. Load the target runtime before generating code.' };
+  }
   await commitPreparedBlocklySave(target, prepared, expected, fs, assertCurrent);
   return { projectSaved: true, generatedCodePublished: false, partial: true,
     projectionPending: true, code: 'PROJECT_RECOVERY_RUNTIME_REQUIRED',

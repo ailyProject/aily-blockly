@@ -5,6 +5,7 @@ import { projectStorageBridge, requireProjectProgramPublication,
 
 export type AbsStorageSettlement<T> = { ok: true; value: T } | { ok: false; error: { code?: string; message: string } };
 export interface AbsHostStorageCapability extends NativeProjectStorageBridge {
+  readonly nativeProjectVersion?: 1;
   read(key: string): Promise<string | null>;
   withLock<T>(operation: (storage: AbsSyncStorageAccess, settle: (result: AbsStorageSettlement<T>) => void) => void): Promise<T>;
 }
@@ -29,6 +30,7 @@ export async function openAbsHostStorage(
   }
   const storage = projectStorageBridge(native, assertCurrent);
   return {
+    ...(native.nativeProjectVersion === 1 ? { nativeProjectVersion: 1 as const } : {}),
     attachment: storage.attachment,
     executor: storage.executor,
     ...(storage.retireMalformedPointers ? { retireMalformedPointers: (includeCommitted = false) => {
@@ -45,6 +47,7 @@ export async function openAbsHostStorage(
     withLock: operation => storage.withLock((locked, settle) => {
       const access: AbsSyncStorageAccess = { ...locked, replace: (key, expected, content) => {
         if (['project.abi', 'project.abs', 'project.abs.map.json', 'prepared.json', 'committed.json'].includes(key)
+          || key === 'native-project.json' || key === 'native-prepared.json'
           || key.startsWith('baselines/')) requireProjectProgramPublication(host);
         return locked.replace(key, expected, content);
       }, ...(locked.retireInvalidAbsMirror ? { retireInvalidAbsMirror: request => {

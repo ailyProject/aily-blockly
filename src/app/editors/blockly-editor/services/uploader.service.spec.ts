@@ -72,6 +72,35 @@ describe('Uploader command lifecycle during project close', () => {
     });
   }
 
+  it('NativeOwnership denies cached and prepared firmware after a failed open before touching the device', async () => {
+    service.projectService.getBlocklyProjectLoadStatus = () => ({ error: 'invalid saved canvas', ready: false });
+    const start = spyOn(service.workflowService, 'startUpload');
+    const backend = spyOn(service.projectService, 'beginBuildBackendOperation');
+    for (const request of [undefined, { projectPath: '/project', port: 'COM1', preparedFirmware: {} }]) {
+      await expectAsync(service.upload(request)).toBeRejectedWith(jasmine.objectContaining({
+        code: 'PROJECT_LOAD_FAILED', uploadStarted: false, uploadOutcome: 'not-started',
+      }));
+    }
+    expect(start).not.toHaveBeenCalled();
+    expect(backend).not.toHaveBeenCalled();
+    expect(service.cmdService.spawn).not.toHaveBeenCalled();
+    expect(service.cmdService.run).not.toHaveBeenCalled();
+    expect(service.uploadInProgress).toBeFalsy();
+  });
+
+  it('NativeOwnership cancels a pending upload when project loading fails during firmware verification', async () => {
+    let failed = false;
+    service.projectService.getBlocklyProjectLoadStatus = () => failed ? { error: 'incomplete canvas' } : { ready: true };
+    service._builderService.canReuseBuildForUpload = async () => { failed = true; return true; };
+    const start = spyOn(service.workflowService, 'startUpload');
+    await expectAsync(service.upload({ projectPath: '/project', port: 'COM1', preparedFirmware: {} }))
+      .toBeRejectedWith(jasmine.objectContaining({ code: 'PROJECT_LOAD_FAILED', uploadStarted: false, uploadOutcome: 'not-started' }));
+    expect(start).not.toHaveBeenCalled();
+    expect(service.cmdService.spawn).not.toHaveBeenCalled();
+    expect(service.uploadInProgress).toBeFalse();
+    expect(service.activeUpload).toBeUndefined();
+  });
+
   function startProgressUpload() {
     const outcome = { result: null as any, rejected: false };
     service.upload().then(value => { outcome.result = value; }, error => {

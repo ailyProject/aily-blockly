@@ -7,6 +7,7 @@ import type { BlocklyProjectDocument } from '../../../editors/blockly-editor/ser
 import { AbsBaselineStore, absBaselineKey } from './abs-baseline-store';
 import { openAbsHostStorage } from './abs-host-storage';
 import { absJson, createAbsProjection, hashAbsText } from './abs-identity-map';
+import { commitNativeProject } from './native-project-store';
 import { prepareAbsProjectData } from './abs-project-data';
 import { composeBlocklyPage } from '../../../editors/blockly-editor/services/blockly-project-model';
 import { AbsSyncError, type AbsProjectionContracts } from './abs-state';
@@ -31,32 +32,43 @@ export async function publishAbsSaveAs(targetPath: string, capture: AbsSaveAsCap
       if (!result.valid) throw new AbsSyncError('ABS_RESOURCE_MISSING', 'Save As resources are incomplete in the destination.');
     } };
   const prepared = await prepareBlocklySave(document, () => JSON.parse(capture.abiShapeText), assertCurrent, runtime);
-  const compact = await prepareAbsProjectData(document, assertCurrent, runtime);
-  const contracts = JSON.parse(capture.contractsText) as AbsProjectionContracts;
-  const generation = crypto.randomUUID(), scope = { projectKey: targetPath, pageId: document.activePageId };
-  const projection = await createAbsProjection(composeBlocklyPage(compact.document, scope.pageId), {
-    document: compact.document, contracts, generation, baselineRef: absBaselineKey(generation), scope,
-    savedAbiHash: await hashAbsText(absJson(JSON.parse(prepared.abiText))),
-  });
-  const port = await openAbsHostStorage(targetPath, assertCurrent), store = new AbsBaselineStore(port, scope);
-  const expected = await store.captureDisk(), pointer = await port.read('committed.json');
-  await store.stage({ projection, mode: 'import', inputAbs: expected.abs ?? projection.abs,
-    inputMap: expected.map, abi: prepared.abiText, expected }, pointer === null ? null : await hashAbsText(pointer));
-  let publication;
-  try {
-    publication = await store.commit(generation, assertCurrent, async (text, hash, storage) => {
-      assertCurrent();
-      if (text !== prepared.abiText || !await storage.replace('project.abi', hash, text)) {
-        throw new AbsSyncError('ABS_ABI_COMMIT_CONFLICT', 'Destination ABI changed during Save As.');
-      }
+  const port = await openAbsHostStorage(targetPath, assertCurrent);
+  if (port.nativeProjectVersion === 1) {
+    const expectedAbi = await port.read('project.abi');
+    try {
+      await commitNativeProject(port, { abi: prepared.abiText, requestId: crypto.randomUUID(), expectedAbi }, assertCurrent);
+    } catch (error) {
+      throw Object.assign(new AbsSyncError('ABS_SAVE_AS_UNCERTAIN', `Retain destination ${targetPath}: ${String(error)}`),
+        { uncertain: true, projectSaved: false, project: targetPath });
+    }
+  } else {
+    const compact = await prepareAbsProjectData(document, assertCurrent, runtime);
+    const contracts = JSON.parse(capture.contractsText) as AbsProjectionContracts;
+    const generation = crypto.randomUUID(), scope = { projectKey: targetPath, pageId: document.activePageId };
+    const projection = await createAbsProjection(composeBlocklyPage(compact.document, scope.pageId), {
+      document: compact.document, contracts, generation, baselineRef: absBaselineKey(generation), scope,
+      savedAbiHash: await hashAbsText(absJson(JSON.parse(prepared.abiText))),
     });
-  } catch (error) {
-    throw Object.assign(new AbsSyncError('ABS_SAVE_AS_UNCERTAIN', `Retain destination ${targetPath}; publication acknowledgement is unknown: ${String(error)}`),
-      { uncertain: true, projectSaved: false, project: targetPath });
+    const store = new AbsBaselineStore(port, scope);
+    const expected = await store.captureDisk(), pointer = await port.read('committed.json');
+    await store.stage({ projection, mode: 'import', inputAbs: expected.abs ?? projection.abs,
+      inputMap: expected.map, abi: prepared.abiText, expected }, pointer === null ? null : await hashAbsText(pointer));
+    let publication;
+    try {
+      publication = await store.commit(generation, assertCurrent, async (text, hash, storage) => {
+        assertCurrent();
+        if (text !== prepared.abiText || !await storage.replace('project.abi', hash, text)) {
+          throw new AbsSyncError('ABS_ABI_COMMIT_CONFLICT', 'Destination ABI changed during Save As.');
+        }
+      });
+    } catch (error) {
+      throw Object.assign(new AbsSyncError('ABS_SAVE_AS_UNCERTAIN', `Retain destination ${targetPath}; publication acknowledgement is unknown: ${String(error)}`),
+        { uncertain: true, projectSaved: false, project: targetPath });
+    }
+    if (publication.status !== 'COMMITTED') throw Object.assign(
+      new AbsSyncError('ABS_SAVE_AS_INCOMPLETE', `Retain destination ${targetPath}; its generation requires recovery.`),
+      { uncertain: true, projectSaved: publication.abiSaved, project: targetPath, publication });
   }
-  if (publication.status !== 'COMMITTED') throw Object.assign(
-    new AbsSyncError('ABS_SAVE_AS_INCOMPLETE', `Retain destination ${targetPath}; its generation requires recovery.`),
-    { uncertain: true, projectSaved: publication.abiSaved, project: targetPath, publication });
   const generated = capture.generated;
   try {
     if (!generated || generated.code === null) throw new Error(generated?.error || 'Project snapshot saved; generated code is not available yet.');

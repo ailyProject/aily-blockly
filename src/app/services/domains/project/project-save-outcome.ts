@@ -57,6 +57,7 @@ export interface ProjectSaveOutcome {
 
 /** An editor-owned immutable capture; publication must write the target only. */
 export interface BlocklySaveAsSnapshot {
+  readonly nativeProjectVersion?: 1;
   publish(targetPath: string): Promise<ProjectSaveOutcome>;
   isCurrent(): boolean;
   /** Brief input fence for activation only; does not acquire a writer lease. */

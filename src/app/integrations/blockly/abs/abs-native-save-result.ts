@@ -2,6 +2,7 @@ import type { ProjectSaveRequest, ProjectSaveReceipt, ProjectSaveReceiptResponse
 import type { AbsStorageExecutor } from './abs-baseline-store';
 import { absJson, hashAbsText } from './abs-identity-map';
 import { absProjectionReceipt } from './abs-projection-receipt';
+import { isNativeProjectEvidence } from './native-project-store';
 import { readProjectSaveInput } from '../../../services/shared/project-save-input';
 import type { NativeSaveIdentity, NativeSaveObservation, NativeSaveResultFacts, NativeSaveBlockStateReceipt } from './abs-native-save-protocol';
 import { originalAdmissionObservation, originalAdmissionOutcome, type OriginalRequestAdmissions } from './original-request-admission';
@@ -51,7 +52,11 @@ export function nativeSaveResult(project: string, request: NativeSaveIdentity, f
     candidateApplied: false,
     ...(blockState ? { receipt: blockState } : {}),
     ...(noOp ? { noOp: true } : {}),
-    ...(sourceSaved && facts.evidence ? {
+    ...(sourceSaved && facts.evidence && isNativeProjectEvidence(facts.evidence) ? {
+      generation: facts.evidence.binding.generation,
+      nativePersistence: { verified: current, originalPublicationVerified: true, requestId: request.requestId },
+      finalValidation: { ok: current, scope: 'native-project', originalPublicationVerified: true },
+    } : sourceSaved && facts.evidence && !isNativeProjectEvidence(facts.evidence) ? {
       generation: facts.evidence.binding.generation,
       projectionReceipt: absProjectionReceipt(request.requestId, facts.evidence, { persisted: true }),
       absPersistence: { verified: current, originalPublicationVerified: true },

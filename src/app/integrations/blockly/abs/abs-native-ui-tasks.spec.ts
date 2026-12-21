@@ -7,6 +7,22 @@ import type { AbsNativeUiTiming } from './abs-diagnostics';
 import { beginNativeFieldDependencies } from '../../../editors/blockly-editor/services/blockly-native-field-dependencies';
 
 describe('native deferred UI effect boundary', () => {
+  it('budgets one tracking callback per serialized root while bounding arbitrary work and retaining semantic checks', async () => {
+    const roots = 5591, tasks = new NativeUiTasks(undefined, () => 0, roots);
+    const order: number[] = [];
+    for (let i = 0; i < roots; i++) tasks.set(() => { order.push(i); }, 1);
+    let snapshots = 0, yields = 0;
+    await tasks.drainCooperatively(() => { snapshots++; return 'same'; }, async () => { yields++; }, () => {});
+    expect(order).toEqual(Array.from({ length: roots }, (_, i) => i));
+    expect(snapshots).toBe(2);
+    expect(yields).toBeGreaterThan(0);
+    expect(yields).toBeLessThan(100);
+    for (let i = 0; i < 512; i++) tasks.set(() => {});
+    tasks.drain(() => 'same');
+    tasks.set(() => {});
+    expect(() => tasks.drain(() => 'same')).toThrowError(/callbacks: 6104, limit: 6103/);
+  });
+
   it('does not treat layout-different generation inputs as identical program output evidence', () => {
     const workspace = new Blockly.Workspace(), generator = new Blockly.CodeGenerator('layout-proof');
     Blockly.Blocks['layout_order_probe'] = { init() { this.appendDummyInput(); } };

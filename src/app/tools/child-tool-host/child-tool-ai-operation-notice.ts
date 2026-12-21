@@ -7,6 +7,7 @@ export interface AiOperationNoticePort {
 
 export interface AiOperationNoticeState {
   readonly running: boolean;
+  readonly noticeOnly?: boolean;
   readonly stopping: boolean;
   readonly synchronizing?: boolean;
   readonly automationWriting: boolean;
@@ -21,14 +22,22 @@ export interface AiOperationNoticeState {
 export class ChildAiOperationNotice {
   private signature = '';
   private dismissedRecovery = '';
+  private pendingWriter?: { projectPath: string; executionKey: string };
 
   constructor(private readonly notices: AiOperationNoticePort, private readonly owner: string,
     private readonly translate: (key: string) => string) {}
 
   update(state: AiOperationNoticeState, refreshText = false): void {
+    // A terminal Chat snapshot can precede the writer's finally. Keep the
+    // same card only for that continuous write, without retaining a run.
+    if (!state.automationWriting || this.pendingWriter?.projectPath !== state.projectPath
+      || state.running && !state.noticeOnly) this.pendingWriter = undefined;
+    if (state.automationWriting && state.noticeOnly)
+      this.pendingWriter = { projectPath: state.projectPath, executionKey: state.executionKey };
     const kind = state.running ? state.synchronizing ? 'synchronizing' : state.stopping ? 'stopping' : 'running'
-      : state.automationWriting ? 'settling' : state.recoveryRequired ? 'recovery' : 'idle';
-    const signature = JSON.stringify([kind, state.executionKey, state.projectPath]);
+      : this.pendingWriter ? 'running' : state.automationWriting ? 'settling' : state.recoveryRequired ? 'recovery' : 'idle';
+    const signature = JSON.stringify([kind, this.pendingWriter?.executionKey ?? state.executionKey, state.projectPath,
+      kind === 'running' && !!state.stop]);
     if (kind !== 'recovery') this.dismissedRecovery = '';
     if (kind === 'idle') {
       this.signature = signature;
@@ -55,11 +64,12 @@ export class ChildAiOperationNotice {
     };
     // A compiler or another child may currently own the shared notification.
     // Keep this presentation pending instead of overwriting its active work.
-    if (this.notices.updateOwned(this.owner, notice)) this.signature = signature;
+    this.signature = this.notices.updateOwned(this.owner, notice) ? signature : '';
   }
 
   clear(): void {
     this.signature = '';
+    this.pendingWriter = undefined;
     this.notices.clearOwned(this.owner);
   }
 }

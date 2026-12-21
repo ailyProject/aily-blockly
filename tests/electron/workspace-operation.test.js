@@ -168,3 +168,87 @@ test('Coder admission refusals are distinct from lost writes, failed status and 
   await assert.rejects(thrown, /IPC interrupted/);
   assert.equal((await next).ok, true);
 });
+
+function stagedRequest(id = randomUUID()) {
+  return { ...commit, action: 'check', operationId: id, checkMode: 'staged-v1', checkChunk: true,
+    params: { ...commit.params, requestId: id, workingCandidate: { revisionHash: randomUUID() } } };
+}
+function checkControl(request, command = 'observe') {
+  return { ...base, operationId: request.operationId, action: 'check', checkMode: 'staged-v1', params: {},
+    checkControl: { command, requestHash: createHash('sha256').update(JSON.stringify(request)).digest('hex') } };
+}
+
+test('staged validation observes only the original generation, input and project without repeating a check', async () => {
+  const request = stagedRequest(), control = checkControl(request);
+  const wait = Promise.withResolvers();
+  let calls = 0, report;
+  const send = (body, project = __dirname, generation = 4) => dispatchWorkspace(project, body, (op, input, workspace, job) => {
+    calls++;
+    assert.equal(op, 'abs_validate');
+    assert.equal(input.abs, 'example');
+    assert.equal(workspace.checkChunk, true);
+    report = job.progress;
+    return wait.promise;
+  }, undefined, generation);
+  const start = await send(request);
+  assert.equal(start.code, 'ABS_CHECK_RUNNING');
+  report('native');
+  const observed = await send(control);
+  assert.equal(observed.checkProgress.stage, 'native');
+  assert.equal(observed.workspace.requestHash, start.workspace.requestHash);
+  assert.equal((await send(request)).code, 'ABS_CHECK_RUNNING');
+  assert.equal((await send({ ...request, checkChunk: false })).code, 'WORKSPACE_REQUEST_INVALID');
+  assert.equal((await send(control, __dirname, 5)).code, 'WORKSPACE_REQUEST_INVALID');
+  assert.equal((await send(control, __filename)).code, 'WORKSPACE_REQUEST_INVALID');
+  assert.equal((await send({ ...control, action: 'commit' })).code, 'WORKSPACE_REQUEST_INVALID');
+  const second = stagedRequest();
+  second.params.workingCandidate = request.params.workingCandidate;
+  assert.equal((await send(second)).code, 'ABS_CHECK_BUSY');
+  wait.resolve({ ok: true, receipt: { requestId: request.operationId } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal((await send(control)).receipt.requestId, request.operationId);
+  assert.deepEqual(await send(control), await send(control));
+  assert.equal(calls, 1);
+});
+
+test('cancelled validation cannot publish a late success and unknown controls never start a job', async () => {
+  const request = stagedRequest(), wait = Promise.withResolvers();
+  let signal;
+  const send = body => dispatchWorkspace(__dirname, body, (_op, _input, _workspace, job) => {
+    assert.equal(signal, undefined);
+    signal = job.signal;
+    return wait.promise;
+  }, undefined, 1);
+  assert.equal((await send(checkControl(request))).code, 'ABS_CHECK_EXPIRED');
+  await send(request);
+  const cancel = checkControl(request, 'cancel');
+  assert.equal((await send({ ...cancel, checkControl: { ...cancel.checkControl, requestHash: 'a'.repeat(64) } })).code, 'WORKSPACE_REQUEST_INVALID');
+  assert.equal(signal.aborted, false);
+  assert.equal((await send(cancel)).code, 'ABS_CHECK_CANCELLED');
+  assert.equal(signal.aborted, true);
+  wait.resolve({ ok: true });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal((await send(checkControl(request))).code, 'ABS_CHECK_CANCELLED');
+});
+
+test('an unresponsive renderer expires without allowing a late stage to restart the timer', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'] });
+  const request = stagedRequest();
+  let job;
+  const send = body => dispatchWorkspace(__dirname, body, (_op, _input, _workspace, context) => {
+    job = context;
+    return new Promise(() => {});
+  }, undefined, 9);
+  await send(request);
+  t.mock.timers.tick(13000);
+  job.progress('native');
+  assert.equal(job.signal.aborted, true);
+  assert.equal((await send(checkControl(request))).code, 'ABS_CHECK_STALLED');
+  const repeat = stagedRequest();
+  repeat.params.workingCandidate = request.params.workingCandidate;
+  assert.equal((await send(repeat)).code, 'ABS_CHECK_STALLED');
+  assert.equal(job.signal.aborted, true);
+  assert.equal((await send(stagedRequest())).code, 'ABS_CHECK_RUNNING');
+  t.mock.timers.tick(16000);
+  assert.equal(job.signal.aborted, true);
+});

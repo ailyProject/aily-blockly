@@ -1,3 +1,4 @@
+import { observeNativeHead, readNativeProjectCommit } from './native-project-store';
 import { absMapJson } from './abs-map-json';
 import { AbsBaselineStore, type AbsSyncStoragePort } from './abs-baseline-store';
 import { assertGenerationValidation, generationEvidence } from './abs-generation-protocol';
@@ -22,7 +23,9 @@ const fail = (message: string) => new AbsSyncError('ABS_APPLY_OBSERVATION_INVALI
 export class AbsApplicationJournal {
   constructor(private readonly port: AbsSyncStoragePort, private readonly project: string) {}
   private native() { return new NativeSavePublications(this.port, this.project); }
-  stageNativeSave(input: NativeSaveStageInput, guard: () => void) { return this.native().stageNativeSave(input, guard); }
+  stageNativeSave(input: NativeSaveStageInput, guard: () => void, locked?: AbsSyncStorageAccess) {
+    return this.native().stageNativeSave(input, guard, locked);
+  }
   sealNativeSave(ref: NativeSaveOperationRef, guard: () => void) { return this.native().sealNativeSave(ref, guard); }
   sealNativeUnchangedLocked(ref: NativeSaveOperationRef, access: AbsSyncStorageAccess, original: AbsOperationSnapshot,
     committedPointer: string | null, guard: () => void) {
@@ -81,11 +84,13 @@ export class AbsApplicationJournal {
         || index.requestId !== requestId || index.snapshotHash !== pointer.hash) throw fail('The original application request changed.');
       const unchanged = async () => await storage.read('operation.json') === pointerText
         && await storage.read(`recoveries/operation-${operationId}.json`) === snapshotText
-        && await storage.read('committed.json') === snapshot.committed
+        && await storage.read(snapshot.nativeProjectVersion === 1 ? 'native-project.json' : 'committed.json') === snapshot.committed
+        && (snapshot.nativeProjectVersion !== 1 || await storage.read('native-prepared.json') === null)
         && await storage.read('prepared.json') === null
         && await storage.read(stageKey(operationId)) === null
         && await storage.read(proofKey(operationId)) === null
-        && absJson(await this.disk(storage)) === absJson(snapshot.disk);
+        && (snapshot.nativeProjectVersion === 1 ? await storage.read('project.abi') === snapshot.disk.abi
+          : absJson(await this.disk(storage)) === absJson(snapshot.disk));
       if (!await unchanged()) throw fail('The application published or changed before rollback verification.');
       await readback(JSON.parse(absJson(snapshot.document)));
       assertCurrent();
@@ -134,6 +139,17 @@ export class AbsApplicationJournal {
       && /^sha256:[a-f0-9]{64}$/.test(head.hash);
   }
 
+  private async nativeCommit(staged: string, requestId: string, guard: () => void) {
+    const record = JSON.parse(staged);
+    const { evidence, abs } = record.outcome;
+    const saved = await readNativeProjectCommit(this.port, requestId, guard);
+    if (!saved || !saved.abiSaved || saved.requestId !== requestId || saved.generation !== evidence.binding.generation
+      || saved.abiHash !== evidence.binding.abiHash || typeof abs !== 'string' || await hashAbsText(abs) !== evidence.binding.absHash
+      || new TextEncoder().encode(abs).byteLength !== evidence.absBytes) return null;
+    return { version: 1, project: this.project, operationId: record.operationId,
+      stageHash: await hashAbsText(staged), committedHash: await hashAbsText(absJson(saved)) };
+  }
+
   /** Also used on restart in the commit->reply gap. This never writes ABI,
    * applies a candidate, or infers history from an unrelated current project. */
   async seal(operationId: string, assertCurrent: () => void): Promise<boolean> {
@@ -143,6 +159,16 @@ export class AbsApplicationJournal {
     const record = JSON.parse(staged), binding = record.outcome?.evidence?.binding;
     if (record.version !== 1 || record.project !== this.project || record.operationId !== operationId || !binding
       || binding.scope.projectKey !== this.project) throw fail('The staged application scope is invalid.');
+    if (record.outcome.publication?.native === true) {
+      const proof = await this.nativeCommit(staged, record.validation.requestId, assertCurrent);
+      if (!proof) return false;
+      const text = absJson(proof);
+      return this.port.withLock(async storage => {
+        assertCurrent();
+        const previous = await storage.read(proofKey(operationId));
+        return previous === text || previous === null && await storage.replace(proofKey(operationId), null, text);
+      });
+    }
     const snapshotText = await this.port.read(`recoveries/operation-${operationId}.json`);
     const sourcePointer = await this.port.read('committed.json');
     if (snapshotText !== null && this.unchangedStagedPreimage(JSON.parse(snapshotText), sourcePointer, binding.generation, operationId)) return false;
@@ -245,6 +271,30 @@ export class AbsApplicationJournal {
       || validation.requestId !== requestId || validation.candidate.hash !== snapshot.candidate?.hash
       || await hashAbsText(snapshot.candidate.source) !== validation.candidate.hash || validation.base.generation !== snapshot.candidate.generation
       || !binding || staged.project !== this.project || staged.operationId !== index.operationId) throw fail('Original candidate or intent binding differs from the staged result.');
+    if (staged.outcome.publication?.native === true) {
+      const native = await this.nativeCommit(stagedText, requestId, assertCurrent);
+      if (!native) return unknown('ABS_APPLY_OBSERVATION_PENDING', index.operationId);
+      if (proofText !== null && absJson(native) !== proofText) throw fail('Native commit proof changed.');
+      let outcome = staged.outcome;
+      if (recordedFinal && !recordedFinal.coldRecovery) {
+        if (recordedFinal.stageHash !== native.stageHash || recordedFinal.operationId !== index.operationId
+          || recordedFinal.project !== this.project || recordedFinal.outcome?.abs !== outcome.abs
+          || absJson(recordedFinal.outcome?.evidence) !== absJson(outcome.evidence)
+          || absJson(recordedFinal.outcome?.publication) !== absJson(outcome.publication)
+          || recordedFinal.outcome?.appliedRevision !== outcome.appliedRevision
+          || absJson(recordedFinal.outcome?.historyBase ?? null) !== absJson(outcome.historyBase ?? null))
+          throw fail('Original native application result changed.');
+        outcome = recordedFinal.outcome;
+      }
+      const head = await observeNativeHead(this.port, assertCurrent);
+      const current = head.requestId === requestId && head.generation === binding.generation && head.abiHash === binding.abiHash;
+      assertCurrent();
+      return { result: historical({ ...outcome, ok: true, operation: 'abs_apply', project: this.project,
+        receipt: { ...validation, output: outcome.evidence, appliedRevision: outcome.appliedRevision,
+          ...(outcome.historyBase ? { historyBase: { hash: outcome.historyBase.hash, inputAbsHash: outcome.historyBase.inputAbsHash } } : {}),
+          validation: { ok: true, scope: 'complete-generation' } },
+        applicationObservation: { version: 1, requestId, current } }) };
+    }
     let proof: any;
     if (proofText !== null) proof = JSON.parse(proofText);
     else {

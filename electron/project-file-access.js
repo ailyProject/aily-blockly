@@ -86,10 +86,11 @@ function assertNoPendingAbsGeneration(access) {
     catch (error) { if (error.code === 'ENOENT') return; throw error; }
   }
 
-  try { access.files.lstatSync(path.join(access.root, '.aily', 'abs-sync', 'prepared.json')); }
-  catch (error) { if (error.code === 'ENOENT') return; throw error; }
-
-  throw projectFileFault('ABS_TRANSACTION_PENDING', 'An ABS generation is pending. Recover or explicitly abandon it before publishing project files.');
+  for (const name of ['prepared.json', 'native-prepared.json']) {
+    try { access.files.lstatSync(path.join(access.root, '.aily', 'abs-sync', name)); }
+    catch (error) { if (error.code === 'ENOENT') continue; throw error; }
+    throw projectFileFault('ABS_TRANSACTION_PENDING', 'A project transaction is pending. Recover it before publishing project files.');
+  }
 }
 
 /** Native recovery arbitration plus the legacy marker exclusion point. */

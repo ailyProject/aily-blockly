@@ -163,13 +163,13 @@ async function* historyChanges(chain: CandidateRecord[], read: (hash: string) =>
  * and the optional store only verifies Host-published author input. */
 export async function verifyWorkspaceChanges(evidence: AbsChangeEvidence, attachment: AbsProjectAttachment | undefined,
   scope: AbsIdentityMap['scope'], source: string, originStore?: PublishedStore,
-  proveAcceptedInput: typeof acceptedInputEditProof = acceptedInputEditProof) {
+  proveAcceptedInput: typeof acceptedInputEditProof = acceptedInputEditProof, validate = validateAbsProjection) {
   if (!attachment || absJson(attachment) !== absJson(evidence.base.attachment))
     throw new AbsSyncError('ABS_CANDIDATE_ATTACHMENT_STALE', 'The candidate belongs to a different physical project.');
   const steps = evidence.steps.map(step => step.kind !== 'splices' ? step :
     { ...step, edits: [...step.edits].sort((a, b) => a.start - b.start || a.end - b.end) });
   return verifyCandidateChanges(evidence.base, scope, source, steps,
-    evidence.steps.some(step => step.kind === 'replace'), originStore, proveAcceptedInput);
+    evidence.steps.some(step => step.kind === 'replace'), originStore, proveAcceptedInput, validate);
 }
 
 function replaySplices(before: string, edits: AbsSourceEdit[]): string {
@@ -185,9 +185,15 @@ function replaySplices(before: string, edits: AbsSourceEdit[]): string {
   return pieces.join('');
 }
 
+// The same detached workspace envelope is validated at admission and again
+// under the editor lease. Only the reconstruction of the same four immutable
+// strings is pure. Scope, attachment, source edits and publication proofs are
+// checked on every call. Never retain the caller's parsed/mutable projection.
+const validatedProjections = new WeakMap<object, Pick<AbsChangeEvidence['base'], 'abs' | 'map' | 'contracts' | 'document'>>();
+
 async function verifyCandidateChanges(base: Omit<AbsChangeEvidence['base'], 'attachment' | 'published'> & { published: unknown },
   scope: AbsIdentityMap['scope'], source: string, steps: AsyncIterable<ReplayStep> | Iterable<ReplayStep>,
-  hasReplacement: boolean, originStore: PublishedStore | undefined, proveAcceptedInput: typeof acceptedInputEditProof) {
+  hasReplacement: boolean, originStore: PublishedStore | undefined, proveAcceptedInput: typeof acceptedInputEditProof, validate = validateAbsProjection) {
   const { document: documentText, abs: baseAbs, map: mapText, contracts: contractsText } = base;
   let document: any, map: any, contracts: any;
   try { document = JSON.parse(documentText); map = decodeAbsMap(JSON.parse(mapText)); contracts = JSON.parse(contractsText); }
@@ -195,7 +201,12 @@ async function verifyCandidateChanges(base: Omit<AbsChangeEvidence['base'], 'att
   if (map.scope?.projectKey !== scope.projectKey || typeof map.scope?.pageId !== 'string'
     || base.scope.kind === 'pages' && !base.scope.pageIds.includes(map.scope.pageId)) fail('Frozen candidate projection belongs to another project/page.');
   const baseline: AbsProjection = { document, workspace: composeBlocklyPage(document, map.scope.pageId), abs: baseAbs, map, contracts };
-  await validateAbsProjection(baseline);
+  const checked = validatedProjections.get(base);
+  if (!checked || checked.abs !== baseAbs || checked.map !== mapText
+    || checked.contracts !== contractsText || checked.document !== documentText) {
+    await validate(baseline);
+    validatedProjections.set(base, { abs: baseAbs, map: mapText, contracts: contractsText, document: documentText });
+  }
   const sourceState = splitAbsState(source).state, baseState = splitAbsState(baseAbs).state;
   const needsOrigin = sourceState !== null && sourceState !== baseState || hasReplacement;
   let publishedOrigin: ReturnType<typeof readPublishedStateOrigin> | undefined;

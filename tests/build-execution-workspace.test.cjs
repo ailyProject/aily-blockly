@@ -543,6 +543,56 @@ test('view-only saves preserve conversion evidence and the existing firmware for
     assert.deepEqual(await closed, [0, null]);
 });
 
+for (const layout of ['cached', 'shared', 'isolated'])
+test(`only numeric root coordinates are ignored when verifying ${layout} firmware`, t => {
+    const f = layout === 'isolated' ? fixture(t) : sharedFixture(t, layout === 'cached');
+    const root = { id: 'a', type: 'a', x: 1, y: 2, fields: { x: 1 }, inputs: { target: { block: { type: 'b', y: 2 } } } };
+    const doc = { pages: [{ id: 'main', content: { blocks: { blocks: [root, { id: 'c', type: 'c' }] } } }],
+        sharedModel: { procedureBlocks: [{ id: 'p', type: 'definition', x: 2, y: 3 }] } };
+    const original = JSON.stringify(doc);
+    f.put('project.abi', original);
+    const compiled = f.prepare ? f.prepare(f.config.buildRequestId) : api.prepareBuildExecution(f.config);
+    complete(compiled);
+    root.x = -13.25; delete root.y;
+    doc.sharedModel.procedureBlocks[0].y = 42;
+    f.put('project.abi', JSON.stringify(doc));
+    const observed = api.inspectBuildExecution(f.root, f.config.buildRequestId);
+    assert.equal(observed.current, true);
+    assert.equal(observed.inputDigest, compiled.execution.inputDigest);
+    assert.equal(observed.buildInput.abiHash, 'sha256:' + createHash('sha256').update(original).digest('hex'));
+    assert.equal(api.canReuseBuildExecution(f.config), true);
+    for (const changed of [{ code: 'other code' }, { projectMacros: [] }, { generatedArtifacts: [] }]) {
+        assert.equal(api.canReuseBuildExecution({ ...f.config, ...changed }), false);
+    }
+    for (const change of [
+        roots => { roots[0].x = '10'; }, roots => { roots[0].fields.x++; },
+        roots => { roots[0].inputs.target.block.y++; }, roots => { roots.reverse(); },
+    ]) {
+        const changed = structuredClone(doc);
+        change(changed.pages[0].content.blocks.blocks);
+        f.put('project.abi', JSON.stringify(changed));
+        assert.equal(api.canReuseBuildExecution(f.config), false);
+    }
+});
+
+test('legacy shared receipts still compare their original document including root coordinates', t => {
+    const f = sharedFixture(t);
+    const doc = { pages: [{ content: { blocks: { blocks: [{ id: 'a', type: 'a' }] } } }] };
+    f.put('project.abi', JSON.stringify(doc));
+    const compiled = f.prepare(f.config.buildRequestId);
+    complete(compiled);
+    const filename = path.join(path.dirname(compiled.configFilePath), 'execution.json');
+    const record = JSON.parse(fs.readFileSync(filename, 'utf8'));
+    delete record.buildDocumentVersion;
+    fs.writeFileSync(filename, JSON.stringify(record));
+    doc.pages[0].viewState = { scale: 2 };
+    f.put('project.abi', JSON.stringify(doc));
+    assert.equal(api.canReuseBuildExecution(f.config), true);
+    doc.pages[0].content.blocks.blocks[0].x = 50;
+    f.put('project.abi', JSON.stringify(doc));
+    assert.equal(api.canReuseBuildExecution(f.config), false);
+});
+
 test('can upload a compiled unsaved canvas after saving that exact canvas', t => {
     const f = fixture(t);
     const compiledDocument = { pages: [{ id: 'main', blocks: { text: 'compiled' } }] };

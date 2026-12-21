@@ -22,7 +22,7 @@ export async function absWorkspaceProtocol(project: string, input: Record<string
     const protocol = { ...reply.protocol, workspaceMode, supportedWorkspaceModes: [...ABS_WORKSPACE_MODES] };
     if (workspaceMode === 'overlay-v1') return { ...reply, project: port.attachment?.root ?? project, protocol };
     if (!port.attachment) throw new AbsSyncError('ABS_WORKSPACE_MODE_UNINITIALIZED', 'Project mode requires its physical storage attachment.');
-    if (projectOnly) return { ...reply, project: port.attachment.root, protocol: { ...protocol,
+    if (projectOnly || port.nativeProjectVersion === 1) return { ...reply, project: port.attachment.root, protocol: { ...protocol,
       workspaceModeBinding: { version: 2 as const, attachment: port.attachment } } };
     const saved = await new AbsBaselineStore(port, { projectKey: port.attachment.root, pageId: '' }).readCommittedSnapshot();
     if (!saved || saved.abi === null || !await sameAbsProjectDirectory(saved.projection.map.scope.projectKey,

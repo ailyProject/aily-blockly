@@ -25,10 +25,11 @@ export type AbsNativeExecutor = (request: Omit<NativeCandidateRequest, 'steps'>)
 
 /** No alternate save path: native execution only supplies this transaction's detached draft. */
 export async function prepareAbsNativeReconciliation(reconciler: ReturnType<typeof createAbsReconciler>,
-  options: AbsReconcileOptions, execute: AbsNativeExecutor, assertCurrent: () => void) {
+  options: AbsReconcileOptions, execute: AbsNativeExecutor, assertCurrent: () => void, assertScope = assertCurrent) {
   const source = reconciler.source;
   const syntax = readAbsSyntax(source); // Reject a malformed document before replaying any library.
   const baseline = reconciler.snapshot();
+  if (options.checkpoint) await options.checkpoint();
   const parseOptions = absSyntaxOptions(baseline.workspace, baseline.contracts, options);
   const readDefinitions = options.withSynchronousRead ?? (<T>(read: () => T) => read());
   const hostCalls: NonNullable<NativeCandidateRequest['hostCalls']> = retainedInactiveAbsCalls(baseline, syntax);
@@ -61,11 +62,13 @@ export async function prepareAbsNativeReconciliation(reconciler: ReturnType<type
   // These tentative inputs only unblock shape binding. Scope/identity/model
   // decisions remain with reconcileAbsDraft and replace this table below.
   let bootstrapVariables = bootstrap();
-  const values = await captureAbsNativeValues(syntax, assertCurrent);
+  const values = await captureAbsNativeValues(syntax, assertScope);
   const run = async (request: Omit<NativeCandidateRequest, 'steps'>) => {
     assertCurrent();
     const result = await execute(request);
+    if (options.checkpoint) await options.checkpoint();
     assertCurrent();
+    if (options.checkpoint) await options.checkpoint();
     return result;
   };
   const bind = async (identities?: NativeCandidateRequest['identities'], variables = bootstrapVariables, creations?: NativeCandidateRequest['creations']) => {
@@ -89,6 +92,7 @@ export async function prepareAbsNativeReconciliation(reconciler: ReturnType<type
   }
   // Reuse the sole identity matcher, including ambiguity and protected-block policies.
   // The provisional tree is never externalized, loaded, persisted or used as a receipt.
+  if (options.checkpoint) await options.checkpoint();
   const planned = await reconciler.draft({ ...options, nativeBinding: provisional });
   assertCurrent();
   const identities = new Map(planned.identities.map(item => [item.start, item.id]));
@@ -103,6 +107,7 @@ export async function prepareAbsNativeReconciliation(reconciler: ReturnType<type
     || absJson(binding.modelDeclarations ?? []) !== absJson(provisional.modelDeclarations ?? [])) {
     throw new AbsSyncError('ABS_NATIVE_BINDING_CHANGED', 'Native default ownership, identity or content changed during replay.');
   }
+  if (options.checkpoint) await options.checkpoint();
   const draft = await reconciler.draft({ ...options, nativeBinding: binding,
     newId: node => identities.get(node.start)! });
   assertCurrent();
@@ -124,9 +129,14 @@ export async function prepareAbsNativeReconciliation(reconciler: ReturnType<type
     const block = blocks.get(id);
     if (!block || block.type !== instance.type) throw new AbsSyncError('ABS_NATIVE_BINDING_INVALID', 'Native instance is not present in the reconciled workspace.');
   }
-  const candidate = await prepareAbsReconciledResources(source, draft, assertCurrent);
+  // Resource I/O reads a private draft. Check attachment, replay and lease
+  // throughout. Capture the complete live workspace before accepting the result.
+  if (options.checkpoint) await options.checkpoint();
+  const candidate = await prepareAbsReconciledResources(source, draft, assertScope);
+  if (options.checkpoint) await options.checkpoint();
   const materialized = await candidate.materialize();
   assertCurrent();
+  if (options.checkpoint) await options.checkpoint();
   orderAbsSharedRoots(materialized, baseline.document, candidate.contracts);
   const hydrated = indexAbsAbi(materialized);
   for (const [id, instance] of instances) assertAbsDeclaredBlockShape(hydrated.get(id)!, instance.shape);
@@ -134,7 +144,7 @@ export async function prepareAbsNativeReconciliation(reconciler: ReturnType<type
   // the disposable realm before the active workspace may execute any callbacks.
   const preparedModels = (binding.modelDeclarations ?? []).filter(effect =>
     !(bootstrapVariables as Array<{ id: string }> | undefined)?.some(model => model.id === effect.id));
-  const verified = await run({ blocks: [], values: await captureAbsNativeValues(materialized, assertCurrent),
+  const verified = await run({ blocks: [], values: await captureAbsNativeValues(materialized, assertScope),
     verify: { state: materialized, contracts: candidate.contracts,
       newRootIds: materialized.blocks.blocks.filter(block => added.has(block.id)).map(block => block.id),
       ...(binding.modelDeclarations?.length ? { modelDeclarations: binding.modelDeclarations.map(effect => ({ ...effect, ownerId: identities.get(effect.start)! })) } : {}) } });

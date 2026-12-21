@@ -33,6 +33,28 @@ const localSourceRecoveryPackage = text => environmentManifest(text, { localSour
 const RETAINED_SETTLED_ARCHIVES = 5;
 function programSource(root, access = createProjectFileAccess(root, root)) {
   for (const directory of ['.aily', '.aily/abs-sync']) access.checkDirectory(path.join(root, directory));
+  const read = name => access.readRegular(path.join(root, name));
+  const head = read('.aily/abs-sync/native-project.json');
+  const operation = read('.aily/abs-sync/operation.json');
+  const pointer = parseProgramRecord(operation);
+  let native = head !== null;
+  if (!native && pointer?.version === 1 && /^[0-9a-f-]{36}$/.test(pointer.id || '')) {
+    const directory = path.join(root, '.aily/abs-sync/recoveries');
+    try {
+      access.checkDirectory(directory);
+      const bytes = access.readRegular(path.join(directory, `operation-${pointer.id}.json`));
+      native = !!bytes && digest(bytes) === pointer.hash && parseProgramRecord(bytes)?.nativeProjectVersion === 1;
+    } catch (error) { if (error?.code !== 'ENOENT') throw error; }
+  }
+  if (native) {
+    if (read('.aily/abs-sync/native-prepared.json') !== null) throw fail('The native save must settle before updating its environment.');
+    const abi = read('project.abi');
+    // The linked-environment wire field always names the selected source
+    // pointer. In native mode only the ABI and its native head participate.
+    return { 'project.abi': abi === null ? null : digest(abi), 'project.abs': null, 'project.abs.map.json': null,
+      '.aily/abs-sync/committed.json': head === null ? null : digest(head),
+      '.aily/abs-sync/operation.json': operation === null ? null : digest(operation) };
+  }
   return Object.fromEntries(['project.abi', 'project.abs', 'project.abs.map.json', '.aily/abs-sync/committed.json', '.aily/abs-sync/operation.json']
     .map(name => { const bytes = access.readRegular(path.join(root, name)); return [name, bytes === null ? null : digest(bytes)]; }));
 }
@@ -75,11 +97,21 @@ function readAcceptedProgram(root, access, read, committedHash) {
 
 /** The author ABS is an independent draft in project-v1. Verify the accepted
  * output selected by the locked project instead of using the draft as a mirror. */
-function matchesCurrentProgram(root, result, attachment) {
+function matchesCurrentProgram(root, result, attachment, requestId) {
   const access = createProjectFileAccess(root, root);
   const actual = programSource(root, access);
   const read = relative => access.readRegular(path.join(root, relative));
   const binding = result.evidence?.binding;
+  if (binding?.kind === 'native-project') {
+    const head = parseProgramRecord(read('.aily/abs-sync/native-project.json'));
+    return binding.version === 1 && result.publication?.native === true && result.publication.abiSaved === true
+      && same(attachment, access.attachment) && typeof binding.scope?.projectKey === 'string'
+      && path.isAbsolute(binding.scope.projectKey) && path.relative(root, binding.scope.projectKey) === ''
+      && head?.kind === 'native-project' && head.version === 1 && head.abiSaved === true
+      && typeof requestId === 'string' && head.requestId === requestId
+      && binding.generation === head.generation && result.publication.generation === head.generation
+      && binding.abiHash === head.abiHash && actual['project.abi'] === head.abiHash;
+  }
   if (!binding || binding.abiHash !== actual['project.abi'] || binding.mapHash !== actual['project.abs.map.json']) return false;
 
   const mode = programWorkspaceMode(read);
@@ -738,7 +770,7 @@ class LibraryEnvironmentJournal {
     const ref = operation.record.request.programRef, observation = request.observation;
     if (observation?.state === 'completed' && same(observation.ref, ref) && observation.result?.publication?.status === 'COMMITTED') {
       if (observation.current !== true) programSource(root);
-      else if (!matchesCurrentProgram(root, observation.result, operation.record.attachment)) {
+      else if (!matchesCurrentProgram(root, observation.result, operation.record.attachment, ref.request.requestId)) {
         throw fail('The committed program/environment attachment is no longer current.');
       }
       if (!fs.existsSync(path.join(operation.folder, 'result.json'))) throw fail('Program commit did not complete the original environment.');

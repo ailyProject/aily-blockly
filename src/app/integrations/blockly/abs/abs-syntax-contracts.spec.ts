@@ -1,6 +1,18 @@
 import { absSyntaxOptions } from './abs-syntax-contracts';
 
 describe('captured ABS syntax lookup', () => {
+  it('indexes absent signatures once and still calls the live fallback for each field value', () => {
+    const blocks = Array.from({ length: 5591 }, (_, i) => ({ type: 'number', id: `n${i}`, fields: { NUM: i } }));
+    let reads = 0;
+    const syntax = new Proxy({}, { get() { reads++; return undefined; } });
+    const lookup = absSyntaxOptions({ blocks: { blocks } }, {
+      fields: Object.fromEntries(blocks.map(b => [b.id, {}])), syntax,
+    }, { argumentOrder: (_type, _state, fields) => [{ kind: 'field', name: String(fields?.['NUM']) }] });
+    const names = blocks.map(b => lookup.argumentOrder!(b.type, undefined, b.fields)![0].name);
+    expect(names).toEqual(blocks.map(b => String(b.fields.NUM)));
+    expect(reads).toBe(blocks.length);
+  });
+
   it('indexes repeated shapes once instead of rescanning every instance per call', () => {
     const blocks = Array.from({ length: 2800 }, (_, i) => ({ type: 'number', id: `n${i}`, fields: { NUM: i } }));
     let reads = 0;
