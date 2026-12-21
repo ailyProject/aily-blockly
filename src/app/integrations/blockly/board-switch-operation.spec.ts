@@ -27,6 +27,21 @@ describe('native board switch operation', () => {
     expect(result['ok']).toBeTrue(); expect(result['changed']).toBeFalse();
     expect(f.change).not.toHaveBeenCalled(); expect(f.ensure).toHaveBeenCalled();
   });
+  it('forwards the original native persistence proof on both changed and unchanged board requests', async () => {
+    const f = fixture();
+    const nativePersistence = { verified: true, originalPublicationVerified: true, requestId: 'native-board-request' };
+    f.port.changeBoard = async board => {
+      f.state.board = board.name;
+      return { nativePersistence };
+    };
+    f.port.saveUnchanged = async () => ({ nativePersistence });
+    for (const changed of [true, false]) {
+      const result = await switchProjectBoard({ boardName: target }, f.port);
+      expect(result['changed']).toBe(changed);
+      expect(result['nativePersistence']).toBe(nativePersistence);
+      expect(result['projectionReceipt']).toBeUndefined();
+    }
+  });
   it('rejects invalid or undiscovered boards before any lifecycle mutation', async () => {
     const f = fixture();
     for (const boardName of ['board-new', '@aily-project/lib-new', target + ';anything', undefined]) {

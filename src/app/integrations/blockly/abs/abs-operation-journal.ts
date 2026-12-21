@@ -12,6 +12,7 @@ import { encodeSaveSnapshot, readSaveSnapshot } from './abs-save-snapshot';
 export type { NativeSaveIdentity, NativeSaveOperationRef } from './abs-native-save-protocol';
 
 export interface AbsOperationSnapshot {
+  nativeProjectVersion?: 1;
   version: 1;
   id: string;
   project: string;
@@ -217,7 +218,9 @@ export class AbsOperationJournal {
   // contain a separate author's draft, which stays untouched in project-v1.
   private async unpublishedSource(storage: AbsSyncStorageAccess, pointer: string,
     snapshot: AbsOperationSnapshot, guard: () => void) {
-    const disk = await this.disk(storage), staged = await storage.read(stageKey(snapshot.id));
+    const native = snapshot.nativeProjectVersion === 1;
+    const disk = native ? { abi: await storage.read('project.abi'), abs: null, map: null } : await this.disk(storage);
+    const staged = await storage.read(stageKey(snapshot.id));
     const original = this.pointer(pointer);
     const reanchored = snapshot.kind === 'abs-apply' && original.sourceCommitted !== undefined;
     const metadata = reanchored ? await this.metadataHandoffAnchor(storage, snapshot, original) : null;
@@ -230,8 +233,9 @@ export class AbsOperationJournal {
     const unchanged = async () => {
       guard();
       return await storage.read(currentKey) === pointer
-        && absJson(await this.disk(storage)) === absJson(disk)
-        && await storage.read('committed.json') === committedPointer
+        && (native ? await storage.read('project.abi') === disk.abi && await storage.read('native-prepared.json') === null
+          : absJson(await this.disk(storage)) === absJson(disk))
+        && await storage.read(native ? 'native-project.json' : 'committed.json') === committedPointer
         && await storage.read(stageKey(snapshot.id)) === staged
         && (!draftChanged || await accepted.workspaceMode(storage) === 'project-v1')
         && await storage.read('prepared.json') === null && await this.hasNoResult(storage, snapshot.id);
@@ -453,7 +457,7 @@ export class AbsOperationJournal {
   }
 
   async beginDocumentSave(input: { request: NativeSaveIdentity; document: unknown; disk: AbsDiskSnapshot },
-    assertCurrent: () => void, shareSaveInput = false): Promise<{ created: boolean; ref: NativeSaveOperationRef }> {
+    assertCurrent: () => void, shareSaveInput = false, nativeProject = false): Promise<{ created: boolean; ref: NativeSaveOperationRef }> {
     assertNativeSaveIdentity(input.request);
     input = JSON.parse(absJson(input));
     const context = nativeSaveCapability(this.port);
@@ -469,10 +473,13 @@ export class AbsOperationJournal {
       const found = await readNativeSaveRequest({ ...context, read: key => storage.read(key) }, this.project, input.request);
       if (found) return { created: false, ref: found.ref };
       const previous = await this.previousOperation(storage, assertCurrent);
-      if (absJson(await this.disk(storage)) !== absJson(input.disk)) throw conflict();
+      if (nativeProject ? (await storage.read('project.abi') !== input.disk.abi || input.disk.abs !== null || input.disk.map !== null
+        || await storage.read('native-prepared.json') !== null || await storage.read('prepared.json') !== null)
+        : absJson(await this.disk(storage)) !== absJson(input.disk)) throw conflict();
       const id = crypto.randomUUID();
       const record: AbsOperationSnapshot = { version: 1, id, project: this.project, kind: 'document-save',
-        document: input.document, disk: input.disk, committed: await storage.read('committed.json'),
+        document: input.document, disk: input.disk, committed: await storage.read(nativeProject ? 'native-project.json' : 'committed.json'),
+        ...(nativeProject ? { nativeProjectVersion: 1 as const } : {}),
         nativeSave: input.request, ...(admission ? { sourceStageVersion: 1 as const } : {}), ...context };
       const text = shareSaveInput ? await encodeSaveSnapshot(storage, record) : absJson(record);
       const hash = await hashAbsText(text);
@@ -506,10 +513,12 @@ export class AbsOperationJournal {
         writerText = await admissions.assertApplicationWriter(requestId, input.candidate?.hash, storage, input.application.validation);
       }
       const previous = await this.previousOperation(storage, assertCurrent);
-      const disk = await this.disk(storage);
-      if (absJson(disk) !== absJson(input.disk)) throw conflict();
+      const native = input.nativeProjectVersion === 1;
+      const disk = native ? { abi: await storage.read('project.abi'), abs: null, map: null } : await this.disk(storage);
+      if (absJson(disk) !== absJson(input.disk) || native && (await storage.read('native-prepared.json') !== null ||
+        await storage.read('prepared.json') !== null)) throw conflict();
       const record: AbsOperationSnapshot = { ...input, version: 1, id, project: this.project,
-        committed: await storage.read('committed.json'),
+        committed: await storage.read(native ? 'native-project.json' : 'committed.json'),
         ...(input.kind === 'abs-apply' && (this.port.attachment || this.port.executor) ? nativeSaveCapability(this.port) : {}),
         // A validated apply's immutable application stage always precedes commit.
         ...(input.kind === 'abs-apply' && input.application ? { sourceStageVersion: 1 as const } : {}) };

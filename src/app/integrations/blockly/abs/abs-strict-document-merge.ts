@@ -1,5 +1,10 @@
 import { absJson } from './abs-json';
 import {
+  absConflictValues,
+  sensitiveAbsKey,
+  type AbsConflictValues,
+} from './abs-conflict-values';
+import {
   AbsSyncError,
   getAbsFieldDefinition,
   type AbsProjectionContracts,
@@ -28,6 +33,7 @@ type Role =
   | 'node'
   | 'payload'
   | 'fields'
+  | 'field'
   | 'inputs'
   | 'slot'
   | 'model'
@@ -41,6 +47,12 @@ export interface AbsStrictDocumentMergeOptions {
   /** Host-captured schema only. Opaque payloads never imply model references.
    * Complete-page coverage for shared changes remains a host admission. */
   referenceContracts?: Readonly<Record<string, AbsProjectionContracts>>;
+  /** Bound to these three snapshots by the host. Never accepts new values. */
+  resolutions?: readonly {
+    field: string;
+    reason: string;
+    choice: 'current' | 'target';
+  }[];
 }
 const object = (value: any): boolean =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -54,15 +66,102 @@ const copy = <T>(value: T): T =>
 const key = (value: string) => value.replace(/~/g, '~0').replace(/\//g, '~1');
 const own = (value: RecordValue, property: string) =>
   Object.hasOwn(value, property) ? value[property] : undefined;
-const conflict = (path: string, reason: string): never => {
+const conflict = (
+  path: string,
+  reason: string,
+  conflictValues?: AbsConflictValues,
+  choiceAvailable = false,
+): never => {
   throw new AbsSyncError(
     'ABS_DOCUMENT_MERGE_CONFLICT',
     `The candidate overlaps current Working state at ${path || '/'}. Both versions are retained.`,
     undefined,
     [],
-    { reason, field: path || '/' },
+    {
+      reason,
+      field: path || '/',
+      ...(conflictValues && { conflictValues }),
+      ...(choiceAvailable && { choiceAvailable: true }),
+    },
   );
 };
+function staleResolution(): never {
+  throw new AbsSyncError(
+    'ABS_MERGE_RESOLUTION_STALE',
+    'The selected conflict no longer matches this merge.',
+  );
+}
+
+function mergeChoices(
+  input: AbsStrictDocumentMergeOptions['resolutions'],
+  graphs: Graph[],
+) {
+  const pending = new Map<string, NonNullable<typeof input>[number]>();
+  if (input !== undefined && !Array.isArray(input)) staleResolution();
+  for (const option of input ?? []) {
+    if (
+      !object(option) ||
+      typeof option.field !== 'string' ||
+      !option.field.startsWith('/') ||
+      typeof option.reason !== 'string' ||
+      !option.reason ||
+      !['current', 'target'].includes(option.choice) ||
+      !['field', 'reason', 'choice'].every((name) =>
+        Object.hasOwn(option, name),
+      ) ||
+      Object.keys(option).length !== 3 ||
+      pending.has(option.field)
+    )
+      staleResolution();
+    pending.set(option.field, option);
+  }
+
+  // A generic text literal may supply e.g. a Wi-Fi PASSWORD input. Walk its
+  // actual owners on every side, including before a move to a different slot.
+  function sensitive(path: string) {
+    if (sensitiveAbsKey(path)) return true;
+    const segment = /^\/nodes\/([^/]+)/.exec(path)?.[1];
+    if (!segment) return false;
+    const id = segment.replace(/~1/g, '/').replace(/~0/g, '~');
+    return graphs.some((graph) => {
+      let node = graph.nodes.get(id);
+      while (node) {
+        if (sensitiveAbsKey(node.value.type)) return true;
+        if (!('parent' in node.owner)) break;
+        if (node.owner.input && sensitiveAbsKey(node.owner.input)) return true;
+        node = graph.nodes.get(node.owner.parent);
+      }
+      return false;
+    });
+  }
+  return {
+    choose(
+      path: string,
+      reason: string,
+      old: unknown,
+      now: unknown,
+      next: unknown,
+      safe = false,
+    ) {
+      const available = safe && path.length <= 256;
+      const selected = pending.get(path);
+      if (!selected && pending.size) staleResolution();
+      if (!selected)
+        return conflict(
+          path,
+          reason,
+          absConflictValues(old, now, next, sensitive(path)),
+          available,
+        );
+      if (!available || selected.reason !== reason) staleResolution();
+      pending.delete(path);
+      return selected.choice;
+    },
+    done() {
+      if (pending.size) staleResolution();
+    },
+  };
+}
 const define = (target: RecordValue, name: string, value: any) => {
   if (value !== undefined)
     Object.defineProperty(target, name, {
@@ -200,6 +299,103 @@ function graph(source: any): Graph {
   return { value, kind, nodes };
 }
 
+/** A branch can be discarded only when it is entirely new, independently
+ * owned and deletable. A shared continuation is a boundary, not part of the
+ * branch. In particular, never prune a moved block or one side of a shared ID. */
+function exclusiveBranch(
+  graph: Graph,
+  start: string,
+  other: Graph,
+  prior: Graph,
+  stop?: string,
+) {
+  const ids: string[] = [],
+    pending = [start];
+  let reachesStop = false;
+  while (pending.length) {
+    const id = pending.pop()!;
+    if (id === stop) {
+      reachesStop = true;
+      continue;
+    }
+    const node = graph.nodes.get(id);
+    if (
+      !node ||
+      other.nodes.has(id) ||
+      prior.nodes.has(id) ||
+      node.value.deletable === false
+    )
+      return;
+    ids.push(id);
+    if (node.value.next?.block) pending.push(node.value.next.block);
+    for (const input of Object.values(node.value.inputs ?? {}) as any[]) {
+      if (input.block) pending.push(input.block);
+      if (input.shadow) pending.push(input.shadow);
+    }
+  }
+  return { ids, reachesStop };
+}
+
+/** Resolve competing inserts before merging nodes. Otherwise the new blocks
+ * from the discarded edge would survive as orphans, or their common tail
+ * would have two parents. Only detached graph copies are touched here. */
+function resolveInsertions(
+  before: Graph,
+  live: Graph,
+  desired: Graph,
+  choices: ReturnType<typeof mergeChoices>,
+) {
+  for (const [id, original] of before.nodes) {
+    const old = original.value,
+      now = live.nodes.get(id)?.value,
+      next = desired.nodes.get(id)?.value;
+    if (old.type !== now?.type || old.type !== next?.type) continue;
+    const edge = (path: string, base: any, current: any, target: any) => {
+      const anchor = base?.block,
+        a = current?.block,
+        b = target?.block;
+      if (!a || !b || a === b || a === anchor || b === anchor) return;
+      const left = exclusiveBranch(live, a, desired, before, anchor);
+      const right = exclusiveBranch(desired, b, live, before, anchor);
+      if (!left || !right || left.reachesStop !== right.reachesStop) return;
+      // Two replacements may remove an old subtree only when both branches
+      // already removed every member. A disconnect or move requires a new edit.
+      if (
+        anchor &&
+        !left.reachesStop &&
+        !exclusiveBranch(before, anchor, live, desired)
+      )
+        return;
+      const side = choices.choose(
+        `/nodes/${key(id)}/value/${path}/block`,
+        'different-value-or-delete-edit',
+        anchor,
+        a,
+        b,
+        true,
+      );
+      const [kept, dropped] =
+        side === 'current' ? [live, desired] : [desired, live];
+      const branch = side === 'current' ? right : left;
+      for (const child of branch.ids) dropped.nodes.delete(child);
+      if (side === 'current') target.block = a;
+      else current.block = b;
+      if (branch.reachesStop)
+        dropped.nodes.get(anchor)!.owner = copy(kept.nodes.get(anchor)!.owner);
+    };
+    edge('next', old.next, now.next, next.next);
+    for (const name of Object.keys(now.inputs ?? {})) {
+      if (next.inputs && Object.hasOwn(next.inputs, name))
+        edge(
+          'inputs/' + key(name),
+          own(old.inputs ?? {}, name),
+          now.inputs[name],
+          next.inputs[name],
+        );
+    }
+  }
+}
+
 /** Choose a genuine common-ID reorder, then keep both branches' insertions and
  * adjacent anchors. O(n) constraints and an O(n log n) stable topological sort. */
 function order(
@@ -222,7 +418,11 @@ function order(
     next = target.filter((id) => oldCommon.has(id));
   const changed = !equal(old, next);
   if (changed && !equal(old, live) && !equal(live, next))
-    return conflict(path, 'different-order');
+    return conflict(
+      path,
+      'different-order',
+      absConflictValues(base, current, target),
+    );
   const primary = changed ? target : current,
     secondary = changed ? current : target,
     core = primary.filter((id) => common.has(id));
@@ -233,7 +433,11 @@ function order(
       secondary.filter((id) => common.has(id)),
     )
   )
-    return conflict(path, 'different-insertion-order');
+    return conflict(
+      path,
+      'different-insertion-order',
+      absConflictValues(base, current, target),
+    );
   const edges = new Map<string, Set<string>>(),
     degree = new Map<string, number>(),
     rank = new Map<string, number>();
@@ -297,7 +501,12 @@ function order(
       if (!count) push(next);
     }
   }
-  if (result.length !== wanted.size) return conflict(path, 'cyclic-order');
+  if (result.length !== wanted.size)
+    return conflict(
+      path,
+      'cyclic-order',
+      absConflictValues(base, current, target),
+    );
   return result;
 }
 
@@ -314,6 +523,8 @@ export function mergeAbsStrictDocument<T>(
     desired = graph(target);
   if (before.kind !== live.kind || before.kind !== desired.kind)
     return conflict('', 'different-document-kind');
+  const choices = mergeChoices(options.resolutions, [before, live, desired]);
+  resolveInsertions(before, live, desired, choices);
   const nodes = new Map<string, Node>(),
     rootIds = new Map<string, Set<string>>();
   const childRole = (role: Role, property: string): Role => {
@@ -348,6 +559,7 @@ export function mergeAbsStrictDocument<T>(
             ? 'slot'
             : 'atom';
     if (role === 'inputs') return 'slot';
+    if (role === 'fields') return 'field';
     return 'atom';
   };
   const merge = (
@@ -415,10 +627,29 @@ export function mergeAbsStrictDocument<T>(
       now ??= {};
       next ??= {};
     }
-    if (role === 'atom' || !object(old) || !object(now) || !object(next))
-      return conflict(path, 'different-value-or-delete-edit');
+    if (
+      role === 'field' ||
+      role === 'atom' ||
+      !object(old) ||
+      !object(now) ||
+      !object(next)
+    ) {
+      const side = choices.choose(
+        path,
+        'different-value-or-delete-edit',
+        old,
+        now,
+        next,
+        role === 'field',
+      );
+      return copy(side === 'current' ? now : next);
+    }
     if (role === 'payload' && (old.type !== now.type || old.type !== next.type))
-      return conflict(path, 'type-change-overlap');
+      return conflict(
+        path,
+        'type-change-overlap',
+        absConflictValues(old.type, now.type, next.type),
+      );
     const result: RecordValue = {};
     for (const property of new Set([
       ...Object.keys(old),
@@ -461,6 +692,7 @@ export function mergeAbsStrictDocument<T>(
     }
   }
   const value = merge(before.value, live.value, desired.value, '', before.kind);
+  choices.done();
   restoreGraph(value, before.kind, nodes, rootIds);
   validateReferences(value, before.kind, options.referenceContracts);
   return value;

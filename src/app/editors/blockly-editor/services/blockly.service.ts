@@ -22,7 +22,9 @@ import { nativeFieldOrder } from '../../../integrations/blockly/abs/abs-native-f
 import { nativeLoadedStateView, withNativeStateLoading } from './blockly-native-state-loading';
 import { beginNativeFieldDependencies } from './blockly-native-field-dependencies';
 import { BlocklyCommentLoading } from './blockly-comment-loading';
-import { loadAbsWorkspaceInChunks } from '../../../integrations/blockly/abs/abs-chunk-loader';
+import { prepareBlocklyLiteralUpdate } from './blockly-literal-update';
+import { sameAbsProgram } from '../../../integrations/blockly/abs/abs-program-state';
+import { loadAbsWorkspaceInChunks, withPreviousAbsViewport } from '../../../integrations/blockly/abs/abs-chunk-loader';
 import { collectProjectBlocks } from '@domain/project/project-data/public-api';
 import { forgetSavedBoardSelections, recordBoardDropdowns, rememberSavedBoardSelections } from './blockly-board-dropdowns';
 import { adaptLegacyDhtRuntimeState } from './blockly-legacy-dht-runtime';
@@ -50,7 +52,7 @@ import {
 import { planBlocklyIdentityRecovery } from './blockly-identity-recovery';
 import { captureBlocklyRootClassifier } from './blockly-root-role';
 import { captureCustomFunctionRegistration } from './blockly-custom-function-contract';
-import { BlocklyProjectRevision, projectBuildDocument } from './blockly-project-revision';
+import { BlocklyProjectRevision } from './blockly-project-revision';
 import { BlocklyProjectDirtyState } from './blockly-project-dirty-state';
 import { assertProjectLoadPreserved } from './blockly-project-clean-state';
 import { BlocklyCodePreparationInvalidatedError, BlocklyProjectCodePreparation, type PreparedBlocklyCode } from './prepared-project-code';
@@ -59,7 +61,7 @@ import { BlocklyEditError, BlocklyWorkspaceEditGate, BlocklyWorkspaceEditLease, 
 import { assertAbsProjectSharedChange } from '../../../integrations/blockly/abs/abs-project-references';
 import { AbsReferenceContractCache } from '../../../integrations/blockly/abs/abs-reference-contract-cache';
 import { BlocklyDeclarativeBlockCatalog } from './blockly-declarative-block-catalog';
-import { captureAbsPageReferenceContract } from '../../../integrations/blockly/abs/abs-runtime-references';
+import { captureAbsPageReferenceContract, captureAbsPageReferenceContractSettled } from '../../../integrations/blockly/abs/abs-runtime-references';
 import {
   changedRuntimeBlockTypes,
   RuntimeBlockMetadata,
@@ -69,6 +71,8 @@ import { projectDependencyInstallDiagnostic } from '../../../utils/project-depen
 import { renderMissingLibraryProjectPreview } from './blockly-missing-library-project-preview';
 
 export type { BlocklyWorkspaceViewState, BlocklySharedModel, BlocklyPageSnapshot, BlocklyProjectDocument } from './blockly-project-model';
+
+const yieldToBrowser = () => new Promise<void>(resolve => setTimeout(resolve, 0));
 
 export interface BlockContextLabel {
   label: string;
@@ -1085,14 +1089,38 @@ export class BlocklyService {
   /** Open/rebuild/recovery share one completion boundary; no partial native
    * projection is persisted or announced while core comments are settling. */
   async loadProjectDocumentSettled(document: BlocklyProjectDocument, owner: BlocklyWorkspaceEditLease,
-    assertCurrent: () => void, rootOrder?: readonly string[]): Promise<void> {
+    assertCurrent: () => void, rootOrder?: readonly string[], previous?: BlocklyProjectDocument): Promise<void> {
     const workspace = this.workspace;
     const check = () => { assertCurrent(); owner.assertCurrent(); };
     check();
-    this.applyProjectDocument(normalizeBlocklyOwnership(document, captureBlocklyRootClassifier(null, Blockly.Blocks)), false);
-    await this.loadActivePageIntoWorkspace(owner, rootOrder, async state => {
+    const normalized = normalizeBlocklyOwnership(document, captureBlocklyRootClassifier(null, Blockly.Blocks));
+    // Only the same-workspace ABS writer supplies a checkpoint. Ordinary open,
+    // restore, library replay and page navigation must recreate native instances.
+    const update = previous && !rootOrder ? prepareBlocklyLiteralUpdate(workspace, previous, normalized) : undefined;
+    if (previous && workspace.getAllBlocks(false).length >= 1000) {
+      await yieldToBrowser();
+      check();
+    }
+    if (previous && !sameAbsProgram(previous, this.getProjectDocument(owner))) {
+      throw new BlocklyEditError('BLOCKLY_EDIT_STALE', 'The active canvas changed before applying literals.');
+    }
+    check();
+    this.applyProjectDocument(normalized, false);
+    await this.loadActivePageIntoWorkspace(owner, rootOrder, async (state, large) => {
+      if (update) {
+        check();
+        Blockly.Events.disable();
+        try {
+          update();
+          captureCustomFunctionRegistration(Blockly.Blocks)?.prepareSerialization(workspace, true);
+          this.functionView?.loaded();
+        } finally { Blockly.Events.enable(); }
+        if (large) await yieldToBrowser();
+        check();
+        return;
+      }
       const comments = new BlocklyCommentLoading(Blockly, workspace);
-      if (collectProjectBlocks(state).length < 1000) {
+      if (!large) {
         Blockly.Events.disable();
         try {
           comments.run(() => this.loadWorkspaceJson(state, false, owner));
@@ -1105,8 +1133,16 @@ export class BlocklyService {
       Blockly.Events.disable();
       const fields = beginNativeFieldDependencies(Blockly, workspace);
       try {
-        await loadAbsWorkspaceInChunks(workspaceJson, workspace, undefined, check,
-          block => nativeFieldOrder(block, definitions), load => comments.run(() => definitions.withSynchronousLoad ? definitions.withSynchronousLoad(load) : load()));
+        // The text/geometry pass remounts the canvas between tasks. Give that
+        // canvas its saved scale from the start. Pan may clamp to the old
+        // bounds, so restore it again once the new geometry has settled.
+        this.restoreWorkspaceViewState(this.getActivePage()?.viewState);
+        check();
+        const load = () => loadAbsWorkspaceInChunks(workspaceJson, workspace, undefined, check,
+          block => nativeFieldOrder(block, definitions), fragment => comments.run(() =>
+            definitions.withSynchronousLoad ? definitions.withSynchronousLoad(fragment) : fragment()));
+        if (previous) await withPreviousAbsViewport(workspace, load);
+        else await load();
         check();
         fields.finish();
         captureCustomFunctionRegistration(Blockly.Blocks)?.prepareSerialization(workspace, true);
@@ -1118,7 +1154,7 @@ export class BlocklyService {
       this.restoreWorkspaceViewState(this.getActivePage()?.viewState);
       // Yield after complete geometry, before collecting the page's
       // reference contracts. The caller still holds the input/transaction lease.
-      await new Promise<void>(resolve => setTimeout(resolve, 0));
+      await yieldToBrowser();
       check();
     }, check);
     check();
@@ -1330,9 +1366,8 @@ export class BlocklyService {
   }
 
   captureBuildSnapshot(owner?: BlocklyWorkspaceEditLease) {
-    const document = projectBuildDocument(this.getProjectDocument(owner));
-    const revision = this.buildRevision.observe(document);
-    return { document, revision, documentText: this.buildRevision.documentText! };
+    const document = this.getProjectDocument(owner);
+    return this.buildRevision.observeBuild(document, this.workspace?.getTopBlocks?.(true).map(block => block.id));
   }
 
   /** Inspect the latest native canvas without admitting an invalid document
@@ -1404,12 +1439,13 @@ export class BlocklyService {
 
   /** Call inside the existing operation queue with explicit edit ownership. */
   prepareProjectCode(assertCurrent: () => void, owner: BlocklyWorkspaceEditLease, force = false) {
+    const large = this.workspace?.getAllBlocks?.(false).length >= 1000;
     return this.projectCodePreparation.prepare(() => {
       assertCurrent(); owner.assertCurrent();
       return { ...this.captureProjectSnapshot(owner), workspace: this.workspace,
         generator: getActiveProjectGenerator(), dataSession: projectDataRuntime.getSessionToken(),
         runtimeRevision: getActiveProjectGeneratorRevision(), pageId: this.getActivePageId() };
-    }, force);
+    }, force, large ? yieldToBrowser : undefined);
   }
 
   /** Explicit build/save consumers own edits and may only publish the prepared revision. */
@@ -1478,13 +1514,14 @@ export class BlocklyService {
           return { ...captureSnapshot(), workspace, generator, dataSession: session,
             runtimeRevision, pageId };
         };
-        const yieldToBrowser = () => new Promise<void>(resolve => setTimeout(resolve, 0));
         const prepared = await preparation.prepare(capture, force, yieldToBrowser);
         if (!prepared || prepared.code === null) throw new Error(prepared?.error ?? 'Blockly generator runtime is not active');
         await yieldToBrowser();
         const assertCurrent = () => {
           assertContext();
-          if (prepared.revision !== captureSnapshot().revision) {
+          const current = captureSnapshot();
+          if (prepared.revision !== current.revision
+            || ('generatorRevision' in current && prepared.generatorRevision !== current.generatorRevision)) {
             throw new BlocklyCodePreparationInvalidatedError('Project changed before background code publication.');
           }
         };
@@ -3358,14 +3395,15 @@ export class BlocklyService {
     this.pageReferenceContracts.setScope(this.workspace, getActiveProjectGenerator(), projectDataRuntime.getSessionToken());
   }
 
-  private capturePageReferenceContract(document: BlocklyProjectDocument, owner?: BlocklyWorkspaceEditLease): void {
+  private capturePageReferenceContract(document: BlocklyProjectDocument, owner?: BlocklyWorkspaceEditLease,
+    staged?: { before: BlocklyProjectDocument; pause: () => Promise<void>; check?: () => void }): void | Promise<void> {
     this.synchronizeReferenceContractScope();
     const workspace = this.workspace;
     const generator = getActiveProjectGenerator();
     const dataSession = projectDataRuntime.getSessionToken();
     const pageId = document.activePageId;
     const contractRevision = this.pageReferenceContracts.revision;
-    const storedState = JSON.stringify(this.getStoredProjectDocument());
+    const storedState = JSON.stringify(staged?.before ?? this.getStoredProjectDocument());
     this.pageReferenceContracts.forget(pageId);
     const assertCurrent = () => {
       this.assertWorkspaceEditAvailable(owner);
@@ -3375,21 +3413,36 @@ export class BlocklyService {
         throw new Error('Reference contract capture belongs to a stale project/page/runtime.');
       }
     };
-    try {
-      const contract = captureAbsPageReferenceContract(workspace, composeBlocklyPage(document, pageId), assertCurrent, this.captureDeclarativeBlockDefinitions());
+    const remember = (contract: ReturnType<typeof captureAbsPageReferenceContract>) => {
       assertCurrent();
       this.pageReferenceContracts.remember(document, pageId, contract);
-    } catch (error) {
+    };
+    const unavailable = (error: unknown) => {
       // Unknown library protocols must not block ordinary page editing/opening.
       // No evidence is retained; shared-model ABS edits will still fail closed.
+      staged?.check?.();
       assertCurrent();
       if ((error as any)?.code === 'ABS_REFERENCE_CAPTURE_CHANGED') throw error;
-    } finally {
+    };
+    const verify = () => {
       if (storedState !== JSON.stringify(this.getStoredProjectDocument())) {
         if (contractRevision === this.pageReferenceContracts.revision) this.pageReferenceContracts.forget(pageId);
         throw new Error('Project metadata changed during reference capture; stopped publishing the older snapshot.');
       }
-    }
+    };
+    if (staged) return (async () => {
+      try {
+        const contract = await captureAbsPageReferenceContractSettled(workspace, composeBlocklyPage(document, pageId),
+          assertCurrent, this.captureDeclarativeBlockDefinitions(), staged.pause);
+        await staged.pause();
+        remember(contract);
+      } catch (error) { unavailable(error); }
+      finally { verify(); }
+    })();
+    try {
+      remember(captureAbsPageReferenceContract(workspace, composeBlocklyPage(document, pageId), assertCurrent, this.captureDeclarativeBlockDefinitions()));
+    } catch (error) { unavailable(error); }
+    finally { verify(); }
   }
 
   private captureWorkspaceViewState(): BlocklyWorkspaceViewState {
@@ -3413,7 +3466,7 @@ export class BlocklyService {
   }
 
   private loadActivePageIntoWorkspace(owner?: BlocklyWorkspaceEditLease, rootOrder?: readonly string[],
-    load?: (state: any) => Promise<void>, assertCurrent?: () => void): void | Promise<void> {
+    load?: (state: any, large: boolean) => Promise<void>, assertCurrent?: () => void): void | Promise<void> {
     const activePage = this.getActivePage();
     if (!activePage || !this.workspace) {
       return;
@@ -3430,15 +3483,21 @@ export class BlocklyService {
       }
       workspaceJson.blocks.blocks = rootOrder.map(id => roots.get(id));
     }
-    if (load) return load(workspaceJson).then(() => {
-      assertCurrent?.();
-      owner?.assertCurrent();
-      this.restoreWorkspaceViewState(activePage.viewState);
-      const settled = this.getProjectDocument(owner);
-      assertProjectLoadPreserved(before, settled, state => this.getWorkspaceLoadReadbackView(state));
-      assertCurrent?.();
-      this.finishActivePageLoad(before, activePage, owner, settled, assertCurrent);
-    });
+    if (load) {
+      const large = collectProjectBlocks(workspaceJson).length >= 1000;
+      const check = () => { assertCurrent?.(); owner?.assertCurrent(); };
+      const pause = large ? async () => { check(); await yieldToBrowser(); check(); } : undefined;
+      return load(workspaceJson, large).then(async () => {
+        check();
+        this.restoreWorkspaceViewState(activePage.viewState);
+        const settled = this.getProjectDocument(owner);
+        if (pause) await pause();
+        assertProjectLoadPreserved(before, settled, state => this.getWorkspaceLoadReadbackView(state));
+        if (pause) await pause();
+        check();
+        await this.finishActivePageLoad(before, activePage, owner, settled, check, pause);
+      });
+    }
     try {
       Blockly.Events.disable();
       this.workspace.clear();
@@ -3452,21 +3511,45 @@ export class BlocklyService {
   }
 
   private finishActivePageLoad(before: BlocklyProjectDocument, activePage: BlocklyPageSnapshot, owner?: BlocklyWorkspaceEditLease,
-    settled?: BlocklyProjectDocument, assertCurrent?: () => void) {
+    settled?: BlocklyProjectDocument, assertCurrent?: () => void, pause?: () => Promise<void>): void | Promise<void> {
     this.selectedBlockSubject.next(null);
     this.selectedBlockIdsSubject.next([]);
     this.closeWorkspaceBlockSearch();
     this.restoreWorkspaceViewState(activePage.viewState);
+    const publish = (after: BlocklyProjectDocument) => {
+      assertCurrent?.();
+      this.projectPageHydrated?.next({ before, after });
+      this.mountExternalToolbox();
+      this.loadLibraryFinishedLoadingSubject.next();
+      this.requestWorkspaceVisualRefresh();
+    };
+    const verify = () => assertProjectLoadPreserved(before, this.getStoredProjectDocument(), state => this.getWorkspaceLoadReadbackView(state));
+    if (settled && pause) return (async () => {
+      // The edit lease blocks other writers, but not a native callback mutating
+      // its own model between tasks. Check the stored envelope before replacing
+      // it, and freshly read both the canvas and all pages before publishing.
+      const expected = canonicalProjectJsonStringify(settled);
+      await pause();
+      await this.capturePageReferenceContract(settled, owner, { before, pause, check: assertCurrent });
+      assertCurrent?.();
+      this.applyProjectDocument(settled, false);
+      await pause();
+      verify();
+      await pause();
+      this.restoreWorkspaceViewState(activePage.viewState);
+      const live = this.getProjectDocument(owner);
+      const stored = this.getStoredProjectDocument();
+      if (canonicalProjectJsonStringify(live) !== expected || canonicalProjectJsonStringify(stored) !== expected) {
+        throw new BlocklyEditError('BLOCKLY_EDIT_STALE', 'The page changed before load completion.');
+      }
+      publish(stored);
+    })();
     if (settled) {
       this.capturePageReferenceContract(settled, owner);
       this.applyProjectDocument(settled, false);
-      assertProjectLoadPreserved(before, this.getStoredProjectDocument(), state => this.getWorkspaceLoadReadbackView(state));
+      verify();
     } else this.persistActiveWorkspaceToState(owner);
-    assertCurrent?.();
-    this.projectPageHydrated?.next({ before, after: this.getStoredProjectDocument() });
-    this.mountExternalToolbox();
-    this.loadLibraryFinishedLoadingSubject.next();
-    this.requestWorkspaceVisualRefresh();
+    publish(this.getStoredProjectDocument());
   }
 
   private restoreWorkspaceViewState(viewState?: BlocklyWorkspaceViewState) {

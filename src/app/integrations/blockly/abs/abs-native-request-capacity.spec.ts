@@ -59,6 +59,18 @@ describe('native request capacity accounting', () => {
     } finally { frame.remove(); }
   });
 
+  it('counts even disguised raw buffers after the fast detached-record check', () => {
+    const raw = Object.setPrototypeOf(new ArrayBuffer(1234), Object.prototype);
+    const input = request({ raw, nested: [{ plain: true }], fake: { [Symbol.toStringTag]: 'ArrayBuffer' } });
+    const cloned = cloneNativeCandidateRequest(input);
+    expect(nativeRequestFootprint(input).backingBytes).toBe(1234);
+    expect(nativeRequestFootprint(cloned, true)).toEqual(nativeRequestFootprint(input));
+    if (typeof SharedArrayBuffer !== 'undefined') {
+      const shared = cloneNativeCandidateRequest(request(new SharedArrayBuffer(16)));
+      expect(() => assertSynchronousNativeCandidate(shared, true)).toThrowMatching((e: any) => e.code === 'ABS_NATIVE_RESOURCE_INVALID');
+    }
+  });
+
   it('does not mutate data or change structured-clone/send alias semantics', () => {
     const backing = new ArrayBuffer(16), first = new Uint8Array(backing, 2, 3), second = new DataView(backing, 4, 2);
     first[0] = 77;

@@ -120,3 +120,79 @@ test('the original relay keeps sanitized host failure evidence over renderer rep
         durationMs: result.durationMs,
     }]);
 });
+
+const verified = { ok:true, authenticated:true, accountId:'one', generation:2, accessToken:'fixture-secret', apiServer:'https://example.com' };
+const settle = () => new Promise(resolve => setImmediate(resolve));
+
+function signedIn(t, readAccessToken) {
+    const h = harness({ readAccessToken });
+    t.after(() => h.relay.close());
+    h.relay.setAccount('one');
+    h.relay.rendererReady();
+    assert.equal(h.sent.length, 1);
+    assert.equal(h.sent[0].operation, 'access-token');
+    h.relay.complete(h.sent[0].relayId, verified);
+    assert.equal(h.replies.length, 0);
+    return h;
+}
+
+test('a verified Chat reads current shared credentials even while the main frame cannot answer', async t => {
+    let reads = 0;
+    const h = signedIn(t, async () => { reads++; return verified.accessToken; });
+    h.request();
+    h.request('access-token', 'next');
+    await settle();
+    assert.equal(reads, 2);
+    assert.equal(h.sent.length, 1);
+    assert.deepEqual(h.replies.map(item => item.result), [verified, verified]);
+    assert.doesNotMatch(JSON.stringify(h.relay), /fixture-secret/);
+    h.relay.handle('device-manager', 'other', {
+        channel:'aily-host-auth-v1', type:'request', operation:'access-token', requestId:'original-policy'
+    });
+    assert.equal(h.sent.length, 2);
+    assert.equal(reads, 2);
+});
+
+test('cleared, rotated and locked credentials never fall back to a stored token', async t => {
+    for (const read of [async () => undefined, async () => 'other', async () => { throw new Error('locked'); }]) {
+        const h = signedIn(t, read);
+        h.request();
+        await settle();
+        assert.equal(h.sent.length, 2);
+        assert.equal(h.replies.length, 0);
+        assert.equal(h.relay.binding, undefined);
+        h.relay.complete(h.sent.at(-1).relayId, { ok:false, errorCode:'AUTH_SIGNED_OUT' });
+        assert.equal(h.replies[0].result.errorCode, 'AUTH_SIGNED_OUT');
+    }
+});
+
+test('logout, refresh, account switch, navigation or process exit invalidates an in-flight read', async t => {
+    for (const action of ['logout', 'refresh-access-token', 'switch', 'signout', 'navigate', 'exit']) {
+        const read = Promise.withResolvers();
+        const h = signedIn(t, () => read.promise);
+        h.request();
+        if (action === 'navigate') h.relay.rendererUnavailable();
+        else if (action === 'exit') h.relay.releaseProcess('stream-1');
+        else if (action === 'switch') h.relay.setAccount('two');
+        else if (action === 'signout') h.relay.setAccount(undefined);
+        else h.request(action, 'change');
+        read.resolve(verified.accessToken);
+        await settle();
+        assert.ok(h.replies.every(reply => !reply.result.accessToken && !reply.result.ok), action);
+        if (action !== 'exit') assert.equal(h.relay.binding, undefined);
+    }
+});
+
+test('late or mismatched main-frame replies cannot grant access to a different account', async t => {
+    const h = harness({ readAccessToken: async () => verified.accessToken });
+    t.after(() => h.relay.close());
+    h.relay.rendererReady();
+    h.relay.setAccount('one');
+    h.request();
+    h.relay.setAccount('two');
+    assert.equal(h.relay.complete(h.sent[0].relayId, verified), false);
+    assert.equal(h.relay.complete(h.sent[1].relayId, verified), true);
+    assert.equal(h.replies[0].result.errorCode, 'HOST_AUTH_UNAVAILABLE');
+    h.relay.complete(h.sent[2].relayId, verified);
+    assert.equal(h.relay.binding, undefined);
+});

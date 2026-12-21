@@ -25,10 +25,9 @@ function sameSavedDiskProgram(before: string, after: string): boolean {
 /** A newly introduced variable field may create its default model when an old
  * archive omitted that field. Accept only models referenced by those omitted
  * fields, never missing/replaced saved models or unrelated new variables. */
-const loadedDefaultVariableIds = (expected: AbsAbiWorkspace, actual: AbsAbiWorkspace): Set<string> => {
+const loadedDefaultVariableIds = (expected: Map<string, AbsAbiBlock>, blocks: Map<string, AbsAbiBlock>): Set<string> => {
   const defaults = new Set<string>();
-  const blocks = indexLoadedBlocks(actual);
-  for (const [id, saved] of indexLoadedBlocks(expected)) {
+  for (const [id, saved] of expected) {
     const loaded = blocks.get(id);
     for (const [name, value] of Object.entries(loaded?.fields ?? {})) {
       if (!Object.hasOwn(saved.fields ?? {}, name) && value && typeof value === 'object'
@@ -73,18 +72,24 @@ export function assertProjectLoadPreserved(before: BlocklyProjectDocument, after
   const envelope = ({ pages, sharedModel, ...document }: BlocklyProjectDocument) => ({ ...document,
     pages: pages.map(({ content, viewState, ...page }) => page) });
   if (!same(envelope(before), envelope(after))) throw new Error('Project metadata changed during loading.');
-  const defaultVariables = loadedDefaultVariableIds(runtimeView(composeBlocklyPage(before, before.activePageId)),
-    composeBlocklyPage(after, before.activePageId));
+  // Each comparison owns detached page views. The same immutable indexes prove
+  // default variables, the complete ID set and the native readback in this call.
+  const pageView = (id: string) => {
+    const source = composeBlocklyPage(before, id);
+    const expected = id === before.activePageId ? runtimeView(source) : source;
+    const actual = composeBlocklyPage(after, id);
+    return { expected, actual, original: indexLoadedBlocks(expected), loaded: indexLoadedBlocks(actual) };
+  };
+  const active = pageView(before.activePageId);
+  const defaultVariables = loadedDefaultVariableIds(active.original, active.loaded);
   for (const page of before.pages) {
-    const source = composeBlocklyPage(before, page.id), actual = composeBlocklyPage(after, page.id);
-    // Only the active page was loaded. Reuse the loader's compatibility view;
-    // do not mistake its deliberate migration for lost state or migrate untouched pages.
-    const expected = page.id === before.activePageId ? runtimeView(source) : source;
-    if (!same([...indexLoadedBlocks(expected).keys()].sort(), [...indexLoadedBlocks(actual).keys()].sort())) {
+    const { expected, actual, original, loaded } = page.id === before.activePageId ? active : pageView(page.id);
+    if (original.size !== loaded.size || [...original.keys()].some(id => !loaded.has(id))) {
       throw new Error('Project block identities changed during loading.');
     }
     assertLoadedVariables(expected, actual, defaultVariables);
-    assertAbsReadback(expected, actual, { mode: 'requested', index: indexLoadedBlocks });
+    assertAbsReadback(expected, actual, { mode: 'requested',
+      index: workspace => workspace === expected ? original : workspace === actual ? loaded : indexLoadedBlocks(workspace) });
   }
   const extensions = ({ variables, procedureBlocks, ...rest }: any) => rest;
   if (!same(extensions(before.sharedModel), extensions(after.sharedModel))) throw new Error('Shared project data changed during loading.');
@@ -146,7 +151,6 @@ export class BlocklyProjectCleanState {
    * acknowledge edits to that page, another page, shared models, titles or tabs. */
   acceptHydration(scope: readonly unknown[], before: BlocklyProjectDocument, after: BlocklyProjectDocument): BlocklyProjectDocument | undefined {
     if (!this.accepted || !this.matches(scope)) return;
-    try { assertProjectLoadPreserved(before, after, this.runtimeView); } catch { return; }
     const baseline = this.accepted.document;
     const id = before.activePageId;
     const source = before.pages.find(page => page.id === id);
@@ -154,6 +158,9 @@ export class BlocklyProjectCleanState {
     const original = baseline.pages.find(page => page.id === id);
     if (!source || !target || !original || !same(original.content, source.content)
       || !same(baseline.sharedModel, before.sharedModel)) return;
+    // A changed ABS page cannot advance the earlier clean baseline. Only an
+    // eligible, unchanged page needs a full native-defaults admission check.
+    try { assertProjectLoadPreserved(before, after, this.runtimeView); } catch { return; }
     original.content = cloneProjectJson(target.content);
     // First activation may initialize an omitted viewport. Only accept it
     // when no user layout change was present before this load.

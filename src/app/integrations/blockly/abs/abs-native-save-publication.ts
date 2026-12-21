@@ -4,6 +4,7 @@ import { generationEvidence } from './abs-generation-protocol';
 import { absJson, hashAbsText } from './abs-identity-map';
 import { AbsSyncError } from './abs-state';
 import { acceptedSourceMatches } from './abs-workspace-mode';
+import { isNativeProjectEvidence, readNativeProjectCommit } from './native-project-store';
 import type { AbsOperationSnapshot } from './abs-operation-journal';
 import { assertNativeSaveRef, nativeSaveCapability, nativeSaveError, nativeSaveSettlementKey, readNativeSaveRequest, blockStatePublicationIdentity,
   type NativeSaveIdentity, type NativeSaveOperationRef, type NativeSaveStageInput,
@@ -35,12 +36,14 @@ export async function readNativeSaveStage(access: Pick<AbsSyncStorageAccess, 're
 async function validateNativeSaveStage(record: any, original: OriginalNativeSave) {
   const { ref } = original, project = original.snapshot.project;
   const binding = record.evidence?.binding;
+  const native = original.snapshot.nativeProjectVersion === 1;
   if (record.version !== 2 || record.kind !== 'native-save' || record.project !== project
     || record.snapshotHash !== original.snapshotHash || !same(record.ref, ref) || !binding
     || typeof binding.scope?.projectKey !== 'string' || projectKey(binding.scope.projectKey) !== projectKey(project) || typeof binding.scope.pageId !== 'string'
     || typeof binding.generation !== 'string' || !/^[A-Za-z0-9_-]{1,96}$/.test(binding.generation)
-    || ![binding.abiHash, binding.absHash, binding.mapHash].every(value => typeof value === 'string' && /^sha256:[a-f0-9]{64}$/.test(value))
-    || !Number.isSafeInteger(record.evidence.absBytes) || record.evidence.absBytes < 0
+    || native !== isNativeProjectEvidence(record.evidence)
+    || !native && (![binding.abiHash, binding.absHash, binding.mapHash].every(value => typeof value === 'string' && /^sha256:[a-f0-9]{64}$/.test(value))
+      || !Number.isSafeInteger(record.evidence.absBytes) || record.evidence.absBytes < 0)
     || record.inputAbiHash !== await hash(original.snapshot.disk.abi)) throw nativeSaveError('Native stage does not bind its exact original input/output.');
   if (ref.request.operation !== 'history_restore' && typeof (original.snapshot.document as any)?.activePageId === 'string'
     && (original.snapshot.document as any).activePageId !== binding.scope.pageId) throw nativeSaveError('Native save changed the original target page.');
@@ -83,9 +86,9 @@ export class NativeSavePublications {
     if (await access.read(nativeSaveSettlementKey(ref.operationId)) !== null)
       throw nativeSaveError('The original native save writer has already been retired.');
   }
-  async stageNativeSave(input: NativeSaveStageInput, guard: () => void): Promise<void> {
+  async stageNativeSave(input: NativeSaveStageInput, guard: () => void, locked?: AbsSyncStorageAccess): Promise<void> {
     input = JSON.parse(absJson(input));
-    await this.port.withLock(async access => {
+    const stage = async (access: AbsSyncStorageAccess) => {
       await this.assertWriterAvailable(input.ref, access);
       const original = await this.original(input.ref, access);
       if (await access.read(resultKey(input.ref.operationId)) !== null) throw nativeSaveError('This native request already has a terminal result.');
@@ -95,7 +98,8 @@ export class NativeSavePublications {
       await this.immutable(access, stageKey(input.ref.operationId), absJson(record));
       // Reuse the same strict reader used by every subsequent seal/observation.
       await this.stage(input.ref, access); guard();
-    });
+    };
+    return locked ? stage(locked) : this.port.withLock(stage);
   }
   private proof(ref: NativeSaveOperationRef, staged: any, committedHash: string, mode: 'changed' | 'unchanged') {
     return { version: 2, kind: 'native-save-source', project: this.project, ref,
@@ -149,6 +153,17 @@ export class NativeSavePublications {
   async sealNativeSave(ref: NativeSaveOperationRef, guard: () => void): Promise<boolean> {
     const staged = await this.stage(ref);
     if (!staged.record) return false;
+    if (staged.original.snapshot.nativeProjectVersion === 1) {
+      return this.port.withLock(async access => {
+        const proof = await this.nativeProof(staged, access, guard);
+        if (!proof) return false;
+        await this.assertWriterAvailable(ref, access);
+        const finalText = await access.read(resultKey(ref.operationId));
+        if (finalText && json(finalText).terminal === 'not-committed') throw nativeSaveError('A failed native request cannot later publish.');
+        guard(); await this.immutable(access, proofKey(ref.operationId), absJson(proof)); guard();
+        return true;
+      });
+    }
     const resolved = await this.changedProof(staged);
     if (!resolved) return false;
     const pointer = await this.port.read('committed.json'), disk = await resolved.store.captureDisk();
@@ -181,6 +196,18 @@ export class NativeSavePublications {
       ...this.proof(ref, staged, output.ancestor.pointerHash, 'unchanged'), stageHash: await hashAbsText(staged.text),
     })); guard();
   }
+  private async nativeProof(staged: Awaited<ReturnType<typeof readNativeSaveStage>>,
+    access: Pick<AbsSyncStorageAccess, 'read'>, guard: () => void) {
+    const { ref, snapshot } = staged.original;
+    const record = await readNativeProjectCommit(access, ref.request.requestId, guard);
+    if (!record || !staged.record || !staged.text) return null;
+    const { binding } = staged.record.evidence;
+    if (record.generation !== binding.generation || record.abiHash !== binding.abiHash
+      || record.previousAbiHash !== staged.record.inputAbiHash || record.previousHeadHash !== await hash(snapshot.committed)
+      || await access.read(stageKey(ref.operationId)) !== staged.text)
+      throw nativeSaveError('Native receipt differs from its original input or committed document.');
+    return { ...this.proof(ref, staged, await hashAbsText(absJson(record)), 'changed'), stageHash: await hashAbsText(staged.text) };
+  }
   private validateFacts(facts: NativeSaveResultFacts) {
     if (facts.publication?.status === 'NOT_COMMITTED') {
       if (facts.projectSaved !== false || facts.generatedCodePublished !== false || facts.partial !== false
@@ -188,9 +215,12 @@ export class NativeSavePublications {
         throw nativeSaveError('Invalid native NOT_COMMITTED terminal facts.');
     } else if (facts.publication?.status !== 'COMMITTED' || facts.projectSaved !== true || facts.requiresReload !== false
       || typeof facts.generatedCodePublished !== 'boolean' || typeof facts.partial !== 'boolean'
-      || typeof facts.publication.abiSaved !== 'boolean' || !facts.publication.mapPublished || !facts.evidence
-      || !facts.publication.absMirrored && !acceptedSourceMatches(facts.acceptedSource, facts.evidence.binding, this.port.attachment)
-      || facts.acceptedSource !== undefined && !acceptedSourceMatches(facts.acceptedSource, facts.evidence.binding, this.port.attachment)
+      || typeof facts.publication.abiSaved !== 'boolean' || !facts.evidence
+      || (isNativeProjectEvidence(facts.evidence)
+        ? !facts.publication.abiSaved || facts.publication.mapPublished || facts.publication.absMirrored || !!facts.acceptedSource
+        : !facts.publication.mapPublished
+          || !facts.publication.absMirrored && !acceptedSourceMatches(facts.acceptedSource, facts.evidence.binding, this.port.attachment)
+          || facts.acceptedSource !== undefined && !acceptedSourceMatches(facts.acceptedSource, facts.evidence.binding, this.port.attachment))
       || facts.publication.generation !== facts.evidence.binding.generation) throw nativeSaveError('Invalid native committed terminal facts.');
   }
   private validateCommittedFacts(facts: NativeSaveResultFacts, stage: NativeSaveStageRecord,
@@ -216,9 +246,12 @@ export class NativeSavePublications {
         this.validateProof(proof, ref, staged, await hashAbsText(staged.text!));
         this.validateCommittedFacts(facts, staged.record, proof);
       } else {
-        const disk = { abi: await access.read('project.abi'), abs: await access.read('project.abs'), map: await access.read('project.abs.map.json') };
+        const native = original.snapshot.nativeProjectVersion === 1;
+        const disk = { abi: await access.read('project.abi'), abs: native ? null : await access.read('project.abs'),
+          map: native ? null : await access.read('project.abs.map.json') };
         if (await access.read('prepared.json') !== null || !same(disk, original.snapshot.disk)
-          || await access.read('committed.json') !== original.snapshot.committed || await access.read(proofKey(ref.operationId)) !== null)
+          || native && await access.read('native-prepared.json') !== null
+          || await access.read(native ? 'native-project.json' : 'committed.json') !== original.snapshot.committed || await access.read(proofKey(ref.operationId)) !== null)
           throw nativeSaveError('An uncertain or saved native operation cannot be labelled NOT_COMMITTED.');
       }
       const text = absJson({ version: 2, kind: 'native-save-result', project: this.project, ref,
@@ -247,6 +280,23 @@ export class NativeSavePublications {
       code: 'ABS_NATIVE_SAVE_OBSERVATION_PENDING', publication: { status: 'UNKNOWN' } });
     if (!staged.record) return pending();
     const proofText = await this.port.read(proofKey(ref.operationId));
+    if (original.snapshot.nativeProjectVersion === 1) {
+      const proof = await this.nativeProof(staged, this.port, guard);
+      if (!proof) return pending();
+      if (proofText !== null && proofText !== absJson(proof)) throw nativeSaveError('Native proof changed.');
+      if (final) this.validateCommittedFacts(final.result, staged.record, proof);
+      const { evidence } = staged.record;
+      const pointer = await this.port.read('native-project.json');
+      const current = await hash(pointer) === proof.committedHash
+        && await hash(await this.port.read('project.abi')) === evidence.binding.abiHash
+        && await this.port.read('native-prepared.json') === null && await this.port.read('native-project.json') === pointer;
+      const result: NativeSaveResultFacts = final?.result ?? { projectSaved: true, generatedCodePublished: false, partial: true,
+        publication: { status: 'COMMITTED', native: true, generation: evidence.binding.generation, abiSaved: true,
+          mapPublished: false, absMirrored: false }, evidence, requiresReload: false, code: 'PROJECT_DERIVED_OUTPUT_PENDING',
+        ...(staged.record.blockState ? { blockState: staged.record.blockState } : {}) };
+      guard(); return { state: 'completed', ref, result, current };
+    }
+    if (isNativeProjectEvidence(staged.record.evidence)) throw nativeSaveError('Legacy stage has native-project evidence.');
     const output = await this.output(staged);
     if (!output) return pending();
     let proof: any;

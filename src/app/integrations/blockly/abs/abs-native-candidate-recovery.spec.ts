@@ -85,6 +85,19 @@ describe('bounded disposable candidate recovery', () => {
       expect(execute).toHaveBeenCalledTimes(1);
     });
 
+  it('owns the input before yielding and rejects a stale scope before any dispatch', async () => {
+    const input = { ...request(), abs: '# ABS Schema: 2\nprobe()' };
+    const original = input.abs, execute = jasmine.createSpy().and.resolveTo(result);
+    await createNativeCandidateRecovery(execute, () => {}, async () => { input.abs = 'different'; })(input);
+    expect(execute.calls.first().args[0].abs).toBe(original);
+    let current = true;
+    const run = createNativeCandidateRecovery(execute, () => {
+      if (!current) throw Error('scope changed');
+    }, async () => { current = false; });
+    await expectAsync(run(request())).toBeRejectedWithError('scope changed');
+    expect(execute).toHaveBeenCalledTimes(1);
+  });
+
   it('rechecks the full host scope after timeout and refuses recovery when it changed', async () => {
     let valid = true;
     const execute = jasmine.createSpy().and.callFake(async () => { valid = false; throw nativeCandidateTimeout('load', 10000); });

@@ -15,6 +15,34 @@ describe('board switch project persistence', () => {
     }) };
   });
   afterEach(() => { window['path'] = oldPath; window['fs'] = oldFs; });
+  it('reports the final manifest from the original board environment and refuses a superseded result', async () => {
+    const old = window['libraryDependencies'];
+    const environment = { requestId: 'board-env', project: '/project', executor: { instanceId: 'original' },
+      status: 'completed', current: true, candidateApplied: false, hashes: { package: 'before' } };
+    const observed = { ...environment, hashes: { package: 'after' } };
+    const host = {
+      environmentVersion: 2,
+      configure: async () => ({ environment }),
+      observeEnvironment: jasmine.createSpy('observe').and.resolveTo({ environment: observed }),
+    };
+    const service = { currentProjectPath: '/project', captureCurrentProjectGuard: () => () => true,
+      acceptLibraryStatus: () => {}, application: {
+        publishBlocklyEnvironmentMutation: async (_: string, publish: Function) => {
+          await publish({});
+          return { projectSaved: true };
+        },
+      } };
+    const publish = () => (ProjectService.prototype as any).publishManifestEnvironment.call(service, {}, 'board-switch');
+    try {
+      window['libraryDependencies'] = host;
+      expect((await publish()).environment.hashes.package).toBe('after');
+      expect(host.observeEnvironment).toHaveBeenCalledWith('/project', { requestId: 'board-env' });
+      observed.current = false;
+      await expectAsync(publish()).toBeRejectedWithError(/original board environment changed/);
+    } finally {
+      window['libraryDependencies'] = old;
+    }
+  });
   function fixture() {
     let nextMessage = 0;
     const message = () => ({ messageId: String(++nextMessage) });

@@ -14,6 +14,15 @@ export class NativeUiTaskBudget {
   private frameRegistrations = 0;
   private frameCancellations = 0;
   private frameCallbacks = 0;
+  private readonly callbackLimit: number;
+
+  constructor(serializedRoots = 0) {
+    // Blockly appendInternal schedules one connection-tracking callback per
+    // restored SVG root. Budget those in addition to the ordinary UI allowance
+    // only for the complete ABI pass. Keep both kinds of work bounded.
+    this.callbackLimit = 512 + (Number.isSafeInteger(serializedRoots)
+      ? Math.min(NATIVE_CANDIDATE_LIMITS.blocks, Math.max(0, serializedRoots)) : 0);
+  }
 
   private assert(resource: string, actual: number, limit: number): void {
     if (actual <= limit) return;
@@ -32,7 +41,7 @@ export class NativeUiTaskBudget {
 
   register(pending: number, kind: NativeUiTaskKind): void {
     this.schedule();
-    this.assert('pendingCallbacks', pending, 512);
+    this.assert('pendingCallbacks', pending, this.callbackLimit);
     this.registered++;
     if (kind === 'frame') this.frameRegistrations++;
     this.peakPending = Math.max(this.peakPending, pending);
@@ -46,7 +55,7 @@ export class NativeUiTaskBudget {
   }
 
   execute(kind: NativeUiTaskKind): void {
-    this.assert('callbacks', this.executed + 1, 512);
+    this.assert('callbacks', this.executed + 1, this.callbackLimit);
     this.executed++;
     if (kind === 'frame') this.frameCallbacks++;
   }

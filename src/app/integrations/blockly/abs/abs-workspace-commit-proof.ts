@@ -1,3 +1,4 @@
+import { observeNativeHead, readNativeProjectCommit } from './native-project-store';
 import { AbsBaselineStore } from './abs-baseline-store';
 import { generationEvidence, type AbsGenerationEvidence } from './abs-generation-protocol';
 import { openAbsHostStorage } from './abs-host-storage';
@@ -22,6 +23,17 @@ export async function observeWorkspaceCommit(result: Record<string, any>, projec
       || binding?.scope?.projectKey !== project || absJson(result['evidence']) !== absJson(output)) return unknown;
     const port = await openAbsHostStorage(project, assertCurrent);
     if (!port.attachment || await port.read('prepared.json') !== null) return unknown;
+    if (result['publication'].native === true) {
+      const request = result['receipt'].requestId, source = result['abs'];
+      if (typeof source !== 'string' || await hashAbsText(source) !== binding.absHash
+        || new TextEncoder().encode(source).byteLength !== output.absBytes) return unknown;
+      const saved = await readNativeProjectCommit(port, request, assertCurrent);
+      if (!saved?.abiSaved || saved.generation !== binding.generation || saved.abiHash !== binding.abiHash) return unknown;
+      const current = await observeNativeHead(port, assertCurrent);
+      assertCurrent();
+      return current.generation === saved.generation && current.requestId === request && current.abiHash === saved.abiHash
+        ? { current: 'matches', acceptedSource: source } : { current: 'changed' };
+    }
     const store = new AbsBaselineStore(port, binding.scope), mode = await store.workspaceMode();
     const head = await store.readCommittedSnapshot();
     if (!head?.abi || head.projection.map.scope.projectKey !== project) return unknown;

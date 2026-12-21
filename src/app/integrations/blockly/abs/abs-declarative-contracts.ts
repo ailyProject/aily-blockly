@@ -96,12 +96,18 @@ export function compileAbsDeclarativeContract(json: Record<string, any>, support
     previous: Object.hasOwn(json, 'previousStatement'), next: Object.hasOwn(json, 'nextStatement') };
 }
 
-export function captureAbsDeclarativeContracts(snapshot: DeclarativeBlockSnapshot) {
+export function captureAbsDeclarativeContracts(snapshot: DeclarativeBlockSnapshot,
+  options?: { reuseStaticShapes: true }) {
   const cache = new Map<string, AbsBlockShapeContract | undefined>();
+  // The captured catalog checks the registration of every used declaration
+  // at each synchronous boundary. A static shape has no per-instance inputs.
+  // Dynamic mutations and field rules still resolve against each block.
+  const fixed = new Set<string>();
   return {
     assertCurrent: snapshot.assertCurrent,
     get: (type: string, extraState?: unknown, fields?: Readonly<Record<string, unknown>>) => {
       snapshot.assertCurrent();
+      if (fixed.has(type)) return extraState == null ? cache.get(type) : undefined;
       const json = snapshot.get(type);
       const recipe = json && typeof json['mutator'] === 'string' ? snapshot.structuralMutator?.(json['mutator']) : undefined;
       const mutationShape = json && typeof json['mutator'] === 'string' ? snapshot.fieldShape?.(json['mutator']) : undefined;
@@ -120,6 +126,7 @@ export function captureAbsDeclarativeContracts(snapshot: DeclarativeBlockSnapsho
         cache.set(type, declaration ? compileAbsDeclarativeContract(declaration, snapshot.supportsUiExtension) : undefined);
       }
       const base = cache.get(type);
+      if (options?.reuseStaticShapes && base && !recipe && !fieldShape.length) fixed.add(type);
       if (base && recipe) return prepareAbsStructuralShape(base, recipe, extraState);
       if (base && fieldShape.length) {
         const rules = resolveAbsFieldShapeAnchors(json!, base, fieldShape);

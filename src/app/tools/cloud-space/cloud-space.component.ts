@@ -11,7 +11,6 @@ import {
   ProjectService,
   projectDataRuntime,
   assertNoOversizedInlineValues,
-  extractStructuredAbsValues,
   detectProjectMode,
 } from '@domain/project/public-api';
 import { CmdService, ElectronService, PlatformService, publishProjectText } from '@core/platform/public-api';
@@ -413,13 +412,8 @@ export class CloudSpaceComponent {
         if (abiText === null) throw new Error('A complete saved project document is unavailable.');
         const abi = JSON.parse(abiText);
         assertNoOversizedInlineValues(abi);
-        const roots: unknown[] = [abi];
-        const abs = savedProgram.files['project.abs'];
-        if (abs !== null) {
-          roots.push(...extractStructuredAbsValues(abs, { strict: true }));
-        }
         const validation = await projectDataRuntime.getStore().validateReferences(
-          roots.flatMap((root) => projectDataRuntime.getStore().collectReferences(root)),
+          projectDataRuntime.getStore().collectReferences(abi),
         );
         if (!validation.valid) {
           throw new Error(validation.issues.map((issue) => issue.error).join('; '));

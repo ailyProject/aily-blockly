@@ -7,7 +7,7 @@ const vm = require('node:vm');
 const crypto = require('node:crypto');
 const ts = require('typescript');
 const test = require('node:test');
-const { openProjectSyncStorage } = require('../../electron/project-sync-storage');
+const { openProjectSyncStorage, openProjectSyncStorageBridge } = require('../../electron/project-sync-storage');
 const { projectFileGuard } = require('../../electron/project-file-access');
 const root = path.resolve(__dirname, '../..');
 
@@ -28,12 +28,28 @@ function source(relative) {
   );
 }
 
-function fixture(t, pointerHash = null, changeReadback = false) {
+const bundle = require('esbuild').buildSync({
+  absWorkingDir: root,
+  stdin: { loader: 'ts', resolveDir: root, contents: `
+    export * from './src/app/integrations/blockly/abs/native-project-store';
+    export {projectStorageBridge} from './src/app/services/shared/project-sync-storage-bridge';
+    export {requireProjectProgramPublication} from './src/app/services/shared/project-program-publication';
+  ` },
+  bundle: true, platform: 'node', format: 'cjs', write: false,
+  alias: { '@domain/project/public-api': path.join(__dirname, 'fixtures/r0-publication-domain-exports.ts'),
+    '@domain/project/project-data/public-api': path.join(__dirname, 'fixtures/r0-publication-domain-exports.ts') },
+});
+const nativeStore = { exports: {} };
+new Function('module', 'exports', 'require', bundle.outputFiles[0].text)(nativeStore, nativeStore.exports, require);
+
+function fixture(t, pointerHash = null, changeReadback = false, native = false) {
   const project = fs.mkdtempSync(path.join(os.tmpdir(), 'abs-load-guard-'));
   t.after(() => {
     assert.equal(path.dirname(project), os.tmpdir());
     fs.rmSync(project, { recursive: true, force: true });
   });
+  fs.writeFileSync(path.join(project, 'package.json'), '{"type":"blockly","name":"test"}');
+  fs.writeFileSync(path.join(project, 'project.abi'), '{}');
   const calls = {
     nativeOpen: 0,
     begin: 0,
@@ -45,10 +61,12 @@ function fixture(t, pointerHash = null, changeReadback = false) {
   };
   const state = { document: { value: 1 }, revision: 7 };
   const host = {
-    projectSyncStorageVersion: 2,
+    projectSyncStorageVersion: 2, projectProgramPublicationVersion: 1, nativeSaveReceiptVersion: 2,
     async openProjectSyncStorage(target, guard) {
       calls.nativeOpen++;
-      return openProjectSyncStorage(target, guard);
+      const port = await openProjectSyncStorageBridge(target, guard);
+      // Exercise the compatibility journal only when the host lacks native ABI support.
+      return native ? port : { ...port, nativeProjectVersion: undefined };
     },
   };
   class AbsSyncError extends Error {
@@ -64,7 +82,8 @@ function fixture(t, pointerHash = null, changeReadback = false) {
   const { openAbsHostStorage } = evaluate(openDeclaration.getText(storageTree), {
     window: { fs: host },
     AbsSyncError,
-    projectStorageBridge: (native) => native,
+    projectStorageBridge: nativeStore.exports.projectStorageBridge,
+    requireProjectProgramPublication: nativeStore.exports.requireProjectProgramPublication,
   });
   class Journal {
     constructor(port) {
@@ -94,6 +113,7 @@ function fixture(t, pointerHash = null, changeReadback = false) {
   const { Subject } = evaluate(`export class Subject { ${method.getText(tree)} }`, {
     AbsSyncError,
     openAbsHostStorage,
+    ...nativeStore.exports,
     AbsOperationJournal: Journal,
     verifyAbsLoadNormalization: async () => true,
     matchesAbsLoadNormalizationReadback: (_input, current) => current.document.value === 1,
@@ -109,7 +129,7 @@ function fixture(t, pointerHash = null, changeReadback = false) {
     originalContent: '{}',
     persistedText: '{}',
     assertCurrent() {},
-    expected: { pointerHash, disk: {} },
+    expected: { pointerHash, generation: null, disk: {} },
   };
   subject.project = {
     currentProjectPath: project,
@@ -169,11 +189,25 @@ function fixture(t, pointerHash = null, changeReadback = false) {
   return { subject, input, calls };
 }
 
+test('native normalization publishes the original ABI under the current generation guard', async t => {
+  const f = fixture(t, null, false, true);
+  const result = await f.subject.publishLoadedNormalization(f.input);
+  assert.equal(result.status, 'COMMITTED');
+  assert.equal(f.calls.nativeOpen, 1);
+  assert.equal(f.calls.begin, 0);
+  assert.equal(f.calls.publish, 0);
+  const port = await openProjectSyncStorage(f.input.projectPath, () => {});
+  const saved = await nativeStore.exports.readNativeProject(port, () => {});
+  assert.equal(saved.generation, result.generation);
+  assert.equal(saved.abi, f.input.persistedText);
+  assert.equal((await f.subject.publishLoadedNormalization(f.input)).status, 'DEFERRED');
+});
+
 test('first load normalization adapts its synchronous snapshot guard to real native storage void admission', async (t) => {
   const f = fixture(t);
   const result = await f.subject.publishLoadedNormalization(f.input);
   assert.equal(result.status, 'COMMITTED');
-  assert.equal(f.calls.nativeOpen, 1);
+  assert.equal(f.calls.nativeOpen, 2);
   assert.equal(f.calls.begin, 1);
   assert.equal(f.calls.finish, 1);
   assert.equal(f.calls.commit, 1);
@@ -183,17 +217,17 @@ test('first load normalization adapts its synchronous snapshot guard to real nat
 test('existing normalization still uses its original archive and snapshot revision', async (t) => {
   const f = fixture(t, 'existing-pointer');
   assert.equal((await f.subject.publishLoadedNormalization(f.input)).status, 'COMMITTED');
-  assert.equal(f.calls.nativeOpen, 0);
+  assert.equal(f.calls.nativeOpen, 1);
   assert.equal(f.calls.begin, 0);
   assert.equal(f.calls.publish, 1);
 });
 
-test('changed native readback is still deferred before opening or staging a fresh generation', async (t) => {
-  const f = fixture(t, null, true);
+test('changed native readback is still deferred before staging a fresh generation', async (t) => {
+  const f = fixture(t, null, true, true);
   const result = await f.subject.publishLoadedNormalization(f.input);
   assert.equal(result.status, 'DEFERRED');
   assert.equal(result.reason, 'ABS_LOAD_NORMALIZATION_READBACK_CHANGED');
-  assert.equal(f.calls.nativeOpen, 0);
+  assert.equal(f.calls.nativeOpen, 1);
   assert.equal(f.calls.stage, 0);
   assert.equal(f.calls.commit, 0);
 });

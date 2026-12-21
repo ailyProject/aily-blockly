@@ -6,6 +6,7 @@ import { BlocklyProjectCodePreparation } from '../../../editors/blockly-editor/s
 import { BlocklyProjectRevision } from '../../../editors/blockly-editor/services/blockly-project-revision';
 import { captureArduinoGeneratedArtifacts, isBuildWorkspaceBusyError, writePreparedArduinoGeneratedArtifacts } from '../../../editors/blockly-editor/services/generated-code-artifacts';
 import { BlocklyService } from '../../../editors/blockly-editor/services/blockly.service';
+import { _BuilderService } from '../../../editors/blockly-editor/services/builder.service';
 import { BlocklyWorkspaceEditGate } from '../../../editors/blockly-editor/services/blockly-workspace-edit-lease';
 import { SerialOperationQueue } from '@shared/public-api';
 import { publishProjectText } from '@core/platform/public-api';
@@ -163,6 +164,50 @@ describe('prepared project code boundary', () => {
     await save;
     expect(await after).toBeFalse();
     expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps an in-flight build current across layout moves but regenerates and rejects changed execution order', async () => {
+    const editor = productEditor();
+    const first = workspace.newBlock('math_number', 'first'), second = workspace.newBlock('math_number', 'second');
+    second.moveBy(0, 200);
+    generator.workspaceToCode.and.callThrough();
+    generator.forBlock.math_number = (block: Blockly.Block) => {
+      generator.addLoop(block.id, block.id + '(' + block.getFieldValue('NUM') + ');');
+      return '';
+    };
+    Object.assign(editor, {
+      buildRevision: new BlocklyProjectRevision(), buildCodePreparation: preparation,
+      getProjectDocument: () => ({ pages: [{ id: pageId, content: Blockly.serialization.workspaces.save(workspace) }] }),
+    });
+    const builder = Object.assign(Object.create(_BuilderService.prototype), {
+      blocklyService: editor, projectService: { currentProjectPath: '/project' },
+    });
+    const prepare = async () => {
+      let code: string | undefined;
+      expect(await editor.runWithBackgroundProjectCode(prepared => { code = prepared.code; }, () => false, false, 'build')).toBeTrue();
+      return code!;
+    };
+    const original = await prepare();
+    expect(original).toMatch(/first\(0\);[\s\S]*second\(0\);/);
+    const initial = editor.captureBuildSnapshot();
+    const guard = builder.captureBuildSourceGuard(workspace, '/project', initial.revision);
+    first.moveBy(25, 30);
+    expect(guard).not.toThrow();
+    first.moveBy(90, -40); second.moveBy(90, -40);
+    expect(guard).not.toThrow();
+    expect(await prepare()).toBe(original);
+    expect(generator.workspaceToCode).toHaveBeenCalledTimes(2);
+    await prepare();
+    expect(generator.workspaceToCode).toHaveBeenCalledTimes(2);
+    first.moveBy(0, 300);
+    expect(editor.captureBuildSnapshot().documentText).toBe(initial.documentText);
+    expect(guard).toThrowError(/BUILD_SOURCE_STALE/);
+    const reordered = await prepare();
+    expect(reordered).toMatch(/second\(0\);[\s\S]*first\(0\);/);
+    const fresh = builder.captureBuildSourceGuard(workspace, '/project', editor.captureBuildSnapshot().revision);
+    first.setFieldValue('8', 'NUM');
+    expect(fresh).toThrowError(/BUILD_SOURCE_STALE/);
+    expect(await prepare()).toContain('first(8);');
   });
 
   it('defers background work when editing starts while waiting in the project queue', async () => {

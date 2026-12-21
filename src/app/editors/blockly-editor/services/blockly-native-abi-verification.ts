@@ -5,6 +5,7 @@ import { createAbsReadbackVerifier } from '../../../integrations/blockly/abs/abs
 import { normalizeAbsSerializedWorkspace } from '../../../integrations/blockly/abs/abs-serialized-workspace';
 import { orderAbsNativeFields } from '../../../integrations/blockly/abs/abs-native-field-order';
 import { withNativeStateLoading } from './blockly-native-state-loading';
+import { loadBlocklyWorkspace } from '../utils/blockly-performance';
 import { prepareNativeProjectDataFields } from '@domain/project/project-data/public-api';
 import type { PreparedDataReader } from '@domain/project/project-data/public-api';
 import { NativeUiTasks, nativeUiSemanticSnapshot } from './blockly-native-ui-tasks';
@@ -33,7 +34,12 @@ export async function verifyNativeAbi(native: typeof Blockly, workspace: Blockly
   try {
     progress('load');
     orderAbsNativeFields(detached, request.contracts);
-    withNativeStateLoading(native, workspace, detached, () => native.serialization.workspaces.load(detached, workspace));
+    // A normal Blockly append flushes layout for every root. Use the editor's
+    // real batched serializer inside this realm, including native SVG and
+    // custom serializer hooks. Keep headless/test workspaces on their loader.
+    withNativeStateLoading(native, workspace, detached, () => workspace.rendered && detached.blocks.blocks.length > 1
+      ? loadBlocklyWorkspace(workspace as Blockly.WorkspaceSvg, detached)
+      : native.serialization.workspaces.load(detached, workspace));
     construction.prepare();
     const customFunctions = captureCustomFunctionRegistration(native.Blocks);
     await prepareComments();

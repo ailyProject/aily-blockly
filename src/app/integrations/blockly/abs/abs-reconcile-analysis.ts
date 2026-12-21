@@ -15,13 +15,13 @@ export function createAbsReconcileAnalysis(input: AbsProjection, source: string)
 /** One bounded baseline, scoped by the host's captured runtime + current field
  * contracts. Exact bytes, not generation IDs/events, establish a cache hit.
  * No draft, callbacks, candidate AST or native execution result is retained. */
-export function createAbsReconcileAnalysisFactory() {
+export function createAbsReconcileAnalysisFactory(checkProjection = validateAbsProjection) {
   let retained: { text: string; scope: string; analysis: ReturnType<typeof baselineAnalysis> } | undefined;
   return (input: AbsProjection, source: string, scope: string) => {
     const text = absJson(input);
     if (retained?.text !== text || retained.scope !== scope) {
       retained = undefined;
-      const analysis = baselineAnalysis(text);
+      const analysis = baselineAnalysis(text, checkProjection);
       // Oversized projects still work, just without cross-candidate retention.
       if (2 * (text.length + scope.length) <= 8 * 1024 * 1024) retained = { text, scope, analysis };
       return candidateAnalysis(analysis, source);
@@ -30,11 +30,11 @@ export function createAbsReconcileAnalysisFactory() {
   };
 }
 
-function baselineAnalysis(text: string) {
+function baselineAnalysis(text: string, checkProjection = validateAbsProjection) {
   const snapshot = (): AbsProjection => JSON.parse(text);
   const baseline = snapshot();
   let validation: Promise<void> | undefined;
-  const validate = () => validation ??= validateAbsProjection(baseline).catch(error => {
+  const validate = () => validation ??= checkProjection(baseline).catch(error => {
     validation = undefined; throw error;
   });
   const prepare = () => {
@@ -57,9 +57,10 @@ function candidateAnalysis(baseline: ReturnType<typeof baselineAnalysis>, source
   let matched: { key: string; originals: ReadonlyMap<string, AbsSyntaxNode> } | undefined;
   return {
     snapshot: baseline.snapshot, validate: baseline.validate,
-    async match(edited: AbsSyntaxNode[], sourceEdits?: AbsSourceEdits, sourceEditOrigin?: AbsSourceEditOrigin) {
+    async match(edited: AbsSyntaxNode[], sourceEdits?: AbsSourceEdits, sourceEditOrigin?: AbsSourceEditOrigin, checkpoint?: () => Promise<void>) {
       await baseline.validate();
       const { original, originalIds, identity } = baseline.original();
+      if (checkpoint) await checkpoint();
       const entries = indexAbsSyntax(edited);
       const key = absJson({ syntax: edited, sourceEdits: sourceEdits ?? null, sourceEditOrigin: sourceEditOrigin ?? null });
       let matches: ReadonlyMap<AbsSyntaxNode, AbsSyntaxNode>;
@@ -69,6 +70,7 @@ function candidateAnalysis(baseline: ReturnType<typeof baselineAnalysis>, source
           return original ? [[node, original]] : [];
         }));
       } else {
+        if (checkpoint) await checkpoint();
         matches = await matchAbsIdentities(baseline.source, source, original, edited, sourceEdits,
           identity.requiresIdentity, baseline.fingerprint, sourceEditOrigin, identity.fixedCallTarget);
         matched = { key, originals: new Map(entries.flatMap(({ node, path }) => {

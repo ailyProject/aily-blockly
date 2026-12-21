@@ -56,7 +56,7 @@ export function installNativeCandidateRealm(): void {
       pendingUiYield = nativeSchedule(() => { pendingUiYield = undefined; resolve(); }, 0);
     });
     const tasks = new NativeRegistrationTasks(nativeSchedule, nativeCancel);
-    const uiTasks = new NativeUiTasks(timing => reporter.ui(timing));
+    const uiTasks = new NativeUiTasks(timing => reporter.ui(timing), undefined, request.verify?.state.blocks.blocks.length);
     const comments = new NativeCommentPreparation(native, uiTasks);
     const deny = (name: string) => () => {
       const message = `Native candidate does not support ${name}. Phase: ${phase}`;
@@ -220,8 +220,9 @@ export function installNativeCandidateRealm(): void {
         construction!.dispose(); construction = undefined;
         progress('ui');
         await uiTasks.drainCooperatively(() => nativeUiSemanticSnapshot(native, workspace), yieldUi, assertClean);
+        progress('readback');
       }
-      progress('readback');
+      // The complete ABI pass announces its own readback after generation.
       const result = request.verify ? await verifyNativeAbi(native, workspace, request.verify, generator, assertClean, readPrepared, uiTasks, progress, () => comments.drain(), yieldUi)
         : uiTasks.withoutScheduling(() => {
           const observed = binding ? binding() : execution.result();

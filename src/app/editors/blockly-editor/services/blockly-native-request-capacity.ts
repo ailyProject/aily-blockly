@@ -4,10 +4,9 @@ import type { NativeCandidateRequest } from './blockly-native-candidate-protocol
 import { NATIVE_CANDIDATE_LIMITS } from './blockly-native-budget';
 import { nativeRequestFootprint, type NativeRequestFootprint } from './blockly-native-request-footprint';
 
-const size = (value: unknown): number => value === undefined ? 0 : nativeRequestFootprint(value).units;
-
 /** Failure-only bounded observations. Never return source, resource contents or paths. */
-export function nativeRequestPayload(request: NativeCandidateRequest, footprint: NativeRequestFootprint): AbsNativeRequestPayload {
+export function nativeRequestPayload(request: NativeCandidateRequest, footprint: NativeRequestFootprint, detached = false): AbsNativeRequestPayload {
+  const size = (value: unknown): number => value === undefined ? 0 : nativeRequestFootprint(value, detached).units;
   // Components have independent backing-store deduplication. The request-wide
   // accounting remains authoritative when aliases cross component boundaries.
   const components = {
@@ -27,10 +26,10 @@ export function nativeRequestPayload(request: NativeCandidateRequest, footprint:
 }
 
 /** Retain the existing operational limit; do not equate host replay with user block count. */
-export function assertNativeRequestCapacity(request: NativeCandidateRequest): void {
-  const footprint = nativeRequestFootprint(request), limit = NATIVE_CANDIDATE_LIMITS.requestCharacters;
+export function assertNativeRequestCapacity(request: NativeCandidateRequest, detached = false): void {
+  const footprint = nativeRequestFootprint(request, detached), limit = NATIVE_CANDIDATE_LIMITS.requestCharacters;
   if (footprint.units <= limit) return;
-  const requestPayload = nativeRequestPayload(request, footprint), { components } = requestPayload;
+  const requestPayload = nativeRequestPayload(request, footprint, detached), { components } = requestPayload;
   const runtime = components.replay + components.graphics;
   const reason = runtime > footprint.units / 2 ? 'native-runtime-capacity'
     : components.resources > footprint.units / 2 ? 'native-resource-capacity' : 'native-capacity';

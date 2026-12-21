@@ -1,4 +1,5 @@
 import { isReservedAbsWorkspaceCode, trustedAbsWorkspaceFailure } from './abs-workspace-availability';
+import { boundedConflictValues, type AbsConflictValues } from './abs-conflict-values';
 
 /** Data-only diagnostics shared by the isolated runtime and tool boundary. No Blockly runtime dependency. */
 export interface AbsDiagnostic {
@@ -6,6 +7,10 @@ export interface AbsDiagnostic {
   blockType?: string;
   parentBlockType?: string;
   field?: string;
+  conflictValues?: AbsConflictValues;
+  choiceAvailable?: boolean;
+  workingVersion?: string;
+  resolutionKey?: string;
   received?: string | number | boolean | null;
   expected?: string | number | boolean | null;
   allowedValues?: readonly (string | number | boolean)[];
@@ -174,6 +179,14 @@ export function serializeAbsFailure(error: unknown): AbsFailure {
   const text = (value: string) => { if (value.length > 256) truncated = true; return value.slice(0, 256); };
   for (const key of ['blockId', 'blockType', 'parentBlockType', 'field', 'modelName', 'availableName', 'hint', 'reason', 'phase'] as const) {
     if (typeof input[key] === 'string') diagnostic[key] = text(input[key]);
+  }
+  if (code === 'ABS_DOCUMENT_MERGE_CONFLICT' && diagnostic.field && diagnostic.reason) {
+    const values = boundedConflictValues(input.conflictValues, input.field);
+    if (values) diagnostic.conflictValues = values;
+    if (input.choiceAvailable === true && diagnostic.field === input.field && diagnostic.reason === input.reason)
+      diagnostic.choiceAvailable = true;
+    for (const key of ['workingVersion', 'resolutionKey'] as const)
+      if (typeof input[key] === 'string' && /^sha256:[0-9a-f]{64}$/.test(input[key])) diagnostic[key] = input[key];
   }
   if (typeof input.path === 'string' && input.path.startsWith('/')) {
     if (input.path.length > 512) truncated = true;

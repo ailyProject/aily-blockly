@@ -1088,7 +1088,8 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
       ...(recovery ? { recoveredOperation: async (lease: BlocklyWorkspaceEditLease) => {
         const current = await absPort.read('project.abi');
         assertCurrent();
-        if (current !== diskText || await absPort.read('committed.json') !== recovery.committed) throw new Error('The saved document changed during recovered view loading.');
+        if (current !== diskText || await absPort.read('native' in recovery ? 'native-project.json' : 'committed.json') !== recovery.committed)
+          throw new Error('The saved document changed during recovered view loading.');
         const journal = new AbsOperationJournal(absPort, projectPath);
         await journal.restored(recovery.operationId, assertCurrent);
         try {

@@ -772,6 +772,32 @@ describe('BuilderService non-interrupting code capture', () => {
   });
   const capture = () => service.runWithInteractiveProjectCode(workspace, consume, false, () => cancelled);
 
+  it('NativeOwnership refuses to compile a failed load even with an empty but usable toolbox', async () => {
+    service.configService = { getCompileBackend: () => 'local' };
+    service.projectService.getBlocklyProjectLoadStatus = () => ({ error: 'cannot load project.abi', ready: false });
+    service.workflowService = { startBuild: jasmine.createSpy('startBuild') };
+    await expectAsync(service.build()).toBeRejectedWith(jasmine.objectContaining({
+      code: 'PROJECT_LOAD_FAILED', buildOutcome: 'not-started', text: jasmine.stringMatching('project.abi'),
+    }));
+    expect(service.workflowService.startBuild).not.toHaveBeenCalled();
+    expect(service.blocklyService.runWithBackgroundProjectCode).not.toHaveBeenCalled();
+  });
+
+  it('NativeOwnership rechecks a queued capture if loading fails and allows a later successful reload', fakeAsync(() => {
+    workspace.currentGesture_ = {};
+    let failed = false;
+    service.projectService.getBlocklyProjectLoadStatus = () => failed ? { error: 'broken canvas' } : { ready: true };
+    let failure: any, code: string;
+    capture().catch(error => { failure = error; }); tick(100);
+    failed = true; workspace.currentGesture_ = null; tick(100);
+    expect(failure?.code).toBe('PROJECT_LOAD_FAILED');
+    expect(consume).not.toHaveBeenCalled();
+    failed = false;
+    capture().then(value => { code = value; }); tick(100);
+    expect(code!).toBe('code');
+    expect(consume).toHaveBeenCalledTimes(1);
+  }));
+
   it('waits outside the project queue for a drag and retries invalidated preparation without an edit fence', fakeAsync(() => {
     workspace.currentGesture_ = {};
     let result: string | undefined;

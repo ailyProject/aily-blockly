@@ -55,12 +55,17 @@ export function rejectAbsLiveRequest(operation: string, input: Record<string, an
     }
     if (operation === 'abs_recovery' && input['action'] === 'candidate_capture') {
       readMergedAuthorSources(input['mergedAuthorSources']);
+      if (input['reviewVersion'] !== undefined && (input['reviewVersion'] !== true || input['view'] !== 'canvas'
+        || input['replacementVersion'] !== undefined))
+        throw new AbsSyncError('ABS_REQUEST_INVALID', 'Review requires an independent read-only canvas capture.');
       if (input['replacementVersion'] !== undefined && typeof input['replacementVersion'] !== 'boolean')
         throw new AbsSyncError('ABS_REQUEST_INVALID', 'Invalid full replacement version option.');
     }
-    if (operation === 'abs_recovery' && input['action'] === 'history_inspect'
-      && input['checkWorking'] !== undefined && typeof input['checkWorking'] !== 'boolean') {
-      throw new AbsSyncError('ABS_REQUEST_INVALID', 'History Working inspection requires a boolean option.');
+    if (operation === 'abs_recovery' && input['action'] === 'history_inspect') {
+      if (['checkWorking', 'verifyNativeCanvas'].some(key => input[key] !== undefined && typeof input[key] !== 'boolean'))
+        throw new AbsSyncError('ABS_REQUEST_INVALID', 'History Working inspection requires a boolean option.');
+      if (input['nativeProjectVersion'] !== undefined && input['nativeProjectVersion'] !== 1)
+        throw new AbsSyncError('ABS_REQUEST_INVALID', 'Unsupported native project history version.');
     }
     if (operation === 'abs_recovery' && input['action'] === 'reconcile_program') {
       if (Object.keys(input).some(key => !['version', 'requestId', 'action', 'observation'].includes(key)))

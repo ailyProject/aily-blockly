@@ -79,7 +79,10 @@ import {
 } from './ports/blockly-live-editor.port';
 
 type BlocklyLiveOperationPayload = {
-  workspace?: { resource?: string; action?: string; changeEvidence?: unknown };
+  rendererPulseDeadline?: number;
+  reportCheckProgress?: boolean;
+  checkExecution?: { checkSignal: AbortSignal; checkChunk?: boolean; onCheckProgress?: (stage: string) => void };
+  workspace?: { resource?: string; action?: string; changeEvidence?: unknown; checkChunk?: boolean };
   requestId?: string;
   rendererGeneration?: number;
   lifecycle?: ProjectLifecycleSnapshot;
@@ -91,7 +94,7 @@ type BlocklyLiveOperationPayload = {
 };
 
 const programWorkspace = { versions: [1], resources: {
-  'blockly.program': { formats: ['abs/2'], actions: ['read', 'check', 'commit', 'status', 'withdrawIfUnstarted'] },
+  'blockly.program': { formats: ['abs/2'], actions: ['read', 'check', 'commit', 'status', 'withdrawIfUnstarted'], checkMode: 'staged-v1', importMode: 'native-v1' },
 } };
 
 const PROJECT_MUTATIONS = new Set([
@@ -139,6 +142,7 @@ export class BlocklyLiveOperationBridgeService {
   private navigationReceipts?: ProjectNavigationReceipts;
   private readonly pendingOriginalAdmissions = new Set<string>();
   private readonly pendingUploads = new Map<string, { controller: AbortController; generation?: number }>();
+  private readonly pendingChecks = new Map<string, { controller: AbortController; generation?: number }>();
 
   constructor(
     private readonly configService: ConfigService,
@@ -179,6 +183,11 @@ export class BlocklyLiveOperationBridgeService {
       const request = readProjectNavigationRequest(value, path => window['path'].isAbsolute(path));
       if (request?.rendererGeneration === this.electronService.currentRendererGeneration) this.navigationReceipts?.stop(request);
     });
+    ipcRenderer.on('cli-bridge:abs-check-stop', (_event: unknown, stop: { requestId?: string; rendererGeneration?: number }) => {
+      if (typeof stop?.requestId !== 'string' || stop.rendererGeneration !== this.electronService.currentRendererGeneration) return;
+      const check = this.pendingChecks.get(stop.requestId);
+      if (check && check.generation === stop.rendererGeneration) check.controller.abort();
+    });
     ipcRenderer.on('cli-bridge:project-upload-stop', (_event: unknown, stop: {
       requestId?: string; rendererGeneration?: number; timedOut?: boolean;
     }) => {
@@ -211,8 +220,30 @@ export class BlocklyLiveOperationBridgeService {
       ? { controller: new AbortController(), generation: payload.rendererGeneration } : undefined;
     if (upload && this.pendingUploads.has(requestId)) return;
     if (upload) this.pendingUploads.set(requestId, upload);
+    const checking = payload.operation === 'abs_validate' || payload.operation === 'abs_recovery'
+      && ['candidate_capture', 'candidate_legacy_capture'].includes(payload.params?.['action']);
+    const check = checking ? { controller: new AbortController(), generation: payload.rendererGeneration } : undefined;
+    if (check) {
+      if (this.pendingChecks.has(requestId)) return;
+      this.pendingChecks.set(requestId, check);
+      payload = { ...payload, checkExecution: { checkSignal: check.controller.signal, checkChunk: payload.workspace?.checkChunk === true,
+        ...(payload.reportCheckProgress ? { onCheckProgress: (stage: string) => respond({ checkStage: stage }) } : {}) } };
+    }
+    // A pulse proves renderer responsiveness only. It is never an operation
+    // receipt and cannot advance a validation stage or renew a write lease.
+    let pulse: ReturnType<typeof setTimeout> | undefined;
+    const report = () => {
+      if (Date.now() >= (payload.rendererPulseDeadline ?? 0)) return;
+      respond({ rendererPulse: true });
+      pulse = setTimeout(report, 5000);
+    };
+    if (payload.rendererPulseDeadline && !checking)
+      this.ngZone.runOutsideAngular(() => { pulse = setTimeout(report, 5000); });
     try {
-      const reportsCanvas = payload.operation === 'abs_apply'
+      payload.checkExecution?.onCheckProgress?.('admission');
+      const nativeInspection = payload.operation === 'abs_recovery' && payload.params?.['action'] === 'history_inspect'
+        && payload.params?.['verifyNativeCanvas'] === true;
+      const reportsCanvas = nativeInspection || payload.operation === 'abs_apply'
         || payload.operation === 'abs_recovery' && payload.params?.['action'] === 'candidate_capture';
       const originalView = reportsCanvas ? this.canvasScope(payload) : undefined;
       const observe = payload.workspace && (payload.operation === 'abs_apply'
@@ -226,7 +257,7 @@ export class BlocklyLiveOperationBridgeService {
       }
       if (originalView && result['ok'] === true) {
         const observed = this.canvasScope(payload);
-        const workingRevision = payload.operation === 'abs_apply'
+        const workingRevision = nativeInspection ? result['workingRevision'] : payload.operation === 'abs_apply'
           ? result['receipt']?.appliedRevision : result['capture']?.working?.revision;
         if (typeof result['project'] === 'string'
           && this.normalizePath(result['project']) === this.normalizePath(originalView.attachment.root)
@@ -258,6 +289,8 @@ export class BlocklyLiveOperationBridgeService {
           recovery: 'Inspect the retained dependency entries before reading ABS; projection did not complete. No version was discarded or candidate applied.' } : {}),
       });
     } finally {
+      if (pulse !== undefined) clearTimeout(pulse);
+      if (check && this.pendingChecks.get(requestId) === check) this.pendingChecks.delete(requestId);
       if (upload && this.pendingUploads.get(requestId) === upload) this.pendingUploads.delete(requestId);
     }
   }
@@ -929,6 +962,7 @@ export class BlocklyLiveOperationBridgeService {
       && !(this.projectService.isLibraryMutationInProgress(projectPath)
         && (['library_runtime_sync', 'library_mutation_abort'].includes(payload.operation || '') || this.isOwnedLibraryHistorySync(payload, projectPath)))) {
       return { ok: false, operation: payload.operation, project: projectPath, reason: 'project_lifecycle_busy',
+        ...(payload.checkExecution ? { code: 'PROJECT_LIFECYCLE_BUSY', commandDispatched: false } : {}),
         ...(payload.operation === 'project_build' ? { buildOutcome: 'not-started' } : {}),
         message: '项目正在切换、重载或关闭；本次写入尚未开始，请等待该宿主操作完成。' };
     }
@@ -1108,7 +1142,7 @@ export class BlocklyLiveOperationBridgeService {
       };
     }
     if (payload.operation === 'app_info') {
-      return this.executeAppInfo();
+      return this.executeAppInfo(payload.params?.['connectionOnly'] === true);
     }
     if (payload.operation === 'search_boards_libraries') {
       return this.executeSearchBoardsLibraries(payload.params || {});
@@ -1456,9 +1490,9 @@ export class BlocklyLiveOperationBridgeService {
       case 'abs_projection':
         return this.executeAbsProjection(payload.params || {});
       case 'abs_validate':
-        return this.executeAbsCandidateValidation(payload.params || {}, payload.workspace);
+        return this.executeAbsCandidateValidation(payload.params || {}, payload.workspace, payload.checkExecution);
       case 'abs_recovery':
-        return this.executeAbsRecovery(payload.params || {});
+        return this.executeAbsRecovery(payload.params || {}, payload.checkExecution);
       case 'abs_compose':
       case 'abs_precheck':
         return this.absGenerationTools.authoring(payload.operation, payload.params || {});
@@ -1592,11 +1626,12 @@ export class BlocklyLiveOperationBridgeService {
     this.blocklyEditor.setAiWritingActive('live-blockly-operation', false);
   }
 
-  private async executeAppInfo(): Promise<Record<string, any>> {
+  private async executeAppInfo(connectionOnly = false): Promise<Record<string, any>> {
     const config = this.configService.data || {};
     const buildFlavor = config.build_flavor === 'global' ? 'global' : 'cn';
     const uiTheme = this.themeService.theme();
-    const [builderStatus, linterStatus] = await Promise.all([
+    // Routine host selection must not depend on optional tool installers.
+    const tools = connectionOnly ? undefined : await Promise.all([
       this.readAilyToolStatus('aily-builder', window['builder']),
       this.readAilyToolStatus('aily-linter', window['linter']),
     ]);
@@ -1632,10 +1667,7 @@ export class BlocklyLiveOperationBridgeService {
         edition: buildFlavor === 'global' ? 'international' : 'domestic',
         editionLabel: buildFlavor === 'global' ? '国际版' : '国内版',
       },
-      tools: {
-        'aily-builder': builderStatus,
-        'aily-linter': linterStatus,
-      },
+      ...(tools ? { tools: { 'aily-builder': tools[0], 'aily-linter': tools[1] } } : {}),
       settings: {
         uiTheme,
         developmentMode: this.configService.getDevelopmentModePreference(),
@@ -1669,8 +1701,11 @@ export class BlocklyLiveOperationBridgeService {
       };
     }
 
+    let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
-      const status = await api.status();
+      const status = await Promise.race([api.status(), new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => reject(new Error('工具状态暂时不可用')), 1500);
+      })]);
       return {
         name,
         installed: status?.installed === true,
@@ -1686,6 +1721,8 @@ export class BlocklyLiveOperationBridgeService {
         installing: false,
         error: error instanceof Error ? error.message : String(error),
       };
+    } finally {
+      clearTimeout(timeout);
     }
   }
 
@@ -1703,7 +1740,7 @@ export class BlocklyLiveOperationBridgeService {
     return this.absGenerationTools.execute('abs_projection', params);
   }
 
-  private async executeAbsRecovery(params: Record<string, any>) {
+  private async executeAbsRecovery(params: Record<string, any>, checkExecution?: BlocklyLiveOperationPayload['checkExecution']) {
     let acknowledgeRuntime: (() => boolean) | undefined;
     if (params['action'] === 'recover_runtime' && params['observe'] !== true) {
       const path = this.projectService.currentProjectPath;
@@ -1728,7 +1765,7 @@ export class BlocklyLiveOperationBridgeService {
     }
     const result = { project: this.projectService.currentProjectPath,
       ...await this.absGenerationTools.execute('abs_recovery', params, undefined, undefined,
-        (path, assertCurrent) => this.projectService.reopenRecoveredBlocklyProject(path, assertCurrent), this.projectService.currentProjectPath) };
+        (path, assertCurrent) => this.projectService.reopenRecoveredBlocklyProject(path, assertCurrent), this.projectService.currentProjectPath, checkExecution) };
     if (params['action'] === 'inspect' && (!result.ok || (result as any).diagnostics?.issues?.length)) {
       const source = this.projectService.currentProjectPath;
       const check = () => { if (this.projectService.currentProjectPath !== source) throw new Error('The inspected project changed.'); };
@@ -1762,15 +1799,19 @@ export class BlocklyLiveOperationBridgeService {
     return { ...result, receipt: { ...receipt, prepared: { ...receipt.prepared, libraryRuntimeFingerprint: expected!.fingerprint } } };
   }
 
-  private async executeAbsCandidateValidation(params: Record<string, any>, workspace?: BlocklyLiveOperationPayload['workspace']) {
+  private async executeAbsCandidateValidation(params: Record<string, any>, workspace?: BlocklyLiveOperationPayload['workspace'],
+    checkExecution?: BlocklyLiveOperationPayload['checkExecution']) {
     const source = this.readAbsSource(params);
     const project = this.projectService.currentProjectPath;
     const isCurrent = this.projectService.captureCurrentProjectGuard();
     let libraryRuntimeFingerprint: string | null = null;
-    const assertCurrent = () => { if (!isCurrent())
+    const assertCurrent = () => {
+      if (checkExecution?.checkSignal.aborted)
+        throw Object.assign(new Error('Validation cancelled before application.'), { code: 'ABS_CHECK_CANCELLED' });
+      if (!isCurrent())
       throw Object.assign(new Error('The candidate validation project changed.'), { code: 'ABS_CANDIDATE_ARCHIVE_CONTEXT_STALE' }); };
     const result = await this.absGenerationTools.execute('abs_validate', params, source, undefined, undefined, project,
-      { ...(workspace && { changeEvidence: workspace.changeEvidence }), archive: { assertCurrent, prepareRuntime: async () => {
+      { ...checkExecution, ...(workspace && { changeEvidence: workspace.changeEvidence }), archive: { assertCurrent, prepareRuntime: async () => {
         await this.projectService.ensureBlocklyLibraryRuntimeReady();
         libraryRuntimeFingerprint = await this.projectService.getBlocklyLibraryRuntimeFingerprint();
         if (!libraryRuntimeFingerprint) throw Object.assign(new Error('The current library runtime is not ready; the candidate was retained.'),
@@ -1795,6 +1836,7 @@ export class BlocklyLiveOperationBridgeService {
     if (reserveWriter) {
       const receipt = (result as any).receipt;
       try {
+        assertCurrent();
         const port = await openAbsHostStorage(project, assertCurrent);
         await new OriginalRequestAdmissions(port, project).reserveApplication(receipt.requestId, receipt.candidate.hash, assertCurrent, { ...receipt, libraryRuntimeFingerprint });
       } catch (error) {
