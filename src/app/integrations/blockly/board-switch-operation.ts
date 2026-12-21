@@ -16,7 +16,7 @@ function publicationFacts(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object') return {};
   const source = value as Record<string, unknown>;
   return Object.fromEntries(['projectSaved', 'generatedCodePublished', 'partial', 'publication', 'requiresReload',
-    'evidence', 'warnings', 'generation', 'projectionReceipt', 'absPersistence', 'finalValidation', 'environment',
+    'evidence', 'warnings', 'generation', 'projectionReceipt', 'absPersistence', 'nativePersistence', 'finalValidation', 'environment',
     'saveReceipt', 'publicationObservation', 'diagnostic', 'environmentRolledBack']
     .filter(key => Object.hasOwn(source, key)).map(key => [key, source[key]]));
 }

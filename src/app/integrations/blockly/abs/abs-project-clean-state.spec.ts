@@ -8,7 +8,7 @@ import { ProjectApplicationAdapter } from '../../project/project-application.ada
 import { HeaderComponent } from '../../../main-window/components/header/header.component';
 import { ProjectNewComponent } from '../../../pages/project-new/project-new.component';
 import { canonicalProjectJsonStringify, cloneProjectJson } from '@domain/project/project-document/public-api';
-import { projectBuildDocument } from '../../../editors/blockly-editor/services/blockly-project-revision';
+import { BlocklyProjectRevision, projectBuildDocument } from '../../../editors/blockly-editor/services/blockly-project-revision';
 
 const source = (): BlocklyProjectDocument => ({ schemaVersion: 3, activePageId: 'main', openedPageIds: ['main'],
   $ailyProjectData: { schemaVersion: 1, mode: 'external-only' },
@@ -36,6 +36,24 @@ describe('project loaded-state admission and comparison', () => {
     current.pages[0].content.blocks.blocks[0].fields.TEST = 'edited after save';
     expect(state.compareBuildDocument(scope, projected())).toEqual({ abiText: 'externalized ABI bytes', savedMatch: 'different' });
     expect(state.compareBuildDocument(['different project', 1], projected())).toBeUndefined();
+  });
+  it('keeps generator inputs and invalidation while excluding only numeric root layout from build receipts', () => {
+    const project = structuredClone(after);
+    const root = project.pages[0].content.blocks.blocks[0];
+    root.x = 11; root.y = 22;
+    project.sharedModel.procedureBlocks.push({ ...root, id: 'procedure' });
+    const revisions = new BlocklyProjectRevision();
+    const first = revisions.observeBuild(project);
+    root.x = -2.5; root.y = 100;
+    project.sharedModel.procedureBlocks[0].x = 42;
+    const moved = revisions.observeBuild(project);
+    expect(moved.documentText).toBe(first.documentText);
+    expect(moved.documentText).toBe(canonicalProjectJsonStringify(projectBuildDocument(project)));
+    expect(moved.revision).toBeGreaterThan(first.revision);
+    expect(moved.document.pages[0].content.blocks.blocks[0].x).toBe(-2.5);
+    expect(project.sharedModel.procedureBlocks[0].x).toBe(42);
+    root.fields.x = 1;
+    expect(revisions.observeBuild(project).documentText).not.toBe(first.documentText);
   });
   it('accepts native omitted defaults but still detects later edits and undo', () => {
     assertProjectLoadPreserved(before, after); state.remember(['project', 1], 'disk', after);

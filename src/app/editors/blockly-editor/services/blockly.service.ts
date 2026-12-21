@@ -52,7 +52,7 @@ import {
 import { planBlocklyIdentityRecovery } from './blockly-identity-recovery';
 import { captureBlocklyRootClassifier } from './blockly-root-role';
 import { captureCustomFunctionRegistration } from './blockly-custom-function-contract';
-import { BlocklyProjectRevision, projectBuildDocument } from './blockly-project-revision';
+import { BlocklyProjectRevision } from './blockly-project-revision';
 import { BlocklyProjectDirtyState } from './blockly-project-dirty-state';
 import { assertProjectLoadPreserved } from './blockly-project-clean-state';
 import { BlocklyCodePreparationInvalidatedError, BlocklyProjectCodePreparation, type PreparedBlocklyCode } from './prepared-project-code';
@@ -1366,9 +1366,8 @@ export class BlocklyService {
   }
 
   captureBuildSnapshot(owner?: BlocklyWorkspaceEditLease) {
-    const document = projectBuildDocument(this.getProjectDocument(owner));
-    const revision = this.buildRevision.observe(document);
-    return { document, revision, documentText: this.buildRevision.documentText! };
+    const document = this.getProjectDocument(owner);
+    return this.buildRevision.observeBuild(document, this.workspace?.getTopBlocks?.(true).map(block => block.id));
   }
 
   /** Inspect the latest native canvas without admitting an invalid document
@@ -1520,7 +1519,9 @@ export class BlocklyService {
         await yieldToBrowser();
         const assertCurrent = () => {
           assertContext();
-          if (prepared.revision !== captureSnapshot().revision) {
+          const current = captureSnapshot();
+          if (prepared.revision !== current.revision
+            || ('generatorRevision' in current && prepared.generatorRevision !== current.generatorRevision)) {
             throw new BlocklyCodePreparationInvalidatedError('Project changed before background code publication.');
           }
         };

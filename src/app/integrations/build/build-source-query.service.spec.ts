@@ -2,6 +2,8 @@ import { BehaviorSubject, Subject } from 'rxjs';
 import { BuildSourceQueryService } from './build-source-query.service';
 import { CodeEditorProProjectService } from '../../editors/code-editor-pro/services/code-editor-pro-project.service';
 import { sha256Hex } from '../../utils/crypto.utils';
+import { BlocklyService } from '../../editors/blockly-editor/services/blockly.service';
+import { BlocklyProjectRevision } from '../../editors/blockly-editor/services/blockly-project-revision';
 
 describe('Read-only live build source query', () => {
   const root = '/projects/current';
@@ -32,6 +34,22 @@ describe('Read-only live build source query', () => {
     expect(source.workspace.revision).toBe(4); expect(source.boardModule).toBe('board-test');
     expect(coder.hasSavedProject).not.toHaveBeenCalled();
     service.initialize(); expect(ipc.on).toHaveBeenCalledTimes(1);
+  });
+  it('allows layout drift during hashing but rejects a new generator traversal order', async () => {
+    const roots = [{ id: 'first', y: 0 }, { id: 'second', y: 200 }];
+    const viewState = { scale: 1, scrollX: 0, scrollY: 0 };
+    blockly.workspace.getTopBlocks = (ordered: boolean) => ordered ? [...roots].sort((a, b) => a.y - b.y) : roots;
+    blockly.getProjectDocument = () => ({ pages: [{ id: 'main', viewState, content: { blocks: { blocks: roots } } }] });
+    blockly.buildRevision = new BlocklyProjectRevision();
+    blockly.captureBuildSnapshot = BlocklyService.prototype.captureBuildSnapshot;
+    const first: any = await service.read(root);
+    const layout = service.read(root);
+    roots[0].y = 25;
+    viewState.scale = 1.5; viewState.scrollX = 20;
+    expect((await layout as any).workspace).toEqual(first.workspace);
+    const reorder = service.read(root);
+    roots[0].y = 250;
+    await expectAsync(reorder).toBeRejectedWith(jasmine.objectContaining({ code: 'BUILD_SOURCE_STALE', sourceReason: 'blocks' }));
   });
   for (const change of ['blocks', 'page', 'workspace', 'activation', 'project', 'busy']) {
     it(`refuses ${change} drift while hashing`, async () => {
