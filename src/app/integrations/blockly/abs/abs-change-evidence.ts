@@ -2,6 +2,7 @@ import type { AbsProjectAttachment } from './abs-baseline-store';
 import type { AbsSourceEdit } from './abs-edit-provenance';
 import type { AbsGenerationBinding } from './abs-generation-protocol';
 import { absJson, hashAbsText } from './abs-identity-map';
+import { validMergeReview, type AbsMergeReview } from './abs-merge-review';
 import { AbsSyncError } from './abs-state';
 
 /** Workspace v1 carries the captured projection and the actual changes.
@@ -10,6 +11,7 @@ export interface AbsChangeEvidence {
   /** v2 contains one composed patch against the original snapshot. Never an
    * Agent history, and never authority to publish project.abs or its map. */
   version: 1 | 2;
+  review?: AbsMergeReview;
   base: {
     document: string; abs: string; map: string; contracts: string;
     scope: { kind: 'project' } | { kind: 'pages'; pageIds: string[] };
@@ -41,9 +43,10 @@ function checkPublished(value: AbsGenerationBinding | null) {
 /** Detach before the first await. Only the digest is eligible for receipts,
  * prepared-cache keys and durable application records. */
 export async function captureAbsChanges(value: unknown): Promise<AbsChangeCapture> {
-  if (!exact(value, ['version', 'base', 'steps'])) invalid();
+  if (!exact(value, ['version', 'base', 'steps']) && !exact(value, ['version', 'base', 'steps', 'review'])) invalid();
   const text = absJson(value), evidence = JSON.parse(text) as AbsChangeEvidence;
   const { base, steps } = evidence;
+  if (Object.hasOwn(evidence, 'review') && (evidence.version !== 2 || !validMergeReview(evidence.review!))) invalid();
   if (![1, 2].includes(evidence.version) || !Array.isArray(steps)
     || evidence.version === 2 && (steps.length > 1 || base?.published !== null)
     || !exact(base, ['document', 'abs', 'map', 'contracts', 'scope', 'attachment', 'published'])

@@ -55,6 +55,9 @@ export function rejectAbsLiveRequest(operation: string, input: Record<string, an
     }
     if (operation === 'abs_recovery' && input['action'] === 'candidate_capture') {
       readMergedAuthorSources(input['mergedAuthorSources']);
+      if (input['reviewVersion'] !== undefined && (input['reviewVersion'] !== true || input['view'] !== 'canvas'
+        || input['replacementVersion'] !== undefined))
+        throw new AbsSyncError('ABS_REQUEST_INVALID', 'Review requires an independent read-only canvas capture.');
       if (input['replacementVersion'] !== undefined && typeof input['replacementVersion'] !== 'boolean')
         throw new AbsSyncError('ABS_REQUEST_INVALID', 'Invalid full replacement version option.');
     }

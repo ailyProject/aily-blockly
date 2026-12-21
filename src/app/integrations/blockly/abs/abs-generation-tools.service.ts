@@ -129,7 +129,7 @@ export class AbsGenerationToolsService {
         if (check) await check.stage('queue');
         if (params['action'] === 'candidate_capture') return { ...reply, ok: true, candidateApplied: false, historySourceEncoding,
           capture: await this.sync.captureWorkingCandidate(readMergedAuthorSources(params['mergedAuthorSources']), params['view'] === 'canvas',
-            params['replacementVersion'] === true, check) };
+            params['reviewVersion'] === true ? 'review' : params['replacementVersion'] === true, check) };
         if (params['action'] === 'candidate_legacy_capture') return { ...reply, ok: true, candidateApplied: false, historySourceEncoding,
           capture: await this.sync.captureLegacyCandidate(params['legacy'], check) };
         if (params['originalTargetPid'] !== undefined

@@ -94,6 +94,7 @@ import { assertAbsChangeBinding, type AbsChangeCapture } from './abs-change-evid
 import { readWorkingCandidate, verifyWorkspaceChanges, workingCandidateBinding } from './abs-working-candidate';
 import { acceptedInputEditProof } from './abs-accepted-input-edits';
 import { mergeAbsStrictDocument } from './abs-strict-document-merge';
+import { mergeWithReview, staleMergeReview, type AbsMergeChoice } from './abs-merge-review';
 import { readLegacyCandidateCapture } from './abs-legacy-candidate-capture';
 import { inspectLegacyAbsMirrors, refreshInvalidAbsMirrors } from './abs-legacy-mirrors';
 import type { AbsAcceptedSourceProof } from './abs-workspace-mode';
@@ -1689,7 +1690,7 @@ export class AbsWorkspaceSyncService {
 
   /** Read-only Working capture. It deliberately avoids store(), location repair,
    * save preparation and publication, including when Published is unavailable. */
-  captureWorkingCandidate(mergedAuthorSources: readonly string[] = [], canvasOnly = false, includeReplacementVersion = false,
+  captureWorkingCandidate(mergedAuthorSources: readonly string[] = [], canvasOnly = false, includeReplacementVersion: boolean | 'review' = false,
     check = new AbsCheckRun()) {
     const context = this.context();
     return this.editor.runProjectOperation(async () => {
@@ -1714,14 +1715,17 @@ export class AbsWorkspaceSyncService {
           check.assertActive();
           if (!canvasOnly) guard();
           const facts = canvasOnly ? undefined : await this.captureCandidateHistory(port, context, mergedAuthorSources, guard);
-          const replacementVersion = includeReplacementVersion
-            ? await this.captureReplacementVersion(context, port, document, before.revision) : undefined;
+          const version = includeReplacementVersion
+            ? await this.captureReplacementVersion(context, port, document, includeReplacementVersion === 'review' ? 'review' : before.revision) : undefined;
+          const working: { revision: number; reviewVersion?: string; replacementVersion?: string } = { revision: before.revision };
+          if (includeReplacementVersion === 'review') working.reviewVersion = version;
+          else if (version) working.replacementVersion = version;
           const live = { version: 1 as const, document: absJson(document), abs: projection.abs, map: absMapJson(projection.map),
             contracts: absJson(projection.contracts), scope: { kind: 'pages' as const, pageIds: [context.scope.pageId] },
-            attachment: port.attachment, working: { revision: before.revision, ...(replacementVersion ? { replacementVersion } : {}) } };
+            attachment: port.attachment, working };
           await check.stage('finalize');
           const current = guard();
-          if (replacementVersion && current.revision !== before.revision) throw this.staleReplacement();
+          if (version && current.revision !== before.revision) throw this.staleReplacement();
           return { ...live, published: null, ...facts };
         });
       } finally { lease.release(); }
@@ -1729,7 +1733,7 @@ export class AbsWorkspaceSyncService {
   }
 
   private async captureReplacementVersion(context: ReturnType<AbsWorkspaceSyncService['context']>, port: AbsSyncStoragePort,
-    document: BlocklyProjectDocument, revision: number): Promise<string> {
+    document: BlocklyProjectDocument, revision: number | 'review'): Promise<string> {
     const store = new AbsBaselineStore(port, context.scope);
     const native = port.nativeProjectVersion === 1;
     const disk = native ? await store.captureNativeDisk() : await store.captureDisk();
@@ -1739,12 +1743,15 @@ export class AbsWorkspaceSyncService {
   }
 
   private async replacementVersion(context: ReturnType<AbsWorkspaceSyncService['context']>, port: AbsSyncStoragePort,
-    document: BlocklyProjectDocument, revision: number, disk: AbsDiskSnapshot, published: string | null): Promise<string> {
+    document: BlocklyProjectDocument, revision: number | 'review', disk: AbsDiskSnapshot, published: string | null): Promise<string> {
     if (!port.attachment) throw new AbsSyncError('ABS_CANDIDATE_ATTACHMENT_STALE', 'Full replacement requires the physical project attachment.');
     const [abi, abs, map, program] = await Promise.all([
       ...[disk.abi, disk.abs, disk.map].map(text => text === null ? null : hashAbsText(text)),
       hashAbsText(absJson(absProgramDocument(document))),
     ]);
+    // Full replacement requires an exact editor revision. A field review
+    // tolerates viewport-only revisions. Keep the physical disk, program,
+    // editor session and runtime bound, with a distinct token namespace.
     return hashAbsText(absJson({ version: ABS_FULL_REPLACEMENT_VERSION, attachment: port.attachment, scope: context.scope,
       session: context.session, runtime: context.runtimeRevision, revision, published, abi, abs, map, program }));
   }
@@ -1913,6 +1920,7 @@ export class AbsWorkspaceSyncService {
       await check.stage('baseline', assertScope);
       assertAbsChangeBinding(binding?.changeEvidenceHash, changes);
       const replacement = nativeReplacement ?? binding?.replacement;
+      if (changes?.evidence.review && (!binding?.workingCandidate || replacement || probeOnly)) staleMergeReview();
       // Reuse only in detached preparation. Live field capture still checks
       // each registered type around callbacks on the actual block instances.
       const shapes = captureAbsDeclarativeContracts(context.definitions, { reuseStaticShapes: true });
@@ -2219,13 +2227,26 @@ export class AbsWorkspaceSyncService {
           inputAbsHash: expected.abs === null ? null : await hashAbsText(expected.abs) };
         const targetDocument = replaceBlocklyPageWorkspace(baseline.document as BlocklyProjectDocument, candidatePageId,
           candidate.workspace, block => candidate.contracts.procedures?.[block.id]?.role);
-        const mergeOptions = { referenceContracts: { [candidatePageId]: candidate.contracts } };
         const computation = this.importWorker(baseline.map.nodes.length, context.scope, assertScope);
+        const merge = (resolutions?: AbsMergeChoice[]) => {
+          const mergeOptions = { referenceContracts: { [candidatePageId]: candidate.contracts }, ...(resolutions ? { resolutions: resolutions.map(({ field, reason, choice }) => ({ field, reason, choice })) } : {}) };
+          return computation
+            ? computation.merge(baseline.document as BlocklyProjectDocument, userDocument, targetDocument, mergeOptions)
+            : mergeAbsStrictDocument(baseline.document as BlocklyProjectDocument, userDocument, targetDocument, mergeOptions);
+        };
         let mergedDocument: BlocklyProjectDocument;
         try {
-          mergedDocument = computation
-            ? await computation.merge(baseline.document as BlocklyProjectDocument, userDocument, targetDocument, mergeOptions)
-            : mergeAbsStrictDocument(baseline.document as BlocklyProjectDocument, userDocument, targetDocument, mergeOptions);
+          mergedDocument = changes?.evidence.version === 2 && binding?.workingCandidate && !replacement && !probeOnly
+            ? await mergeWithReview(changes, binding, () => {
+                // Host-assigned IDs for new calls rotate between checks.
+                // Preserve the identity of every surviving original call.
+                const added = new Set(candidate.added);
+                return { pageId: candidatePageId, text: splitAbsState(source).program,
+                  retained: candidate.identities.filter(item => !added.has(item.id)).map(item => [item.start, item.id]),
+                  removed: candidate.removed, retired: candidate.retiredModels ?? [] };
+              },
+              () => this.replacementVersion(context, port!, compact, 'review', expected, null), merge)
+            : await merge();
         } finally { computation?.dispose(); }
         mergedCandidate = !sameAbsProgram(targetDocument, mergedDocument);
         await checkpoint();
@@ -2310,6 +2331,7 @@ export class AbsWorkspaceSyncService {
     const checkpoint = () => check.checkpoint(scope);
     const before = this.editor.captureProjectSnapshot(lease);
     await checkpoint();
+    if (changes?.evidence.review && before.revision !== prepared.before.revision) return prepare();
     if (validation.replacement && before.revision !== prepared.before.revision) throw this.staleReplacement();
     if (!sameAbsProgram(prepared.before.document, before.document)) {
       if (validation.workingCandidate || validation.concurrentEdits === 'request-priority') return prepare();
@@ -2342,6 +2364,7 @@ export class AbsWorkspaceSyncService {
     await checkpoint();
     // Check after disk I/O and again after the native field callbacks.
     const current = assertCurrent();
+    if (changes?.evidence.review && current.revision !== before.revision) staleMergeReview();
     if (validation.replacement && current.revision !== before.revision) throw this.staleReplacement();
     // Inspect fields in one synchronous traversal. Only the per-field guards
     // omit disk I/O. A fresh full snapshot after capture also covers the yield.
@@ -2350,6 +2373,7 @@ export class AbsWorkspaceSyncService {
       () => { context.assertRuntime(); lease.assertCurrent(); });
     await checkpoint();
     const latest = assertCurrent();
+    if (changes?.evidence.review && latest.revision !== before.revision) staleMergeReview();
     if (validation.replacement && latest.revision !== before.revision) throw this.staleReplacement();
     await checkpoint();
     assertAbsContractsCompatible(prepared.rollback.contracts, rollback.contracts, rollback.state);

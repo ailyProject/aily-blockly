@@ -560,6 +560,66 @@ describe('v2 actual workspace generation coordinator', () => {
       expect(gate.busy).toBeFalse();
     });
 
+    for (const mode of ['current', 'target', 'stale', 'late', 'tampered', 'viewport']) {
+      it('reviews only the overlapping native field and protects the rest of the canvas: ' + mode, async () => {
+        const capture = await service.captureWorkingCandidate([], true);
+        const { document, abs, map, contracts, attachment } = capture;
+        const start = abs.indexOf('before'), source = abs.replace('before', 'from AI');
+        const evidence = { version: 2, base: { document, abs, map, contracts, scope: capture.scope, attachment, published: null },
+          steps: [{ kind: 'splices', edits: [{ start, end: start + 6, text: 'from AI' }] }] };
+        const requestId = crypto.randomUUID(), tools = new AbsGenerationToolsService(service);
+        const candidate = { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength };
+        const request = { version: 2, requestId, abs: source, candidate,
+          workingCandidate: { version: 1, id: crypto.randomUUID(), revisionHash: 'e'.repeat(64) } };
+        const check = (changeEvidence: any): Promise<any> => tools.execute('abs_validate', request, source,
+          undefined, undefined, scope.projectKey, { changeEvidence });
+        const saved = disk.get('project.abi');
+        roots().setFieldValue('manual', 'TEXT');
+        editor.workspace.getBlockById('child').setFieldValue('51', 'NUM');
+        const failure = await check(evidence);
+        expect(failure.code).withContext(JSON.stringify(failure).slice(0, 700)).toBe('ABS_DOCUMENT_MERGE_CONFLICT');
+        const { field, reason, workingVersion, resolutionKey, conflictValues, choiceAvailable } = failure.diagnostic;
+        expect(conflictValues).toEqual({ base: { present: true, value: 'before' }, current: { present: true, value: 'manual' },
+          target: { present: true, value: 'from AI' } });
+        expect(choiceAvailable).toBeTrue();
+        if (mode === 'viewport') editor.setViewState({ scale: 0.63, scrollX: 100, scrollY: 42 });
+        const live = await service.captureWorkingCandidate([], true, 'review');
+        expect(workingVersion).toBe(live.working.reviewVersion);
+        expect(live.working.replacementVersion).toBeUndefined();
+        expect(live.abs).toContain('manual');
+        expect(disk.get('project.abi')).toBe(saved);
+        const selected = { field, reason, choice: mode === 'current' ? 'current' : 'target',
+          resolutionKey: mode === 'tampered' ? 'sha256:' + '0'.repeat(64) : resolutionKey };
+        const changeEvidence = { ...evidence, review: { workingVersion, choices: [selected] } };
+        if (mode === 'stale') roots().setFieldValue('newer', 'TEXT');
+        request.requestId = crypto.randomUUID();
+        const validated = await check(changeEvidence);
+        if (mode === 'stale' || mode === 'tampered') {
+          expect(validated.code).withContext(JSON.stringify(validated).slice(0, 700)).toBe('ABS_MERGE_RESOLUTION_STALE');
+          expect(roots().getFieldValue('TEXT')).toBe(mode === 'stale' ? 'newer' : 'manual');
+          expect(disk.get('project.abi')).toBe(saved);
+          return;
+        }
+        expect(validated.ok).withContext(JSON.stringify(validated).slice(0, 700)).toBeTrue();
+        const validation = { ...validated.receipt, libraryRuntimeFingerprint: 'a'.repeat(64) };
+        await new OriginalRequestAdmissions(port, scope.projectKey).reserveApplication(request.requestId, candidate.hash, () => {}, validation);
+        if (mode === 'late') roots().setFieldValue('newer', 'TEXT');
+        const applied: any = await tools.execute('abs_apply', { version: 2, requestId: request.requestId, abs: source, validation },
+          source, undefined, undefined, scope.projectKey, { changeEvidence });
+        if (mode === 'late') {
+          expect(applied.code).toBe('ABS_MERGE_RESOLUTION_STALE');
+          expect(applied.publication.status).toBe('NOT_COMMITTED');
+          expect(roots().getFieldValue('TEXT')).toBe('newer');
+          expect(disk.get('project.abi')).toBe(saved);
+          return;
+        }
+        expect(applied.ok).withContext(JSON.stringify(applied).slice(0, 700)).toBeTrue();
+        expect(roots().getFieldValue('TEXT')).toBe(selected.choice === 'target' ? 'from AI' : 'manual');
+        expect(editor.workspace.getBlockById('child').getFieldValue('NUM')).toBe(51);
+        expect(disk.get('project.abi')).toContain(selected.choice === 'target' ? 'from AI' : 'manual');
+      });
+    }
+
     it('accepts one v2 change against a saved ABI before the first manual save and rejects replay chains', async () => {
       const capture = await service.captureWorkingCandidate([], true);
       const { document, abs, map, contracts, attachment } = capture;
