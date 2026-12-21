@@ -3,6 +3,7 @@ import { isNativeProjectEvidence, type NativeProjectEvidence } from './native-pr
 import { absJson, hashAbsText } from './abs-identity-map';
 import { AbsSyncError } from './abs-state';
 import type { NativeSaveIdentity } from './abs-native-save-protocol';
+import type { AbsSyncStoragePort } from './abs-baseline-store';
 import { readHistoryEnvironmentInput, hydrateHistoryEnvironment, historyEnvironmentIdentity,
   type HistoryEnvironmentPlan, type HistoryEnvironmentInput } from '../history-environment';
 import type { ProjectSaveReceiptResponse } from '@domain/project/public-api';
@@ -24,6 +25,23 @@ export interface AbsHistoryPublicationRequest<Environment = HistoryEnvironmentIn
     source?: string;
     environment?: Environment;
   };
+}
+
+export async function hasNativeHistoryHead(port: Pick<AbsSyncStoragePort, 'read'>): Promise<boolean> {
+  return await port.read('native-prepared.json') !== null || await port.read('native-project.json') !== null;
+}
+
+/** A pre-native History binding is usable only until the first native save.
+ * Recheck under the shared lock at admission, staging and publication. */
+export function legacyHistoryStorage(port: AbsSyncStoragePort, phase: 'admission' | 'publication'): AbsSyncStoragePort {
+  return { ...port, withLock: operation => port.withLock(async storage => {
+    if (await hasNativeHistoryHead(storage))
+      throw new AbsSyncError('ABS_HISTORY_BASELINE_STALE', 'Native publication superseded the ABS history baseline.');
+    // Once admitted, the commit kernel expects its own prepared generation.
+    if (phase === 'admission' && await storage.read('prepared.json') !== null)
+      throw new AbsSyncError('ABS_TRANSACTION_PENDING', 'An earlier ABS publication is still pending.');
+    return operation(storage);
+  }) };
 }
 
 export function readAbsHistoryPublication(input: any, requireSource: true,

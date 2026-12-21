@@ -3,7 +3,7 @@ import { inspectBlockInstance } from './abs-block-instance';
 import { absMapJson } from './abs-map-json';
 import { AbsBackgroundComputation } from './abs-background';
 import { splitAbsState, decodeAbsState } from './abs-full-state';
-import { readAbsHistoryPublication, historyPublicationIdentity, historyPublicationReference,
+import { readAbsHistoryPublication, historyPublicationIdentity, historyPublicationReference, hasNativeHistoryHead, legacyHistoryStorage,
   type AbsHistoryPublicationRequest, type AbsObservedProgramPublication } from './abs-history-publication';
 import { mergeAbsHistoryDocument } from './abs-history-document';
 import { restoreObservedProgramMap } from './abs-derived-map-recovery';
@@ -14,7 +14,7 @@ import { observeRuntimePublication } from './abs-runtime-publication-observation
 import { AbsOperationJournal, type NativeSaveOperationRef } from './abs-operation-journal';
 import { prepareWorkspaceMigrationProof, verifyWorkspaceMigrationRecord } from './abs-workspace-migration';
 import { absWorkspaceProtocol } from './abs-workspace-protocol';
-import { commitNativeProject, nativeProjectEvidence, observeNativeHead, readNativeProject, type NativeProjectSnapshot } from './native-project-store';
+import { commitNativeProject, isNativeProjectEvidence, nativeProjectEvidence, observeNativeHead, readNativeProject, type NativeProjectSnapshot } from './native-project-store';
 import { AbsApplicationJournal } from './abs-application-journal';
 import { nativeSaveIdentity, nativeSaveResult, nativeSaveObservationResponse } from './abs-native-save-result';
 import { observeNativePublication } from './abs-native-save-observation';
@@ -270,7 +270,11 @@ export class AbsWorkspaceSyncService {
       const journal = new AbsOperationJournal(port, project), application = new AbsApplicationJournal(port, project);
       const original = await journal.findDocumentSave(identity, context.assertCurrent);
       if (original) return { original: await application.observeNativeSave(identity, context.assertCurrent), project, identity, port };
-      const native = port.nativeProjectVersion === 1;
+      // Publication follows the exact binding obtained at inspection. Ordinary
+      // saves and native bindings never consult legacy mirrors.
+      const legacy = port.nativeProjectVersion === 1 && history && !isNativeProjectEvidence({ binding: history.history.expected })
+        ? { port: legacyHistoryStorage(port, 'publication'), generation: history.history.expected.generation } : undefined;
+      const native = port.nativeProjectVersion === 1 && !legacy;
       if (repairMirrors && !native) await port.retireMalformedPointers?.(true);
       let before: ReturnType<BlocklyService['captureProjectSnapshot']>;
       try {
@@ -309,7 +313,8 @@ export class AbsWorkspaceSyncService {
       const document = await materializeGenericProjectDataValues(before.document, {
         resolve: async <T>(ref: AilyDataRef) => { const value = await projectDataRuntime.resolve<T>(ref); guard(); return value; },
       });
-      const admitted = await journal.beginDocumentSave({ request: identity, document, disk }, guard, repairMirrors && !request.input, native);
+      const admission = legacy ? new AbsOperationJournal(legacyHistoryStorage(port, 'admission'), project) : journal;
+      const admitted = await admission.beginDocumentSave({ request: identity, document, disk }, guard, repairMirrors && !request.input, native);
       if (!admitted.created) return { original: await application.observeNativeSave(identity, context.assertCurrent), project, identity, port };
       const checkpoint: AbsDocumentSaveCheckpoint = { journal, id: admitted.ref.operationId, native: { ref: admitted.ref, application } };
       let transformed = false;
@@ -347,7 +352,7 @@ export class AbsWorkspaceSyncService {
           context = this.context(true);
           if (context.path !== path || context.workspace !== initialContext.workspace) assertOwner();
           storageGuard = context.assertCurrent;
-          store = await this.store(context, !native);
+          store = await this.store(context, !native, legacy?.port);
           if (target) await this.verifyHistoryDocument(target, context, lease);
         } else if (request.operation === 'blocks_tidy') {
           const roots = context.workspace.getTopBlocks(false);
@@ -366,7 +371,8 @@ export class AbsWorkspaceSyncService {
           guard(); // A layout change is allowed; a program/owner change is not.
         }
         const outcome = saved ? await this.saveNativeDocument(context, lease, port, saved, checkpoint, background)
-          : await this.exportInContext(context, lease, store, { save: true }, undefined, checkpoint, computation, historyTarget);
+          : await this.exportInContext(context, lease, store, { save: true },
+            legacy ? { expected: disk, generation: legacy.generation } : undefined, checkpoint, computation, historyTarget);
         if (outcome.publication.status !== 'COMMITTED' || outcome.requiresReload || !outcome.evidence) {
           throw Object.assign(new AbsSyncError('ABS_SAVE_INCOMPLETE', outcome.publication.error ?? 'The original native publication is not complete.'),
             { publication: outcome.publication, projectSaved: outcome.publication.abiSaved === true,
@@ -465,7 +471,7 @@ export class AbsWorkspaceSyncService {
     return nativeSaveResult(prepared.project, prepared.identity, facts);
   }
 
-  async inspectHistoryProgram(checkWorking = false, verifyNativeCanvas = false) {
+  async inspectHistoryProgram(checkWorking = false, verifyNativeCanvas = false, nativeHistory = true) {
     if (checkWorking || verifyNativeCanvas) {
       const context = this.context();
       return this.editor.runProjectOperation(async () => {
@@ -483,7 +489,7 @@ export class AbsWorkspaceSyncService {
               throw error;
             }
           };
-          return await this.readHistoryProgram(context.path, guard, working.document,
+          return await this.readHistoryProgram(context.path, guard, nativeHistory || verifyNativeCanvas, working.document,
             verifyNativeCanvas ? { revision: working.revision, checkWorking } : undefined);
         } finally { lease.release(); }
       });
@@ -491,7 +497,7 @@ export class AbsWorkspaceSyncService {
     const path = this.project.currentProjectPath, guard = () => {
       if (!path || this.project.currentProjectPath !== path) throw new AbsSyncError('ABS_CONTEXT_STALE', 'The history project changed.');
     };
-    return this.readHistoryProgram(path, guard);
+    return this.readHistoryProgram(path, guard, nativeHistory);
   }
 
   private async saveNativeDocument(context: ReturnType<AbsWorkspaceSyncService['context']>, lease: BlocklyWorkspaceEditLease,
@@ -536,10 +542,14 @@ export class AbsWorkspaceSyncService {
     });
   }
 
-  private async readHistoryProgram(path: string, guard: () => void, working?: BlocklyProjectDocument,
+  private async readHistoryProgram(path: string, guard: () => void, nativeHistory: boolean, working?: BlocklyProjectDocument,
     canvas?: { revision: number; checkWorking: boolean }) {
     const port = await openAbsHostStorage(path, guard);
-    if (port.nativeProjectVersion === 1) {
+    // A pre-native reader verifies an already committed ABS generation. Never
+    // generate mirrors for it or fall back once the native writer owns the disk.
+    const legacy = port.nativeProjectVersion === 1 && !nativeHistory && !await hasNativeHistoryHead(port)
+      && await port.read('committed.json') !== null;
+    if (port.nativeProjectVersion === 1 && !legacy) {
       const current = await observeNativeHead(port, guard);
       if (!current.abi || !current.abiHash) throw new AbsSyncError('ABS_HISTORY_BASELINE_REQUIRED', 'History needs a saved native document.');
       const document = JSON.parse(current.abi);
@@ -570,10 +580,14 @@ export class AbsWorkspaceSyncService {
         normalize: value => this.editor.normalizeProjectAbi(value), resolve: ref => projectDataRuntime.resolve(ref), assertCurrent: guard,
       });
       if (!matches) throw new AbsSyncError('ABS_HISTORY_PROGRAM_CHANGED', 'The Blockly program differs from the saved project.');
+    }
+    if (working || legacy) {
       const pointer = await port.read('committed.json');
-      if (pointer === null || await hashAbsText(pointer) !== snapshot.pointerHash) {
+      if (pointer === null || await hashAbsText(pointer) !== snapshot.pointerHash || legacy && await hasNativeHistoryHead(port)) {
         throw new AbsSyncError('ABS_HISTORY_BASELINE_STALE', 'The saved head changed during History inspection.');
       }
+      if (legacy && await port.read('prepared.json') !== null)
+        throw new AbsSyncError('ABS_TRANSACTION_PENDING', 'An earlier ABS publication is still pending.');
       guard();
     }
     return { ok: true, project: path, programPublicationVersion: 1,
@@ -592,7 +606,14 @@ export class AbsWorkspaceSyncService {
       const port = await openAbsHostStorage(context.path, guard);
       // Native projects bind to their physical attachment, including before
       // the first save. Negotiation must never bootstrap or repair ABS files.
-      if (port.nativeProjectVersion === 1) return absWorkspaceProtocol(context.path, { version: 1 }, guard, port);
+      if (port.nativeProjectVersion === 1) {
+        const reply = await absWorkspaceProtocol(context.path, { version: 1 }, guard, port);
+        // Pre-native Chat requires an explicit deferral to stay in overlay mode
+        // when the host advertises project-v1 but cannot prepare a legacy baseline.
+        if (!reply.ok || !('protocol' in reply) || !('workspaceMode' in reply.protocol)
+          || reply.protocol.workspaceMode !== 'overlay-v1') return reply;
+        return { ...reply, migrationDeferred: { version: 1 as const, reason: 'saved-program-unavailable' as const } };
+      }
       await port.retireMalformedPointers?.(true);
       if (await store.workspaceMode() === 'project-v1') await this.ensureSavedProjection(context, store, guard);
       const protocol = await absWorkspaceProtocol(context.path, { version: 1 }, guard, port); guard();
@@ -729,6 +750,13 @@ export class AbsWorkspaceSyncService {
         || this.editor.isLibraryRuntimeReady?.() === false) {
         observed = { state: 'pending', ref, code: 'ABS_HISTORY_ENVIRONMENT_PENDING', publication: { status: 'UNKNOWN' } };
       }
+    }
+    if (port.nativeProjectVersion === 1 && observed.state === 'completed' && observed.current
+      && observed.result.publication.status === 'COMMITTED' && !isNativeProjectEvidence(observed.result.evidence)
+      && await hasNativeHistoryHead(port)) {
+      // The original receipt remains durable even if a native writer took over
+      // without changing the ABI bytes or the old generation pointer.
+      observed = { ...observed, current: false };
     }
     const response = nativeSaveObservationResponse(project, identity, observed, port.executor, originalTargetPid);
     return { ...(response ?? { ok: true, saveReceipt: { version: 2, requestId: identity.requestId, project,
