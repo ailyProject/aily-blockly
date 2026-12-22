@@ -2,11 +2,20 @@ import type * as Blockly from 'blockly';
 import type { NativeUiTasks } from './blockly-native-ui-tasks';
 import type { NativeGraphicsContext } from './blockly-native-graphics-context';
 
+/** WorkspaceAudio opens a physical audio device even for sounds:false. Use
+ * Blockly's no-audio initialization in this otherwise empty frame, restoring
+ * the browser API before any project code runs. */
+function injectSilentWorkspace(native: typeof Blockly, container: HTMLElement, options: Blockly.BlocklyOptions) {
+  const audio = Object.getOwnPropertyDescriptor(window, 'AudioContext');
+  if (audio?.configurable) Object.defineProperty(window, 'AudioContext', { configurable: true, value: undefined });
+  try { return native.inject(container, options); }
+  finally { if (audio?.configurable) Object.defineProperty(window, 'AudioContext', audio); }
+}
+
 /** Real Blockly graphics in the disposable candidate document, never the editor.
  * Animation frames use the same bounded, semantics-checked queue as UI timers;
  * there is no browser frame race or arbitrary asynchronous library completion. */
-export function createNativeCandidateGraphics(native: typeof Blockly, tasks: NativeUiTasks, graphics?: NativeGraphicsContext,
-  core = false): Blockly.Workspace {
+export function createNativeCandidateGraphics(native: typeof Blockly, tasks: NativeUiTasks, graphics?: NativeGraphicsContext): Blockly.WorkspaceSvg {
   // Blockly renders also bump nearby disconnected roots. Deserialization turns
   // connection tracking back on in a deferred task, so disabling it only while
   // constructing blocks does not protect a later render of the saved layout.
@@ -22,19 +31,13 @@ export function createNativeCandidateGraphics(native: typeof Blockly, tasks: Nat
     value: (callback: FrameRequestCallback) => tasks.frame(() => callback(performance.now())) });
   Object.defineProperty(window, 'cancelAnimationFrame', { configurable: false, writable: false,
     value: (id: number) => tasks.clear(id) });
-  if (core) {
-    // Native serialization, model registration, FinishedLoading listeners and
-    // generator verification all still run in this realm. It has no toolbox.
-    return Object.assign(new native.Workspace(new native.Options({ oneBasedIndex: graphics?.oneBasedIndex })),
-      { getToolbox: () => null });
-  }
   const container = document.createElement('div');
   container.style.cssText = 'width:1024px;height:768px;';
   document.body.appendChild(container);
   // Aily renderers consume these data-only icons when measuring a block. Use
   // the host's actual map, not reprocessed JSON or guessed library metadata.
   if (graphics) (window as any).__ailyBlockDefinitionsMap = new Map(structuredClone(graphics.blockIcons));
-  const workspace = native.inject(container, {
+  const workspace = injectSilentWorkspace(native, container, {
     ...(graphics ? { renderer: graphics.renderer, rendererOverrides: graphics.rendererOverrides ?? undefined,
       rtl: graphics.rtl, oneBasedIndex: graphics.oneBasedIndex,
       theme: native.Theme.defineTheme(graphics.theme.name, structuredClone(graphics.theme)) } : {}),
@@ -58,6 +61,8 @@ export function initializeNativeCandidateBlock(block: Blockly.Block): void {
   // Fields and mutators can have added connections since creation. Refresh
   // only this block's visible connections, respecting native collapse rules.
   for (const connection of svg.getConnections_(false)) connection.setTracking(false);
-  svg.initSvg();
+  // A field validator can initialize and render its own connected shadow.
+  // Core initSvg is idempotent, but an extension wrapping it need not be.
+  if (!svg.initialized) svg.initSvg();
   svg.queueRender();
 }

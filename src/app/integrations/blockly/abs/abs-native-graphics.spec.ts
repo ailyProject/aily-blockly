@@ -1,7 +1,6 @@
 import * as Blockly from 'blockly';
 import { evaluateNativeCandidate } from '../../../editors/blockly-editor/services/blockly-native-candidate';
 import type { NativeCandidateRequest } from '../../../editors/blockly-editor/services/blockly-native-candidate-protocol';
-import { supportsNativeCoreWorkspace } from '../../../editors/blockly-editor/services/blockly-native-core-workspace';
 
 describe('isolated native graphical candidate', () => {
   const source = `
@@ -36,28 +35,20 @@ describe('isolated native graphical candidate', () => {
   const run = (value: NativeCandidateRequest) => evaluateNativeCandidate(value, { assertCurrent() {} });
   afterEach(() => expect(document.querySelectorAll('[data-blockly-native-candidate]').length).toBe(0));
 
-  it('keeps the graphical path for unknown code, fields, extensions and layout operations', async () => {
+  it('uses identical SVG semantics for large declarative and scripted projects', async () => {
     const definition: any = { type: 'core_probe', message0: '%1', args0: [{ type: 'field_number', name: 'NUM' }] };
     const candidate: NativeCandidateRequest = { blocks: [], steps: [{ kind: 'context', mode: 'arduino' },
       { kind: 'definitions', definitions: [definition] }], abs: '# ABS Schema: 2\n' + 'core_probe(3)\n'.repeat(1000) };
-    expect(await supportsNativeCoreWorkspace(candidate)).toBeTrue();
-    definition.extensions = ['custom_onload'];
-    expect(await supportsNativeCoreWorkspace(candidate)).toBeFalse();
-    delete definition.extensions;
-    definition.args0[0].type = 'field_custom';
-    expect(await supportsNativeCoreWorkspace(candidate)).toBeFalse();
-    definition.args0[0].type = 'field_number';
-    const verified: NativeCandidateRequest = { blocks: [], steps: candidate.steps, verify: { contracts: { fields: {} },
-      state: { blocks: { blocks: Array.from({ length: 1000 }, (_, i) => ({ type: 'core_probe', id: String(i) })) } } } };
-    expect(await supportsNativeCoreWorkspace(verified)).toBeTrue();
-    verified.verify!.newRootIds = ['1'];
-    expect(await supportsNativeCoreWorkspace(verified)).toBeFalse();
-    // A script's label never proves that its init or generation is data-only.
     const original = await run(candidate);
-    candidate.steps.push({ kind: 'script', label: '@aily-project/lib-core-math/generator.js', source: `
-      if (!Blockly.getMainWorkspace().rendered) throw Error('missing SVG workspace');
+    candidate.steps.push({ kind: 'script', label: 'third-party-layout', source: `
+      const svg = Blockly.getMainWorkspace();
+      if (!(svg instanceof Blockly.WorkspaceSvg) || !svg.rendered) throw Error('missing SVG workspace');
+      const init = Blockly.BlockSvg.prototype.initSvg;
+      Blockly.BlockSvg.prototype.initSvg = function() {
+        init.call(this);
+        if (this.type === 'core_probe' && !this.getField('NUM').getSvgRoot()) throw Error('missing field view');
+      };
     ` });
-    expect(await supportsNativeCoreWorkspace(candidate)).toBeFalse();
     const graphical = await run(candidate);
     expect(original.state).toEqual(graphical.state);
     expect(original.binding).toEqual(graphical.binding);
@@ -105,6 +96,21 @@ describe('isolated native graphical candidate', () => {
     expect(root.inputs.VALUE.shadow.fields.NUM).toBe(8);
     const empty = (await run(request('graphical_owner(OFF)'))).state['blocks'].blocks[0];
     expect(empty.inputs?.VALUE).toBeUndefined();
+  });
+
+  it('does not invoke a library-owned shadow initializer again during the binding view pass', async () => {
+    const value = request('graphical_owner(ON)');
+    value.steps.push({ kind: 'script', label: 'shadow-view', source: `
+      const seen = new WeakSet();
+      const init = Blockly.BlockSvg.prototype.initSvg;
+      Blockly.BlockSvg.prototype.initSvg = function() {
+        if (seen.has(this)) throw Error('duplicate SVG initialization');
+        seen.add(this);
+        return init.call(this);
+      };
+    ` });
+    const root = (await run(value)).state['blocks'].blocks[0];
+    expect(root.inputs.VALUE.shadow.fields.NUM).toBe(8);
   });
 
   it('replays final ABI with protection, coordinates and saved shadow identities', async () => {

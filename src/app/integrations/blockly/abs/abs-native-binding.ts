@@ -11,6 +11,8 @@ export interface AbsHostBoundCall {
   extraState?: unknown;
   /** Internal unchanged inactive-instance coverage, rechecked by identity matching. */
   preserveInactive?: true;
+  /** Internal proof of an unchanged root. Recheck ID and syntax after each binding. */
+  retainedId?: string;
 }
 
 /** Host-only, source-instance evidence. Never an Agent payload or a type-wide permission. */

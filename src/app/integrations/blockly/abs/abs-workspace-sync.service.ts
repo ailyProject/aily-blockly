@@ -2158,15 +2158,17 @@ export class AbsWorkspaceSyncService {
         return { assertNative, assertNativeScope, execute: executeWithReplay };
       };
       let nativePreparation: Awaited<ReturnType<typeof createNativePreparation>> | undefined;
+      let initialDraft: import('./abs-reconciler').AbsReconcileDraft | undefined;
       let needsNative = false;
       try {
-        await check.stage('reconcile', assertPreparing);
+        await check.stage('reconcile', assertScope);
         const draft = await reconciler.draft(reconcileOptions);
         await checkpoint();
         assertPreparing();
         // A declarative JSON shape says nothing about generator-created models.
         // New blocks must get the same native preparation even without a consumer.
         needsNative = draft.added.length > 0 && typeof this.editor.captureNativeReplay === 'function';
+        if (native && needsNative && fixed && !replacement && !probeOnly) initialDraft = draft;
         // Only the final authoritative draft needs resource externalization and
         // hydration. Native preparation discards this provisional draft, but its
         // strict syntax/identity/field/protection checks above still run.
@@ -2190,7 +2192,7 @@ export class AbsWorkspaceSyncService {
         needsNative = true;
       }
       if (needsNative) {
-        await check.stage('native', assertPreparing);
+        await check.stage('native', assertScope);
         const { workspaceRevision, preparedModels: ignoredModels, preparedVariables, retiredModels, syntaxAdvice,
           ...request } = (binding ?? {}) as AbsGenerationValidation & { syntaxAdvice?: unknown };
         const { requestId: nativeNonce, ...nativeIntent } = request;
@@ -2204,7 +2206,7 @@ export class AbsWorkspaceSyncService {
         nativePreparation = await createNativePreparation();
         const { assertNative, execute } = nativePreparation;
         try {
-          const prepared = await prepareAbsNativeReconciliation(reconciler, reconcileOptions, execute, assertNative, nativePreparation.assertNativeScope);
+          const prepared = await prepareAbsNativeReconciliation(reconciler, reconcileOptions, execute, assertNative, nativePreparation.assertNativeScope, initialDraft);
           ({ candidate, materialized, instances, preparedModels } = prepared);
         } catch (error) {
           // Only detached preparation is recoverable here. No apply/save is replayed.
@@ -2226,7 +2228,7 @@ export class AbsWorkspaceSyncService {
       if (binding && 'workspaceRevision' in binding && absJson(binding.retiredModels ?? []) !== absJson(candidate.retiredModels)) {
         throw new AbsSyncError('ABS_MODEL_DECLARATION_CHANGED', 'Retired model evidence changed after validation. Validate the same candidate again.');
       }
-      await check.stage('merge', assertPreparing);
+      await check.stage('merge', assertScope);
       // A probe has no deletion intent, even if its source has a tracked edit.
       if (probeOnly) assertAbsDeletionIntent(baseline, source, candidate.removed);
       let historyBase: AbsWorkspaceSyncOutcome['historyBase'];

@@ -95,10 +95,9 @@ export class NativeFieldDependencies {
     return failure;
   }
   private snapshot(allowed = this.pending): string {
-    // A bound core workspace only normalizes dropdown options on fresh shape
-    // objects. Avoid serializing and reparsing its complete graph twice. When
-    // retrying fields we still need detached state before removing any values.
-    const value = !this.workspace.rendered && this.initializationQueue && !allowed.size
+    // For a fully bound isolated workspace only fresh shape objects change.
+    // Pending field retries still require a detached state before removing values.
+    const value = this.initializationQueue && !allowed.size
       ? nativeUiSemanticState(this.native, this.workspace)
       : JSON.parse(nativeUiSemanticSnapshot(this.native, this.workspace));
     const blocks = collectProjectBlocks(value.state);

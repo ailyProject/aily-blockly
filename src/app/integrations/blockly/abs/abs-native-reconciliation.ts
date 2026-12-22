@@ -3,7 +3,8 @@ import { cloneBlocklyJson } from '@domain/project/public-api';
 import { absJson } from './abs-json';
 import { indexAbsAbi } from './abs-abi-index';
 import { AbsSyncError } from './abs-state';
-import { AbsReconcileOptions, createAbsReconciler } from './abs-reconciler';
+import { retainedRootBindings } from './abs-retained-root-bindings';
+import { type AbsReconcileDraft, AbsReconcileOptions, createAbsReconciler } from './abs-reconciler';
 import { prepareAbsReconciledResources } from './abs-prepared-reconciliation';
 import { assertAbsReadback } from './abs-readback';
 import { assertAbsDeclaredBlockShape } from './abs-declarative-contracts';
@@ -25,7 +26,35 @@ export type AbsNativeExecutor = (request: Omit<NativeCandidateRequest, 'steps'>)
 
 /** No alternate save path: native execution only supplies this transaction's detached draft. */
 export async function prepareAbsNativeReconciliation(reconciler: ReturnType<typeof createAbsReconciler>,
-  options: AbsReconcileOptions, execute: AbsNativeExecutor, assertCurrent: () => void, assertScope = assertCurrent) {
+  options: AbsReconcileOptions, execute: AbsNativeExecutor, assertCurrent: () => void, assertScope = assertCurrent, initial?: AbsReconcileDraft) {
+  let partial = false;
+  const discover: AbsNativeExecutor = request => {
+    partial = !!request.hostCalls?.some(call => call.retainedId !== undefined);
+    return execute(request);
+  };
+  try {
+    return await prepareNativeDraft(reconciler, options, discover, assertCurrent, assertScope, initial);
+  } catch (error) {
+    // A dynamic field or generator can depend on a different root. Only
+    // discovery may fall back, once, in a new detached realm. Never retry
+    // verification, cancellation, stale revisions, timeouts or publication.
+    if (!partial || !canRediscoverNativeBindings(error)) throw error;
+    assertCurrent();
+    return prepareNativeDraft(reconciler, options, execute, assertCurrent, assertScope);
+  }
+}
+
+export function canRediscoverNativeBindings(error: unknown): boolean {
+  const failure = error as Partial<AbsSyncError> | undefined;
+  if (failure?.code === 'ABS_LIMIT') return failure.diagnostic?.capacity?.resource === 'requestCharacters';
+  return !!failure?.code && ['ABS_NATIVE_BINDING_INVALID', 'ABS_NATIVE_BINDING_CHANGED', 'ABS_GENERATION_FAILED',
+    'ABS_RUNTIME_SHAPE_UNSUPPORTED', 'ABS_FIELD_OPTION_INVALID', 'ABS_CONNECTION_INCOMPATIBLE',
+    'ABS_NATIVE_MODEL_PREPARATION', 'ABS_SYMBOL_MISSING', 'ABS_SYMBOL_TYPE_MISMATCH',
+    'ABS_NATIVE_UI_CONTRACT_CHANGED', 'ABS_NATIVE_CONFIGURATION_CONFLICT'].includes(failure.code);
+}
+
+async function prepareNativeDraft(reconciler: ReturnType<typeof createAbsReconciler>,
+  options: AbsReconcileOptions, execute: AbsNativeExecutor, assertCurrent: () => void, assertScope: () => void, initial?: AbsReconcileDraft) {
   const source = reconciler.source;
   const syntax = readAbsSyntax(source); // Reject a malformed document before replaying any library.
   const baseline = reconciler.snapshot();
@@ -33,6 +62,10 @@ export async function prepareAbsNativeReconciliation(reconciler: ReturnType<type
   const parseOptions = absSyntaxOptions(baseline.workspace, baseline.contracts, options);
   const readDefinitions = options.withSynchronousRead ?? (<T>(read: () => T) => read());
   const hostCalls: NonNullable<NativeCandidateRequest['hostCalls']> = retainedInactiveAbsCalls(baseline, syntax);
+  if (initial && !hostCalls.length && !options.variableCreation) {
+    const retained = readDefinitions(() => retainedRootBindings(baseline, source, syntax, initial, options));
+    for (const call of retained) hostCalls.push(call);
+  }
   const preserved = new Set(hostCalls.map(call => call.start));
   readDefinitions(() => { for (const { node } of walkAbsRawSyntax(syntax)) if (!preserved.has(node.start) && options.prepareBlock && options.hostPrepared?.(node.type)) {
     const fields = Object.fromEntries(node.parameters.filter(parameter => parameter.name && parameter.token)
@@ -58,13 +91,16 @@ export async function prepareAbsNativeReconciliation(reconciler: ReturnType<type
     if (options.declaration) readDefinitions(() => prepareAbsNativeModelInputs(syntax, state, options, modelRequestId));
     return state['variables'];
   };
-  assertCurrent();
+  assertScope();
   // These tentative inputs only unblock shape binding. Scope/identity/model
   // decisions remain with reconcileAbsDraft and replace this table below.
   let bootstrapVariables = bootstrap();
   const values = await captureAbsNativeValues(syntax, assertScope);
   const run = async (request: Omit<NativeCandidateRequest, 'steps'>) => {
-    assertCurrent();
+    // The executor captures the full live program after the last scheduling
+    // boundary, immediately before dispatch. Only private inputs are touched
+    // here. Recheck the full program on return before using any evidence.
+    assertScope();
     const result = await execute(request);
     if (options.checkpoint) await options.checkpoint();
     assertCurrent();
@@ -94,7 +130,7 @@ export async function prepareAbsNativeReconciliation(reconciler: ReturnType<type
   // The provisional tree is never externalized, loaded, persisted or used as a receipt.
   if (options.checkpoint) await options.checkpoint();
   const planned = await reconciler.draft({ ...options, nativeBinding: provisional });
-  assertCurrent();
+  assertScope();
   const identities = new Map(planned.identities.map(item => [item.start, item.id]));
   const binding = await bind(planned.identities, planned.workspace['variables'], provisional.creations ?? []);
   if (absJson(binding.syntax) !== absJson(provisional.syntax)
@@ -110,7 +146,7 @@ export async function prepareAbsNativeReconciliation(reconciler: ReturnType<type
   if (options.checkpoint) await options.checkpoint();
   const draft = await reconciler.draft({ ...options, nativeBinding: binding,
     newId: node => identities.get(node.start)! });
-  assertCurrent();
+  assertScope();
   if (absJson(draft.identities) !== absJson(planned.identities)) throw new AbsSyncError('ABS_NATIVE_BINDING_CHANGED', 'Native identity assignment changed.');
   if (absJson(draft.workspace['variables'] ?? []) !== absJson(planned.workspace['variables'] ?? [])) {
     throw new AbsSyncError('ABS_NATIVE_BINDING_CHANGED', 'Native declaration model planning changed.');
@@ -135,7 +171,7 @@ export async function prepareAbsNativeReconciliation(reconciler: ReturnType<type
   const candidate = await prepareAbsReconciledResources(source, draft, assertScope);
   if (options.checkpoint) await options.checkpoint();
   const materialized = await candidate.materialize();
-  assertCurrent();
+  assertScope();
   if (options.checkpoint) await options.checkpoint();
   orderAbsSharedRoots(materialized, baseline.document, candidate.contracts);
   const hydrated = indexAbsAbi(materialized);
