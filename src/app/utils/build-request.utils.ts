@@ -11,13 +11,15 @@ export function buildSourceStale(sourceReason: BuildSourceChange, detail: string
   return Object.assign(new Error(`BUILD_SOURCE_STALE: ${detail}`), { code: 'BUILD_SOURCE_STALE', sourceReason });
 }
 
-/** Result metadata is not configuration. Only during generator preparation may
- * its owned macro fields change; freeze all macro inputs again before launch. */
+/** The queued Blockly save can still be publishing its block usage index
+ * after writing the ABI. During generation keep guarding actual dependencies
+ * and local sources, then freeze the index and generator macros for launch. */
 export function buildManifestForGuard(text: string, preparingGenerator = false): unknown {
   const manifest = JSON.parse(text);
   delete manifest.codeHash;
   delete manifest.buildInfo;
   if (preparingGenerator) {
+    delete manifest.ailyBlocklyUsedLibraries;
     delete manifest.MACROS;
     delete manifest.ailyGeneratorMacros;
   }

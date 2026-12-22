@@ -62,4 +62,83 @@ describe('deep Blockly document canonical snapshots', () => {
     expect(text.match(/"type":/g)!.length).toBe(6001);
   });
 
+  it('keeps index order, escaped keys and native spacing across large dictionaries and output chunks', () => {
+    const data: Record<string, unknown> = Object.create(null);
+    for (let i = 700; i > 0; i--) data['key"\n' + i] = { b: -0, a: [i, true, {}, [], null, '中文😀'] };
+    for (const key of ['2', '10', '00', '01', '-0', '1e2', '4294967294', '4294967295', '4294967296', '__proto__']) {
+      data[key] = key;
+    }
+    expect(canonicalProjectJsonStringify(data)).toBe(canonicalJsonStringify(data));
+    expect(JSON.stringify(cloneProjectJson(data))).toBe(canonicalJsonStringify(data));
+    expect(stringifyProjectJson(data)).toBe(JSON.stringify(data));
+    expect(stringifyProjectJson(data, 2)).toBe(JSON.stringify(data, null, 2));
+  });
+
+  it('visits a proxy once per occurrence and preserves the distinct property read orders', () => {
+    const trace: string[] = [];
+    const source = new Proxy({ z: 0, '2': 2, '10': 10, a: 1 }, {
+      ownKeys() { trace.push('keys'); return ['z', '2', '10', 'a']; },
+      get(target, key) { trace.push(String(key)); return Reflect.get(target, key); },
+    });
+    expect(canonicalProjectJsonStringify(source)).toBe('{"2":2,"10":10,"a":1,"z":0}');
+    expect(trace.splice(0)).toEqual(['keys', '2', '10', 'a', 'z']);
+    cloneProjectJson(source);
+    expect(trace.splice(0)).toEqual(['keys', '10', '2', 'a', 'z']);
+    expect(stringifyProjectJson(source)).toBe('{"z":0,"2":2,"10":10,"a":1}');
+    expect(trace.splice(0)).toEqual(['keys', 'z', '2', '10', 'a']);
+    const clone = cloneBlocklyJson([source, source]);
+    expect(clone[0]).not.toBe(clone[1]);
+    expect(trace).toEqual([...Array(2)].flatMap(() => ['toJSON', 'keys', 'z', '2', '10', 'a']));
+    source.a = 4;
+    expect(canonicalProjectJsonStringify(source)).toContain('"a":4');
+  });
+
+  it('checks each ancestor of a long chain and forgets completed siblings', () => {
+    for (const depth of [3, 15, 16, 17, 100]) {
+      const root: any = {}, shared = { n: 1 };
+      let node = root;
+      for (let i = 0; i < depth; i++) node = node.n = {};
+      node['cycle~/'] = root;
+      for (const visit of [cloneProjectJson, cloneBlocklyJson, canonicalProjectJsonStringify, stringifyProjectJson]) {
+        expect(() => visit(root)).toThrowError(/Circular JSON object.*cycle~0~1/);
+      }
+      node['cycle~/'] = shared;
+      root.z = shared;
+      expect(canonicalProjectJsonStringify(root)).toBe(canonicalJsonStringify(root));
+      const result = cloneProjectJson(root);
+      let tail = result;
+      for (let i = 0; i < depth; i++) tail = tail.n;
+      expect(tail['cycle~/']).not.toBe(result.z);
+    }
+  });
+
+  it('rejects excess array length before any element probes and checks even empty containers', () => {
+    const large = new Proxy([], {
+      get(target, key) { return key === 'length' ? 2_000_000 : Reflect.get(target, key); },
+      has() { throw Error('unexpected element probe'); },
+    });
+    const empty = Object.create({ inherited: true });
+    for (const visit of [cloneProjectJson, canonicalProjectJsonStringify, stringifyProjectJson]) {
+      expect(() => visit(large)).toThrowError(/node limit/);
+      expect(() => visit({ bad: empty })).toThrowError(/Unsupported JSON object at \$\/bad/);
+    }
+    const seen: unknown[] = [];
+    const data = [{}, [], undefined];
+    expect(cloneBlocklyJson(data, value => seen.push(value))).toEqual([{}, [], null]);
+    expect(seen).toEqual([data, {}, [], undefined]);
+  });
+
+  it('accepts ordinary dictionaries from an iframe while refusing fabricated prototypes', () => {
+    const iframe = document.createElement('iframe');
+    document.body.appendChild(iframe);
+    try {
+      const other = iframe.contentWindow as any;
+      const data = other.JSON.parse('{"z":[],"a":{"b":1}}');
+      expect(canonicalProjectJsonStringify(data)).toBe('{"a":{"b":1},"z":[]}');
+      expect(cloneProjectJson(data)).toEqual({a: {b: 1}, z: []});
+      const fake = Object.create(Object.create(null, {constructor: {value: other.Object}}));
+      expect(() => cloneProjectJson(fake)).toThrowError(/Unsupported JSON object/);
+      expect(() => canonicalProjectJsonStringify(fake)).toThrowError(/Unsupported JSON object/);
+    } finally { iframe.remove(); }
+  });
 });

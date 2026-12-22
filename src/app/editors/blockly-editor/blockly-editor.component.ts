@@ -611,7 +611,10 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
     const loadLease = this.blocklyService.acquireWorkspaceEditLease();
     try {
       await this.ngZone.runOutsideAngular(() =>
-        this.blocklyService.loadProjectDocumentForOpen(projectDocument, loadLease, assertCurrent, this.projectService.isCloudBuild()));
+        this.blocklyService.loadProjectDocumentForOpen(projectDocument, loadLease, () => {
+          assertCurrent();
+          this.projectService.markBlocklyLoadProgress(projectPath);
+        }, this.projectService.isCloudBuild()));
       // Comments settle after rendering. Keep queued pointer/keyboard input out
       // of this frame gap: a drag can detach a child before /roots admission.
       await this.waitForNextFrame(session.signal);

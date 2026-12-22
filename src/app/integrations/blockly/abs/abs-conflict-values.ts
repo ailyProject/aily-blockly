@@ -9,6 +9,17 @@ export type AbsConflictValues = Record<
   ConflictValue
 >;
 
+export const maxMergeBatch = 16;
+/** The detached merge has no authority to issue resolution keys. Only the
+ * host can attach them after it captures the version of the live canvas. */
+export interface AbsMergeConflict {
+  field: string;
+  reason: string;
+  choiceAvailable: true;
+  conflictValues: AbsConflictValues;
+  resolutionKey?: string;
+}
+
 const limit = 384;
 const redacted = '[redacted]';
 const omitted = '[omitted]';
@@ -125,4 +136,33 @@ export function boundedConflictValues(
   } catch {
     return;
   }
+}
+
+/** Allow only a contiguous, bounded diagnostic. A worker sends no keys, a
+ * reviewed response must carry a distinct key for every advertised choice. */
+export function boundedMergeConflicts(
+  input: unknown,
+  first: { field?: string; reason?: string; resolutionKey?: string; choiceAvailable?: boolean },
+): AbsMergeConflict[] | undefined {
+  if (!Array.isArray(input) || !input.length || input.length > maxMergeBatch || !first.choiceAvailable) return;
+  const conflicts: AbsMergeConflict[] = [];
+  const fields = new Set<string>();
+  const keys = new Set<string>();
+  for (const item of input) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return;
+    const { field, reason, resolutionKey } = item;
+    if (item.choiceAvailable !== true || typeof field !== 'string' || !field.startsWith('/') || field.length > 256
+      || fields.has(field) || reason !== 'different-value-or-delete-edit') return;
+    if (first.resolutionKey !== undefined) {
+      if (typeof resolutionKey !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(resolutionKey) || keys.has(resolutionKey)) return;
+      keys.add(resolutionKey);
+    } else if (resolutionKey !== undefined) return;
+    const conflictValues = boundedConflictValues(item.conflictValues, field);
+    if (!conflictValues) return;
+    fields.add(field);
+    conflicts.push({ field, reason, choiceAvailable: true, conflictValues, ...(resolutionKey && { resolutionKey }) });
+  }
+  if (conflicts[0].field !== first.field || conflicts[0].reason !== first.reason
+    || conflicts[0].resolutionKey !== first.resolutionKey) return;
+  return conflicts;
 }

@@ -8,7 +8,7 @@ const { readProjectMode } = require('./project-companion');
 const { openProjectSyncStorage } = require('./project-sync-storage');
 const { mergeDependencies, LibraryDependencyConflicts, archiveDependencyResolution, digest, fault } = require('./library-dependency-conflicts');
 const { manifestInput, retainDerivedManifest } = require('./library-manifest-input');
-const { historyEnvironmentDigest, prepareHistoryLocalSources,
+const { historyEnvironmentDigest, historyRuntimeLibraries, prepareHistoryLocalSources,
   materializeHistoryLocalSources, verifyHistoryLocalSources } = require('./library-history-local-sources');
 
 const fields = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'];
@@ -256,8 +256,10 @@ class LibraryDependencies {
       const blocklyLibraryCheck = verified ? { fingerprint: blocklyLibraryFailureFingerprint(manifest), verified } : undefined;
       this.states.set(root, { base: prior?.base || disk, manifest, options: request.options || prior?.options, metadata: prior?.metadata || {},
         ...(blocklyLibraryCheck ? { blocklyLibraryCheck } : {}) });
-      // Even an unchanged pin needs to publish its lock when reify recovered a missing package.
-      if (!Object.keys(verified || {}).length && fields.every(field => same(manifest[field] || {}, disk[field] || {}))
+      // A local reimport can replace the version behind the same file: spec.
+      // Publish npm's lock for it and for missing packages recovered by reify.
+      if (!request.localSources && !Object.keys(verified || {}).length
+        && fields.every(field => same(manifest[field] || {}, disk[field] || {}))
         && same(manifest.ailyLocalLibrarySources, disk.ailyLocalLibrarySources) && !Object.keys(prior?.metadata || {}).length) this.states.delete(root);
       return this.status(root);
     }));
@@ -682,7 +684,10 @@ class LibraryDependencies {
         || saved.operation !== (request.operation || 'environment-configure')) {
         throw fault('LIBRARY_ENVIRONMENT_INVALID', 'The original environment request arguments changed.');
       }
-      return { ...this.status(root), environment: this.environment.observe(root, request.requestId), candidateApplied: false };
+      const required = saved.operation === 'history-environment'
+        ? historyRuntimeLibraries(root, saved, deps(JSON.parse(original.record.before['package.json'])),
+          deps(JSON.parse(saved.files['package.json'].content))) : {};
+      return { ...this.status(root), ...required, environment: this.environment.observe(root, request.requestId), candidateApplied: false };
     };
     return this.queue(project, root => (historySources && existing(root)) || this.locked(root, async assertCurrent => {
       const coderHistory = request?.operation === 'coder-history';
@@ -724,6 +729,8 @@ class LibraryDependencies {
         localSources = await prepareHistoryLocalSources(root, request.localSources, deps(manifest), assertCurrent);
         this.environment.assertHistorySourceAdmission(root, request.programRef, historyEnvironmentDigest(request), assertCurrent);
       }
+      const required = request.operation === 'history-environment'
+        ? historyRuntimeLibraries(root, request, deps(this.read(root)), deps(manifest), true) : {};
       if (!coderHistory)
         files['package.json'].content = retainDerivedManifest(files['package.json'].content, fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
       const restoreOnFailure = request.operation === 'environment-reconcile' && !request.programRef && !this.environment.owned.has(root);
@@ -786,7 +793,7 @@ class LibraryDependencies {
       this.states.delete(root);
       completed ??= this.environment.complete(root, assertCurrent);
       if (request.operation === 'environment-reconcile') this.blocklyLibraryFailures.delete(root);
-      return { ...this.status(root), environment: this.environment.observe(root, completed.requestId), candidateApplied: false };
+      return { ...this.status(root), ...required, environment: this.environment.observe(root, completed.requestId), candidateApplied: false };
     }));
   }
 

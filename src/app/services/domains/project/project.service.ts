@@ -1180,6 +1180,7 @@ export class ProjectService {
   private boardSwitchLifecycle: { projectPath: string; token: symbol } | null = null;
   private boardSwitchNotice?: { projectPath: string; messageId: string };
   private loadingBlocklyProjectPath = '';
+  private blocklyLoadProgress?: { at: number };
   private loadedBlocklyProjectPath = '';
   private blocklyProjectLoadFailure: { path: string; error: string; code?: string; blocklyProjectLoadNotice?: boolean } | null = null;
   private blocklyLibraryRuntimeRebuildTask: {
@@ -1262,9 +1263,17 @@ export class ProjectService {
       return;
     }
     this.loadingBlocklyProjectPath = projectPath;
+    this.blocklyLoadProgress = { at: Date.now() };
     this.loadedBlocklyProjectPath = '';
     this.blocklyProjectLoadFailure = null;
     this.stateSubject.next('loading');
+  }
+
+  /** Called only at real loader checkpoints, after the edit and project leases pass. */
+  markBlocklyLoadProgress(projectPath: string): void {
+    if (this.blocklyLoadProgress && this.loadingBlocklyProjectPath === projectPath) {
+      this.blocklyLoadProgress.at = Date.now();
+    }
   }
 
   markBlocklyProjectLoaded(projectPath: string): void {
@@ -3166,12 +3175,24 @@ export class ProjectService {
         }
       };
       const onAbort = () => finish(Object.assign(new Error('项目依赖准备已取消。'), { code: 'PROJECT_DEPENDENCY_CANCELLED' }));
-      const timeoutId = setTimeout(() => {
+      const started = Date.now();
+      const progress = this.isSameProjectPath(projectPath, this.loadingBlocklyProjectPath)
+        ? this.blocklyLoadProgress : undefined;
+      const idleLimit = 120_000;
+      const checkTimeout = () => {
+        if (settled) return;
+        // Loading a large graph can span several idle windows. Only the same
+        // open may extend its wait, and never beyond the overall deadline.
+        if (progress && progress === this.blocklyLoadProgress && this.stateSubject.value === 'loading') {
+          const remaining = Math.min(started + 300_000, progress.at + idleLimit) - Date.now();
+          if (remaining > 0) { timeoutId = setTimeout(checkTimeout, remaining); return; }
+        }
         const error = new Error(`项目加载超时: ${projectPath}`);
         this.markBlocklyProjectLoadFailed(projectPath, error.message);
         finish(error);
         console.warn('[ProjectService] project open completion timed out:', projectPath);
-      }, 120000);
+      };
+      let timeoutId = setTimeout(checkTimeout, idleLimit);
 
       if (session?.signal.aborted) { onAbort(); return; }
       session?.signal.addEventListener('abort', onAbort, { once: true });
@@ -5194,14 +5215,20 @@ export class ProjectService {
   async syncCurrentBoardConfig(session?: ProjectDependencySession): Promise<boolean> {
     try {
       if (session) this.assertProjectDependencySession(session);
-      if (this.isAilyCodeProject() && !await this.getBoardModule()) {
+      const coder = this.isAilyCodeProject();
+      if (coder && !await this.getBoardModule()) {
         this.currentBoardConfig = null;
         window['boardConfig'] = null;
         this.boardConfigUpdatedSubject.next(null);
         return false;
       }
-      const boardJson = await this.getBoardJson();
+      let boardJson = await this.getBoardJson();
       if (session) this.assertProjectDependencySession(session);
+      // 本地 SDK 可能在打开工程后才就绪。依赖同步时沿用打开工程的串口映射。
+      if (!coder && boardJson.cdcSerialPort?.length && !this.isCloudBuild()) {
+        boardJson = await this.resolveBoardConfigForRuntime(boardJson, null);
+        if (session) this.assertProjectDependencySession(session);
+      }
       this.currentBoardConfig = boardJson;
       window['boardConfig'] = boardJson;
       this.boardConfigUpdatedSubject.next(boardJson);
@@ -5342,18 +5369,23 @@ export class ProjectService {
         if (!readProfile) return undefined;
       }
       const profile = this.isCloudBuild() && readProfile ? await readProfile() : undefined;
-      const option = selectedOption ?? (profile ? getCloudBoardOptions(profile)['CDCOnBoot'] : undefined);
-      if (!option) {
-        return false;
-      }
-
       const rawBoardConfig = profile ? cloudBoardProperties(profile, boardName) : await this.getRawBoardsTxtConfig(boardName, optionalSdk);
       if (!rawBoardConfig) {
         return optionalSdk ? undefined : false;
       }
 
-      const cdcOnBootKey = `${boardName}.menu.CDCOnBoot.${option}.build.cdc_on_boot`;
-      return rawBoardConfig[cdcOnBootKey] === '1';
+      // 本地未保存选项时，菜单和 Builder 都采用 SDK 首项。开关取决于编译属性，不能猜选项 ID。
+      const option = selectedOption ?? (profile
+        ? getCloudBoardOptions(profile)['CDCOnBoot']
+        : this.extractMenuOptions(rawBoardConfig, 'CDCOnBoot')[0]?.data);
+      if (option !== undefined) {
+        const key = `${boardName}.menu.CDCOnBoot.${option}`;
+        const flag = rawBoardConfig[`${key}.build.cdc_on_boot`];
+        if (flag !== undefined) return flag === '1';
+        if (rawBoardConfig[key] === undefined) return false;
+      }
+      // 无菜单或有效选项没有覆盖基础属性时，沿用本地 SDK 的板级配置。
+      return !profile && rawBoardConfig[`${boardName}.build.cdc_on_boot`] === '1';
     } catch (error) {
       if ((error as any)?.code === 'PROJECT_DEPENDENCY_CANCELLED') throw error;
       console.warn('[ProjectService] failed to resolve CDCOnBoot state:', error);

@@ -2,6 +2,16 @@ import type * as Blockly from 'blockly';
 import type { NativeUiTasks } from './blockly-native-ui-tasks';
 import type { NativeGraphicsContext } from './blockly-native-graphics-context';
 
+/** WorkspaceAudio opens a physical audio device even for sounds:false. Use
+ * Blockly's no-audio initialization in this otherwise empty frame, restoring
+ * the browser API before any project code runs. */
+function injectSilentWorkspace(native: typeof Blockly, container: HTMLElement, options: Blockly.BlocklyOptions) {
+  const audio = Object.getOwnPropertyDescriptor(window, 'AudioContext');
+  if (audio?.configurable) Object.defineProperty(window, 'AudioContext', { configurable: true, value: undefined });
+  try { return native.inject(container, options); }
+  finally { if (audio?.configurable) Object.defineProperty(window, 'AudioContext', audio); }
+}
+
 /** Real Blockly graphics in the disposable candidate document, never the editor.
  * Animation frames use the same bounded, semantics-checked queue as UI timers;
  * there is no browser frame race or arbitrary asynchronous library completion. */
@@ -27,7 +37,7 @@ export function createNativeCandidateGraphics(native: typeof Blockly, tasks: Nat
   // Aily renderers consume these data-only icons when measuring a block. Use
   // the host's actual map, not reprocessed JSON or guessed library metadata.
   if (graphics) (window as any).__ailyBlockDefinitionsMap = new Map(structuredClone(graphics.blockIcons));
-  const workspace = native.inject(container, {
+  const workspace = injectSilentWorkspace(native, container, {
     ...(graphics ? { renderer: graphics.renderer, rendererOverrides: graphics.rendererOverrides ?? undefined,
       rtl: graphics.rtl, oneBasedIndex: graphics.oneBasedIndex,
       theme: native.Theme.defineTheme(graphics.theme.name, structuredClone(graphics.theme)) } : {}),
@@ -48,9 +58,11 @@ export function createNativeCandidateGraphics(native: typeof Blockly, tasks: Nat
 export function initializeNativeCandidateBlock(block: Blockly.Block): void {
   if (!block.workspace.rendered) return;
   const svg = block as Blockly.BlockSvg;
-  // Match native deserialization: no interactive neighbour bumping while a
-  // candidate is being constructed. Explicit connection checking stays native.
-  svg.setConnectionTracking(false);
-  svg.initSvg();
+  // Fields and mutators can have added connections since creation. Refresh
+  // only this block's visible connections, respecting native collapse rules.
+  for (const connection of svg.getConnections_(false)) connection.setTracking(false);
+  // A field validator can initialize and render its own connected shadow.
+  // Core initSvg is idempotent, but an extension wrapping it need not be.
+  if (!svg.initialized) svg.initSvg();
   svg.queueRender();
 }

@@ -1,0 +1,10 @@
+{
+  "extends": "./tsconfig.spec.json",
+  "include": [
+    "../src/app/tools/child-tool-host/chat-update.spec.ts",
+    "../src/app/tools/child-tool-host/child-tool-ai-run-state.spec.ts",
+    "../src/app/tools/subapp-update-ui-state.spec.ts",
+    "../src/app/services/integrations/subapps/child-tool-process.service.spec.ts",
+    "../src/**/*.d.ts"
+  ]
+}

@@ -47,6 +47,31 @@ function targetsLocalPackage(root, directory, spec) {
   } catch { return false; }
 }
 
+// Only new canonical dependencies and sources owned by this History step must
+// load. An unrelated missing library can still be repaired or removed later.
+function historyRuntimeLibraries(root, request, previous, target, preflight = false) {
+  if (request.operation !== 'history-environment' || request.programRef?.request?.operation !== 'history_restore') return {};
+  const supplied = new Set(Object.keys(request.localSources || {}).map(file => file.split('/').slice(0, 3).join('/')));
+  const required = [];
+  for (const [name, spec] of Object.entries(target)) {
+    const directory = `local-libraries/${name}`;
+    if (!directory.startsWith(sourcePrefix) || !packageName.test(directory.slice(sourcePrefix.length))
+      || !targetsLocalPackage(root, directory, spec)
+      || (!supplied.has(directory) && targetsLocalPackage(root, directory, previous[name]))) continue;
+    // Older agents may create the sources only after the program is committed.
+    // Reject before installing a dangling link or starting a dependency journal.
+    if (preflight && !supplied.has(directory)) {
+      for (const file of ['package.json', 'toolbox.json', 'block.json', 'generator.js']) {
+        if (!fs.statSync(path.join(root, directory, file), { throwIfNoEntry: false })?.isFile()) {
+          throw invalid(`Cannot restore ${name}: ${file} is missing from the local library. Update the History client and retry.`);
+        }
+      }
+    }
+    required.push(name);
+  }
+  return required.length ? { historyRuntimeLibraries: required } : {};
+}
+
 function readParent(access, relative, create = false) {
   let parent = access.root;
   for (const segment of relative.split('/').slice(0, -1)) {
@@ -235,5 +260,5 @@ function restoreHistorySourcePlan(plan, folder, assertCurrent) {
   }
 }
 
-module.exports = { historyEnvironmentDigest, prepareHistoryLocalSources, materializeHistoryLocalSources, verifyHistoryLocalSources,
+module.exports = { historyEnvironmentDigest, historyRuntimeLibraries, prepareHistoryLocalSources, materializeHistoryLocalSources, verifyHistoryLocalSources,
   historySourceRoots, planHistorySourceRollback, restoreHistorySourcePlan, recoveryConflict };

@@ -91,6 +91,10 @@ function publishCoderUploadState(config, inputs) {
     const firmware = captureFirmware(root);
     if (!firmware) return;
     const receipt = { version: 1, inputs, firmware };
+    // Native sketch libraries can be outside the Agent's project. Bind the
+    // host's verified inputs and firmware to the exact local compilation.
+    if (typeof config.buildRequestId === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(config.buildRequestId))
+        receipt.buildRequestId = config.buildRequestId;
     const target = receiptPath(root), temporary = `${target}.${randomUUID()}.tmp`;
     try {
         fs.writeFileSync(temporary, JSON.stringify(receipt), { flag: 'wx' });

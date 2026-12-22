@@ -20,6 +20,65 @@ describe('subapp prepared update UI state', () => {
     blocklyChatFingerprint: { inputHash: '1'.repeat(64), outputHash: '2'.repeat(64) },
   };
 
+  it('tracks the live card version through a background handoff and falls back after exit', async () => {
+    const previousApi = window['childToolSession'];
+    const app = { id: 'aily-chat', subapp: preparedSubapp };
+    const session = (version: string, running = true) => ({
+      toolId: app.id, running, refCount: 0, hostInfo: { runtimeConfig: { version } },
+    });
+    let changed: (rows: unknown[]) => void;
+    const remove = jasmine.createSpy('remove');
+    (window as any).childToolSession = {
+      list: async () => [session('0.1.32')],
+      onStateChanged: (listener: typeof changed) => {
+        changed = listener;
+        return remove;
+      },
+    };
+    const store = Object.create(AppStoreComponent.prototype) as any;
+    store.childToolProcess = new ChildToolProcessService(null, null);
+    store.cdr = { markForCheck: () => {} };
+    store.initTool = () => {};
+    try {
+      store.ngOnInit();
+      expect(store.getSubappDisplayVersion(app)).toBe('0.1.32');
+      changed([session('0.1.33')]);
+      await Promise.resolve();
+      expect(store.getSubappDisplayVersion(app)).toBe('0.1.33');
+      expect(app.subapp.installedVersion).toBe('0.1.32');
+      changed([session('0.1.33', false)]);
+      expect(store.getSubappDisplayVersion(app)).toBe('0.1.32');
+      expect(store.getSubappDisplayVersion({
+        id: 'other', subapp: { installed: false, availableVersion: '1.0.0' },
+      })).toBe('1.0.0');
+    } finally {
+      store.runtimeSubscription?.unsubscribe();
+      store.childToolProcess.ngOnDestroy();
+      window['childToolSession'] = previousApi;
+    }
+    expect(remove).toHaveBeenCalled();
+  });
+
+  it('uses the already running version when opening the store after a cold start', async () => {
+    const previousApi = window['childToolSession'];
+    (window as any).childToolSession = {
+      list: async () => [{ toolId: 'aily-chat', running: true, hostInfo: { runtimeConfig: newerChatConfig } }],
+      onStateChanged: () => () => {},
+    };
+    const processes = new ChildToolProcessService(null, null);
+    const store = Object.create(AppStoreComponent.prototype) as any;
+    store.childToolProcess = processes;
+    const subscription = processes.observeRunningVersions().subscribe(versions => store.runningVersions = versions);
+    try {
+      await Promise.resolve();
+      expect(store.getSubappDisplayVersion({ id: 'aily-chat', subapp: preparedSubapp })).toBe('0.1.34');
+    } finally {
+      subscription.unsubscribe();
+      processes.ngOnDestroy();
+      window['childToolSession'] = previousApi;
+    }
+  });
+
   it('shows restart in App Store only while an old version is open', () => {
     const store = Object.create(AppStoreComponent.prototype) as any;
     let runningVersion = '0.1.32';

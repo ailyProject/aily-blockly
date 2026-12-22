@@ -601,7 +601,10 @@ export class CompileService {
           const isolated = !isAilyCodeProject && window['builder']?.isolatedBuildExecutionVersion === 1;
           const executionConfig = isolated ? await window['builder'].prepareBuildExecution({ ...buildConfig, buildRequestId: options.requestId,
             executionRetryOf: this.activeExecutionConfig?.execution?.id },
-            undefined, options.preprocessOnly ? 'preprocess' : 'compile') : { ...buildConfig, sourceCapture };
+            undefined, options.preprocessOnly ? 'preprocess' : 'compile') : {
+              ...buildConfig, sourceCapture,
+              ...(isAilyCodeProject && !options.preprocessOnly ? { buildRequestId: options.requestId } : {}),
+            };
           this.activeExecutionConfig = executionConfig;
           if (this.cancelled && executionConfig.execution) window['builder'].cancelBuildExecution(executionConfig);
           const executionRoot = executionConfig.currentProjectPath;

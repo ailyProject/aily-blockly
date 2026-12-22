@@ -1311,6 +1311,44 @@ describe('Blockly compile and upload handoff', () => {
     expect(f.service.metrics.record.calls.allArgs()).toEqual([['compile_attempted'], ['build_succeeded']]);
   });
 
+  for (const change of ['usage', 'dependencies', 'ailyLocalLibrarySources']) {
+    it(`handles ${change} changes when the first library save finishes during build preparation`, async () => {
+      const f = compileFixture();
+      const name = '@aily-project/lib-aily-probe', dependency = 'file:local-libraries/' + name;
+      const manifest = { dependencies: { [name]: dependency }, ailyLocalLibrarySources: { [name]: '/source' } };
+      f.files.set('/project/package.json', JSON.stringify(manifest));
+      f.service.waitForAilyBuilderReady = async () => {
+        // The ABI is already saved. Its per-block usage index is published afterwards.
+        if (change === 'dependencies') manifest.dependencies[name] = 'file:other-library';
+        if (change === 'ailyLocalLibrarySources') manifest.ailyLocalLibrarySources[name] = '/other';
+        f.files.set('/project/package.json', JSON.stringify({ ...manifest,
+          ailyBlocklyUsedLibraries: { [name]: { version: dependency, blockTypes: ['aily_probe_check'], updatedAt: 123 } } }));
+      };
+      const { result } = await f.start();
+      if (change !== 'usage') {
+        expect(await result).toEqual(jasmine.objectContaining({ code: 'BUILD_SOURCE_STALE', sourceReason: 'inputs' }));
+        expect(f.service.cmdService.spawn).not.toHaveBeenCalled();
+        return;
+      }
+      expect(f.service.cmdService.spawn).toHaveBeenCalledTimes(1);
+      f.command.next({ type: 'close', code: 0 }); f.command.complete();
+      expect((await result).state).toBe('done');
+      expect(JSON.parse(f.files.get('/project/package.json')!).ailyBlocklyUsedLibraries[name].blockTypes).toEqual(['aily_probe_check']);
+    });
+  }
+
+  it('freezes the saved library index again after generator preparation', async () => {
+    const f = compileFixture();
+    f.service.writeCompileRequest.and.callFake(async () => {
+      const pkg = JSON.parse(f.files.get('/project/package.json')!);
+      f.files.set('/project/package.json', JSON.stringify({ ...pkg, ailyBlocklyUsedLibraries: {} }));
+      return '/request';
+    });
+    const { result } = await f.start();
+    expect(await result).toEqual(jasmine.objectContaining({ code: 'BUILD_SOURCE_STALE', sourceReason: 'inputs' }));
+    expect(f.service.cmdService.spawn).not.toHaveBeenCalled();
+  });
+
   it('keeps real board/configuration drift guarded during generator preparation', async () => {
     const f = compileFixture();
     f.service.runWithInteractiveProjectCode = async (_workspace: unknown, consume: any) => {

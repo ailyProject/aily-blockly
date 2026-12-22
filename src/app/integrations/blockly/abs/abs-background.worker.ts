@@ -3,6 +3,7 @@ import { encodeAbsProjection, decodeAbsProjection } from './abs-map-json';
 import { AbsBaselineStore, type AbsSyncStorageAccess, type AbsSyncStoragePort } from './abs-baseline-store';
 import { recoverAbsLocationMetadata } from './abs-baseline-recovery';
 import { mergeAbsStrictDocument } from './abs-strict-document-merge';
+import { serializeAbsFailure } from './abs-diagnostics';
 import { stringifyProjectJson } from '@domain/project/project-document-json';
 import { absJson, createAbsProjection, validateAbsProjection, type AbsProjectionContext } from './abs-identity-map';
 
@@ -49,7 +50,11 @@ addEventListener('message', async ({ data }: MessageEvent) => {
     if (['projection', 'loadCommitted'].includes(data.method)) value = encodeAbsProjection(value);
     else if (data.method === 'inspectCommitted' && value) value = { ...value, projection: encodeAbsProjection(value.projection) };
     postMessage({ type: 'result', id: data.id, json: value === undefined ? undefined : data.method === 'merge' ? stringifyProjectJson(value) : absJson(value) });
-  } catch (error) { postMessage({ type: 'result', id: data.id, error: failure(error) }); }
+  } catch (error) {
+    const detail = failure(error);
+    if (data.method === 'merge') detail.diagnostic = serializeAbsFailure(error).diagnostic;
+    postMessage({ type: 'result', id: data.id, error: detail });
+  }
 });
 
 addEventListener('messageerror', () => postMessage({ type: 'fatal', error: 'Background save input could not be read.' }));

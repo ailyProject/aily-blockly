@@ -1,8 +1,10 @@
 import { absJson } from './abs-json';
 import {
   absConflictValues,
+  maxMergeBatch,
   sensitiveAbsKey,
   type AbsConflictValues,
+  type AbsMergeConflict,
 } from './abs-conflict-values';
 import {
   AbsSyncError,
@@ -44,6 +46,8 @@ type Role =
   | 'order';
 
 export interface AbsStrictDocumentMergeOptions {
+  /** Only native import review can return a batch of independent choices. */
+  collectConflicts?: boolean;
   /** Host-captured schema only. Opaque payloads never imply model references.
    * Complete-page coverage for shared changes remains a host admission. */
   referenceContracts?: Readonly<Record<string, AbsProjectionContracts>>;
@@ -95,6 +99,7 @@ function staleResolution(): never {
 function mergeChoices(
   input: AbsStrictDocumentMergeOptions['resolutions'],
   graphs: Graph[],
+  collectConflicts: boolean,
 ) {
   const pending = new Map<string, NonNullable<typeof input>[number]>();
   if (input !== undefined && !Array.isArray(input)) staleResolution();
@@ -116,6 +121,18 @@ function mergeChoices(
     pending.set(option.field, option);
   }
 
+  const conflicts: AbsMergeConflict[] = [];
+  function refuseUnresolved() {
+    if (!conflicts.length) return;
+    const first = conflicts[0];
+    throw new AbsSyncError(
+      'ABS_DOCUMENT_MERGE_CONFLICT',
+      `The candidate overlaps current Working state at ${first.field}. Both versions are retained.`,
+      undefined,
+      [],
+      { ...first, conflicts },
+    );
+  }
   // A generic text literal may supply e.g. a Wi-Fi PASSWORD input. Walk its
   // actual owners on every side, including before a move to a different slot.
   function sensitive(path: string) {
@@ -146,19 +163,27 @@ function mergeChoices(
       const available = safe && path.length <= 256;
       const selected = pending.get(path);
       if (!selected && pending.size) staleResolution();
-      if (!selected)
-        return conflict(
-          path,
-          reason,
-          absConflictValues(old, now, next, sensitive(path)),
-          available,
-        );
+      if (!selected) {
+        const values = absConflictValues(old, now, next, sensitive(path));
+        if (!collectConflicts || !available) {
+          refuseUnresolved();
+          return conflict(path, reason, values, available);
+        }
+        conflicts.push({ field: path, reason, choiceAvailable: true, conflictValues: values });
+        if (conflicts.length === maxMergeBatch) refuseUnresolved();
+        // Traverse only the detached copies. Independent field values and
+        // exclusive insertions do not affect the remaining conflict paths.
+        // done() always rejects this speculative result before publication.
+        return 'current';
+      }
+      if (collectConflicts && pending.keys().next().value !== path) staleResolution();
       if (!available || selected.reason !== reason) staleResolution();
       pending.delete(path);
       return selected.choice;
     },
     done() {
       if (pending.size) staleResolution();
+      refuseUnresolved();
     },
   };
 }
@@ -523,7 +548,7 @@ export function mergeAbsStrictDocument<T>(
     desired = graph(target);
   if (before.kind !== live.kind || before.kind !== desired.kind)
     return conflict('', 'different-document-kind');
-  const choices = mergeChoices(options.resolutions, [before, live, desired]);
+  const choices = mergeChoices(options.resolutions, [before, live, desired], options.collectConflicts === true);
   resolveInsertions(before, live, desired, choices);
   const nodes = new Map<string, Node>(),
     rootIds = new Map<string, Set<string>>();

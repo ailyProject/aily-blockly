@@ -157,7 +157,7 @@ async function reconcileDraft(
     || nativeInstances.size + hostCalls.size !== newEntries.length
     || newEntries.some(({ node }) => {
       const hosted = hostCalls.get(node.start), native = nativeInstances.get(node.start);
-      return hosted ? !!native || hosted.type !== node.type || !hosted.preserveInactive && (!options.prepareBlock || !options.hostPrepared?.(node.type))
+      return hosted ? !!native || hosted.type !== node.type || !hosted.preserveInactive && !hosted.retainedId && (!options.prepareBlock || !options.hostPrepared?.(node.type))
         : !native || native.type !== node.type;
     }))) throw new AbsSyncError('ABS_NATIVE_BINDING_INVALID', 'Each call requires native evidence or a captured host preparation adapter.');
   const abiBlocks = indexAbsAbi(baseline.workspace);
@@ -165,6 +165,15 @@ async function reconcileDraft(
   const { matches, originalIds, identity } = await analysis.match(edited, sourceEdits, sourceEditOrigin, options.checkpoint);
   if (options.checkpoint) await options.checkpoint();
   const inactive = inactiveAbsSyntax(edited), beforeActivity = indexAbsBlockActivity(baseline.workspace);
+  for (const { node } of newEntries) {
+    const id = hostCalls.get(node.start)?.retainedId;
+    if (!id) continue;
+    const previous = matches.get(node);
+    if (!previous || originalIds.get(previous) !== id || inactive.has(node) || beforeActivity.get(id) !== true ||
+        !samePreservedAbsCall(previous, node, baseline.contracts.fields[id])) {
+      throw new AbsSyncError('ABS_NATIVE_BINDING_INVALID', 'Retained root binding no longer matches the original call.', node);
+    }
+  }
   for (const { node } of newEntries) if (hostCalls.get(node.start)?.preserveInactive) {
     const previous = matches.get(node), id = previous && originalIds.get(previous);
     if (!previous || !id || beforeActivity.get(id) !== false || !inactive.has(node) || !samePreservedAbsCall(previous, node)) {
