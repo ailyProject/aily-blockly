@@ -186,6 +186,121 @@ test('public library operations persist manifest and lockfile before returning a
   assert.deepEqual(['package.json', 'package-lock.json'].map(f.read), baseline);
 });
 
+async function localImportFixture(t) {
+  const f = await fixture(t);
+  f.write('project.abi', '{}');
+  const name = '@aily-project/lib-import', relative = `local-libraries/${name}`;
+  const installed = path.join(f.root, 'node_modules', name), canonical = path.join(f.root, relative);
+  const external = fs.mkdtempSync(path.join(os.tmpdir(), 'aily-import-source-'));
+  t.after(() => fs.rmSync(external, { recursive: true, force: true }));
+  // The library manager copies the selected folder before calling changeLibraries.
+  const select = (version, folder = '本地库 A') => {
+    const source = path.join(external, folder);
+    fs.mkdirSync(source, { recursive: true });
+    fs.writeFileSync(path.join(source, 'package.json'), JSON.stringify({ name, version }));
+    fs.writeFileSync(path.join(source, 'block.json'), '[]');
+    fs.writeFileSync(path.join(source, 'generator.js'), `// ${version}`);
+    fs.rmSync(canonical, { recursive: true, force: true });
+    fs.cpSync(source, canonical, { recursive: true });
+    return { action: 'install', packages: [`${name}@file:./${relative}`], options: { installLinks: false },
+      localSources: { [name]: source } };
+  };
+  return { ...f, name, relative, installed, canonical, select, sessions: new LibraryDependencySessions(f.api) };
+}
+
+test('Blockly local import persists the source mapping across undo, redo, replacement, removal and reinstall', async t => {
+  const { root, api, name, relative, installed, canonical, select, sessions, read } = await localImportFixture(t);
+  const first = select('1.0.0'), before = read('package-lock.json');
+  const { token } = await sessions.run('historyBegin', root, { packages: first.packages });
+  t.after(() => api.history.discard(root, token));
+  const assertInstalled = request => {
+    const manifest = JSON.parse(read('package.json')), lock = JSON.parse(read('package-lock.json'));
+    assert.equal(manifest.dependencies[name], `file:${relative}`);
+    assert.deepEqual(manifest.ailyLocalLibrarySources, request.localSources);
+    assert.deepEqual(lock.packages[''].dependencies, manifest.dependencies);
+    assert.equal(lock.packages[relative].version, JSON.parse(read(`${relative}/package.json`)).version);
+    assert.equal(fs.realpathSync(installed), fs.realpathSync(canonical));
+    assert.equal(read(`node_modules/${name}/generator.js`), fs.readFileSync(path.join(request.localSources[name], 'generator.js'), 'utf8'));
+    assert.deepEqual(api.environment.pending(root), []);
+  };
+  const install = async request => {
+    const result = await sessions.run('mutate', root, request);
+    assert.equal(result.environment.status, 'completed');
+    assert.equal(result.dirty, false);
+    assertInstalled(request);
+  };
+  await install(first);
+  assert.equal((await sessions.run('historyCommit', root, { token })).changed, true);
+  await sessions.run('historyRestore', root, { token, forward: false });
+  assert.equal(read('package-lock.json'), before);
+  assert.equal(api.read(root).ailyLocalLibrarySources, undefined);
+  assert.equal(fs.existsSync(installed), false);
+  assert.equal(read(`${relative}/generator.js`), '// 1.0.0');
+  await sessions.run('historyRestore', root, { token, forward: true });
+  assertInstalled(first);
+  await install(first);
+  await install(select('2.0.0')); // Same source path with updated package metadata.
+  const replacement = select('3.0.0', '本地库 B');
+  await install(replacement);
+  await sessions.run('mutate', root, { action: 'remove', packages: [name] });
+  assert.equal(api.read(root).ailyLocalLibrarySources?.[name], undefined);
+  assert.equal(fs.existsSync(installed), false);
+  await install(replacement);
+  const reopened = new LibraryDependencySessions(new LibraryDependencies());
+  assert.deepEqual((await reopened.run('status', root)).manifest.ailyLocalLibrarySources, replacement.localSources);
+});
+
+test('a failed Blockly local import restores the prior tree and permits a retry in the same manager', async t => {
+  const { root, api, relative, installed, select, sessions, read, write } = await localImportFixture(t);
+  const request = select('1.0.0'), inputs = ['package.json', 'package-lock.json', 'project.abi'];
+  const before = inputs.map(read);
+  write(`${relative}/src.7z`, 'invalid archive');
+  await assert.rejects(sessions.run('mutate', root, request), /解压失败/);
+  assert.equal(api.status(root).environment.status, 'restored');
+  assert.deepEqual(api.environment.pending(root), []);
+  assert.deepEqual(inputs.map(read), before);
+  assert.equal(fs.existsSync(installed), false);
+  assert.equal((await sessions.run('mutate', root, select('1.0.0'))).environment.status, 'completed');
+});
+
+test('cold recovery of a legacy Blockly import rejects competing writes before restoring only the interrupted installation', async t => {
+  const { root, api, name, relative, installed, select, sessions, read, write } = await localImportFixture(t);
+  const request = select('1.0.0');
+  const inputs = ['package.json', 'package-lock.json', 'node_modules/.package-lock.json', 'project.abi'];
+  const before = inputs.map(read);
+  require('node:child_process').execFileSync(process.execPath, [
+    path.join(__dirname, 'fixtures/interrupted-local-import.cjs'), root, JSON.stringify(request),
+  ], { timeout: 30000 });
+  const [pending] = api.environment.pending(root);
+  assert.deepEqual(pending.record.request.localSources, request.localSources);
+  assert.equal(pending.record.request.operation, 'library-change');
+  const published = inputs.map(read);
+  assert.deepEqual(JSON.parse(published[0]).ailyLocalLibrarySources, request.localSources);
+  const external = path.join(request.localSources[name], 'generator.js');
+  fs.writeFileSync(external, '// external edit');
+  write(`${relative}/generator.js`, '// project edit');
+  for (const [file, content] of [
+    ['package.json', { ...api.read(root), dependencies: { ...api.read(root).dependencies, [name]: '2.0.0' } }],
+    ['package-lock.json', { lockfileVersion: 3, packages: {} }],
+  ]) {
+    write(file, content);
+    const edited = inputs.map(read);
+    await assert.rejects(sessions.run('status', root), { code: 'LIBRARY_ENVIRONMENT_UNCERTAIN' });
+    assert.deepEqual(inputs.map(read), edited);
+    assert.ok(fs.existsSync(installed));
+    assert.equal(api.environment.pending(root).length, 1);
+    write(file, published[inputs.indexOf(file)]);
+  }
+  const { environment } = await sessions.run('status', root);
+  assert.deepEqual(environment, { status: 'restored', requestId: pending.record.requestId });
+  assert.deepEqual(inputs.map(read), before);
+  assert.deepEqual(api.environment.pending(root), []);
+  assert.equal(fs.lstatSync(installed, { throwIfNoEntry: false }), undefined);
+  assert.equal(fs.readFileSync(external, 'utf8'), '// external edit');
+  assert.equal(read(`${relative}/generator.js`), '// project edit');
+  assert.equal((await sessions.run('mutate', root, request)).environment.status, 'completed');
+});
+
 test('Windows Coder requests share one transaction across drive and directory casing',
   { skip: process.platform !== 'win32' }, async t => {
     const f = await fixture(t), sessions = new LibraryDependencySessions(f.api);

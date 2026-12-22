@@ -6,7 +6,127 @@ const { createRequire } = require('node:module');
 const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
-const { acquireOwner } = require('../../electron/child-tool-session-leases');
+const { acquireOwner, releaseOwner } = require('../../electron/child-tool-session-leases');
+const { prepareIdleChatRestart } = require('../../electron/child-tool-session-process');
+
+const idleHealth = { ok: true, state: 'ready', agent: { openSessions: 4, streamingSessions: 0 } };
+const idleReceipt = { ok: true, idleRestartVersion: 1 };
+const chatUrl = 'http://127.0.0.1:4100/?token=local%2Btoken';
+const reply = (body, status = 200) => ({ status, json: async () => body });
+
+function chatHarness() {
+  const harness = createHarness();
+  const session = harness.register('chat-stream', 'aily-chat');
+  session.hostInfo.url = chatUrl;
+  session.hostInfo.persistent = true;
+  const request = { toolId: 'aily-chat', streamId: session.streamId, leaseId: 'panel', onlyIfIdle: true };
+  const restart = (overrides = {}) => harness.api.restartChildToolSession({ ...request, ...overrides }, 1);
+  const calls = [], stops = [];
+  harness.fetch = async (url, options) => {
+    calls.push({ url: String(url), options });
+    return reply(url.pathname === '/health' ? { ...idleHealth, ...idleReceipt } : idleReceipt);
+  };
+  harness.stop = async current => { stops.push(current.streamId); return true; };
+  return { harness, session, restart, calls, stops };
+}
+
+test('idle Chat update probes the registered process and reserves idle state without passing its token in the URL', async () => {
+  const { session, restart, calls, stops } = chatHarness();
+  acquireOwner(session, 1, 'panel');
+  assert.equal((await restart({ url: 'http://127.0.0.1:9999/?token=wrong' })).success, true);
+  assert.deepEqual(calls.map(call => call.url), ['http://127.0.0.1:4100/health', 'http://127.0.0.1:4100/api/prepare-update']);
+  assert.ok(calls.every(({ options }) => options.redirect === 'error' && options.cache === 'no-store'));
+  assert.equal(calls[0].options.headers, undefined);
+  assert.equal(calls[1].options.method, 'POST');
+  assert.equal(calls[1].options.headers.Authorization, 'Bearer local+token');
+  assert.deepEqual(stops, ['chat-stream']);
+});
+
+test('an unowned persistent legacy Chat can update only after a positive idle snapshot', async () => {
+  const { harness, restart, stops } = chatHarness();
+  const attempts = [];
+  harness.fetch = async url => { attempts.push(url.pathname); return reply(idleHealth); };
+  assert.equal((await restart({ leaseId: '' })).success, true);
+  assert.deepEqual(attempts, ['/health']);
+  assert.deepEqual(stops, ['chat-stream']);
+});
+
+test('automatic restart requires an exact stream and exclusive ownership, even with a shared restart flag', async () => {
+  const { session, restart, calls, stops } = chatHarness();
+  acquireOwner(session, 1, 'panel');
+  for (const invalid of [{ streamId: '' }, { streamId: 'stale' }, { leaseId: 'other' }, { restartShared: true }]) {
+    assert.equal((await restart(invalid)).success, false);
+  }
+  acquireOwner(session, 2, 'standalone');
+  assert.equal((await restart()).reason, 'shared-runtime-in-use');
+  assert.equal((await restart({ restartShared: true })).success, false);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(stops, []);
+});
+
+test('a busy, failed or ambiguous idle check never reaches the process stopper or downgrades to legacy checks', async () => {
+  const { harness, session, restart, stops } = chatHarness();
+  const modern = reply({ ...idleHealth, ...idleReceipt });
+  for (const responses of [
+    [reply({ ...idleHealth, agent: { streamingSessions: 1 } })], [reply({ ...idleHealth, agent: {} })],
+    [reply({ ...idleHealth, agent: { streamingSessions: '0' } })], [reply({ ...idleHealth, state: 'starting' })],
+    [reply({ ...idleHealth, ok: false })], [reply(idleHealth, 500)], [reply({ ...idleHealth, idleRestartVersion: 2 })],
+    [modern, reply(idleReceipt, 409)], [modern, reply({ ok: false, idleRestartVersion: 1 })],
+    [modern, reply({ ok: true })], [modern, reply({ ok: true, idleRestartVersion: 2 })], [modern], [],
+  ]) {
+    harness.fetch = async () => {
+      if (!responses.length) throw new Error('offline');
+      return responses.shift();
+    };
+    assert.equal((await restart()).reason, 'chat-not-idle');
+    assert.equal(harness.api.childToolSessions.get('aily-chat'), session);
+  }
+  assert.deepEqual(stops, []);
+  assert.equal(harness.messages.length, 0);
+});
+
+test('Chat idle checks restrict the endpoint and bound the time spent waiting for the complete response', async () => {
+  let called = false;
+  for (const url of ['invalid', 'https://127.0.0.1:4100/', 'http://127.0.0.1/', 'http://localhost:4100/',
+    'http://user@127.0.0.1:4100/', 'http://192.0.2.1:4100/']) {
+    assert.equal(await prepareIdleChatRestart(url, () => true, { fetchImpl: () => { called = true; } }), false);
+  }
+  assert.equal(called, false);
+  const health = reply({ ...idleHealth, ...idleReceipt });
+  assert.equal(await prepareIdleChatRestart('http://127.0.0.1:4100/', () => true, { fetchImpl: async () => health }), false);
+  const pending = new Promise(() => {});
+  for (const fetchImpl of [() => pending, async url => url.pathname === '/health' ? health : { status: 200, json: () => pending }]) {
+    assert.equal(await prepareIdleChatRestart(chatUrl, () => true, { fetchImpl, timeoutMs: 10 }), false);
+  }
+});
+
+test('a lease, process or shutdown change during either Chat check invalidates the automatic restart', async () => {
+  for (const endpoint of ['/health', '/api/prepare-update']) {
+    for (const change of ['owner', 'brief-owner', 'exit', 'missing-process', 'new-pid', 'replacement', 'quit']) {
+      const { harness, session, restart, stops, calls } = chatHarness();
+      acquireOwner(session, 1, 'panel');
+      const fetch = harness.fetch;
+      harness.fetch = async (url, options) => {
+        if (url.pathname === endpoint) {
+          if (change === 'owner') acquireOwner(session, 2, 'another-window');
+          if (change === 'brief-owner') {
+            acquireOwner(session, 2, 'another-window');
+            releaseOwner(session, 2, 'another-window');
+          }
+          if (change === 'exit') harness.exit({ streamId: session.streamId, expected: false });
+          if (change === 'missing-process') harness.active = [];
+          if (change === 'new-pid') harness.active[0].pid++;
+          if (change === 'replacement') harness.register('replacement', 'aily-chat');
+          if (change === 'quit') harness.api.beginWindowShutdown();
+        }
+        return fetch(url, options);
+      };
+      assert.equal((await restart()).reason, 'chat-not-idle', endpoint + change);
+      assert.equal(calls.length, endpoint === '/health' ? 1 : 2);
+      assert.deepEqual(stops, []);
+    }
+  }
+});
 
 test('concurrent shared restarts stop once and broadcast an expected exit to all windows', async () => {
   const harness = createHarness();
@@ -155,7 +275,7 @@ function createHarness() {
   };
   const module = { exports: {} };
   vm.runInNewContext(fs.readFileSync(file, 'utf8') + `
-    module.exports.testApi = { childToolSessions, listChildToolSessions, isChildToolSessionAlive, stopChildToolSessionProcess, restartChildToolSession, installChatFrameIsolation };
+    module.exports.testApi = { childToolSessions, listChildToolSessions, isChildToolSessionAlive, stopChildToolSessionProcess, restartChildToolSession, installChatFrameIsolation, beginWindowShutdown };
   `, {
     module,
     require: id => {
@@ -166,6 +286,7 @@ function createHarness() {
         onCmdProcessExit: listener => { harness.exit = listener; },
       };
       if (id === './child-tool-session-process') return {
+        prepareIdleChatRestart: (url, isCurrent) => prepareIdleChatRestart(url, isCurrent, { fetchImpl: harness.fetch }),
         stopChildToolSessionProcess: (...args) => harness.stop(...args),
       };
       return localRequire(id);
@@ -173,9 +294,9 @@ function createHarness() {
     process, console, URL, clearTimeout, setTimeout, __dirname: path.dirname(file),
   }, { filename: file });
   harness.api = module.exports.testApi;
-  harness.register = streamId => {
+  harness.register = (streamId, toolId = 'fixture') => {
     const session = { streamId, hostInfo: { pid: process.pid }, owners: new Map(), releaseTimer: null };
-    harness.api.childToolSessions.set('fixture', session);
+    harness.api.childToolSessions.set(toolId, session);
     harness.active = [{ streamId, pid: process.pid }];
     return session;
   };

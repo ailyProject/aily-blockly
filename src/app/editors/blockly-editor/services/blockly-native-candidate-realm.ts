@@ -108,7 +108,9 @@ export function installNativeCandidateRealm(): void {
       assertRegistration();
       register(definitions);
       for (const definition of definitions) {
-        declarations.set(definition.type, structuredClone(definition));
+        // Only discovery consumes the detached declarations. Keep init and
+        // per-instance method wrappers identical to the editor in both passes.
+        if (!request.verify) declarations.set(definition.type, structuredClone(definition));
         observer.observeNativeBlockDefinition(native.Blocks[definition.type]);
       }
     };
@@ -198,8 +200,8 @@ export function installNativeCandidateRealm(): void {
       const models = new NativeCandidateModels(workspace, request.variables);
       if (!request.verify) models.load();
       const execution = new NativeCandidateWorkspace(native, workspace, observer, assertClean, models, request.creations, declarations);
-      progress('binding');
       if (!request.verify) {
+        progress('binding');
         // Hosted calls have no native instance in discovery; explicit block info
         // is likewise only a fragment. Neither may announce a complete project
         // to library cleanup listeners while retaining its full model table.
@@ -208,12 +210,16 @@ export function installNativeCandidateRealm(): void {
       }
       const binding = request.abs !== undefined ? bindNativeAbs(request.abs!, execution, declarations, request.identities, values.materialize, request.hostCalls,
         request.modelRequestId && generator
-          ? { generator, requestId: request.modelRequestId, retainedCalls: request.retainedModelCalls, retainedIds: request.retainedModelIds } : undefined) : undefined;
+          ? { generator, requestId: request.modelRequestId, retainedCalls: request.retainedModelCalls, retainedIds: request.retainedModelIds,
+            onStart: () => progress('models') } : undefined) : undefined;
       const inspect = request.inspect && prepareNativeBlockInspection(execution, declarations, request.inspect);
       if (!request.verify && !binding) for (const operation of request.blocks) execution.create(operation);
       if (!request.verify) {
         construction!.prepare();
         progress('views');
+        // Let the host deliver completed binding/model progress before the next
+        // synchronous SVG batch. Only host scheduling may run at this boundary.
+        if (binding) { await yieldUi(); assertClean(); }
         execution.initializeViews();
         await comments.drain();
         await construction!.finishCooperatively(yieldUi, assertClean);

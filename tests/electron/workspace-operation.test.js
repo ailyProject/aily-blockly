@@ -103,6 +103,80 @@ test('oversized requests use a verified private file and cannot select an arbitr
   await refused({});
 });
 
+test('Electron reads a large transfer created by a separate Node runtime exactly once', async t => {
+  const fs = require('node:fs/promises');
+  const path = require('node:path');
+  const directory = await fs.mkdtemp(path.join(require('node:os').tmpdir(), 'aily-workspace-'));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const bytes = 768 * 1024 + 1;
+  const request = { ...commit, params: { ...commit.params, abs: '' } };
+  request.params.abs = 'a'.repeat(bytes - Buffer.byteLength(JSON.stringify(request)));
+  const body = JSON.stringify(request);
+  await fs.writeFile(path.join(directory, 'request.json'), body, { mode: 0o600 });
+  const transfer = { name: path.basename(directory), bytes, requestHash: createHash('sha256').update(body).digest('hex') };
+  const script = `
+    const { dispatchWorkspace } = require('./workspace-operation');
+    const assert = require('node:assert/strict');
+    const transfer = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+    let calls = 0;
+    dispatchWorkspace(process.cwd(), { version: 1, transfer }, (operation, params) => {
+      assert.equal(operation, 'abs_apply');
+      assert.equal(params.abs.length, ${request.params.abs.length});
+      calls++;
+      return { ok: false };
+    }).then(result => {
+      assert.equal(calls, 1);
+      assert.equal(result.workspace.requestHash, transfer.requestHash);
+    }).catch(error => { console.error(error); process.exitCode = 1; });
+  `;
+  require('node:child_process').execFileSync(require('electron'), ['-e', script], {
+    cwd: path.dirname(require.resolve('../../electron/workspace-operation')), windowsHide: true,
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, input: JSON.stringify(transfer), timeout: 15000,
+  });
+});
+
+test('Windows transfer accepts an omitted path volume only for a stable file and descriptor', async () => {
+  const fs = require('node:fs');
+  const source = fs.readFileSync(require.resolve('../../electron/workspace-operation'), 'utf8');
+  const data = Buffer.from(JSON.stringify(commit));
+  const transfer = { name: 'aily-workspace-ABC123', bytes: data.length, requestHash: createHash('sha256').update(data).digest('hex') };
+  const identity = { dev: 37n, ino: 2n ** 58n + 1n, size: BigInt(data.length), nlink: 1n,
+    birthtimeNs: 1n, mtimeNs: 5n, ctimeNs: 6n, isFile: () => true };
+  async function probe(pathChange = {}, descriptorChange = {}, platform = 'win32') {
+    let names = 0, handles = 0, closed = false, calls = 0;
+    const access = {
+      lstat: async (file, options) => {
+        if (!file.endsWith('request.json')) return { isDirectory: () => true };
+        assert.equal(options.bigint, true);
+        return { ...identity, dev: 0n, ...(names++ ? pathChange : {}) };
+      },
+      open: async () => ({
+        stat: async options => {
+          assert.equal(options.bigint, true);
+          return { ...identity, ...(handles++ ? descriptorChange : {}) };
+        },
+        readFile: async () => data,
+        close: async () => { closed = true; },
+      }),
+    };
+    const context = { module: {}, process: { platform }, Buffer,
+      require: name => name === 'node:fs/promises' ? access : require(name) };
+    require('node:vm').runInNewContext(source, context);
+    const result = await context.module.exports.dispatchWorkspace(__dirname, { version: 1, transfer },
+      () => { calls++; return { ok: false }; });
+    assert.equal(closed, true);
+    if (!calls) assert.equal(result.code, 'WORKSPACE_REQUEST_INVALID');
+    return calls;
+  }
+  assert.equal(await probe(), 1);
+  assert.equal(await probe({}, {}, 'linux'), 0);
+  for (const changed of [{ ino: identity.ino + 1n }, { dev: 38n }, { ctimeNs: 7n },
+    { birthtimeNs: 2n }, { mtimeNs: 9n }, { nlink: 2n }, { size: 0n }, { isFile: () => false }]) {
+    assert.equal(await probe(changed), 0);
+    assert.equal(await probe({}, changed), 0);
+  }
+});
+
 test('Coder requests bind original input and scope without selecting the Blockly adapter', async () => {
   const request = { ...base, action: 'commit', resource: 'coder.buffer', params: { file: 'src/main.cpp' } };
   const result = await dispatchWorkspace(__dirname, request, (op, input, context) => {

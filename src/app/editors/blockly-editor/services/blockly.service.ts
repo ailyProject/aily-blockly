@@ -22,6 +22,7 @@ import { nativeFieldOrder } from '../../../integrations/blockly/abs/abs-native-f
 import { nativeLoadedStateView, withNativeStateLoading } from './blockly-native-state-loading';
 import { beginNativeFieldDependencies } from './blockly-native-field-dependencies';
 import { BlocklyCommentLoading } from './blockly-comment-loading';
+import { prepareBlocklyStatementInsertion } from './blockly-statement-insertion';
 import { prepareBlocklyLiteralUpdate } from './blockly-literal-update';
 import { sameAbsProgram } from '../../../integrations/blockly/abs/abs-program-state';
 import { loadAbsWorkspaceInChunks, withPreviousAbsViewport } from '../../../integrations/blockly/abs/abs-chunk-loader';
@@ -1096,8 +1097,10 @@ export class BlocklyService {
     const normalized = normalizeBlocklyOwnership(document, captureBlocklyRootClassifier(null, Blockly.Blocks));
     // Only the same-workspace ABS writer supplies a checkpoint. Ordinary open,
     // restore, library replay and page navigation must recreate native instances.
-    const update = previous && !rootOrder ? prepareBlocklyLiteralUpdate(workspace, previous, normalized) : undefined;
-    if (previous && workspace.getAllBlocks(false).length >= 1000) {
+    const largeEdit = previous && workspace.getAllBlocks(false).length >= 1000;
+    const insert = largeEdit && !rootOrder ? prepareBlocklyStatementInsertion(workspace, previous, normalized) : undefined;
+    const update = previous && !rootOrder && !insert ? prepareBlocklyLiteralUpdate(workspace, previous, normalized) : undefined;
+    if (largeEdit) {
       await yieldToBrowser();
       check();
     }
@@ -1107,11 +1110,17 @@ export class BlocklyService {
     check();
     this.applyProjectDocument(normalized, false);
     await this.loadActivePageIntoWorkspace(owner, rootOrder, async (state, large) => {
-      if (update) {
+      if (insert || update) {
         check();
         Blockly.Events.disable();
         try {
-          update();
+          if (insert) {
+            const definitions = this.captureDeclarativeBlockDefinitions();
+            const load = () => insert(block => nativeFieldOrder(block, definitions));
+            if (definitions.withSynchronousLoad) definitions.withSynchronousLoad(load);
+            else load();
+            definitions.assertCurrent();
+          } else update!();
           captureCustomFunctionRegistration(Blockly.Blocks)?.prepareSerialization(workspace, true);
           this.functionView?.loaded();
         } finally { Blockly.Events.enable(); }

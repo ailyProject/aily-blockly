@@ -13,6 +13,7 @@ import { ToolContainerComponent } from '../../components/tool-container/tool-con
 import { ChildToolConfig, getChildToolConfig, isAppAvailableForApplication } from '../../configs/tool.config';
 import { AILY_CODER_EDITOR_SUBAPP_ID } from '../../configs/required-subapp.config';
 import {
+  ChatUpdateService,
   ChildToolHostInfo,
   ChildToolProcessService,
   type ChildToolRuntimeSnapshot,
@@ -193,6 +194,8 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
   private aiOperationStateScope = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
   private aiOperationProtocol?: ChildAiOperationState;
   private aiOperationVersion2 = false;
+  private stopChatUpdateWatch?: () => void;
+  private aiSnapshotKnown = false;
   private aiLegacyRunning = false;
   private aiLegacyRunSessionId = '';
   private aiLegacyStopping = false;
@@ -230,6 +233,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
     platformService: PlatformService,
     private serialService: SerialService,
     private operationFailures: OperationFailureNoticeService,
+    private chatUpdates: ChatUpdateService,
   ) {
     this.standaloneWinBtns = platformService.isWindows()
       ? ['go-main', 'minimize', 'maximize', 'close']
@@ -332,12 +336,20 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
     return this.isAilyChatTool();
   }
 
+  get switchingChatVersion(): boolean {
+    return this.isAilyChatTool() && this.processService?.chatUpdateInProgress === true;
+  }
+
   get showSubappVersionAction(): boolean {
-    const updateState = this.currentSubappCatalogItem?.updateStatus.state;
-    return !!this.currentSubappCatalogItem
-      && (this.subappUpdateInProgress
+    const item = this.currentSubappCatalogItem;
+    const updateState = item?.updateStatus.state;
+    const alreadyRunning = this.isAilyChatTool() && this.hostStatus === 'ready'
+      && !!item?.updateStatus.targetVersion && item.updateStatus.targetVersion === this.childVersion;
+    return !!item
+      && (this.switchingChatVersion
+        || this.subappUpdateInProgress
         || this.subappRestartInProgress
-        || (updateState !== undefined && updateState !== 'current')
+        || (!alreadyRunning && updateState !== undefined && updateState !== 'current')
         || this.isSubappRestartRequired);
   }
 
@@ -346,7 +358,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
       const progress = this.subappUpdateProgress > 0 ? ` ${this.subappUpdateProgress}%` : '';
       return `${this.translate.instant('APP_STORE.INSTALLING_UPDATE')}${progress}`;
     }
-    if (this.subappRestartInProgress) {
+    if (this.switchingChatVersion || this.subappRestartInProgress) {
       return this.translate.instant('APP_STORE.RESTARTING');
     }
     if (this.isSubappRestartRequired) {
@@ -391,6 +403,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
   get subappVersionActionBusy(): boolean {
     const state = this.currentSubappCatalogItem?.updateStatus.state;
     return this.subappUpdateInProgress
+      || this.switchingChatVersion
       || this.subappRestartInProgress
       || (state === 'available' && !!this.currentSubappCatalogItem?.updatePolicy)
       || state === 'downloading'
@@ -451,6 +464,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
 
   ngOnDestroy(): void {
     this.initialized = false;
+    this.stopChatUpdateWatch?.();
     this.closedNavigationListenerCleanup?.();
     this.closedNavigationListenerCleanup = null;
     this.serialPortSubscription?.unsubscribe();
@@ -769,6 +783,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
 
   private async initTool(): Promise<void> {
     await this.subappManager.initialize();
+    if (!this.initialized) return;
     const nextToolId = this.resolveToolId();
     if (!nextToolId) {
       this.showConfigError('Child tool id is missing');
@@ -803,6 +818,9 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
 
     this.config = config;
     this.resolvedToolId = config.id;
+    this.stopChatUpdateWatch?.();
+    this.stopChatUpdateWatch = this.isAilyChatTool()
+      ? this.chatUpdates.watch(() => this.confirmChatIdle()) : undefined;
     if (this.isAilyChatTool() && !this.resolveHostWorkspace()) {
       const revision = this.projectService.projectViewRevision;
       const hint = await window['projectLock']?.closedNavigationSession?.().catch(() => null);
@@ -811,8 +829,9 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
     }
     this.refreshAiOperationNotice();
     const catalogItemAtOpen = this.subappManager.state.apps.find(item => item.toolId === config.id);
-    const verifiesLocalChatRelease = this.isAilyChatTool() && !this.configService.isCoderProduct();
-    this.deferPreparedUpdateOnInitialLaunch = !verifiesLocalChatRelease && catalogItemAtOpen?.installed === true
+    // Both products select the newest ready Chat at dispatch, even if the
+    // startup catalog was stale when the panel opened.
+    this.deferPreparedUpdateOnInitialLaunch = !this.isAilyChatTool() && catalogItemAtOpen?.installed === true
       && catalogItemAtOpen.updatePolicy?.install === 'next-launch'
       && catalogItemAtOpen.updateStatus.state !== 'ready'
       && catalogItemAtOpen.updateStatus.ready !== true;
@@ -1409,7 +1428,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
     if (!this.isAilyChatTool()) {
       return { ok: false, accepted: false, reason: 'unsupported-tool' };
     }
-    if (this.runtimeRecoveryScheduled || this.restartTask) {
+    if (this.runtimeRecoveryScheduled || this.restartTask || this.switchingChatVersion) {
       return { ok: true, accepted: true, reason: 'already-in-progress' };
     }
 
@@ -1576,6 +1595,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
     this.aiOperationStateScope = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
     this.aiOperationProtocol?.reset(this.aiOperationStateScope, !!retain);
     this.aiOperationVersion2 = !!retain;
+    this.aiSnapshotKnown = false;
     this.aiLegacyRunning = false;
     this.aiLegacyRunSessionId = '';
     this.aiLegacyStopping = false;
@@ -2247,6 +2267,25 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
     };
   }
 
+  private async confirmChatIdle(): Promise<boolean> {
+    const remote = this.remoteApi;
+    const idle = () => this.initialized && this.acquired && this.isAilyChatTool()
+      && this.hostStatus === 'ready' && this.frameLoaded && this.penpalState === 'connected'
+      && !this.closing && !this.restartTask && !this.runtimeRecoveryScheduled && !this.beforeCloseTask && !this.subappVersionActionBusy
+      && !this.uiHealthFailed && !this.pendingExternalInputSignals.length && !this.blocklyService.aiOperationWriting
+      && this.aiSnapshotKnown && !this.ailyChatOperationActive && !this.aiLegacyRunning
+      && !this.aiOperationProtocol?.selected && remote === this.remoteApi;
+    // beforeClose('restart') explicitly aborts turns. Only use read-only evidence here.
+    if (!idle() || typeof remote?.healthCheck !== 'function') return false;
+    try {
+      const result = await this.withTimeout<{ ok?: boolean; canRestartForUpdate?: boolean }>(remote.healthCheck(), 2000);
+      return result?.ok === true && (result.canRestartForUpdate === undefined || result.canRestartForUpdate === true)
+        && idle();
+    } catch {
+      return false;
+    }
+  }
+
   private reportAiOperationState(payload: unknown = {}, scope = this.aiOperationStateScope): Record<string, unknown> {
     if (!this.isAilyChatTool()) {
       return { ok: false, message: 'AI operation state is only available to aily Chat' };
@@ -2256,8 +2295,10 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
     if (value['version'] === 2) {
       this.aiOperationProtocol ??= new ChildAiOperationState(this.aiOperationStateScope);
       const acknowledgement = this.aiOperationProtocol.apply(value);
-      if (acknowledgement['ok'] !== true || acknowledgement['applied'] !== true) return acknowledgement;
+      if (acknowledgement['ok'] !== true) this.aiSnapshotKnown = false;
+      if (acknowledgement['applied'] !== true) return acknowledgement;
       this.aiOperationVersion2 = true;
+      this.aiSnapshotKnown = true;
       const state = this.aiOperationProtocol;
       this.aiOperationRegistry.setActive(`child-chat-run:${this.hostContextId}`, state.hasRunning, {
         projectPath: this.projectService.currentProjectPath, sessionId: state.selected?.owner.sessionId,
@@ -2284,6 +2325,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
     }
     // Legacy clients retain their one surface/session scope. Do not retire a
     // different owner, or mutate the whole-run registry before this check.
+    this.aiSnapshotKnown = typeof value['running'] === 'boolean' && typeof value['active'] === 'boolean';
     this.aiLegacyRunning = value['running'] === true || value['active'] === true;
     this.aiLegacyRunSessionId = this.aiLegacyRunning ? sessionId : '';
     if (!this.aiLegacyRunning) {

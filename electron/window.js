@@ -30,6 +30,7 @@ const {
     setMessageControllerOwner: setChildToolMessageControllerOwner,
 } = require('./child-tool-session-leases');
 const {
+    prepareIdleChatRestart,
     stopChildToolSessionProcess: stopChildToolSessionProcessWithDependencies,
 } = require('./child-tool-session-process');
 const { AilyHostAuthRelay } = require('./aily-host-auth-relay');
@@ -514,8 +515,36 @@ async function restartChildToolSession(toolIdOrPayload, ownerId) {
     if (!session) {
         return { success: false, reason: 'not-found' };
     }
+    const onlyIfIdle = payload.onlyIfIdle === true;
+    if (onlyIfIdle && (normalizedToolId !== 'aily-chat' || !payload.streamId || payload.restartShared === true)) {
+        return { success: false, reason: 'chat-not-idle' };
+    }
     const authorization = authorizeChildToolRestart(session, ownerId, payload);
     if (!authorization.success) return authorization;
+    if (onlyIfIdle) {
+        const processId = () => getActiveCmdProcesses().find(item => item.streamId === payload.streamId)?.pid;
+        const pid = processId();
+        const { leaseRevision } = session;
+        const url = session.hostInfo?.url;
+        // Allow an incoming lease or explicit restart to take precedence
+        // while either HTTP request is pending.
+        const isCurrent = () => !applicationIsQuitting && !session.exit && !session.stopping
+            && !session.restartPromise && childToolSessions.get(normalizedToolId) === session
+            && session.leaseRevision === leaseRevision && session.hostInfo?.url === url
+            && authorizeChildToolRestart(session, ownerId, payload).success
+            && pid > 0 && processId() === pid;
+        if (session.idleRestartPending
+            || (payload.expectedVersion && session.hostInfo?.runtimeConfig?.version !== payload.expectedVersion)
+            || !isCurrent()) return { success: false, reason: 'chat-not-idle' };
+        session.idleRestartPending = true;
+        try {
+            if (!await prepareIdleChatRestart(url, isCurrent) || !isCurrent()) {
+                return { success: false, reason: 'chat-not-idle' };
+            }
+        } finally {
+            session.idleRestartPending = false;
+        }
+    }
     if (session.restartPromise) return session.restartPromise;
 
     const task = (async () => {
@@ -2435,6 +2464,7 @@ function registerWindowHandlers(mainWindow, options = {}) {
 module.exports = {
     beginWindowShutdown,
     stopAllChildToolSessions,
+    restartChildToolSession,
     registerWindowHandlers,
     forceStopChildToolByCatalogId,
     listChildToolHoldersForCatalogId,

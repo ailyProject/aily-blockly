@@ -49,6 +49,10 @@ export class NativeCandidateWorkspace {
       this.createdBy.set(block, source);
       this.shadows.observe(block);
       assertNativeBudget('createdBlocks', this.createdBy.size, 'creation');
+      // Match native deserialization: disable tracking before attaching the
+      // requested descendants. Doing this recursively at every finished block
+      // traverses the same long statement chain once for each ancestor.
+      if (block.workspace.rendered) (block as Blockly.BlockSvg).setConnectionTracking(false);
     }, (type, id, source) => {
       const definition = this.native.Blocks[type];
       if (definition) this.observer.observeNativeBlockDefinition(definition);

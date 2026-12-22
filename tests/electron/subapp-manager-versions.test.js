@@ -14,6 +14,7 @@ const {
   prepareNpmSpawn,
   readInstalledState,
   runNpm,
+  sendSubappChanged,
   validateIndex,
 } = require('../../electron/subapp-manager');
 const { npmTarball, portableSubappTarball } = require('./fixtures/npm-tarball-fixture');
@@ -286,6 +287,21 @@ test('Blockly uses a verified newer prepared Chat only when idle and keeps it pi
   assert.deepEqual(deferred.blocklyChatFingerprint, current.fingerprint);
   running = deferred;
   assert.equal((await selected()).version, currentVersion);
+  assert.equal((await manager.list({ strategy: 'cache-only' })).apps[0].updateStatus.state, 'ready');
+
+  const update = await manager.prepareLaunch({
+    id: ID,
+    chatUpdate: { from: currentVersion, to: nextVersion, packagePath: deferred.packagePath },
+  });
+  assert.equal(update.config.version, nextVersion);
+  assert.deepEqual(update.config.blocklyChatFingerprint, next.fingerprint);
+  const unlock = await update.lockForDispatch();
+  unlock();
+  update.release();
+  assert.equal(running.version, currentVersion);
+  await assert.rejects(manager.prepareLaunch({
+    id: ID, chatUpdate: { from: currentVersion, to: nextVersion, packagePath: 'other' },
+  }), { code: 'CHAT_UPDATE_UNAVAILABLE' });
 
   running = null;
   const upgraded = await selected();
@@ -293,6 +309,11 @@ test('Blockly uses a verified newer prepared Chat only when idle and keeps it pi
   assert.deepEqual(upgraded.blocklyChatFingerprint, next.fingerprint);
   assert.equal(upgraded.env.AILY_SUBAPP_SOURCE, 'blockly-compatibility');
   running = upgraded;
+  const catalog = (await manager.list({ strategy: 'cache-only' })).apps[0];
+  assert.equal(catalog.installedVersion, currentVersion);
+  assert.equal(catalog.config.version, nextVersion);
+  assert.equal(catalog.updateAvailable, false);
+  assert.deepEqual(catalog.updateStatus, { state: 'current', targetVersion: nextVersion });
   assert.deepEqual(await selected({ deferPreparedUpdate: true }), upgraded);
   assert.equal(fs.readFileSync(activePath, 'utf8'), active);
 });
@@ -355,6 +376,54 @@ test('Blockly cold launch selects the highest verified local release across cata
       assert.equal(fs.readFileSync(activePath, 'utf8'), active);
     });
   }
+});
+
+test('Coder cold launch activates the newest runnable local Chat even when the catalog has moved', async t => {
+  for (const catalogVersion of ['0.1.98', '0.1.103']) {
+    await t.test(`offline catalog at ${catalogVersion}`, async t => {
+      const f = fixture(t, { version: '0.1.100' });
+      writeRunnablePackage(packagePathFor(f.rootDir, PACKAGE), '0.1.98');
+      await f.manager.downloadUpdate({ id: ID });
+      const ready = versions.readPrepared(f.rootDir, f.entry);
+      for (const version of ['0.1.99', '0.1.101', '0.1.102-rc.1']) {
+        const entry = catalogEntry(version, Buffer.from(version));
+        const candidate = versions.createCandidate(f.rootDir, entry);
+        writeRunnablePackage(candidate.source, version);
+        const prepared = await versions.publishCandidate(f.rootDir, entry, candidate, { distribution: entry.dist });
+        if (version === '0.1.101') fs.rmSync(path.join(prepared.packagePath, 'server/index.js'));
+      }
+      const catalog = catalogEntry(catalogVersion, Buffer.from(catalogVersion));
+      fs.writeFileSync(path.join(f.rootDir, 'subapp-index.json'), JSON.stringify({ [ID]: catalog }));
+      const offline = async () => assert.fail('Chat launch should use only the local version store');
+      const options = { ...f.managerOptions, fetchImpl: offline, runNpm: offline, downloadFile: offline };
+      const host = createSubappManager(options);
+      const deferred = await host.prepareLaunch({ id: ID, deferPreparedUpdate: true });
+      assert.equal(deferred.config.version, '0.1.98');
+      deferred.release();
+
+      const launch = await host.prepareLaunch({ id: ID });
+      const unlock = await launch.lockForDispatch();
+      unlock();
+      launch.release();
+      assert.equal(launch.config.packagePath, ready.packagePath);
+      assert.equal(launch.config.version, '0.1.100');
+      assert.equal(versions.readSelection(f.rootDir, f.entry).version, '0.1.100');
+      assert.equal(createSubappManager(options).diagnostics().ailyChat.selectedVersion, '0.1.100');
+    });
+  }
+});
+
+test('Coder ignores a prepared Chat whose integrity no longer matches the catalog', async t => {
+  const f = fixture(t);
+  writeRunnablePackage(packagePathFor(f.rootDir, PACKAGE), '0.1.32');
+  await f.manager.downloadUpdate({ id: ID });
+  const rebuilt = catalogEntry(f.entry.version, Buffer.from('rebuilt'));
+  fs.writeFileSync(path.join(f.rootDir, 'subapp-index.json'), JSON.stringify({ [ID]: rebuilt }));
+  const host = createSubappManager(f.managerOptions);
+  const launch = await host.prepareLaunch({ id: ID });
+  assert.equal(launch.config.version, '0.1.32');
+  launch.release();
+  assert.equal(versions.readSelection(f.rootDir, f.entry), null);
 });
 
 test('Blockly advances a compatible fallback after ordinary background staging without touching the shared selector', async t => {
@@ -1453,6 +1522,34 @@ test('stalled cleanup inventory times out without blocking either foreground ses
   } finally {
     stalled.resolve(true);
   }
+});
+
+test('Chat changes reach the main and detached Chat hosts once, without waking other windows', () => {
+  const received = [];
+  const window = (name, toolId) => ({
+    __childAppHostToolId: toolId,
+    isDestroyed: () => false,
+    webContents: {
+      isDestroyed: () => false,
+      send: (channel, payload) => received.push({ name, channel, payload }),
+    },
+  });
+  const main = window('main', ID);
+  const closing = window('closing', ID);
+  closing.webContents.send = () => { throw new Error('renderer already gone'); };
+  const destroyed = window('destroyed', ID);
+  destroyed.webContents.isDestroyed = () => true;
+  const BrowserWindow = { getAllWindows: () => [
+    main, window('pool'), window('other', 'serial-monitor'), closing, destroyed, window('detached', ID),
+  ] };
+  const channel = 'subapp-manager-changed';
+  const payload = { action: 'download-update', id: ID };
+  sendSubappChanged(main, BrowserWindow, { ...payload, additionalDetails: 'not sent' });
+  assert.deepEqual(received, [{ name: 'main', channel, payload }, { name: 'detached', channel, payload }]);
+  received.length = 0;
+  const other = { action: 'installUpdate', id: 'serial-monitor' };
+  sendSubappChanged(main, BrowserWindow, other);
+  assert.deepEqual(received, [{ name: 'main', channel, payload: other }]);
 });
 
 test('background update preserves an old running process and activates A only after it closes', async (t) => {

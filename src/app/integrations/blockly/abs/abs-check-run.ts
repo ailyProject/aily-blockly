@@ -27,12 +27,14 @@ export class AbsCheckRun {
     if (this.signal?.aborted) throw new AbsSyncError('ABS_CHECK_CANCELLED', 'The original candidate check was cancelled before application.');
   }
 
-  /** One reporter per isolated evaluation, shared across its two passes.
-   * Repeated diagnostics or oscillating phases cannot renew a stalled job. */
+  /** The host chooses each independent verification pass. A second realm
+   * makes real progress, while duplicate diagnostics within one cannot renew a job. */
   nativeReporter(): NativeCandidateProgress | undefined {
     if (!this.report) return undefined;
-    const remaining = new Set(['replay', 'load', 'resources', 'ui', 'generate', 'readback']);
-    return phase => {
+    const phases = ['replay', 'binding', 'models', 'views', 'load', 'resources', 'ui', 'generate', 'readback'];
+    const first = new Set(phases), settled = new Set(phases);
+    return (phase, pass) => {
+      const remaining = pass === 'settled' ? settled : first;
       if (!this.signal?.aborted && remaining.delete(phase)) this.report?.(phase);
     };
   }

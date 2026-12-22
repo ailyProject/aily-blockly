@@ -58,6 +58,7 @@ interface UploadActionState extends ActionState {
   resourceRecovery?: UploadRecoveryPolicy;
   firmwareBackend?: 'local' | 'cloud';
   firmwareBuildRequestId?: string;
+  selectedPort?: { type: 'serial'; name: string };
 }
 
 type FirmwareUploadRequest = FirmwareUploadOptions & {
@@ -412,7 +413,7 @@ export class _UploaderService {
     let backendOperation: ReturnType<ProjectService['beginBuildBackendOperation']> | undefined;
     let cloudLocalUpload: any;
     let disposeCloudInvalidation: (() => void) | undefined;
-    let selectedFirmware: Pick<UploadActionState, 'firmwareBackend' | 'firmwareBuildRequestId'> | undefined;
+    let selectedFirmware: Pick<UploadActionState, 'firmwareBackend' | 'firmwareBuildRequestId' | 'selectedPort'> | undefined;
 
     return new Promise<UploadActionState>(async (resolve, reject) => {
       try {
@@ -820,6 +821,8 @@ export class _UploaderService {
         selectedFirmware ??= {
           firmwareBackend: cloud ? 'cloud' : 'local',
           ...(verifiedExecution?.buildRequestId ? { firmwareBuildRequestId: verifiedExecution.buildRequestId } : {}),
+          ...(verifyLocalCoderBuild && !cloud && (capturedPortInfo?.type || 'serial') === 'serial'
+            ? { selectedPort: { type: 'serial', name: capturedSerialPort } } : {}),
         };
 
         // 检查是否在编译期间被取消

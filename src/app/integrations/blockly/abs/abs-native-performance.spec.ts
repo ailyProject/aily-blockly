@@ -8,8 +8,51 @@ import { createNativeStructureObserver } from '../../../editors/blockly-editor/s
 import { prepareNativeModels } from '../../../editors/blockly-editor/services/blockly-native-model-preparation';
 import type { AbsSyntaxNode } from './abs-state';
 import { NativeCandidateProgressReporter, NativeCandidateTiming } from '../../../editors/blockly-editor/services/blockly-native-observation';
+import { NativeCandidateModels } from '../../../editors/blockly-editor/services/blockly-native-models';
+import { readAbsFieldToken } from './abs-field-values';
+import { AbsCheckRun } from './abs-check-run';
 
 describe('native candidate performance boundaries', () => {
+  it('rechecks every live model after indexing and refreshes references after a declaration', () => {
+    const workspace = new Blockly.Workspace();
+    try {
+      const input = [{ id: 'one', name: 'first' }, { id: 'two', name: 'second' }];
+      const models = new NativeCandidateModels(workspace, input);
+      models.load();
+      const lookup = (name: string) => models.resolve(readAbsFieldToken('$' + name), {
+        type: 'field_variable', symbol: { kind: 'variable', storage: 'id' },
+      });
+      expect(lookup('first')).toBe('one');
+      expect(() => lookup('newModel')).toThrow();
+      const added = models.declare(4, 'producer', 'newModel', '', 'owned');
+      expect(lookup('newModel')).toBe(added.id);
+      const map = workspace.getVariableMap(), live = map.getAllVariables();
+      const read = spyOn(map, 'getAllVariables').and.returnValue([...live].reverse());
+      models.assertCurrent();
+      read.and.returnValue([live[0], live[0], live[2]]);
+      expect(() => models.assertCurrent()).toThrowError(/variable ownership/);
+      read.and.returnValue(live);
+      const name = spyOn(live[1], 'getName').and.returnValue('unrequested');
+      expect(() => models.assertCurrent()).toThrowError(/variable ownership/);
+      name.and.callThrough();
+      models.assertCurrent();
+      expect(() => models.assertCurrent([...input, { id: added.id, name: added.name, extra: true }])).toThrowError(/variable ownership/);
+    } finally { workspace.dispose(); }
+  });
+
+  it('reports binding and each host-selected pass once per phase and ignores later cancellation', () => {
+    const stages: string[] = [], controller = new AbortController();
+    const check = new AbsCheckRun({ checkSignal: controller.signal, onCheckProgress: stage => stages.push(stage) });
+    const binding = check.nativeReporter()!, verify = check.nativeReporter()!;
+    binding('replay'); binding('binding'); binding('models'); binding('views'); binding('models');
+    for (const pass of ['before-ui', 'settled'] as const) {
+      verify('replay', pass); verify('load', pass); verify('replay', pass); verify('ui', pass);
+    }
+    controller.abort();
+    verify('generate', 'settled');
+    expect(stages).toEqual(['replay', 'binding', 'models', 'views', 'replay', 'load', 'ui', 'replay', 'load', 'ui']);
+  });
+
   it('parses detached declaration syntax once per type and keeps two complete binding readbacks', () => {
     const definition = { type: 'abs_binding_probe', message0: '%1', args0: [{ type: 'field_input', name: 'TEXT', text: '' }], output: null };
     let declarationsRead = 0;

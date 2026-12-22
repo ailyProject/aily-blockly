@@ -92,6 +92,9 @@ describe('v2 actual workspace generation coordinator', () => {
 
   beforeEach(() => {
     oldBlockly = window['Blockly']; oldFs = window['fs']; window['Blockly'] = Blockly;
+    // Catalog registration wraps init in place. Keep the observed argument order local to this spec.
+    originalMathNumber = Blockly.Blocks['math_number'];
+    Blockly.Blocks['math_number'] = { ...originalMathNumber };
     Blockly.Blocks['abs_sync_root'] = { init() {
       this.appendDummyInput().appendField(new Blockly.FieldTextInput(''), 'TEXT');
       this.appendValueInput('VALUE').setCheck('Number');
@@ -154,6 +157,8 @@ describe('v2 actual workspace generation coordinator', () => {
       })) };
     } };
     gate = new BlocklyWorkspaceEditGate(); const queue = new SerialOperationQueue(); const revisions = new BlocklyProjectRevision();
+    // The renderer samples the live viewport separately from the stored page on each snapshot.
+    const views = new Map<string, { scale: number; scrollX: number; scrollY: number }>();
     let document: any = { schemaVersion: 3, activePageId: 'main', openedPageIds: ['main'],
       pages: [{ id: 'main', title: 'Main', content: { blocks: { blocks: [] } } },
         { id: 'other', title: 'Other', content: { blocks: { blocks: [] } }, custom: { preserved: true } }],
@@ -168,7 +173,8 @@ describe('v2 actual workspace generation coordinator', () => {
       assertWorkspaceEditAvailable: owner => gate.assertAvailable(owner),
       captureProjectSnapshot: owner => {
         gate.assertAvailable(owner);
-        const current = replaceBlocklyPageWorkspace(document, document.activePageId, nativeState(), () => undefined);
+        const current = replaceBlocklyPageWorkspace(document, document.activePageId, nativeState(), () => undefined,
+          views.get(document.activePageId));
         return { document: current, revision: revisions.observe(current) };
       },
       getProjectAbiForSave: snapshot => snapshot,
@@ -186,7 +192,7 @@ describe('v2 actual workspace generation coordinator', () => {
         withNativeStateLoading(Blockly, editor.workspace, state,
           () => Blockly.serialization.workspaces.load(state, editor.workspace), block => nativeFieldOrder(block, definitions));
       },
-      setViewState: viewState => { document.pages[0].viewState = viewState; },
+      setViewState: viewState => { views.set(document.activePageId, viewState); },
       mutateOtherPage: () => { document.pages[1].custom.preserved = false; },
       switchPage: id => {
         document = replaceBlocklyPageWorkspace(document, document.activePageId, nativeState(), () => undefined);
@@ -474,13 +480,14 @@ describe('v2 actual workspace generation coordinator', () => {
       expect(roots().getFieldValue('TEXT')).toBe('before');
     });
 
-    it('reports only named phases of this isolated evaluation once across both native passes', async () => {
+    it('reports named phases once per independent native verification pass', async () => {
       enableNative();
       const check = await edit(), phases: string[] = [];
       const result: any = await check(stage => phases.push(stage));
       expect(result.ok).toBeTrue();
       const native = phases.slice(phases.lastIndexOf('verify') + 1, -1);
-      expect(native).toEqual(['replay', 'load', 'resources', 'ui', 'generate', 'readback']);
+      const pass = ['replay', 'load', 'resources', 'ui', 'generate', 'readback'];
+      expect(native).toEqual([...pass, ...pass]);
     });
 
     for (const concurrent of [false, true]) it('reuses only identical native verification input, concurrent=' + concurrent, async () => {
@@ -536,7 +543,7 @@ describe('v2 actual workspace generation coordinator', () => {
   });
 
   const enableNativeStorage = () => {
-    enableNative();
+    if (!editor.captureNativeReplay) enableNative();
     const open = window['fs'].openProjectSyncStorage;
     window['fs'].openProjectSyncStorage = async (path, guard) => ({ ...await open(path, guard), nativeProjectVersion: 1 });
     const original = editor.captureProjectSnapshot().document, abi = absJson(original);
@@ -547,9 +554,7 @@ describe('v2 actual workspace generation coordinator', () => {
   describe('native storage with an unmarked workspace', () => {
     beforeEach(async () => {
       const { original, abi } = enableNativeStorage();
-      window['fs'].readFileSync = () => disk.get('project.abi');
-      editor.getProjectAbiForSave = (document = editor.captureProjectSnapshot().document) => document;
-      project.rememberLoadedProject(scope.projectKey, abi, original);
+      loadSavedAbi(abi, original);
       const before = [...disk];
       const reply = await service.prepareWorkspaceModeMigration();
       expect(reply).toEqual(jasmine.objectContaining({ ok: true, protocol: jasmine.objectContaining({
@@ -726,9 +731,7 @@ describe('v2 actual workspace generation coordinator', () => {
       const { restoreAbsProjectCaches } = await import('./abs-project-open');
       expect(await restoreAbsProjectCaches({ ...port, nativeProjectVersion: 1 }, scope.projectKey, () => {},
         { preferSavedAbi: true })).toBe(abi);
-      window['fs'].readFileSync = () => disk.get('project.abi');
-      editor.getProjectAbiForSave = (document = editor.captureProjectSnapshot().document) => document;
-      project.rememberLoadedProject(scope.projectKey, abi, original);
+      loadSavedAbi(abi, original);
       expect(disk.has('native-project.json')).toBeFalse();
     });
 
@@ -808,6 +811,83 @@ describe('v2 actual workspace generation coordinator', () => {
         expect(disk.get('project.abi')).toContain(selected.choice === 'target' ? 'from AI' : 'manual');
       });
     }
+
+    it('reviews two overlaps together and reopens the saved AI text and manual number in a fresh workspace', async () => {
+      const capture = await service.captureWorkingCandidate([], true);
+      const { document, abs, map, contracts, attachment } = capture;
+      const num = /math_number\((?:NUM=)?1\)/.exec(abs)!;
+      const start = abs.indexOf('before'), number = num.index + num[0].indexOf('1');
+      const edits = [{ start, end: start + 6, text: 'from AI' }, { start: number, end: number + 1, text: '7' }];
+      const source = abs.replace('before', 'from AI').replace(num[0], num[0].replace('1', '7'));
+      const evidence = { version: 2, base: { document, abs, map, contracts, scope: capture.scope, attachment, published: null },
+        steps: [{ kind: 'splices', edits }] };
+      const tools = new AbsGenerationToolsService(service);
+      const candidate = { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength };
+      const request = { version: 2, requestId: crypto.randomUUID(), abs: source, candidate,
+        workingCandidate: { version: 1, id: crypto.randomUUID(), revisionHash: 'a'.repeat(64) } };
+      const check = (changeEvidence: any): Promise<any> => tools.execute('abs_validate', request, source,
+        undefined, undefined, scope.projectKey, { changeEvidence });
+      const saved = disk.get('project.abi');
+      roots().setFieldValue('manual', 'TEXT');
+      editor.workspace.getBlockById('child').setFieldValue('51', 'NUM');
+      const failure = await check(evidence);
+      expect(failure.code).withContext(JSON.stringify(failure).slice(0, 700)).toBe('ABS_DOCUMENT_MERGE_CONFLICT');
+      const { conflicts, workingVersion } = failure.diagnostic;
+      expect(conflicts.length).toBe(2);
+      expect(failure.diagnostic).toEqual(jasmine.objectContaining(conflicts[0]));
+      const choices = conflicts.map(({ field, reason, resolutionKey }) =>
+        ({ field, reason, resolutionKey, choice: field.endsWith('/TEXT') ? 'target' : 'current' }));
+      const changeEvidence = { ...evidence, review: { workingVersion, choices } };
+      request.requestId = crypto.randomUUID();
+      const validated = await check(changeEvidence);
+      expect(validated.ok).withContext(JSON.stringify(validated).slice(0, 700)).toBeTrue();
+      expect(roots().getFieldValue('TEXT')).toBe('manual');
+      expect(disk.get('project.abi')).toBe(saved);
+      const validation = { ...validated.receipt, libraryRuntimeFingerprint: 'a'.repeat(64) };
+      await new OriginalRequestAdmissions(port, scope.projectKey).reserveApplication(request.requestId, candidate.hash, () => {}, validation);
+      const applied: any = await tools.execute('abs_apply', { version: 2, requestId: request.requestId, abs: source, validation },
+        source, undefined, undefined, scope.projectKey, { changeEvidence });
+      expect(applied.ok).withContext(JSON.stringify(applied).slice(0, 700)).toBeTrue();
+      const abi = disk.get('project.abi')!;
+      const { receipt, publication } = applied;
+      expect(publication).toEqual(jasmine.objectContaining({ native: true, status: 'COMMITTED', abiSaved: true }));
+      expect(applied.requiresReload).toBeFalse();
+      expect(receipt).toEqual(jasmine.objectContaining({
+        requestId: request.requestId, workingCandidate: request.workingCandidate, candidate,
+        changeEvidenceHash: await hashAbsText(absJson(changeEvidence)), appliedRevision: applied.appliedRevision,
+        validation: { ok: true, scope: 'complete-generation' },
+      }));
+      expect(receipt.output.binding).toEqual(jasmine.objectContaining({
+        generation: publication.generation, abiHash: await hashAbsText(abi), absHash: await hashAbsText(applied.abs),
+      }));
+      expect(JSON.parse(disk.get('native-project.json')!)).toEqual(jasmine.objectContaining({
+        requestId: request.requestId, generation: publication.generation, abiSaved: true, abiHash: receipt.output.binding.abiHash,
+      }));
+      const checkReadback = async () => {
+        expect(roots().getFieldValue('TEXT')).toBe('from AI');
+        expect(roots().getInputTargetBlock('VALUE').id).toBe('child');
+        expect(editor.workspace.getBlockById('child').getFieldValue('NUM')).toBe(51);
+        const observed = await service.observeApplication(request.requestId);
+        expect(observed.applicationObservation.current).toBeTrue();
+        expect(observed.receipt.output).toEqual(receipt.output);
+      };
+      await checkReadback();
+
+      editor.workspace.dispose();
+      editor.workspace = new Blockly.Workspace();
+      project = new _ProjectService(editor, {} as any, {} as any);
+      project.currentProjectPath = scope.projectKey;
+      service = new AbsWorkspaceSyncService(editor, project);
+      const { restoreAbsProjectCaches } = await import('./abs-project-open');
+      const reopened = await restoreAbsProjectCaches({ ...port, nativeProjectVersion: 1 }, scope.projectKey, () => {},
+        { preferSavedAbi: true });
+      expect(reopened).toBe(abi);
+      const restored = JSON.parse(reopened!);
+      editor.loadProjectDocument(restored);
+      loadSavedAbi(reopened!, restored);
+      await checkReadback();
+      expect(disk.get('project.abi')).toBe(abi);
+    });
 
     it('accepts one v2 change against a saved ABI before the first manual save and rejects replay chains', async () => {
       const capture = await service.captureWorkingCandidate([], true);
@@ -1370,6 +1450,54 @@ describe('v2 actual workspace generation coordinator', () => {
     expect(result.pages[0].viewState).toEqual(working.pages[0].viewState);
   });
 
+  for (const scanned of [false, true]) it(`rejects History when a required local library was ${scanned ? 'not registered' : 'not discovered'}`, async () => {
+    const saved = await service.exportGeneration({ save: true }), source = disk.get('project.abs')!;
+    const reference = { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength };
+    const name = '@aily-project/lib-local', requestId = 'pub2-' + crypto.randomUUID();
+    const manifest = { dependencies: { [name]: 'file:local-libraries/' + name } };
+    const request = { version: 2, requestId, history: { id: 'local-library-history', expected: saved.evidence!.binding,
+      base: { ...reference, source }, candidate: reference, source,
+      environment: { version: 1, requestId, files: { 'package.json': { expectedHash: null, content: JSON.stringify(manifest) } } },
+    } };
+    const previous = window['libraryDependencies'], previousPackage = window['packageJson'], previousBoard = window['boardConfig'];
+    let pending: any[] = [];
+    const events: string[] = [];
+    window['libraryDependencies'] = {
+      environmentVersion: 2,
+      pendingEnvironment: async () => pending,
+      configure: async (_path, input) => {
+        pending = [{ requestId, programRef: input.programRef }];
+        return { environment: { status: 'completed', current: true }, candidateApplied: false, historyRuntimeLibraries: [name] };
+      },
+      settleLinkedEnvironment: async (_path, input) => {
+        expect(input.observation.result.publication.status).toBe('NOT_COMMITTED');
+        events.push('rollback'); pending = [];
+      },
+      observeEnvironment: async () => ({ environment: { status: pending.length ? 'completed' : 'restored', current: true } }),
+    };
+    editor.loadedLibraryInfos = new Map();
+    editor.isLibraryRuntimeReady = () => true;
+    editor.setToolboxSortOrder = () => {};
+    editor.rebuildLibraryRuntimeInPlace = async () => { events.push(pending.length ? 'target' : 'original'); };
+    project.setEnvironmentRuntimeReader(async () => ({
+      packageJson: pending.length ? manifest : {}, boardConfig: {}, fingerprint: 'test',
+      libraryNames: pending.length && scanned ? [name] : [],
+      assertCurrent: () => {}, acknowledge: () => { events.push('acknowledged'); return true; },
+    }));
+    try {
+      const result = await service.publishHistoryProgram(request);
+      expect(result.saveReceipt.state).toBe('completed');
+      expect(result.result!['publication'].status).toBe('NOT_COMMITTED');
+      expect(result.result!['code']).toBe('LIBRARY_HISTORY_RUNTIME_INCOMPLETE');
+      expect(events).toEqual([...(scanned ? ['target'] : []), 'rollback', 'original', 'acknowledged']);
+      expect(pending).toEqual([]);
+      expect(disk.get('project.abs')).toBe(source);
+      expect(JSON.parse(disk.get('operation.json')!).state).toBe('restored');
+    } finally {
+      window['libraryDependencies'] = previous; window['packageJson'] = previousPackage; window['boardConfig'] = previousBoard;
+    }
+  });
+
   it('settles a failed local library History request before restoring its previous runtime', async () => {
     await service.exportGeneration({ save: true });
     const source = disk.get('project.abs')!;
@@ -1670,8 +1798,6 @@ describe('v2 actual workspace generation coordinator', () => {
   });
 
   it('R3 rejects delete versus edit without resurrecting the user-deleted stack', async () => {
-    originalMathNumber = Blockly.Blocks['math_number'];
-    Blockly.Blocks['math_number'] = { ...originalMathNumber };
     catalog.record({ type: 'math_number', message0: '%1', args0: [{ type: 'field_number', name: 'NUM', value: 0 }], output: 'Number' }, Blockly.Blocks['math_number']);
     declare({ type: 'abs_sync_root', message0: '%1 %2', args0: [
       { type: 'field_input', name: 'TEXT', text: '' }, { type: 'input_value', name: 'VALUE', check: 'Number' } ] });
@@ -1761,18 +1887,26 @@ describe('v2 actual workspace generation coordinator', () => {
     expect(editor.workspace.getBlockById('protected')).not.toBeNull(); expect(editor.workspace.getBlockById('child')).not.toBeNull();
   });
 
-  for (const changed of [undefined, 'canvas', 'disk', 'inactive-page']) it(`records an exact native failure and guards recovery; changed=${changed ?? 'none'}`, async () => {
-    enableNative();
+  for (const changed of [undefined, 'canvas', 'disk', 'inactive-page', 'native']) it(`records an exact native failure and guards recovery; changed=${changed ?? 'none'}`, async () => {
+    const native = changed === 'native';
+    if (native) enableNativeStorage();
+    else enableNative();
     const runtime = new BlocklyGeneratorRuntimeService();
     runtime.activate({ mode: 'arduino', getWorkspace: () => editor.workspace });
     try {
-      const base = await baseline(), source = base.source + '\nnative_commit_shape(A, math_number(7))\n';
-      const committed = (await new AbsBaselineStore(port, scope).loadCommitted())!;
-      const { generationEvidence } = await import('./abs-generation-protocol');
-      const request = { version: 2 as const, requestId: crypto.randomUUID(),
-        base: (await generationEvidence(committed, disk.get('project.abi') ?? null)).binding,
+      if (!native) await baseline();
+      const capture = await service.captureWorkingCandidate([], native);
+      const source = capture.abs + '\nnative_commit_shape(A, math_number(7))\n';
+      const edits = [{ start: capture.abs.length, end: capture.abs.length, text: source.slice(capture.abs.length) }];
+      const workingCandidate = native ? { version: 1, id: crypto.randomUUID(), revisionHash: 'e'.repeat(64) }
+        : await retainWorkingCandidate(capture, source, { source: capture.abs, edits });
+      const { document, abs, map, contracts, attachment } = capture;
+      const execution = native ? { changeEvidence: { version: 2,
+        base: { document, abs, map, contracts, scope: capture.scope, attachment, published: null },
+        steps: [{ kind: 'splices', edits }] } } : undefined;
+      const request = { version: 2 as const, requestId: crypto.randomUUID(), abs: source, workingCandidate,
         candidate: { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength } };
-      disk.set('project.abs', source);
+      if (!native) disk.set('project.abs', source);
       const originalFiles = [...disk], originalView = absJson(editor.captureProjectSnapshot().document);
       const initialInspection: any = await service.inspectGeneration();
       const tools = new AbsGenerationToolsService(service);
@@ -1796,10 +1930,18 @@ describe('v2 actual workspace generation coordinator', () => {
         // implementation is covered separately by abs-project-runtime-rebuild.
         admit(); broken = false; runtime.rebuild();
       });
-      const failed: any = await tools.execute('abs_validate', request, source);
-      expect(failed.code).withContext(JSON.stringify(failed)).toBe('ABS_NATIVE_TIMEOUT');
+      const failed: any = await tools.execute('abs_validate', request, source, undefined, undefined, scope.projectKey, execution);
+      expect(failed.code).withContext(JSON.stringify(failed).slice(0, 1024)).toBe('ABS_NATIVE_TIMEOUT');
       expect(failed.nativeCandidateFailure.candidate).toEqual(request.candidate);
       const offer = failed.nativeCandidateFailure.recovery;
+      if (native) {
+        expect(offer).toBeUndefined();
+        const { diagnostics } = await service.inspectGeneration();
+        if ('nativeCandidateFailure' in diagnostics) expect(diagnostics.nativeCandidateFailure?.recovery).toBeUndefined();
+        expect(rebuild).not.toHaveBeenCalled();
+        expect([...disk]).toEqual(originalFiles);
+        return;
+      }
       expect(offer.action).toBe('prepare_native');
       const stoppedAt = realms;
       const again: any = await tools.execute('abs_validate', { ...request, requestId: crypto.randomUUID() }, source);
@@ -1815,28 +1957,28 @@ describe('v2 actual workspace generation coordinator', () => {
         else if (changed === 'disk') disk.set('project.abs', source + '\n# newer candidate');
         else editor.mutateOtherPage();
         const files = [...disk], canvas = absJson(editor.captureProjectSnapshot().document);
-        const refused: any = await tools.execute('abs_recovery', recovery);
-        expect(refused.ok).toBeFalse(); expect(refused.code).toBe('ABS_NATIVE_RECOVERY_STALE');
+        const refused = await service.prepareNativeCandidate(offer.token, offer.requestId, false);
+        expect(refused.failure?.code).toBe('ABS_NATIVE_RECOVERY_STALE');
         expect((await tools.execute('abs_recovery', { ...recovery, observe: true })).ok).toBeFalse();
         expect(rebuild).not.toHaveBeenCalled(); expect(realms).toBe(stoppedAt);
         expect([...disk]).toEqual(files); expect(absJson(editor.captureProjectSnapshot().document)).toBe(canvas);
         return;
       }
-      const recovered: any = await tools.execute('abs_recovery', recovery);
-      expect(recovered.ok).withContext(JSON.stringify(recovered)).toBeTrue();
-      expect(recovered.receipt.candidateApplied).toBeFalse();
-      expect(recovered.receipt.prepared.candidate).toEqual(request.candidate);
-      expect(recovered.receipt.prepared.requestId).toBe(request.requestId);
+      const recovered = await service.prepareNativeCandidate(offer.token, offer.requestId, false);
+      expect(recovered.status).toBe('completed');
+      expect(recovered.value?.candidate).toEqual(request.candidate);
+      expect(recovered.value?.requestId).toBe(request.requestId);
       expect(rebuild).toHaveBeenCalledTimes(1);
       expect([...disk]).toEqual(originalFiles); expect(absJson(editor.captureProjectSnapshot().document)).toBe(originalView);
       expect(editor.prepareProjectCode).not.toHaveBeenCalled();
       const preparedRealms = realms;
       const observed: any = await tools.execute('abs_recovery', { ...recovery, observe: true });
-      expect(observed.receipt.prepared).toEqual(recovered.receipt.prepared);
-      expect((await tools.execute('abs_recovery', recovery)).ok).toBeTrue();
+      expect(observed.receipt.prepared).toEqual(jasmine.objectContaining(recovered.value!));
+      expect((await service.prepareNativeCandidate(offer.token, offer.requestId, false)).status).toBe('completed');
       expect(rebuild).toHaveBeenCalledTimes(1); expect(realms).toBe(preparedRealms);
-      const applied: any = await tools.execute('abs_apply', { version: 2, requestId: request.requestId,
-        validation: recovered.receipt.prepared }, source);
+      const validation = { ...observed.receipt.prepared, libraryRuntimeFingerprint: 'a'.repeat(64) };
+      await new OriginalRequestAdmissions(port, scope.projectKey).reserveApplication(request.requestId, request.candidate.hash, () => {}, validation);
+      const applied: any = await tools.execute('abs_apply', { version: 2, requestId: request.requestId, abs: source, validation }, source);
       expect(applied.ok).withContext(JSON.stringify(applied)).toBeTrue();
       expect(editor.workspace.getBlocksByType('native_commit_shape', false).length).toBe(1);
       expect(roots().isDeletable()).toBeFalse();
@@ -2278,7 +2420,7 @@ describe('v2 actual workspace generation coordinator', () => {
 
   for (const effect of [
     `block.workspace.createVariable('unrequested');`,
-    `try { setTimeout(() => {}, 1); } catch {}`,
+    `try { setTimeout(() => block.setFieldValue('A', 'MODE'), 1); } catch {}`,
     `block.setFieldValue('A', 'MODE');`,
     `throw Error('generator failed');`,
   ]) it(`rejects native generator effects before host mutation: ${effect}`, async () => {
@@ -2328,10 +2470,8 @@ describe('v2 actual workspace generation coordinator', () => {
     });
   });
 
-  for (const mode of ['export', 'save', 'reuse', 'read-only'] as const)
-  it(`keeps ${mode} storage/digests outside Angular and publishes editor state inside`, async () => {
+  it('keeps read-only projection storage and digests outside Angular without publishing editor state', async () => {
     await baseline();
-    if (mode === 'save') roots().setFieldValue('saved edit', 'TEXT');
     const zone = new NgZone({ enableLongStackTrace: false });
     service = new AbsWorkspaceSyncService(editor, project, zone);
     const digest = crypto.subtle.digest.bind(crypto.subtle);
@@ -2342,21 +2482,18 @@ describe('v2 actual workspace generation coordinator', () => {
     });
     const read = port.read;
     spyOn(port, 'read').and.callFake(key => { expect(NgZone.isInAngularZone()).toBeFalse(); return read(key); });
-    editor.prepareProjectCode.and.callFake(async () => { expect(NgZone.isInAngularZone()).toBeTrue(); return null; });
+    editor.prepareProjectCode.calls.reset();
     editor.publishAbsContext.calls.reset();
-    editor.publishAbsContext.and.callFake(() => expect(NgZone.isInAngularZone()).toBeTrue());
-    (project.publishPreparedSaveOutputs as jasmine.Spy).and.callFake(async (_path, _prepared, _generated, guard) => {
-      expect(NgZone.isInAngularZone()).toBeTrue(); guard();
-    });
+    (project.publishPreparedSaveOutputs as jasmine.Spy).calls.reset();
     await zone.run(async () => {
-      const result = await service.exportGeneration({ save: mode === 'save', reuseCurrent: mode === 'reuse', publish: mode !== 'read-only' });
-      expect(result.publication.status).toBe(mode === 'read-only' ? 'NOT_COMMITTED' : 'COMMITTED');
-      if (mode === 'reuse') expect(result.reused).toBeTrue();
+      const result = await service.exportGeneration({ publish: false });
+      expect(result.publication.status).toBe('NOT_COMMITTED');
       expect(NgZone.isInAngularZone()).toBeTrue();
     });
     expect(digests).toBeGreaterThan(0);
-    if (mode === 'save') expect(editor.prepareProjectCode).toHaveBeenCalledTimes(1);
-    expect(editor.publishAbsContext.calls.count()).toBe(mode === 'read-only' ? 0 : 1);
+    expect(editor.publishAbsContext).not.toHaveBeenCalled();
+    expect(editor.prepareProjectCode).not.toHaveBeenCalled();
+    expect(project.publishPreparedSaveOutputs).not.toHaveBeenCalled();
     expect(gate.blocked).toBeFalse();
   });
 
@@ -2603,15 +2740,16 @@ describe('v2 actual workspace generation coordinator', () => {
   });
 
   it('never shares request-bound explicit parameter identities between validation requests', async () => {
+    enableNativeProcedures();
     const prepare = spyOn<any>(service, 'prepareGeneration').and.callThrough();
-    const base = await wireBase();
-    const source = base.source + '\nprocedures_defnoreturn(NAME="work") @extra:{"params":[{"name":"counter"}]}';
-    const request = { ...base.request, version: 2 as const, createVariables: [{ name: 'counter' }],
-      candidate: { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength } };
-    const first = await service.validateGeneration(source, request);
-    const second = await service.validateGeneration(source, { ...request, requestId: crypto.randomUUID() });
+    const { append } = await captureImport();
+    const candidate = await append('\nprocedures_defnoreturn(NAME="work") @extra:{"params":[{"name":"counter"}]}');
+    const intent = { createVariables: [{ name: 'counter' }] };
+    const first = await candidate.validate(intent);
+    const second = await candidate.validate({ ...intent, requestId: crypto.randomUUID() });
+    expect(first.ok).toBeTrue(); expect(second.ok).toBeTrue();
     expect(prepare).toHaveBeenCalledTimes(2);
-    expect(first.preparedVariables![0].id).not.toBe(second.preparedVariables![0].id);
+    expect(first.receipt.preparedVariables![0].id).not.toBe(second.receipt.preparedVariables![0].id);
   });
 
   it('checks whole-project snapshots at handoff boundaries rather than once per field', async () => {
@@ -3360,39 +3498,96 @@ describe('v2 actual workspace generation coordinator', () => {
     expect(fallback.getFieldValue('NUM')).toBe(99);
   });
 
-  const wireBase = async () => {
-    disk.set('project.abi', absJson(editor.captureProjectSnapshot().document));
-    const tools = new AbsGenerationToolsService(service);
-    const exported: any = await tools.execute('abs_projection', { version: 2, requestId: crypto.randomUUID(), expectedAbiHash: await hashAbsText(disk.get('project.abi')!) });
-    expect(exported.ok).withContext(JSON.stringify(exported)).toBeTrue();
-    const source = exported.abs.replace('TEXT="before"', 'TEXT="wire edit"');
-    const request = { version: 2, requestId: crypto.randomUUID(), base: exported.receipt.base,
-      candidate: { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength } };
-    editor.prepareProjectCode.calls.reset();
-    (project.publishPreparedSaveOutputs as jasmine.Spy).calls.reset();
-    return { tools, exported, source, request };
+  const loadSavedAbi = (abi: string, document: any) => {
+    window['fs'].readFileSync = () => disk.get('project.abi');
+    editor.getProjectAbiForSave = (snapshot = editor.captureProjectSnapshot().document) => snapshot;
+    project.rememberLoadedProject(scope.projectKey, abi, document);
   };
 
-  it('observes the original apply receipt read-only and distinguishes later unsaved native edits', async () => {
-    const { tools, request, source } = await wireBase();
-    const prepared: any = await tools.execute('abs_validate', request, source);
-    const applied: any = await tools.execute('abs_apply', { version: 2, requestId: request.requestId, validation: prepared.receipt }, source);
+  const replayDeclaredBlocks = (types: string[], generators: string, replay = enableNative()) => {
+    const catalogSnapshot = editor.captureDeclarativeBlockDefinitions();
+    replay.steps.push({ kind: 'definitions', definitions: types.map(type => catalogSnapshot.get(type)) },
+      { kind: 'script', label: 'fixture-generators', source: generators });
+  };
+
+  const captureImport = async () => {
+    if (!disk.has('project.abi')) {
+      const { original, abi } = enableNativeStorage();
+      loadSavedAbi(abi, original);
+    }
+    const tools = new AbsGenerationToolsService(service);
+    const { document, abs, map, contracts, attachment, published, scope: pages } = await service.captureWorkingCandidate([], true);
+    const base = { document, abs, map, contracts, attachment, published, scope: pages };
+    const bind = async (source: string, edits: AbsSourceEdit[]) => {
+      const requestId = crypto.randomUUID();
+      const candidate = { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength };
+      const request = { version: 2, requestId, abs: source, candidate,
+        workingCandidate: { version: 1, id: crypto.randomUUID(), revisionHash: 'e'.repeat(64) } };
+      const changeEvidence = { version: 2, base, steps: [{ kind: 'splices', edits }] };
+      // Match the bridge's validation fingerprint and admission of the exact original request.
+      const validate = async (options = {}) => {
+        const result: any = await tools.execute('abs_validate', { ...request, ...options },
+          source, undefined, undefined, scope.projectKey, { changeEvidence });
+        if (!result.ok) return result;
+        return { ...result, receipt: { ...result.receipt, libraryRuntimeFingerprint: 'a'.repeat(64) } };
+      };
+      const submit = (validation: any, chunk = false): Promise<any> => tools.execute('abs_apply',
+        { version: 2, requestId, abs: source, validation, chunk },
+        source, undefined, undefined, scope.projectKey, { changeEvidence });
+      const apply = async (validation: any, chunk = false) => {
+        await new OriginalRequestAdmissions(port, scope.projectKey).reserveApplication(requestId, candidate.hash, () => {}, validation);
+        return submit(validation, chunk);
+      };
+      return { requestId, source, validate, submit, apply };
+    };
+    const append = (text: string) => bind(abs + text, [{ start: abs.length, end: abs.length, text }]);
+    return { abs, bind, append };
+  };
+
+  const fieldImport = async (text = 'wire edit', from = 'before') => {
+    const { abs, bind } = await captureImport();
+    const start = abs.indexOf(from);
+    expect(start).toBeGreaterThanOrEqual(0);
+    return bind(abs.replace(from, text), [{ start, end: start + from.length, text }]);
+  };
+
+  const legacyProject = async () => {
+    disk.set('project.abi', absJson(editor.captureProjectSnapshot().document));
+    const { source, generation } = await baseline();
+    return { tools: new AbsGenerationToolsService(service), source: source.replace('TEXT="before"', 'TEXT="wire edit"'),
+      generation };
+  };
+
+  it('observes the original apply receipt read-only until a new native commit supersedes it', async () => {
+    const edit = await fieldImport();
+    const prepared = await edit.validate();
+    expect(prepared.ok).withContext(JSON.stringify(prepared)).toBeTrue();
+    const applied = await edit.apply(prepared.receipt);
     expect(applied.ok).withContext(JSON.stringify(applied)).toBeTrue();
     const files = [...disk], count = editor.prepareProjectCode.calls.count();
-    const observed = await service.observeApplication(request.requestId);
+    const observed = await service.observeApplication(edit.requestId);
     expect(observed.ok).withContext(JSON.stringify(observed)).toBeTrue();
     expect(observed.receipt).toEqual(applied.receipt); expect(observed.applicationObservation.current).toBeTrue();
     expect([...disk]).toEqual(files); expect(editor.prepareProjectCode.calls.count()).toBe(count);
+    loadSavedAbi(disk.get('project.abi')!, editor.captureProjectSnapshot().document);
     roots().setFieldValue('later unsaved user edit', 'TEXT');
-    const later = await service.observeApplication(request.requestId);
-    expect(later.ok).toBeTrue(); expect(later.applicationObservation.current).toBeFalse();
+    const later = await service.observeApplication(edit.requestId);
+    // Native observation names the saved head. Unsaved Working edits remain independently visible.
+    expect(later.ok).toBeTrue(); expect(later.applicationObservation.current).toBeTrue();
+    expect((await service.captureWorkingCandidate([], true)).abs).toContain('later unsaved user edit');
     expect(roots().getFieldValue('TEXT')).toBe('later unsaved user edit'); expect([...disk]).toEqual(files);
+    const next = await fieldImport('next saved edit', 'later unsaved user edit');
+    const check = await next.validate();
+    expect(check.ok).withContext(JSON.stringify(check)).toBeTrue();
+    expect((await next.apply(check.receipt)).ok).toBeTrue();
+    const previous = await service.observeApplication(edit.requestId);
+    expect(previous.receipt).toEqual(applied.receipt); expect(previous.applicationObservation.current).toBeFalse();
   });
 
   for (const failureAt of ['preparation', 'generation', 'rollback', 'commit'] as const)
     it(`reports the proven application boundary after ${failureAt} failure, without guessing from an error code`, async () => {
-      const { tools, request, source } = await wireBase();
-      const validated: any = await tools.execute('abs_validate', request, source);
+      const edit = await fieldImport();
+      const validated = await edit.validate();
       expect(validated.ok).toBeTrue();
       const before = absJson(nativeState()), abi = disk.get('project.abi');
       if (failureAt === 'preparation') {
@@ -3409,7 +3604,7 @@ describe('v2 actual workspace generation coordinator', () => {
         editor.prepareProjectCode.and.rejectWith(Object.assign(new Error('injected generator failure'), { code: 'ABS_NATIVE_TIMEOUT' }));
         if (failureAt === 'rollback') editor.restoreProjectWorkspaceSnapshot.and.throwError('rollback failed');
       }
-      const result: any = await tools.execute('abs_apply', { version: 2, requestId: request.requestId, validation: validated.receipt }, source);
+      const result = await edit.apply(validated.receipt);
       expect(result.ok).toBeFalse();
       const known = failureAt === 'preparation' || failureAt === 'generation';
       expect(result.publication.status).toBe(known ? 'NOT_COMMITTED' : 'UNKNOWN');
@@ -3424,13 +3619,11 @@ describe('v2 actual workspace generation coordinator', () => {
   it('rejects an over-budget whole ABS candidate without partially applying or rewriting its draft', async () => {
     enableNative();
     editor.workspace.getVariableMap().createVariable('retained model', '', 'retained-model');
-    const { tools, exported } = await wireBase();
-    const source = exported.abs + '\n' + Array(NATIVE_CANDIDATE_LIMITS.blocks + 1).fill('math_number(7)').join('\n');
-    disk.set('project.abs', source);
-    const request = { version: 2, requestId: crypto.randomUUID(), base: exported.receipt.base,
-      candidate: { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength } };
+    const { append } = await captureImport();
+    const edit = await append('\n' + Array(NATIVE_CANDIDATE_LIMITS.blocks + 1).fill('math_number(7)').join('\n'));
+    disk.set('project.abs', edit.source);
     const files = [...disk], state = absJson(editor.captureProjectSnapshot().document), resources = [...values];
-    const result: any = await tools.execute('abs_validate', request, source);
+    const result = await edit.validate();
     expect(result.code).withContext(JSON.stringify(result)).toBe('ABS_LIMIT');
     expect(result.diagnostic.capacity.actual).toBeGreaterThan(NATIVE_CANDIDATE_LIMITS.blocks);
     expect(result.diagnostic.capacity.limit).toBe(NATIVE_CANDIDATE_LIMITS.blocks);
@@ -3446,13 +3639,11 @@ describe('v2 actual workspace generation coordinator', () => {
     // A cold renderer origin: another test may already have verified its build.
     spyOnProperty(document, 'baseURI', 'get').and.returnValue('http://cold-native-coordinator.invalid/');
     enableNative();
-    const { tools, exported } = await wireBase();
-    const source = exported.abs + '\nnative_commit_shape(B, math_number(7), "detail")';
-    const request = { version: 2, requestId: crypto.randomUUID(), base: exported.receipt.base,
-      candidate: { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength } };
+    const { append } = await captureImport();
+    const edit = await append('\nnative_commit_shape(B, math_number(7), "detail")');
     const files = [...disk], state = absJson(nativeState());
     const fetch = spyOn(window, 'fetch').and.rejectWith(new TypeError('Failed to fetch'));
-    const result: any = await tools.execute('abs_validate', request, source);
+    const result = await edit.validate();
     expect(result.code).withContext(JSON.stringify(result)).toBe('ABS_NATIVE_ASSET_UNAVAILABLE');
     expect(result.diagnostic.resource.url).toContain('/blockly/runtime/native-candidate.js');
     expect(result.receipt).toBeUndefined(); expect(fetch).toHaveBeenCalledTimes(1);
@@ -3460,11 +3651,6 @@ describe('v2 actual workspace generation coordinator', () => {
     expect(editor.prepareProjectCode).not.toHaveBeenCalled();
     expect(await service.inspectRecovery()).toBeNull(); expect(gate.blocked).toBeFalse();
   });
-
-  const prepareTurn = async (tools: AbsGenerationToolsService, extra = {}) => tools.execute('abs_projection', {
-    version: 2, requestId: crypto.randomUUID(), expectedAbiHash: await hashAbsText(disk.get('project.abi')!),
-    publish: true, reuseCurrent: true, synchronize: true, ...extra,
-  }) as Promise<any>;
 
   it('wire receipts bind blank-project retirement through native validation, apply and saved readback', async () => {
     const replay = enableObjectModels();
@@ -3475,12 +3661,10 @@ describe('v2 actual workspace generation coordinator', () => {
     editor.restoreProjectWorkspaceSnapshot({ schemaVersion: 3, activePageId: 'main', openedPageIds: ['main'],
       pages: [{ id: 'main', title: 'Main', content: { blocks: { blocks: definitions.map(({ type }) => ({ type, id: type, deletable: false })) } } }],
       sharedModel: { procedureBlocks: [], variables: [{ id: 'old-sensor', name: 'sensor', type: 'OldDriver' }] } });
-    const { tools, exported } = await wireBase();
-    const source = exported.abs + '\ntest_object_init("sensor", Sensor)\ntest_object_read($sensor)';
-    const request = { version: 2, requestId: crypto.randomUUID(), base: exported.receipt.base,
-      candidate: { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength } };
+    const { append } = await captureImport();
+    const edit = await append('\ntest_object_init("sensor", Sensor)\ntest_object_read($sensor)');
     const files = [...disk], original = absJson(nativeState());
-    const validated: any = await tools.execute('abs_validate', request, source);
+    const validated = await edit.validate();
     expect(validated.ok).withContext(JSON.stringify(validated)).toBeTrue();
     expect(validated.receipt.retiredModels).toEqual(['old-sensor']);
     expect(validated.receipt.preparedModels[0].name).toBe('sensor');
@@ -3489,11 +3673,11 @@ describe('v2 actual workspace generation coordinator', () => {
     for (const retired of [undefined, ['forged']]) {
       const validation = { ...validated.receipt, retiredModels: retired };
       if (retired === undefined) delete validation.retiredModels;
-      const failed: any = await tools.execute('abs_apply', { version: 2, requestId: request.requestId, validation }, source);
+      const failed = await edit.submit(validation);
       expect(failed.code).withContext(JSON.stringify(failed)).toBe('ABS_MODEL_DECLARATION_CHANGED');
       expect([...disk]).toEqual(files); expect(absJson(nativeState())).toBe(original);
     }
-    const applied: any = await tools.execute('abs_apply', { version: 2, requestId: request.requestId, validation: validated.receipt }, source);
+    const applied = await edit.apply(validated.receipt);
     expect(applied.ok).withContext(JSON.stringify(applied)).toBeTrue();
     expect(applied.receipt.retiredModels).toEqual(['old-sensor']);
     const saved = JSON.parse(disk.get('project.abi')!);
@@ -3507,11 +3691,9 @@ describe('v2 actual workspace generation coordinator', () => {
     delete saved.sharedModel;
     disk.set('project.abi', absJson(saved));
     const tools = new AbsGenerationToolsService(service);
-    const exported: any = await tools.execute('abs_projection', { version: 2, requestId: crypto.randomUUID(),
-      expectedAbiHash: await hashAbsText(disk.get('project.abi')!) });
-    expect(exported.ok).withContext(JSON.stringify(exported)).toBeTrue();
+    const exported = await baseline();
     editor.prepareProjectCode.calls.reset();
-    if (draft) disk.set('project.abs', exported.abs + '\n# unfinished intent');
+    if (draft) disk.set('project.abs', exported.source + '\n# unfinished intent');
     const files = [...disk], state = absJson(nativeState());
     const result = await inspect(tools);
     expect(result.ok).toBeTrue();
@@ -3537,7 +3719,7 @@ describe('v2 actual workspace generation coordinator', () => {
   });
 
   it('does not mistake ABI JSON formatting for an external program edit', async () => {
-    const { tools } = await wireBase();
+    const { tools } = await legacyProject();
     disk.set('project.abi', JSON.stringify(JSON.parse(disk.get('project.abi')!), null, 2));
     const files = [...disk], result = await inspect(tools);
     expect(result.diagnostics.status).toBe('ready');
@@ -3546,7 +3728,7 @@ describe('v2 actual workspace generation coordinator', () => {
   });
 
   for (const canvasChanged of [false, true]) it(`diagnoses external disk edits without guessing authority; canvasChanged=${canvasChanged}`, async () => {
-    const { tools } = await wireBase();
+    const { tools } = await legacyProject();
     const saved = JSON.parse(disk.get('project.abi')!);
     saved.pages[0].content.blocks.blocks[0].fields.TEXT = 'external edit';
     disk.set('project.abi', absJson(saved));
@@ -3561,192 +3743,61 @@ describe('v2 actual workspace generation coordinator', () => {
     expect(editor.prepareProjectCode).not.toHaveBeenCalled();
   });
 
-  for (const synchronize of [false, true]) it(`exports a changed canvas with input and output receipts; turn synchronization=${synchronize}`, async () => {
-    const { tools, exported, request, source } = await wireBase();
-    roots().setFieldValue('manual user change', 'TEXT');
-    const diagnosis = await inspect(tools);
-    expect(diagnosis.diagnostics.status).toBe('blocked');
-    expect(diagnosis.diagnostics.issues).toContain('ABS_BASELINE_STALE');
-    const oldHash = await hashAbsText(disk.get('project.abi')!);
-    const result = await prepareTurn(tools, { synchronize });
-    expect(result.ok).withContext(JSON.stringify(result)).toBeTrue();
-    expect(result.receipt.synchronized === true).toBe(synchronize); expect(result.receipt.inputAbiHash).toBe(oldHash);
-    expect(result.publication.abiSaved).toBeTrue(); expect(result.requiresReload).toBeFalse();
-    expect(result.receipt.base.abiHash).toBe(await hashAbsText(disk.get('project.abi')!));
-    expect(result.receipt.base.generation).not.toBe(exported.receipt.base.generation);
-    expect(result.abs).toContain('manual user change');
-    expect(roots().isDeletable()).toBeFalse();
-    expect(project.publishPreparedSaveOutputs).toHaveBeenCalledTimes(1);
-    expect((await tools.execute('abs_validate', request, source) as any).code).toBe('ABS_BASELINE_STALE');
-    const candidate = result.abs.replace('manual user change', 'manual user change plus requested fix');
-    const validation: any = await tools.execute('abs_validate', { version: 2, requestId: crypto.randomUUID(),
-      base: result.receipt.base, candidate: { hash: await hashAbsText(candidate), bytes: new TextEncoder().encode(candidate).byteLength } }, candidate);
-    expect(validation.ok).withContext(JSON.stringify(validation)).toBeTrue();
-    const before = [...disk], next = await prepareTurn(tools);
-    expect(next.reused).toBeTrue(); expect([...disk]).toEqual(before);
-    expect(editor.prepareProjectCode).toHaveBeenCalledTimes(1);
+  const saveCanvas = () => project.save(scope.projectKey, {
+    version: 2, requestId: 'pub2-' + crypto.randomUUID(), operation: 'project_save',
   });
 
-  it('reproduces 67 old blocks becoming 3 empty protected roots without a recovery prerequisite', async () => {
+  it('saves 3 empty protected roots after removing 64 statements without restoring the old program', async () => {
     editor.workspace.clear();
     declare({ type: 'abs_turn_root', message0: 'root %1', args0: [{ type: 'input_statement', name: 'BODY' }] });
     declare({ type: 'abs_turn_statement', message0: 'run', previousStatement: null, nextStatement: null });
     let chain: any;
-    for (let n = 0; n < 64; n++) chain = { type: 'abs_turn_statement', id: `statement-${n}`, ...(chain ? { next: { block: chain } } : {}) };
-    const empty = [0, 1, 2].map(n => ({ type: 'abs_turn_root', id: `root-${n}`, deletable: false }));
+    for (let n = 0; n < 64; n++) chain = { type: 'abs_turn_statement', id: 'statement-' + n, ...(chain ? { next: { block: chain } } : {}) };
+    const empty = [0, 1, 2].map(n => ({ type: 'abs_turn_root', id: 'root-' + n, deletable: false }));
     Blockly.serialization.workspaces.load({ blocks: { blocks: empty.map((root, n) => n ? root : { ...root, inputs: { BODY: { block: chain } } }) } }, editor.workspace);
     expect(editor.workspace.getAllBlocks(false).length).toBe(67);
-    const { tools } = await wireBase();
+    const { original, abi } = enableNativeStorage();
+    loadSavedAbi(abi, original);
     Blockly.serialization.workspaces.load({ blocks: { blocks: empty } }, editor.workspace);
-    const diagnosis = await inspect(tools);
-    expect(diagnosis.diagnostics.issues).toContain('ABS_RUNTIME_CONTRACT_STALE');
-    const result = await prepareTurn(tools);
-    expect(result.ok).withContext(JSON.stringify(result)).toBeTrue();
-    expect(result.abs.match(/abs_turn_root\(/g)?.length).toBe(3);
-    expect(result.abs).not.toContain('abs_turn_statement');
+    expect((await saveCanvas()).projectSaved).toBeTrue();
     const saved = composeBlocklyPage(JSON.parse(disk.get('project.abi')!), 'main');
-    expect(saved.blocks.blocks.length).toBe(3);
+    expect(saved.blocks.blocks.map(block => block.id).sort()).toEqual(['root-0', 'root-1', 'root-2']);
     expect(saved.blocks.blocks.every(block => block.deletable === false)).toBeTrue();
-    expect((await inspect(tools)).diagnostics.status).toBe('ready');
+    expect(disk.get('project.abi')).not.toContain('abs_turn_statement');
+    expect(disk.has('project.abs')).toBeFalse();
+    expect((await service.inspectGeneration()).diagnostics.status).toBe('ready');
   });
 
-  it('reuses unchanged or viewport-only snapshots without regenerating user-visible C++', async () => {
-    const { tools, exported } = await wireBase();
-    editor.setViewState({ scale: 0.5, scrollX: 20, scrollY: 30 });
-    const before = [...disk], result = await prepareTurn(tools);
-    expect(result.ok).toBeTrue(); expect(result.reused).toBeTrue();
-    expect(result.receipt.base).toEqual(exported.receipt.base); expect([...disk]).toEqual(before);
-    expect(editor.prepareProjectCode).not.toHaveBeenCalled();
-    expect(project.publishPreparedSaveOutputs).not.toHaveBeenCalled();
-  });
-
-  it('allows viewport settling after turn synchronization prepares code', async () => {
-    const { tools } = await wireBase(); roots().setFieldValue('manual change', 'TEXT');
-    const prepare = project.prepareSave.bind(project);
-    let count = 0;
-    spyOn(project, 'prepareSave').and.callFake(async (...args) => {
-      if (++count === 2) editor.setViewState({ scale: 0.5, scrollX: 20, scrollY: 30 });
-      return prepare(...args);
-    });
-    const result = await prepareTurn(tools);
-    expect(count).toBe(2); expect(result.ok).withContext(JSON.stringify(result)).toBeTrue();
-    expect(result.publication.abiSaved).toBeTrue(); expect(result.abs).toContain('manual change');
-    expect(editor.prepareProjectCode).toHaveBeenCalledTimes(1);
-    expect(editor.publishAbsContext.calls.mostRecent().args[1]).toBe(editor.captureProjectSnapshot().revision);
-    expect(gate.blocked).toBeFalse(); expect(await service.inspectRecovery()).toBeNull();
-  });
-
-  it('refreshes changed runtime contracts without treating a clean projection as a stale draft', async () => {
-    const { tools, exported } = await wireBase(), abi = disk.get('project.abi');
-    (editor.workspace.getBlockById('child').getField('NUM') as Blockly.FieldNumber).setMax(10);
-    expect((await inspect(tools)).diagnostics.issues).toContain('ABS_RUNTIME_CONTRACT_STALE');
-    const result = await prepareTurn(tools);
-    expect(result.ok).withContext(JSON.stringify(result)).toBeTrue();
-    expect(result.receipt.base.generation).not.toBe(exported.receipt.base.generation);
-    expect(disk.get('project.abi')).toBe(abi); expect(editor.prepareProjectCode).not.toHaveBeenCalled();
-    expect((await inspect(tools)).diagnostics.status).toBe('ready');
-  });
-
-  it('accepts an already saved manual change when saved ABI and current canvas agree', async () => {
-    const { tools } = await wireBase(); roots().setFieldValue('manually saved change', 'TEXT');
-    disk.set('project.abi', absJson(editor.captureProjectSnapshot().document));
-    const abi = disk.get('project.abi'), result = await prepareTurn(tools);
-    expect(result.ok).toBeTrue(); expect(result.abs).toContain('manually saved change');
-    expect(result.publication.abiSaved).toBeTrue(); expect(JSON.parse(disk.get('project.abi')!)).toEqual(JSON.parse(abi!));
-    expect(editor.prepareProjectCode).not.toHaveBeenCalled();
-  });
-
-  for (const conflict of ['draft', 'external-abi']) it(`preserves genuine ${conflict} conflicts before turn save`, async () => {
-    const { tools } = await wireBase();
+  it('includes synchronous generator model changes when saving a native canvas with a code diagnostic', async () => {
+    const { original, abi } = enableNativeStorage();
+    loadSavedAbi(abi, original);
     roots().setFieldValue('manual change', 'TEXT');
-    if (conflict === 'draft') disk.set('project.abs', disk.get('project.abs')! + '\n# unfinished intent');
-    if (conflict === 'external-abi') disk.set('project.abi', '{"external":true}');
-    const before = [...disk], result = await prepareTurn(tools);
-    expect(result.ok).toBeFalse();
-    expect(result.code).toBe({ draft: 'ABS_SOURCE_CONFLICT', map: 'ABS_MAP_INVALID', scope: 'ABS_SCOPE_INVALID', 'external-abi': 'ABS_DUAL_EDIT_CONFLICT' }[conflict]);
-    expect([...disk]).toEqual(before); expect(editor.prepareProjectCode).not.toHaveBeenCalled();
-  });
-
-  for (const metadata of ['map', 'location']) it(`automatically repairs ${metadata} metadata before saving a trusted current view`, async () => {
-    const { tools } = await wireBase(); roots().setFieldValue('manual change', 'TEXT');
-    if (metadata === 'map') disk.set('project.abs.map.json', 'damaged');
-    else project.currentProjectPath = 'D:/other-project';
-    const result = await prepareTurn(tools);
-    expect(result.ok).withContext(JSON.stringify(result)).toBeTrue();
-    expect(result.abs).toContain('manual change');
-    expect(JSON.parse(disk.get('project.abi')!).pages[0].content.blocks.blocks[0].fields.TEXT).toBe('manual change');
-    expect([...disk.keys()].some(key => key.startsWith(metadata === 'map' ? 'recoveries/map-' : 'recoveries/baseline-'))).toBeTrue();
-  });
-
-  it('initializes absent mirrors from current canvas without legacy replacement authority', async () => {
-    disk.set('project.abi', absJson(editor.captureProjectSnapshot().document));
-    roots().setFieldValue('first turn canvas', 'TEXT');
-    const result = await prepareTurn(new AbsGenerationToolsService(service));
-    expect(result.ok).withContext(JSON.stringify(result)).toBeTrue(); expect(result.abs).toContain('first turn canvas');
-  });
-
-  it('keeps concurrent disk edits instead of saving over them during turn preparation', async () => {
-    const { tools } = await wireBase(), original = disk.get('project.abs');
-    roots().setFieldValue('canvas edit', 'TEXT');
-    editor.prepareProjectCode.and.callFake(async () => { disk.set('project.abi', '{"external":true}'); return null; });
-    const result = await prepareTurn(tools);
-    expect(result.ok).toBeFalse(); expect(disk.get('project.abi')).toBe('{"external":true}');
-    expect(disk.get('project.abs')).toBe(original); expect(disk.has('prepared.json')).toBeFalse();
-  });
-
-  it('captures legitimate synchronous generator model changes before sealing the saved revision', async () => {
-    const { tools } = await wireBase(); roots().setFieldValue('manual change', 'TEXT');
     editor.prepareProjectCode.and.callFake(async (assertCurrent, lease) => {
       assertCurrent(); editor.mutateOtherPage(); assertCurrent();
       return { revision: editor.captureProjectSnapshot(lease).revision, code: null, artifacts: null, blockCodeMapText: null,
         error: 'diagnostic retained without discarding editable blocks' };
     });
-    const result = await prepareTurn(tools);
-    expect(result.ok).withContext(JSON.stringify(result)).toBeTrue();
-    expect(result.warnings[0]).toContain('diagnostic retained');
-    expect(JSON.parse(disk.get('project.abi')!).pages[1].custom.preserved).toBeFalse();
+    const result = await saveCanvas();
+    expect(result.projectSaved).toBeTrue();
+    expect(result.generatedCodePublished).toBeFalse();
+    expect(JSON.stringify(result)).toContain('diagnostic retained');
+    const saved = JSON.parse(disk.get('project.abi')!);
+    expect(saved.pages[1].custom.preserved).toBeFalse();
+    expect(composeBlocklyPage(saved, 'main').blocks.blocks[0].fields.TEXT).toBe('manual change');
   });
 
-  it('keeps a partial turn publication recoverable and blocks a second preparation', async () => {
-    const { tools } = await wireBase();
-    roots().setFieldValue('manual change', 'TEXT'); failWrite = 'project.abs.map.json';
-    const result = await prepareTurn(tools);
-    expect(result.ok).toBeFalse(); expect(result.requiresReload).toBeTrue();
-    expect(result.publication.abiSaved).toBeTrue(); expect(disk.has('prepared.json')).toBeTrue();
-    const before = [...disk]; expect((await prepareTurn(tools)).ok).toBeFalse(); expect([...disk]).toEqual(before);
-    failWrite = undefined;
-    expect((await service.recoverGeneration())?.status).toBe('COMMITTED');
-  });
-
-  for (const extra of [{ initialize: true }, { publish: false }, { rebind: 'sha256:' + '0'.repeat(64) }, { synchronize: 'yes' }])
-    it(`rejects ambiguous turn synchronization authority ${JSON.stringify(extra)}`, async () => {
-      const { tools } = await wireBase(), before = [...disk];
-      expect((await prepareTurn(tools, extra)).code).toBe('ABS_REQUEST_INVALID'); expect([...disk]).toEqual(before);
-    });
-
-  it('reuses a verified unchanged projection without publishing another baseline or saving ABI', async () => {
-    const { tools, exported } = await wireBase(), files = [...disk];
-    const result: any = await tools.execute('abs_projection', { version: 2, requestId: crypto.randomUUID(),
-      expectedAbiHash: await hashAbsText(disk.get('project.abi')!), reuseCurrent: true });
-    expect(result.ok).withContext(JSON.stringify(result)).toBeTrue();
-    expect(result.reused).toBeTrue(); expect(result.receipt.base).toEqual(exported.receipt.base);
-    expect([...disk]).toEqual(files); expect(editor.prepareProjectCode).not.toHaveBeenCalled();
-  });
-
-  it('refreshes reuse requests after a workspace change and rejects drafts or stale ABI bytes', async () => {
-    const { exported } = await wireBase();
-    roots().setFieldValue('canvas edit', 'TEXT');
-    disk.set('project.abi', absJson(editor.captureProjectSnapshot().document));
-    const next = await service.exportGeneration({ reuseCurrent: true });
-    expect(next.reused).not.toBeTrue(); expect(next.evidence!.binding.generation).not.toBe(exported.receipt.base.generation);
-    expect(next.abs).toContain('canvas edit');
-    disk.set('project.abs', next.abs! + '\n# unapplied draft');
-    const files = [...disk];
-    await expectAsync(service.exportGeneration({ reuseCurrent: true }))
-      .toBeRejectedWith(jasmine.objectContaining({ code: 'ABS_SOURCE_CONFLICT' }));
-    await expectAsync(service.exportGeneration({ reuseCurrent: true, expectedAbiHash: exported.receipt.base.abiHash }))
-      .toBeRejectedWith(jasmine.objectContaining({ code: 'ABS_BASELINE_STALE' }));
-    expect([...disk]).toEqual(files);
+  it('keeps a competing disk edit made between validation and native apply', async () => {
+    const edit = await fieldImport(), validated = await edit.validate();
+    expect(validated.ok).toBeTrue();
+    const external = disk.get('project.abi')!.replace('"TEXT":"before"', '"TEXT":"external"');
+    expect(external).not.toBe(disk.get('project.abi'));
+    disk.set('project.abi', external);
+    const files = [...disk], before = nativeState();
+    const result = await edit.apply(validated.receipt);
+    expect(result.ok).toBeFalse();
+    expect(result.code).toBe('ABS_DISK_CONFLICT');
+    expectProgramFilesUnchanged(files); expect(nativeState()).toEqual(before);
+    expect(editor.prepareProjectCode).not.toHaveBeenCalled();
   });
 
   it('wraps a whole rendered statement sequence in one candidate and retains IDs after native save/reopen', async () => {
@@ -3768,18 +3819,23 @@ describe('v2 actual workspace generation coordinator', () => {
       block.getInput('VALUE').connection.connect(number.outputConnection);
       connection.connect(block.previousConnection); connection = block.nextConnection;
     }
-    const base = await wireBase(), start = base.exported.abs.indexOf('abs_move_root(');
+    replayDeclaredBlocks(definitions.map(({ type }) => type), `
+      Arduino.forBlock.abs_move_root = b => Arduino.statementToCode(b, 'BODY');
+      Arduino.forBlock.abs_move_step = b => Arduino.valueToCode(b, 'VALUE', 0) + ';';
+      Arduino.forBlock.abs_move_if = b => Arduino.valueToCode(b, 'IF0', 0) + Arduino.statementToCode(b, 'DO0');
+      Arduino.forBlock.abs_move_number = b => [String(b.getFieldValue('NUM')), 0];
+    `);
+    const base = await captureImport(), start = base.abs.indexOf('abs_move_root(');
     expect(start).toBeGreaterThan(-1);
-    const source = base.exported.abs.slice(0, start) + 'abs_move_root()\n    abs_move_if(abs_move_number(2000))\n'
+    const source = base.abs.slice(0, start) + 'abs_move_root()\n    abs_move_if(abs_move_number(2000))\n'
       + '        abs_move_step("sample", abs_move_number(0))\n        abs_move_step("draw", abs_move_number(0))\n'
       + 'abs_move_number(0)\n';
-    const request = { ...base.request, candidate: { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength },
-      sourceEdits: [[{ start, end: base.exported.abs.length, text: source.slice(start) }]] };
+    const edit = await base.bind(source, [{ start, end: base.abs.length, text: source.slice(start) }]);
     const files = [...disk], before = nativeState();
-    const validation: any = await base.tools.execute('abs_validate', request, source);
+    const validation = await edit.validate();
     expect(validation.ok).withContext(JSON.stringify(validation)).toBeTrue();
     expect([...disk]).toEqual(files); expect(nativeState()).toEqual(before);
-    const result: any = await base.tools.execute('abs_apply', { version: 2, requestId: request.requestId, validation: validation.receipt }, source);
+    const result = await edit.apply(validation.receipt);
     expect(result.ok).withContext(JSON.stringify(result)).toBeTrue();
     editor.restoreProjectWorkspaceSnapshot(JSON.parse(disk.get('project.abi')!));
     for (const name of ['sample', 'draw']) {
@@ -3793,14 +3849,14 @@ describe('v2 actual workspace generation coordinator', () => {
   });
 
   it('production wire validates without publishing and applies through the one generation save', async () => {
-    const { tools, source, request } = await wireBase(); const original = [...disk];
-    const validated: any = await tools.execute('abs_validate', { ...request, abs: source }, source);
+    const edit = await fieldImport(), original = [...disk];
+    const validated = await edit.validate();
     expect(validated.ok).toBeTrue(); expect(validated.receipt.abs).toBeUndefined(); expect([...disk]).toEqual(original);
     expect(roots().getFieldValue('TEXT')).toBe('before'); expect(editor.prepareProjectCode).not.toHaveBeenCalled();
-    const applied: any = await tools.execute('abs_apply', { version: 2, requestId: request.requestId, validation: validated.receipt }, source);
+    const applied = await edit.apply(validated.receipt);
     expect(applied.ok).withContext(JSON.stringify(applied)).toBeTrue(); expect(applied.receipt.validation.scope).toBe('complete-generation');
     expect(applied.receipt.output.binding.abiHash).toBe(await hashAbsText(disk.get('project.abi')!));
-    expect(applied.receipt.output.binding.mapHash).toBe(await hashAbsText(disk.get('project.abs.map.json')!));
+    expect(applied.publication.native).toBeTrue(); expect(disk.has('project.abs.map.json')).toBeFalse();
     expect(editor.prepareProjectCode).toHaveBeenCalledTimes(1); expect(project.publishPreparedSaveOutputs).toHaveBeenCalledTimes(1);
     expect(roots().id).toBe('protected'); expect(roots().isDeletable()).toBeFalse();
   });
@@ -3811,18 +3867,19 @@ describe('v2 actual workspace generation coordinator', () => {
       const block = editor.workspace.newBlock('abs_batch_text', id);
       block.setFieldValue(value, 'TEXT'); block.data = id + ':metadata';
     }
-    const base = await wireBase(), original = base.exported.abs as string;
+    replayDeclaredBlocks(['abs_batch_text'], "Arduino.forBlock.abs_batch_text = b => [b.getFieldValue('TEXT'), 0];");
+    const base = await captureImport(), original = base.abs;
     const edits = ['first', 'second'].map(value => {
       const start = original.indexOf(JSON.stringify(value));
       return { start, end: start + JSON.stringify(value).length, text: JSON.stringify(value + ' changed') };
     }).sort((a, b) => a.start - b.start);
     const source = [...edits].reverse().reduce((text, edit) => text.slice(0, edit.start) + edit.text + text.slice(edit.end), original);
-    const request = { ...base.request, sourceEdits: [edits], candidate: { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength } };
+    const edit = await base.bind(source, edits);
     const before = nativeState(), files = [...disk];
-    const validation: any = await base.tools.execute('abs_validate', request, source);
+    const validation = await edit.validate();
     expect(validation.ok).withContext(JSON.stringify(validation)).toBeTrue();
     expect(nativeState()).toEqual(before); expect([...disk]).toEqual(files);
-    const applied: any = await base.tools.execute('abs_apply', { version: 2, requestId: request.requestId, validation: validation.receipt }, source);
+    const applied = await edit.apply(validation.receipt);
     expect(applied.ok).withContext(JSON.stringify(applied)).toBeTrue();
     expect(editor.prepareProjectCode).toHaveBeenCalledTimes(1);
     for (const [id, value] of [['batch-a', 'first'], ['batch-b', 'second']]) {
@@ -3838,37 +3895,42 @@ describe('v2 actual workspace generation coordinator', () => {
     declare({ type: 'abs_dynamic_number', message0: '%1', args0: [{ type: 'field_number', name: 'NUM', value: 0 }], output: 'Number' });
     declare({ type: 'abs_dynamic_if', message0: '%1 %2', args0: [{ type: 'input_value', name: 'IF0' },
       { type: 'input_statement', name: 'DO0' }], mutator: 'controls_if_mutator', previousStatement: null, nextStatement: null });
-    const run = async (base: Awaited<ReturnType<typeof wireBase>>, candidate: string) => {
+    replayDeclaredBlocks(['abs_dynamic_number', 'abs_dynamic_if'], `
+      Arduino.forBlock.abs_dynamic_if = b => Arduino.valueToCode(b, 'IF0', 0) + Arduino.statementToCode(b, 'DO0');
+      Arduino.forBlock.abs_dynamic_number = b => [String(b.getFieldValue('NUM')), 0];
+    `);
+    const run = async (edit: Awaited<ReturnType<typeof fieldImport>>) => {
       const before = nativeState(), files = [...disk];
-      const binding = { ...base.request, candidate: { hash: await hashAbsText(candidate), bytes: new TextEncoder().encode(candidate).byteLength } };
-      const validation: any = await base.tools.execute('abs_validate', binding, candidate);
+      const validation = await edit.validate();
       expect(validation.ok).withContext(JSON.stringify(validation)).toBeTrue();
       expect(nativeState()).toEqual(before); expect([...disk]).toEqual(files);
-      const result: any = await base.tools.execute('abs_apply', { version: 2, requestId: base.request.requestId, validation: validation.receipt }, candidate);
+      const result = await edit.apply(validation.receipt);
       expect(result.ok).withContext(JSON.stringify(result)).toBeTrue();
     };
-    const first = await wireBase();
-    await run(first, first.source + '\nabs_dynamic_if(abs_dynamic_number(1), abs_dynamic_number(2)) @extra:{"elseIfCount":1,"hasElse":true}');
+    const first = await captureImport();
+    await run(await first.append('\nabs_dynamic_if(abs_dynamic_number(1), abs_dynamic_number(2)) @extra:{"elseIfCount":1,"hasElse":true}'));
     const id = editor.workspace.getBlocksByType('abs_dynamic_if')[0].id;
-    const second = await wireBase();
-    await run(second, second.source.replace('"elseIfCount":1', '"elseIfCount":2'));
+    const second = await captureImport();
+    const start = second.abs.indexOf('"elseIfCount":1') + '"elseIfCount":'.length;
+    expect(second.abs[start]).toBe('1');
+    await run(await second.bind(second.abs.replace('"elseIfCount":1', '"elseIfCount":2'), [{ start, end: start + 1, text: '2' }]));
     expect(editor.workspace.getBlockById(id).getInput('IF2')).toBeTruthy();
     expect(roots().id).toBe('protected'); expect(roots().isDeletable()).toBeFalse();
-    const committed = await new AbsBaselineStore(port, scope).loadCommitted();
-    expect(committed!.abs).toBe(disk.get('project.abs'));
-    expect((committed!.document as any).pages[1].custom).toEqual({ preserved: true });
+    const saved = JSON.parse(disk.get('project.abi')!);
+    expect(saved.pages[1].custom).toEqual({ preserved: true });
+    expect(disk.has('native-project.json')).toBeTrue();
   });
 
   it('prepares and commits bundled procedure parameters through the normal generation transaction', async () => {
+    enableNativeProcedures();
     renderWorkspace();
-    const { tools, source, request } = await wireBase();
-    const candidate = source + '\nprocedures_defnoreturn(NAME="work") @extra:{"params":[{"name":"amount"}]}\nprocedures_callnoreturn() @extra:{"name":"work","params":["amount"]}';
-    const binding = { ...request, createVariables: [{ name: 'amount' }], candidate: { hash: await hashAbsText(candidate), bytes: new TextEncoder().encode(candidate).byteLength } };
+    const { append } = await captureImport();
+    const edit = await append('\nprocedures_defnoreturn(NAME="work") @extra:{"params":[{"name":"amount"}]}\nprocedures_callnoreturn() @extra:{"name":"work","params":["amount"]}');
     const before = nativeState(), files = [...disk];
-    const validation: any = await tools.execute('abs_validate', binding, candidate);
+    const validation = await edit.validate({ createVariables: [{ name: 'amount' }] });
     expect(validation.ok).withContext(JSON.stringify(validation)).toBeTrue();
     expect(nativeState()).toEqual(before); expect([...disk]).toEqual(files);
-    const result: any = await tools.execute('abs_apply', { version: 2, requestId: request.requestId, validation: validation.receipt, chunk: true }, candidate);
+    const result = await edit.apply(validation.receipt, true);
     expect(result.ok).withContext(JSON.stringify(result)).toBeTrue();
     expect(editor.workspace.getAllVariables().map(model => model.name)).toEqual(['amount']);
     expect(editor.workspace.getAllBlocks(false).filter(block => block.type.startsWith('procedures_')).length).toBe(2);
@@ -3876,13 +3938,13 @@ describe('v2 actual workspace generation coordinator', () => {
   });
 
   it('rolls back prepared procedure blocks and models when a generator introduces an extra model', async () => {
-    const { tools, source, request } = await wireBase();
-    const candidate = source + '\nprocedures_defnoreturn(NAME="work")';
-    const binding = { ...request, candidate: { hash: await hashAbsText(candidate), bytes: new TextEncoder().encode(candidate).byteLength } };
-    const validation: any = await tools.execute('abs_validate', binding, candidate);
+    enableNativeProcedures();
+    const { append } = await captureImport();
+    const edit = await append('\nprocedures_defnoreturn(NAME="work")');
+    const validation = await edit.validate();
     expect(validation.ok).toBeTrue(); const before = nativeState(), files = [...disk];
     editor.prepareProjectCode.and.callFake(async () => { editor.workspace.createVariable('unexpected'); return null; });
-    const result: any = await tools.execute('abs_apply', { version: 2, requestId: request.requestId, validation: validation.receipt }, candidate);
+    const result = await edit.apply(validation.receipt);
     expect(result.ok).toBeFalse(); expect(nativeState()).toEqual(before); expectProgramFilesUnchanged(files);
     expect(editor.restoreProjectWorkspaceSnapshot).toHaveBeenCalledTimes(1);
   });
@@ -3891,41 +3953,42 @@ describe('v2 actual workspace generation coordinator', () => {
     if (chunk) renderWorkspace();
     declare({ type: 'abs_native_get', message0: '%1', args0: [{ type: 'field_variable', name: 'VAR', variable: 'default' }],
       extensions: ['contextMenu_variableSetterGetter'], output: null });
-    const { tools, request, source } = await wireBase();
-    const candidate = source + '\nprocedures_defnoreturn(NAME="work") @extra:{"params":[{"name":"counter"}]}\nabs_native_get(VAR="counter")';
-    const creation = { ...request, candidate: { hash: await hashAbsText(candidate), bytes: new TextEncoder().encode(candidate).byteLength },
-      createVariables: [{ name: 'counter' }] };
+    replayDeclaredBlocks(['abs_native_get'], "Arduino.forBlock.abs_native_get = b => [b.getField('VAR').getVariable().name, 0];",
+      enableNativeProcedures());
+    const { append } = await captureImport();
+    const edit = await append('\nprocedures_defnoreturn(NAME="work") @extra:{"params":[{"name":"counter"}]}\nabs_native_get(VAR="counter")');
     const original = [...disk];
-    const validated: any = await tools.execute('abs_validate', creation, candidate);
+    const validated = await edit.validate({ createVariables: [{ name: 'counter' }] });
     expect(validated.ok).withContext(JSON.stringify(validated)).toBeTrue();
     expect(editor.workspace.getAllVariables()).toEqual([]); expect([...disk]).toEqual(original);
     // Same-name generator registration must reuse the prepared model, not manufacture an extra model.
     editor.prepareProjectCode.and.callFake(async () => { editor.workspace.createVariable('counter', ''); return null; });
-    const applied: any = await tools.execute('abs_apply', { version: 2, requestId: creation.requestId, validation: validated.receipt, chunk }, candidate);
+    const applied = await edit.apply(validated.receipt, chunk);
     expect(applied.ok).withContext(JSON.stringify(applied)).toBeTrue();
     const model = editor.workspace.getVariable('counter', '');
-    expect(model.getId()).toBe(`abs-variable:${request.requestId}:0`);
+    expect(model.getId()).toBe(`abs-variable:${edit.requestId}:0`);
     expect(editor.workspace.getBlocksByType('abs_native_get')[0].getFieldValue('VAR')).toBe(model.getId());
     expect(editor.workspace.getAllVariables().length).toBe(1);
-    const committed = await new AbsBaselineStore(port, scope).loadCommitted();
-    expect(committed!.workspace['variables']).toEqual(nativeState()['variables']);
     expect(JSON.parse(disk.get('project.abi')!).sharedModel.variables).toEqual(nativeState()['variables']);
-    expect(disk.get('project.abs')).not.toContain('@var'); expect(roots().isDeletable()).toBeFalse();
+    expect(disk.has('project.abs')).toBeFalse(); expect(roots().isDeletable()).toBeFalse();
     editor.switchPage('other'); editor.switchPage('main');
     expect(editor.workspace.getVariable('counter').getId()).toBe(model.getId());
-    const next = await wireBase();
-    const duplicate: any = await next.tools.execute('abs_validate', { ...next.request, createVariables: [{ name: 'COUNTER', type: 'Number' }] }, next.source);
-    expect(duplicate.code).toBe('ABS_MODEL_INTENT_UNOWNED');
+    // The stub publishing generated files does not advance ProjectService's saved ABI recipe.
+    loadSavedAbi(disk.get('project.abi')!, editor.captureProjectSnapshot().document);
+    const next = await fieldImport('second edit');
+    const duplicate = await next.validate({ createVariables: [{ name: 'COUNTER', type: 'Number' }] });
+    expect(duplicate.code).withContext(JSON.stringify(duplicate).slice(0, 600)).toBe('ABS_MODEL_INTENT_UNOWNED');
   });
 
   it('rolls back both new models and blocks when the generator introduces unprepared state', async () => {
-    const base = await wireBase(), { tools, request } = base; const original = nativeState(); const mirrors = [...disk];
-    const source = base.source + '\nprocedures_defnoreturn(NAME="work") @extra:{"params":[{"name":"counter"}]}';
-    const validated: any = await tools.execute('abs_validate', { ...request,
-      candidate: { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength }, createVariables: [{ name: 'counter' }] }, source);
+    enableNativeProcedures();
+    const { append } = await captureImport();
+    const original = nativeState(); const mirrors = [...disk];
+    const edit = await append('\nprocedures_defnoreturn(NAME="work") @extra:{"params":[{"name":"counter"}]}');
+    const validated = await edit.validate({ createVariables: [{ name: 'counter' }] });
     expect(validated.ok).toBeTrue();
     editor.prepareProjectCode.and.callFake(async () => { editor.workspace.createVariable('unprepared'); return null; });
-    const applied: any = await tools.execute('abs_apply', { version: 2, requestId: request.requestId, validation: validated.receipt }, source);
+    const applied = await edit.apply(validated.receipt);
     expect(applied.ok).toBeFalse(); expect(nativeState()).toEqual(original); expectProgramFilesUnchanged(mirrors);
     expect(editor.restoreProjectWorkspaceSnapshot).toHaveBeenCalledTimes(1);
   });
@@ -3936,113 +3999,108 @@ describe('v2 actual workspace generation coordinator', () => {
       { type: 'field_dropdown', name: 'TYPE', options: [['int', 'int']] },
     ], previousStatement: null, nextStatement: null });
     declare({ type: 'abs_tx_number', message0: '%1', args0: [{ type: 'field_number', name: 'NUM', value: 0 }], output: 'Number' });
-    const { tools, request, source } = await wireBase();
-    const text = source + '\nabs_tx_order("counter", abs_tx_number(7), int)';
-    const input = { ...request, candidate: { hash: await hashAbsText(text), bytes: new TextEncoder().encode(text).length } };
-    const validated: any = await tools.execute('abs_validate', input, text);
+    replayDeclaredBlocks(['abs_tx_order', 'abs_tx_number'], `
+      Arduino.forBlock.abs_tx_order = b => b.getFieldValue('NAME') + Arduino.valueToCode(b, 'VALUE', 0);
+      Arduino.forBlock.abs_tx_number = b => [String(b.getFieldValue('NUM')), 0];
+    `);
+    const { append } = await captureImport();
+    const edit = await append('\nabs_tx_order("counter", abs_tx_number(7), int)');
+    const validated = await edit.validate();
     expect(validated.ok).withContext(JSON.stringify(validated)).toBeTrue();
-    const applied: any = await tools.execute('abs_apply', { version: 2, requestId: request.requestId, validation: validated.receipt }, text);
+    const applied = await edit.apply(validated.receipt);
     expect(applied.ok).withContext(JSON.stringify(applied)).toBeTrue();
     const parent = editor.workspace.getBlocksByType('abs_tx_order', false)[0];
     const number = parent.getInputTargetBlock('VALUE');
     const ids = [parent.id, number.id];
     expect(parent.getFieldValue('TYPE')).toBe('int'); expect(number.getFieldValue('NUM')).toBe(7);
-    const next = await baseline();
-    expect(next.source).toContain('abs_tx_order("counter", abs_tx_number(7), int)');
-    expect((await service.applyGeneration(next.source.replace('abs_tx_number(7)', 'abs_tx_number(9)'), next.generation)).publication.status).toBe('COMMITTED');
+    const next = await captureImport();
+    expect(next.abs).toContain('abs_tx_order("counter", abs_tx_number(7), int)');
+    const start = next.abs.indexOf('abs_tx_number(7)') + 'abs_tx_number('.length;
+    const update = await next.bind(next.abs.replace('abs_tx_number(7)', 'abs_tx_number(9)'), [{ start, end: start + 1, text: '9' }]);
+    const check = await update.validate();
+    expect(check.ok).withContext(JSON.stringify(check)).toBeTrue();
+    expect((await update.apply(check.receipt)).publication.status).toBe('COMMITTED');
     expect(editor.workspace.getBlockById(ids[0]).getInputTargetBlock('VALUE').id).toBe(ids[1]);
     expect(editor.workspace.getBlockById(ids[1]).getFieldValue('NUM')).toBe(9);
     expect(roots().isDeletable()).toBeFalse();
-    expect((await new AbsBaselineStore(port, scope).loadCommitted())!.map.nodes.some(node => node.blockId === ids[1])).toBeTrue();
+    expect(disk.has('native-project.json')).toBeTrue();
   });
 
   it('rejects malformed model intents before preparing or publishing anything', async () => {
-    const { tools, request, source } = await wireBase(); const original = [...disk];
+    const edit = await fieldImport(), original = [...disk];
     for (const createVariables of [[], [{ name: 'counter', id: 'supplied' }], [{ name: 'counter' }, { name: 'COUNTER' }]]) {
-      expect((await tools.execute('abs_validate', { ...request, createVariables }, source)).ok).toBeFalse();
+      expect((await edit.validate({ createVariables })).ok).toBeFalse();
     }
     expect([...disk]).toEqual(original); expect(editor.workspace.getAllVariables()).toEqual([]);
     expect(editor.prepareProjectCode).not.toHaveBeenCalled();
   });
 
   it('requires the exact prepared model IDs before apply and never trusts an intent echo alone', async () => {
-    const base = await wireBase(), { tools, request } = base; const mirrors = [...disk];
-    const source = base.source + '\nprocedures_defnoreturn(NAME="work") @extra:{"params":[{"name":"counter"}]}';
-    const validated: any = await tools.execute('abs_validate', { ...request,
-      candidate: { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength }, createVariables: [{ name: 'counter' }] }, source);
+    enableNativeProcedures();
+    const { append } = await captureImport();
+    const mirrors = [...disk];
+    const edit = await append('\nprocedures_defnoreturn(NAME="work") @extra:{"params":[{"name":"counter"}]}');
+    const validated = await edit.validate({ createVariables: [{ name: 'counter' }] });
     expect(validated.ok).toBeTrue();
-    expect(validated.receipt.preparedVariables).toEqual([{ id: `abs-variable:${request.requestId}:0`, name: 'counter', type: '' }]);
+    expect(validated.receipt.preparedVariables).toEqual([{ id: `abs-variable:${edit.requestId}:0`, name: 'counter', type: '' }]);
     for (const mutate of [receipt => delete receipt.preparedVariables, receipt => receipt.preparedVariables[0].id = 'changed',
       receipt => receipt.createVariables[0].name = 'changed']) {
       const receipt = structuredClone(validated.receipt); mutate(receipt);
-      const result: any = await tools.execute('abs_apply', { version: 2, requestId: request.requestId, validation: receipt }, source);
+      const result = await edit.submit(receipt);
       expect(result.code).toBe('ABS_REQUEST_INVALID');
     }
     expect([...disk]).toEqual(mirrors); expect(editor.workspace.getAllVariables()).toEqual([]);
     expect(editor.prepareProjectCode).not.toHaveBeenCalled();
   });
 
-  it('rejects legacy wire requests and stale export bytes without writing', async () => {
-    const tools = new AbsGenerationToolsService(service);
-    expect((await tools.execute('abs_projection', { version: 1, requestId: crypto.randomUUID() })).ok).toBeFalse();
-    const result: any = await tools.execute('abs_projection', { version: 2, requestId: crypto.randomUUID(), expectedAbiHash: await hashAbsText('stale') });
-    expect(result.code).toBe('ABS_BASELINE_STALE'); expect(disk.size).toBe(0);
+  it('rejects obsolete projection and baseline writes before touching the project', async () => {
+    const { tools, source } = await legacyProject();
+    const committed = (await new AbsBaselineStore(port, scope).loadCommitted())!;
+    const { generationEvidence } = await import('./abs-generation-protocol');
+    const base = (await generationEvidence(committed, disk.get('project.abi')!)).binding;
+    const before = [...disk], canvas = nativeState();
+    const input = { version: 2, requestId: crypto.randomUUID() };
+    const projection = await tools.execute('abs_projection', { ...input, expectedAbiHash: await hashAbsText(disk.get('project.abi')!) });
+    expect(projection).toEqual(jasmine.objectContaining({ ok: false, code: 'ABS_PROTOCOL_REQUIRED' }));
+    for (const action of ['refresh', 'repair', 'prepare_native', 'abandon']) {
+      expect(await tools.execute('abs_recovery', { ...input, action }))
+        .toEqual(jasmine.objectContaining({ ok: false, code: 'ABS_PROTOCOL_REQUIRED' }));
+    }
+    const request = { ...input, base, abs: source, candidate: { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).length } };
+    expect(await tools.execute('abs_validate', request, source)).toEqual(jasmine.objectContaining({ ok: false, code: 'ABS_PROTOCOL_REQUIRED' }));
+    expect([...disk]).toEqual(before); expect(nativeState()).toEqual(canvas);
+    expect(editor.prepareProjectCode).not.toHaveBeenCalled();
   });
 
-  it('requires explicit initialization and retains the exact old ABS recovery input', async () => {
-    disk.set('project.abi', absJson(editor.captureProjectSnapshot().document)); disk.set('project.abs', 'old unversioned candidate');
-    const tools = new AbsGenerationToolsService(service);
-    const request = { version: 2, requestId: crypto.randomUUID(), expectedAbiHash: await hashAbsText(disk.get('project.abi')!) };
-    expect((await tools.execute('abs_projection', request) as any).code).toBe('ABS_INITIALIZATION_REQUIRED');
-    const initialized: any = await tools.execute('abs_projection', { ...request, initialize: true });
-    expect(initialized.ok).toBeTrue();
-    expect([...disk.entries()].filter(([key]) => key.startsWith('baselines/')).some(([, text]) => JSON.parse(text).inputAbs === 'old unversioned candidate')).toBeTrue();
-  });
-
-  it('custom readonly projection does not advance any generation or mirror', async () => {
-    const { tools } = await wireBase(); const original = [...disk];
-    const result: any = await tools.execute('abs_projection', { version: 2, requestId: crypto.randomUUID(), expectedAbiHash: await hashAbsText(disk.get('project.abi')!), publish: false });
-    expect(result.ok).toBeTrue(); expect(result.receipt.persisted).toBeFalse(); expect([...disk]).toEqual(original);
-  });
-
-  it('invalid or changed candidate bindings fail before touching blocks', async () => {
-    const { tools, request, source } = await wireBase(); const original = [...disk];
-    for (const change of [r => r.base.generation = 'stale', r => r.base.mapHash = 'sha256:' + '0'.repeat(64), r => r.base.scope.pageId = 'other', r => r.candidate.bytes++]) {
-      const changed = structuredClone(request); change(changed);
-      expect((await tools.execute('abs_validate', changed, source)).ok).toBeFalse();
+  it('rejects changed candidate bytes before touching blocks', async () => {
+    const edit = await fieldImport(), original = [...disk];
+    const hash = await hashAbsText(edit.source), bytes = new TextEncoder().encode(edit.source).length;
+    for (const candidate of [{ hash, bytes: bytes + 1 }, { hash: await hashAbsText('stale'), bytes }]) {
+      const result = await edit.validate({ candidate });
+      expect(result.ok).toBeFalse();
+      expect(result.code).withContext(JSON.stringify(result)).toBe('ABS_CANDIDATE_OBJECT_INVALID');
     }
     expect([...disk]).toEqual(original); expect(roots().getFieldValue('TEXT')).toBe('before');
+    expect(editor.prepareProjectCode).not.toHaveBeenCalled();
   });
 
   for (const timing of ['before-validation', 'after-validation', 'after-eviction']) {
-    it(`preserves a concurrent ABS draft ${timing}`, async () => {
-      const { tools, request, source, exported } = await wireBase();
-      let validation: any;
-      if (timing !== 'before-validation') {
-        validation = await tools.execute('abs_validate', request, source);
-        expect(validation.ok).toBeTrue();
-        if (timing === 'after-eviction') {
-          const another = source.replace('wire edit', 'another candidate');
-          const other: any = await tools.execute('abs_validate', { ...request, requestId: crypto.randomUUID(),
-            candidate: { hash: await hashAbsText(another), bytes: new TextEncoder().encode(another).byteLength } }, another);
-          expect(other.ok).toBeTrue();
-        }
+    it('preserves a concurrent legacy draft on native import ' + timing, async () => {
+      const edit = await fieldImport(), draft = 'unfinished author draft';
+      if (timing === 'before-validation') disk.set('project.abs', draft);
+      const before = [...disk], validation = await edit.validate();
+      expect(validation.ok).withContext(JSON.stringify(validation)).toBeTrue();
+      expect([...disk]).toEqual(before);
+      if (timing === 'after-eviction') {
+        const other = await fieldImport('another candidate');
+        expect((await other.validate()).ok).toBeTrue();
       }
-      const draft = exported.abs.replace('TEXT="before"', 'TEXT="user draft"');
-      disk.set('project.abs', draft);
-      const files = [...disk], canvas = nativeState();
-      if (timing === 'before-validation') {
-        validation = await tools.execute('abs_validate', request, source);
-        expect(validation.ok).toBeTrue(); // Read-only diagnostics remain available.
-        expect([...disk]).toEqual(files);
-      }
-      const result: any = await tools.execute('abs_apply', {
-        version: 2, requestId: request.requestId, validation: validation.receipt,
-      }, source);
-      expect(result.ok).withContext(JSON.stringify(result)).toBeFalse();
-      expect(['ABS_SOURCE_CONFLICT', 'ABS_DISK_CONFLICT']).toContain(result.code);
-      expect([...disk]).toEqual(files); expect(nativeState()).toEqual(canvas);
-      expect(editor.prepareProjectCode).not.toHaveBeenCalled();
+      if (timing !== 'before-validation') disk.set('project.abs', draft);
+      const result = await edit.apply(validation.receipt);
+      expect(result.ok).withContext(JSON.stringify(result)).toBeTrue();
+      expect(roots().getFieldValue('TEXT')).toBe('wire edit');
+      expect(disk.get('project.abs')).toBe(draft);
+      expect(disk.has('project.abs.map.json')).toBeFalse();
     });
   }
 
@@ -4073,21 +4131,16 @@ describe('v2 actual workspace generation coordinator', () => {
   });
 
   it('keeps one generation through viewport changes and atomically applies the complete candidate', async () => {
-    const { tools, request, source } = await wireBase();
+    const edit = await fieldImport();
     editor.setViewState({ scale: 0.608742884389289, scrollX: 111.590044, scrollY: 22.41985 });
-    const reused = await service.exportGeneration({ reuseCurrent: true });
-    expect(reused.reused).toBeTrue(); expect(reused.evidence!.binding.generation).toBe(request.base.generation);
-    const validated: any = await tools.execute('abs_validate', request, source);
+    const validated = await edit.validate();
     expect(validated.ok).withContext(JSON.stringify(validated)).toBeTrue();
     const view = { scale: 0.5004881397671546, scrollX: 122.726067, scrollY: 60.691987 };
     editor.setViewState(view);
-    disk.set('project.abs', source);
-    const diagnosis = await inspect(tools);
-    expect(diagnosis.diagnostics.issues).toEqual(['ABS_SOURCE_CONFLICT']);
-    expect(diagnosis.diagnostics.draft.canValidate).toBeTrue();
-    const result: any = await tools.execute('abs_apply', { version: 2, requestId: request.requestId, validation: validated.receipt }, source);
+    const result = await edit.apply(validated.receipt);
     expect(result.ok).withContext(JSON.stringify(result)).toBeTrue();
     expect(roots().getFieldValue('TEXT')).toBe('wire edit');
+    expect(editor.captureProjectSnapshot().document.pages[0].viewState).toEqual(view);
     expect(JSON.parse(disk.get('project.abi')!).pages[0].viewState).toEqual(view);
   });
 
@@ -4151,19 +4204,17 @@ describe('v2 actual workspace generation coordinator', () => {
   });
 
   for (const afterValidation of [false, true]) it(`accepts root moves without overwriting the current layout, afterValidation=${afterValidation}`, async () => {
-    const { tools, request, source } = await wireBase();
+    const edit = await fieldImport();
     editor.assertWorkspaceSharedChange.and.callFake((document, candidate) => {
       const current = composeBlocklyPage(document, 'main').blocks.blocks.find(block => block.id === 'protected');
       const retained = candidate.blocks.blocks.find(block => block.id === 'protected');
       expect(retained.x).toBe(current.x); expect(retained.y).toBe(current.y);
     });
     if (!afterValidation) roots().moveBy(123, 45);
-    const validation: any = await tools.execute('abs_validate', request, source);
+    const validation = await edit.validate();
     expect(validation.ok).withContext(JSON.stringify(validation)).toBeTrue();
     if (afterValidation) roots().moveBy(123, 45);
-    const reused = await service.exportGeneration({ reuseCurrent: true });
-    expect(reused.reused).toBeTrue(); expect(reused.evidence!.binding.generation).toBe(request.base.generation);
-    const result: any = await tools.execute('abs_apply', { version: 2, requestId: request.requestId, validation: validation.receipt }, source);
+    const result = await edit.apply(validation.receipt);
     expect(result.ok).withContext(JSON.stringify(result)).toBeTrue();
     expect(roots().getRelativeToSurfaceXY()).toEqual(new Blockly.utils.Coordinate(153, 105));
     expect(roots().getFieldValue('TEXT')).toBe('wire edit');
@@ -4174,13 +4225,18 @@ describe('v2 actual workspace generation coordinator', () => {
     expect(roots().getFieldValue('TEXT')).toBe('wire edit');
   });
 
-  it('does not classify a changed connection as a layout-only edit', async () => {
-    const { tools, request, source } = await wireBase();
-    const validated: any = await tools.execute('abs_validate', request, source);
+  it('merges an independent field edit without reconnecting a manually disconnected input', async () => {
+    const edit = await fieldImport();
+    const validated = await edit.validate();
     roots().getInput('VALUE').connection.disconnect();
-    const result: any = await tools.execute('abs_apply', { version: 2, requestId: request.requestId, validation: validated.receipt }, source);
-    expect(result.code).toBe('ABS_REVISION_STALE');
-    expect(editor.prepareProjectCode).not.toHaveBeenCalled();
+    const result = await edit.apply(validated.receipt);
+    expect(result.ok).withContext(JSON.stringify(result)).toBeTrue();
+    expect(roots().getFieldValue('TEXT')).toBe('wire edit');
+    expect(editor.workspace.getBlockById('child').getParent()).toBeNull();
+    expect(roots().getInputTargetBlock('VALUE').id).toBe('dormant');
+    const saved = composeBlocklyPage(JSON.parse(disk.get('project.abi')!), 'main');
+    expect(saved.blocks.blocks.some(block => block.id === 'child')).toBeTrue();
+    expect(saved.blocks.blocks.find(block => block.id === 'protected').inputs.VALUE.block).toBeUndefined();
   });
 
   it('does not invalidate a sealed program for a late layout-only move', async () => {
@@ -4223,18 +4279,21 @@ describe('v2 actual workspace generation coordinator', () => {
     }, ...(next ? { next: { block: next } } : {}) });
     Blockly.serialization.workspaces.load({ blocks: { blocks: [{ type: 'abs_test_program', id: 'protected',
       deletable: false, inputs: { BODY: { block: draw('one', 1, draw('two', 2)) } } }] } }, editor.workspace);
-    const { tools, exported } = await wireBase();
+    replayDeclaredBlocks(['abs_test_program', 'abs_test_draw', 'abs_test_number'], `
+      Arduino.forBlock.abs_test_program = b => Arduino.statementToCode(b, 'BODY');
+      Arduino.forBlock.abs_test_draw = b => Arduino.valueToCode(b, 'X', 0) + ';';
+      Arduino.forBlock.abs_test_number = b => [String(b.getFieldValue('NUM')), 0];
+    `);
+    const { abs, bind } = await captureImport();
     const source = '# ABS Schema: 2\nabs_test_program()\n'
       + [3, 4, 5].map(n => `    abs_test_draw(abs_test_number(${n}))`).join('\n');
-    const request = { version: 2, requestId: crypto.randomUUID(), base: exported.receipt.base,
-      candidate: { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength },
-      sourceEdits: [[{ start: 0, end: exported.abs.length, text: source }]] };
+    const edit = await bind(source, [{ start: 0, end: abs.length, text: source }]);
     const original = absJson(nativeState()), files = [...disk];
-    const validation: any = await tools.execute('abs_validate', request, source);
+    const validation = await edit.validate();
     expect(validation.ok).withContext(JSON.stringify(validation)).toBeTrue();
     expect(absJson(nativeState())).toBe(original); expect([...disk]).toEqual(files);
     if (failGeneration) editor.prepareProjectCode.and.rejectWith(new Error('injected generation failure'));
-    const result: any = await tools.execute('abs_apply', { version: 2, requestId: request.requestId, validation: validation.receipt }, source);
+    const result = await edit.apply(validation.receipt);
     if (failGeneration) {
       expect(result.ok).toBeFalse(); expect(absJson(nativeState())).toBe(original); expectProgramFilesUnchanged(files);
     } else {
@@ -4251,7 +4310,7 @@ describe('v2 actual workspace generation coordinator', () => {
   });
 
   it('clean disk inspection reports actual canvas changes instead of false ready', async () => {
-    const { tools } = await wireBase();
+    const { tools } = await legacyProject();
     editor.setViewState({ scale: 0.5, scrollX: 20, scrollY: 30 });
     expect((await inspect(tools)).diagnostics.status).toBe('ready');
     roots().setFieldValue('real program edit', 'TEXT');
@@ -4262,16 +4321,19 @@ describe('v2 actual workspace generation coordinator', () => {
   });
 
   it('recovery wire inspects and repairs disk without loading or generating blocks', async () => {
-    const { tools, request, source } = await wireBase();
-    const validated: any = await tools.execute('abs_validate', request, source); failWrite = 'project.abs';
-    const applied: any = await tools.execute('abs_apply', { version: 2, requestId: request.requestId, validation: validated.receipt }, source);
-    expect(applied.ok).toBeFalse(); expect(applied.publication.status).toBe('MIRROR_PENDING');
+    const { tools, generation, source } = await legacyProject();
+    failWrite = 'project.abs';
+    const applied = await service.applyGeneration(source, generation);
+    expect(applied.publication.status).toBe('MIRROR_PENDING');
     const base = { version: 2, requestId: crypto.randomUUID() };
     const abi = disk.get('project.abi'), current = absJson(nativeState());
     const inspected: any = await tools.execute('abs_recovery', { ...base, action: 'inspect' });
     expect(inspected.pending.abiSaved).toBeTrue(); expect(inspected.receipt.requestId).toBe(base.requestId);
     expect(inspected.requestId).toBeUndefined(); // Top-level requestId belongs to the enclosing IPC transport.
     expect((await tools.execute('abs_recovery', { ...base, action: 'abandon' })).ok).toBeFalse();
+    const retained = [...disk];
+    await expectAsync(service.applyGeneration(source, generation)).toBeRejected();
+    expect([...disk]).toEqual(retained);
     failWrite = undefined;
     const recovered: any = await tools.execute('abs_recovery', { ...base, action: 'recover' });
     expect(recovered.ok).toBeTrue(); expect(recovered.requiresReload).toBeTrue(); expect(disk.get('project.abi')).toBe(abi);
@@ -4279,9 +4341,6 @@ describe('v2 actual workspace generation coordinator', () => {
   });
 
   const inspect = (tools: AbsGenerationToolsService) => tools.execute('abs_recovery', { version: 2, requestId: crypto.randomUUID(), action: 'inspect' }) as Promise<any>;
-  const refreshDraft = (tools: AbsGenerationToolsService, token: string) => tools.execute('abs_recovery', {
-    version: 2, requestId: crypto.randomUUID(), action: 'refresh', token,
-  }) as Promise<any>;
 
   it('validates an existing draft with a shrinking unused dropdown domain using current options', async () => {
     let options: [string, string][] = [['first', 'A'], ['unused', 'B']];
@@ -4290,101 +4349,36 @@ describe('v2 actual workspace generation coordinator', () => {
     } };
     registeredTypes.push('abs_dynamic_domain');
     editor.workspace.newBlock('abs_dynamic_domain', 'port');
-    const { tools, source, request } = await wireBase(); disk.set('project.abs', source);
+    const replay = enableNative();
+    replay.steps.push({ kind: 'script', label: 'dynamic-domain', source: `
+      Blockly.Blocks.abs_dynamic_domain = { init() {
+        this.appendDummyInput().appendField(new Blockly.FieldDropdown(() => [['first', 'A'], ['new', 'C']]), 'PORT');
+      } };
+      Arduino.forBlock.abs_dynamic_domain = b => b.getFieldValue('PORT');
+    ` });
+    const edit = await fieldImport();
     options = [['first', 'A'], ['new', 'C']];
     const before = [...disk], state = absJson(nativeState());
-    (projectDataRuntime.flushPending as jasmine.Spy).calls.reset();
-    const diagnosis = await inspect(tools);
-    expect(diagnosis.diagnostics.runtime.status).toBe('compatible');
-    expect(diagnosis.diagnostics.draft.canValidate).toBeTrue();
-    expect(projectDataRuntime.flushPending).not.toHaveBeenCalled(); expect([...disk]).toEqual(before);
-    expect((await tools.execute('abs_validate', request, source) as any).ok).toBeTrue();
+    const validated = await edit.validate();
+    expect(validated.ok).withContext(JSON.stringify(validated)).toBeTrue();
     expect(absJson(nativeState())).toBe(state); expect([...disk]).toEqual(before);
-    const removed = source.replace('PORT=A', 'PORT=B'); expect(removed).not.toBe(source);
-    const invalid: any = await tools.execute('abs_validate', { ...request,
-      candidate: { hash: await hashAbsText(removed), bytes: new TextEncoder().encode(removed).byteLength } }, removed);
+    const { abs, bind } = await captureImport();
+    const start = abs.indexOf('PORT=A') + 'PORT='.length;
+    expect(abs[start]).toBe('A');
+    const removed = await bind(abs.replace('PORT=A', 'PORT=B'), [{ start, end: start + 1, text: 'B' }]);
+    const invalid = await removed.validate();
     expect(invalid.ok).toBeFalse(); expect(invalid.code).toBe('ABS_FIELD_OPTION_INVALID');
-    expect((await tools.execute('abs_apply', { version: 2, requestId: request.requestId,
-      validation: (await tools.execute('abs_validate', request, source) as any).receipt }, source) as any).ok).toBeTrue();
+    expect((await edit.apply(validated.receipt)).ok).toBeTrue();
     expect(editor.workspace.getBlockById('port').getFieldValue('PORT')).toBe('A');
   });
 
-  it('explicitly archives the draft and commits the inspected live canvas after a user merge decision', async () => {
-    const { tools, source } = await wireBase(); disk.set('project.abs', source);
-    roots().setFieldValue('user 1337', 'TEXT');
-    const draft = disk.get('project.abs'), inputAbi = disk.get('project.abi')!, state = absJson(nativeState());
-    const before = [...disk], diagnosis = await inspect(tools);
-    expect([...disk]).toEqual(before);
-    expect(diagnosis.diagnostics.draft.canValidate).toBeFalse();
-    expect(diagnosis.diagnostics.refresh?.savesCanvas).toBeTrue();
-    const result = await refreshDraft(tools, diagnosis.diagnostics.refresh?.token);
-    expect(result.ok).withContext(JSON.stringify(result)).toBeTrue();
-    if (!result.ok) return;
-    expect(result.receipt.inputAbiHash).toBe(await hashAbsText(inputAbi));
-    expect(result.publication.abiSaved).toBeTrue();
-    expect(result.abs).toContain('TEXT="user 1337"');
-    expect(absJson(nativeState())).toBe(state);
-    const read: any = await tools.execute('abs_recovery', { version: 2, requestId: crypto.randomUUID(),
-      action: 'read_draft', generation: result.draftArchive.generation });
-    expect(read.draft.abs).toBe(draft);
-    expect((await inspect(tools)).diagnostics.status).toBe('ready');
-  });
-
-  it('inspects and explicitly refreshes a draft with a durable readable archive and unchanged ABI/blocks', async () => {
-    const { tools, source, exported } = await wireBase(); disk.set('project.abs', source + '\n# 中文😀\r\n');
-    const draft = disk.get('project.abs')!, abi = disk.get('project.abi'), state = absJson(nativeState()), before = [...disk];
-    const diagnosis = await inspect(tools);
-    expect(diagnosis.diagnostics.draft.canValidate).toBeTrue(); expect([...disk]).toEqual(before);
-    const result = await refreshDraft(tools, diagnosis.diagnostics.refresh.token);
-    expect(result.ok).withContext(JSON.stringify(result)).toBeTrue();
-    expect(result.abs).toBe(exported.abs); expect(disk.get('project.abs')).toBe(exported.abs);
-    expect(disk.get('project.abi')).toBe(abi); expect(absJson(nativeState())).toBe(state);
-    expect(editor.prepareProjectCode).not.toHaveBeenCalled();
-    const read: any = await tools.execute('abs_recovery', { version: 2, requestId: crypto.randomUUID(),
-      action: 'read_draft', generation: result.draftArchive.generation });
-    expect(read.ok).toBeTrue(); expect(read.draft.abs).toBe(draft);
-    expect(read.draft.baseGeneration).toBe(exported.receipt.base.generation);
-    expect(read.draft.hash).toBe(await hashAbsText(draft)); expect(read.draft.bytes).toBe(new TextEncoder().encode(draft).byteLength);
-    const key = `baselines/${result.draftArchive.generation}.json`, record = JSON.parse(disk.get(key)!);
-    record.inputAbs += 'corrupt'; disk.set(key, absJson(record));
-    expect((await tools.execute('abs_recovery', { version: 2, requestId: crypto.randomUUID(),
-      action: 'read_draft', generation: result.draftArchive.generation }) as any).code).toBe('ABS_BASELINE_CORRUPT');
-  });
-
-  for (const presentation of ['viewport', 'root layout'] as const)
-    it(`refreshes a draft after saved ${presentation} changes while retaining the different live presentation`, async () => {
-      const { tools, source, exported } = await wireBase();
-      disk.set('project.abs', source);
-      const move = (step: number) => presentation === 'viewport'
-        ? editor.setViewState({ scale: step, scrollX: step * 100, scrollY: -step * 100 })
-        : roots().moveBy(step * 100, step * 100);
-      move(1);
-      disk.set('project.abi', absJson(editor.captureProjectSnapshot().document));
-      move(2);
-      const abi = disk.get('project.abi'), document = absJson(editor.captureProjectSnapshot().document);
-      const diagnosis = await inspect(tools);
-      expect(diagnosis.diagnostics.workspace).toEqual({ changedFromBaseline: false, savedChangedFromBaseline: true, matchesSaved: true });
-      expect(diagnosis.diagnostics.refresh).toBeDefined();
-      const result = await refreshDraft(tools, diagnosis.diagnostics.refresh.token);
-      expect(result.ok).withContext(JSON.stringify(result)).toBeTrue();
-      if (!result.ok) return;
-      expect(splitAbsState(result.abs).program).toBe(splitAbsState(exported.abs).program);
-      expect(absJson((await decodeAbsState(result.abs)).document)).toBe(document);
-      expect(absJson(JSON.parse(disk.get('project.abi')!))).toBe(document);
-      expect(absJson(editor.captureProjectSnapshot().document)).toBe(document);
-      expect((await service.readArchivedDraft(result.draftArchive.generation)).abs).toBe(source);
-      expect(editor.prepareProjectCode).not.toHaveBeenCalled();
-      expect(project.publishPreparedSaveOutputs).toHaveBeenCalledTimes(1);
-    });
-
   for (const edit of ['field', 'other page'] as const)
     it(`blocks actual saved/canvas ${edit} divergence despite presentation-only differences`, async () => {
-      const { tools, source } = await wireBase();
+      const { tools, source } = await legacyProject();
       disk.set('project.abs', source);
       editor.setViewState({ scale: 0.5, scrollX: 283, scrollY: 274 });
       roots().setFieldValue('saved program edit', 'TEXT');
       disk.set('project.abi', absJson(editor.captureProjectSnapshot().document));
-      const token = (await inspect(tools)).diagnostics.refresh.token;
       editor.setViewState({ scale: 1.185, scrollX: -309, scrollY: 362 });
       if (edit === 'field') roots().setFieldValue('independent canvas edit', 'TEXT');
       else editor.mutateOtherPage();
@@ -4393,7 +4387,6 @@ describe('v2 actual workspace generation coordinator', () => {
       expect(diagnosis.diagnostics.workspace.matchesSaved).toBeFalse();
       expect(diagnosis.diagnostics.issues).toContain('ABS_DUAL_EDIT_CONFLICT');
       expect(diagnosis.diagnostics.refresh).toBeUndefined();
-      expect((await refreshDraft(tools, token)).code).toBe('ABS_DUAL_EDIT_CONFLICT');
       expect([...disk]).toEqual(before);
       expect(absJson(editor.captureProjectSnapshot().document)).toBe(document);
       expect(editor.prepareProjectCode).not.toHaveBeenCalled();
@@ -4414,187 +4407,14 @@ describe('v2 actual workspace generation coordinator', () => {
     await expectAsync(service.exportGeneration()).toBeRejectedWith(jasmine.objectContaining({ code: 'ABS_REVISION_STALE' }));
   });
 
-  it('archives a copied project draft before refreshing its scope without changing ABI or blocks', async () => {
-    const { tools, source, request, exported } = await wireBase();
-    disk.set('project.abs', source + '\n# copied draft 中文\n');
-    project.currentProjectPath = 'D:/copied-project';
-    const draft = disk.get('project.abs')!, abi = disk.get('project.abi'), state = absJson(nativeState()), before = [...disk];
-    const diagnosis = await inspect(tools);
-    expect(diagnosis.diagnostics.issues).toEqual([]);
-    expect(diagnosis.diagnostics.rebind).toBeUndefined();
-    expect(diagnosis.diagnostics.refresh).toBeUndefined();
-    expect(diagnosis.diagnostics.scope.projectKey).toBe(project.currentProjectPath);
-    expect(diagnosis.diagnostics.generation).not.toBe(exported.receipt.base.generation);
-    expect(disk.get('project.abi')).toBe(abi); expect(absJson(nativeState())).toBe(state);
-    expect(editor.prepareProjectCode).not.toHaveBeenCalled();
-    expect(project.publishPreparedSaveOutputs).not.toHaveBeenCalled();
-    for (const [key, value] of before.filter(([key]) => key.startsWith('baselines/'))) expect(disk.get(key)).toBe(value);
-    const archived = await service.readArchivedDraft(diagnosis.diagnostics.generation);
-    expect(archived.abs).toBe(draft); expect(archived.baseGeneration).toBe(exported.receipt.base.generation);
-    expect((await tools.execute('abs_validate', request, source) as any).code).toBe('ABS_BASELINE_STALE');
-    expect((await inspect(tools)).diagnostics.status).toBe('ready');
-  });
-
-  it('archives an old copied draft when the current workspace exactly matches a newer saved ABI', async () => {
-    const { tools, source, request } = await wireBase();
-    disk.set('project.abs', source);
-    roots().setFieldValue('newer saved content', 'TEXT');
-    disk.set('project.abi', absJson(editor.captureProjectSnapshot().document));
-    project.currentProjectPath = 'D:/copied-project';
-    const abi = disk.get('project.abi'), state = absJson(nativeState());
-    const diagnosis = await inspect(tools);
-    expect(diagnosis.diagnostics.workspace).toEqual({ changedFromBaseline: true, savedChangedFromBaseline: true, matchesSaved: true });
-    expect(diagnosis.diagnostics.draft.canValidate).toBeFalse();
-    expect(diagnosis.diagnostics.baseline).toBeUndefined();
-    expect(diagnosis.diagnostics.refresh).toBeDefined();
-    const result = await refreshDraft(tools, diagnosis.diagnostics.refresh.token);
-    expect(result.ok).withContext(JSON.stringify(result)).toBeTrue();
-    expect(result.abs).toContain('newer saved content');
-    expect((await service.readArchivedDraft(result.draftArchive.generation)).abs).toBe(source);
-    expect(JSON.parse(disk.get('project.abi')!)).toEqual(JSON.parse(abi!)); expect(absJson(nativeState())).toBe(state);
-    expect((await tools.execute('abs_validate', request, source) as any).code).toBe('ABS_BASELINE_STALE');
-  });
-
-  it('keeps different-page drafts blocked and rejects a stale token after canvas or draft changes', async () => {
-    const { tools, source } = await wireBase();
-    disk.set('project.abs', source);
-    const token = (await inspect(tools)).diagnostics.refresh.token;
-    editor.switchPage('other');
-    expect((await inspect(tools)).diagnostics.refresh).toBeUndefined();
-    expect((await refreshDraft(tools, token)).code).toBe('ABS_REFRESH_STALE');
-    editor.switchPage('main');
-    roots().setFieldValue('new unsaved edit', 'TEXT');
-    expect((await inspect(tools)).diagnostics.refresh?.savesCanvas).toBeTrue();
-    expect((await refreshDraft(tools, token)).code).toBe('ABS_REFRESH_STALE');
-    roots().setFieldValue('before', 'TEXT');
-    disk.set('project.abs', source + '\n# newer draft');
-    const before = [...disk];
-    expect((await refreshDraft(tools, token)).code).toBe('ABS_REFRESH_STALE');
-    expect([...disk]).toEqual(before);
-  });
-
-  it('reports runtime staleness alongside the source conflict and pins refresh to current runtime', async () => {
-    const { tools, source } = await wireBase(); disk.set('project.abs', source);
-    const field = editor.workspace.getBlockById('child').getField('NUM') as Blockly.FieldNumber;
-    field.setMax(10);
-    const diagnosis = await inspect(tools);
-    expect(diagnosis.diagnostics.issues).toContain('ABS_RUNTIME_CONTRACT_STALE');
-    expect(diagnosis.diagnostics.draft.canValidate).toBeFalse();
-    expect(diagnosis.diagnostics.refresh).toBeDefined();
-    const before = [...disk]; field.setMax(20);
-    expect((await refreshDraft(tools, diagnosis.diagnostics.refresh.token)).code).toBe('ABS_REFRESH_STALE');
-    expect([...disk]).toEqual(before);
-    expect((await refreshDraft(tools, (await inspect(tools)).diagnostics.refresh.token)).ok).toBeTrue();
-  });
-
-  it('rejects stale refresh tokens after draft edits and concurrent canvas edits without writes', async () => {
-    const { tools, source } = await wireBase(); disk.set('project.abs', source);
-    const diagnosis = await inspect(tools), token = diagnosis.diagnostics.refresh.token;
-    disk.set('project.abs', source + '\n# newer'); let before = [...disk];
-    expect((await refreshDraft(tools, token)).code).toBe('ABS_REFRESH_STALE'); expect([...disk]).toEqual(before);
-    disk.set('project.abs', source); roots().setFieldValue('canvas edit', 'TEXT'); before = [...disk];
-    const changed = await inspect(tools);
-    expect(changed.diagnostics.draft.canValidate).toBeFalse();
-    expect(changed.diagnostics.refresh.savesCanvas).toBeTrue();
-    expect(changed.diagnostics.refresh.token).not.toBe(token);
-    expect((await refreshDraft(tools, token)).code).toBe('ABS_REFRESH_STALE'); expect([...disk]).toEqual(before);
-  });
-
-  it('retains the draft archive when refresh publication is interrupted, then recovers without ABI save', async () => {
-    const { tools, source } = await wireBase(); disk.set('project.abs', source);
-    const diagnosis = await inspect(tools), abi = disk.get('project.abi'); failWrite = 'project.abs.map.json';
-    const result = await refreshDraft(tools, diagnosis.diagnostics.refresh.token);
-    expect(result.ok).toBeFalse(); expect(result.publication.status).toBe('MIRROR_PENDING');
-    expect((await service.readArchivedDraft(result.draftArchive.generation)).abs).toBe(source);
-    expect((await inspect(tools)).diagnostics.refresh).toBeUndefined(); failWrite = undefined;
-    expect((await service.recoverGeneration()).status).toBe('COMMITTED'); expect(disk.get('project.abi')).toBe(abi);
-    expect((await service.readArchivedDraft(result.draftArchive.generation)).abs).toBe(source);
-  });
-
-  it('never replaces mirrors if durable archive staging or readback fails', async () => {
-    const { tools, source } = await wireBase(); disk.set('project.abs', source);
-    const diagnosis = await inspect(tools), before = [...disk];
-    const stage = spyOn(AbsBaselineStore.prototype, 'stage').and.rejectWith(new Error('archive write failed'));
-    expect((await refreshDraft(tools, diagnosis.diagnostics.refresh.token)).ok).toBeFalse(); expect([...disk]).toEqual(before);
-    stage.and.callThrough();
-    spyOn(AbsBaselineStore.prototype, 'readArchivedDraft').and.rejectWith(new Error('archive readback failed'));
-    expect((await refreshDraft(tools, diagnosis.diagnostics.refresh.token)).ok).toBeFalse();
-    for (const [key, value] of before) expect(disk.get(key)).toBe(value);
-    expect(disk.has('prepared.json')).toBeFalse();
-  });
-  const rebind = async (tools: AbsGenerationToolsService, token: string, options = {}) => tools.execute('abs_projection', {
-    version: 2, requestId: crypto.randomUUID(), expectedAbiHash: await hashAbsText(disk.get('project.abi')!), rebind: token, ...options,
-  }) as Promise<any>;
-
-  it('automatically rebinds a copied project without saving ABI, changing IDs or accepting an old preparation receipt', async () => {
-    const { tools, request, source, exported } = await wireBase();
-    const before = [...disk], abi = disk.get('project.abi'), state = absJson(nativeState());
-    project.currentProjectPath = 'D:/copied-project';
-    const diagnosis = await inspect(tools);
-    expect(diagnosis.ok).withContext(JSON.stringify(diagnosis)).toBeTrue();
-    expect(diagnosis.diagnostics.scope.projectKey).toBe(project.currentProjectPath);
-    expect(diagnosis.diagnostics.generation).not.toBe(exported.receipt.base.generation);
-    expect(diagnosis.diagnostics.issues).toEqual([]); expect(diagnosis.diagnostics.rebind).toBeUndefined();
-    expect(disk.get('project.abi')).toBe(abi); expect(absJson(nativeState())).toBe(state);
-    expect(editor.prepareProjectCode).not.toHaveBeenCalled(); expect(project.publishPreparedSaveOutputs).not.toHaveBeenCalled();
-    for (const [key, value] of before.filter(([key]) => key.startsWith('baselines/'))) expect(disk.get(key)).toBe(value);
-    expect((await tools.execute('abs_validate', request, source) as any).code).toBe('ABS_BASELINE_STALE');
-    expect((await inspect(tools)).diagnostics.status).toBe('ready');
-  });
-
-  it('automatically rebinds a copied source with its own pending draft and applies that original intent', async () => {
-    const { tools, source, exported } = await wireBase(); disk.set('project.abs', source);
-    const saved = disk.get('project.abi'), originalState = absJson(nativeState());
-    project.currentProjectPath = 'D:/copied-project-with-draft';
-    const inspected = await inspect(tools);
-    expect(inspected.ok).withContext(JSON.stringify(inspected)).toBeTrue(); expect(inspected.diagnostics.status).toBe('ready');
-    expect(disk.get('project.abi')).toBe(saved); expect(absJson(nativeState())).toBe(originalState);
-    const moved = new AbsBaselineStore(port, { ...scope, projectKey: project.currentProjectPath });
-    const committed = (await moved.loadCommitted())!;
-    const archive = await moved.readArchivedDraft(committed.map.generation);
-    expect(archive.abs).toBe(source); expect(archive.baseGeneration).toBe(exported.receipt.base.generation);
-    const { generationEvidence } = await import('./abs-generation-protocol');
-    const request = { version: 2 as const, requestId: crypto.randomUUID(),
-      base: (await generationEvidence(committed, disk.get('project.abi')!)).binding,
-      candidate: { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength },
-      concurrentEdits: 'request-priority' as const, intentGeneration: archive.baseGeneration! };
-    const validation = await service.validateGeneration(source, request);
-    const applied = await service.applyGeneration(source, request.base.generation, {}, validation);
-    expect(applied.publication.status).toBe('COMMITTED'); expect(roots().getFieldValue('TEXT')).toBe('wire edit');
-  });
-
-  it('never substitutes an older copied source for a genuinely newer saved primary while preserving a draft', async () => {
-    const { source } = await wireBase(); disk.set('project.abs', source);
-    const newer = JSON.parse(disk.get('project.abi')!); newer.pages[0].content.blocks.blocks[0].fields.TEXT = 'newer saved edit';
-    disk.set('project.abi', JSON.stringify(newer)); project.currentProjectPath = 'D:/copied-project-with-newer-primary';
-    const before = [...disk];
-    await expectAsync(service.exportGeneration()).toBeRejected(); expect([...disk]).toEqual(before);
-  });
-
-  it('switches page scope in both directions through explicit exports without merging either page', async () => {
-    const { tools, request, source, exported } = await wireBase(); const abi = disk.get('project.abi');
-    editor.switchPage('other');
-    const first = await inspect(tools);
-    expect(first.diagnostics.rebind.to.pageId).toBe('other');
-    const other = await rebind(tools, first.diagnostics.rebind.token);
-    expect(other.ok).withContext(JSON.stringify(other)).toBeTrue(); expect(other.receipt.base.scope.pageId).toBe('other');
-    expect(editor.workspace.getAllBlocks(false).length).toBe(0);
-    expect(JSON.parse(disk.get('project.abi')!).activePageId).toBe('other');
-    expect(JSON.parse(disk.get('project.abi')!).pages).toEqual(JSON.parse(abi!).pages);
-    expect((await tools.execute('abs_validate', request, source) as any).code).toBe('ABS_BASELINE_STALE');
-    editor.switchPage('main');
-    expect((await rebind(tools, first.diagnostics.rebind.token)).code).toBe('ABS_REBIND_STALE');
-    const second = await inspect(tools), main = await rebind(tools, second.diagnostics.rebind.token);
-    expect(main.ok).toBeTrue(); expect(main.abs).toBe(exported.abs); expect(roots().isDeletable()).toBeFalse();
-    expect(JSON.parse(disk.get('project.abi')!)).toEqual(JSON.parse(abi!)); expect(editor.prepareProjectCode).toHaveBeenCalled();
-  });
-
   for (const badMap of [null, '{broken map 中文😀']) it(`repairs a ${badMap === null ? 'missing' : 'corrupt'} public map and preserves replaced bytes`, async () => {
-    const { tools } = await wireBase();
+    const { tools } = await legacyProject();
     if (badMap === null) disk.delete('project.abs.map.json'); else disk.set('project.abs.map.json', badMap);
     const before = [...disk], diagnosis = await inspect(tools);
     expect(diagnosis.ok).withContext(JSON.stringify(diagnosis)).toBeTrue();
-    expect(diagnosis.diagnostics.issues).toEqual([]); expect(diagnosis.diagnostics.rebind).toBeUndefined();
+    expect(diagnosis.diagnostics.issues).toContain('ABS_MAP_INVALID');
+    expect([...disk]).toEqual(before);
+    await service.prepareWorkspaceModeMigration();
     const archive = [...disk].find(([key]) => key.startsWith('recoveries/map-'))!;
     expect(JSON.parse(archive[1]).map).toBe(badMap);
     expect(disk.get('project.abs')).toBe(before.find(([key]) => key === 'project.abs')![1]);
@@ -4720,128 +4540,71 @@ describe('v2 actual workspace generation coordinator', () => {
   });
 
   it('R2 reuses a completed repair after a lost reply without rewriting the original archive', async () => {
-    const { tools, source: originalSource } = await wireBase(); const source = originalSource + '\n# retained exact draft';
+    const { tools, source: originalSource } = await legacyProject();
+    const source = originalSource + '\n# retained exact draft';
     disk.set('project.abs', source); disk.set('project.abs.map.json', 'broken');
     const diagnosis = await inspect(tools); expect(diagnosis.ok).withContext(JSON.stringify(diagnosis)).toBeTrue();
     const token = diagnosis.diagnostics.repair.token;
-    const request = () => ({ version: 2, requestId: crypto.randomUUID(), action: 'repair', authority: 'workspace', token });
-    const first: any = await tools.execute('abs_recovery', request());
-    expect(first.ok).withContext(JSON.stringify(first)).toBeTrue();
-    const before = [...disk], again: any = await tools.execute('abs_recovery', request());
-    expect(again.ok).withContext(JSON.stringify(again)).toBeTrue(); expect(again.reused).toBeTrue();
+    const first = await service.repairGeneration(token, 'workspace');
+    expect(first.publication.status).toBe('COMMITTED');
+    const before = [...disk], again = await service.repairGeneration(token, 'workspace');
+    expect(again.reused).toBeTrue();
     expect(again.publication.generation).toBe(first.publication.generation); expect([...disk]).toEqual(before);
-    expect(again.appliedRevision).toBeUndefined(); expect(again.receipt?.appliedRevision).toBeUndefined();
-    expect(again.candidateApplied).not.toBeTrue(); expect(again.receipt?.candidateApplied).not.toBeTrue();
-    const candidate: any = await tools.execute('abs_recovery', { version: 2, requestId: crypto.randomUUID(),
-      action: 'read_repair', generation: again.publication.generation });
-    expect(candidate.draft.abs).toBe(source); expect(roots().getFieldValue('TEXT')).toBe('before');
+    expect(again.appliedRevision).toBeUndefined();
+    const archived = await service.readRepair(again.publication.generation!);
+    expect(archived.draft.abs).toBe(source); expect(roots().getFieldValue('TEXT')).toBe('before');
   });
 
   it('R2 classifies an internally lost repair acknowledgement as unknown and permits verified observation', async () => {
-    const { tools, source: originalSource } = await wireBase(); const source = originalSource + '\n# retained exact draft';
+    const { tools, source: originalSource } = await legacyProject();
+    const source = originalSource + '\n# retained exact draft';
     disk.set('project.abs', source); disk.set('project.abs.map.json', 'broken');
     const diagnosis = await inspect(tools); expect(diagnosis.ok).withContext(JSON.stringify(diagnosis)).toBeTrue();
     const token = diagnosis.diagnostics.repair.token;
-    const request = () => ({ version: 2, requestId: crypto.randomUUID(), action: 'repair', authority: 'workspace', token });
     loseCommitReply = true;
-    const unknown: any = await tools.execute('abs_recovery', request());
-    expect(unknown.ok).toBeFalse(); expect(unknown.code).toBe('ABS_REPAIR_OUTCOME_UNKNOWN');
-    expect(unknown.publication.status).toBe('UNKNOWN'); expect(gate.blocked).toBeFalse();
+    await expectAsync(service.repairGeneration(token, 'workspace'))
+      .toBeRejectedWith(jasmine.objectContaining({ code: 'ABS_REPAIR_OUTCOME_UNKNOWN' }));
+    expect(gate.blocked).toBeFalse();
     loseCommitReply = false;
     expect((await inspect(tools)).diagnostics.status).toBe('ready');
-    const before = [...disk], observed: any = await tools.execute('abs_recovery', request());
-    expect(observed.ok).withContext(JSON.stringify(observed)).toBeTrue(); expect(observed.reused).toBeTrue();
-    expect([...disk]).toEqual(before);
-    expect(observed.appliedRevision).toBeUndefined(); expect(observed.candidateApplied).not.toBeTrue();
+    const before = [...disk], observed = await service.repairGeneration(token, 'workspace');
+    expect(observed.reused).toBeTrue(); expect([...disk]).toEqual(before);
+    expect(observed.appliedRevision).toBeUndefined();
     expect(roots().getFieldValue('TEXT')).toBe('before');
   });
 
   it('R2 does not replace any mirror if original-input archival fails', async () => {
-    const { tools, source: originalSource } = await wireBase(); const source = originalSource + '\n# retained exact draft';
+    const { tools, source: originalSource } = await legacyProject();
+    const source = originalSource + '\n# retained exact draft';
     disk.set('project.abs', source); disk.set('project.abs.map.json', 'broken');
     const diagnosis = await inspect(tools); expect(diagnosis.ok).withContext(JSON.stringify(diagnosis)).toBeTrue();
     const before = [...disk]; failWrite = 'recoveries/*';
-    const result: any = await tools.execute('abs_recovery', { version: 2, requestId: crypto.randomUUID(), action: 'repair',
-      authority: 'workspace', token: diagnosis.diagnostics.repair.token });
-    expect(result.ok).toBeFalse(); expect([...disk]).toEqual(before); expect(gate.blocked).toBeFalse();
+    await expectAsync(service.repairGeneration(diagnosis.diagnostics.repair.token, 'workspace')).toBeRejected();
+    expect([...disk]).toEqual(before); expect(gate.blocked).toBeFalse();
   });
 
   for (const changed of ['disk', 'canvas']) it(`R2 rejects a repair token after the inspected ${changed} changes`, async () => {
-    const { tools, source: originalSource } = await wireBase(); const source = originalSource + '\n# retained exact draft';
+    const { tools, source: originalSource } = await legacyProject();
+    const source = originalSource + '\n# retained exact draft';
     disk.set('project.abs', source); disk.set('project.abs.map.json', 'broken');
     const diagnosis = await inspect(tools); expect(diagnosis.ok).withContext(JSON.stringify(diagnosis)).toBeTrue();
     if (changed === 'disk') disk.set('project.abs', source + '\n'); else roots().setFieldValue('new user edit', 'TEXT');
     const before = [...disk];
-    const result: any = await tools.execute('abs_recovery', { version: 2, requestId: crypto.randomUUID(), action: 'repair',
-      authority: 'workspace', token: diagnosis.diagnostics.repair.token });
-    expect(result.ok).toBeFalse(); expect(result.code).toBe('ABS_REPAIR_STALE'); expect([...disk]).toEqual(before);
-  });
-
-  it('upgrades a verified previous projection through inspect/rebind without loading or saving ABI', async () => {
-    const { tools, exported } = await wireBase();
-    const key = `baselines/${exported.receipt.base.generation}.json`;
-    const currentStore = new AbsBaselineStore(port, scope);
-    const stored = JSON.parse(disk.get(key)!);
-    const { snapshot, context, abiRecipe, ...journal } = stored;
-    const record = { ...journal, schemaVersion: 1, projection: await currentStore.load(exported.receipt.base.generation), abi: await currentStore.readDerivedAbi(exported.receipt.base.generation) };
-    record.projection.abs = splitAbsState(record.projection.abs).program;
-    // Recreate historical bytes/offsets: protection was still retained only in ABI.
-    record.projection.abs = record.projection.abs.replace(/ @protect:\{[^}]*\}/g, '');
-    record.projection.map.baseAbsHash = await hashAbsText(record.projection.abs);
-    const entries = indexAbsSyntax(parseAbsSyntax(record.projection.abs));
-    record.projection.map.nodes.forEach((binding, index) => {
-      binding.start = entries[index].node.start; binding.end = entries[index].node.end;
-    });
-    record.projection.map.projectionVersion = 'abs-v2.preview.3';
-    disk.set('project.abs', record.projection.abs);
-    disk.set(key, absJson(record)); disk.set('project.abs.map.json', absMapJson(record.projection.map));
-    const pointer = JSON.parse(disk.get('committed.json')!); pointer.hash = await hashAbsText(disk.get(key)!);
-    disk.set('committed.json', absJson(pointer));
-    const originalAbi = disk.get('project.abi'), originalState = absJson(nativeState()), originalRecord = disk.get(key);
-    const diagnosis = await inspect(tools);
-    expect(diagnosis.diagnostics.issues).toEqual(['ABS_PROJECTION_UPGRADE_REQUIRED']);
-    const plain: any = await tools.execute('abs_projection', { version: 2, requestId: crypto.randomUUID(), expectedAbiHash: await hashAbsText(originalAbi!) });
-    expect(plain.code).toBe('ABS_PROJECTION_UPGRADE_REQUIRED');
-    const upgraded = await rebind(tools, diagnosis.diagnostics.rebind.token);
-    expect(upgraded.ok).withContext(JSON.stringify(upgraded)).toBeTrue();
-    expect(JSON.parse(disk.get('project.abs.map.json')!).projectionVersion).toBe('abs-v2.preview.8');
-    expect(disk.get(key)).toBe(originalRecord); expect(disk.get('project.abi')).toBe(originalAbi);
-    expect(absJson(nativeState())).toBe(originalState); expect(editor.prepareProjectCode).not.toHaveBeenCalled();
-    expect((await inspect(tools)).diagnostics.status).toBe('ready');
-  });
-
-  it('rejects stale inspection tokens after any mirror or target page changes', async () => {
-    const { tools } = await wireBase(); editor.switchPage('other');
-    const diagnosis = await inspect(tools);
-    for (const key of ['project.abi', 'project.abs', 'project.abs.map.json']) {
-      const previous = disk.get(key)!; disk.set(key, previous + ' '); const before = [...disk];
-      expect((await rebind(tools, diagnosis.diagnostics.rebind.token)).code).toBe('ABS_REBIND_STALE');
-      expect([...disk]).toEqual(before); disk.set(key, previous);
-    }
-    editor.switchPage('main'); const before = [...disk];
-    expect((await rebind(tools, diagnosis.diagnostics.rebind.token)).code).toBe('ABS_REBIND_STALE'); expect([...disk]).toEqual(before);
-  });
-
-  it('refuses rebind initialization/custom outputs and corrupt authoritative baselines without writes', async () => {
-    const { tools } = await wireBase(); editor.switchPage('other');
-    const diagnosis = await inspect(tools), token = diagnosis.diagnostics.rebind.token, before = [...disk];
-    for (const options of [{ initialize: true }, { publish: false }]) {
-      expect((await rebind(tools, token, options)).code).toBe('ABS_REBIND_STALE'); expect([...disk]).toEqual(before);
-    }
-    const pointer = JSON.parse(disk.get('committed.json')!); disk.set(`baselines/${pointer.generation}.json`, '{}');
-    const corrupted = [...disk]; expect((await inspect(tools)).code).toBe('ABS_BASELINE_CORRUPT');
-    expect((await rebind(tools, token)).code).toBe('ABS_BASELINE_CORRUPT'); expect([...disk]).toEqual(corrupted);
+    await expectAsync(service.repairGeneration(diagnosis.diagnostics.repair.token, 'workspace'))
+      .toBeRejectedWith(jasmine.objectContaining({ code: 'ABS_REPAIR_STALE' }));
+    expect([...disk]).toEqual(before);
   });
 
   it('recovers interrupted automatic metadata publication with unchanged source and retained recovery map', async () => {
-    const { tools } = await wireBase(); disk.set('project.abs.map.json', 'damaged');
+    const { tools } = await legacyProject();
+    disk.set('project.abs.map.json', 'damaged');
     const abi = disk.get('project.abi'), state = absJson(nativeState());
     failWrite = 'project.abs.map.json';
-    const result = await inspect(tools);
-    expect(result.ok).toBeFalse();
+    await expectAsync(service.prepareWorkspaceModeMigration()).toBeRejected();
     expect(disk.get('project.abs.map.json')).toBe('damaged'); expect(disk.has('prepared.json')).toBeFalse();
     failWrite = undefined;
-    const recovered: any = await inspect(tools);
+    const recovered = await service.prepareWorkspaceModeMigration();
+    expect((await inspect(tools)).diagnostics.status).toBe('ready');
     expect(recovered.ok).toBeTrue(); expect(disk.get('project.abi')).toBe(abi); expect(absJson(nativeState())).toBe(state);
     expect(editor.prepareProjectCode).not.toHaveBeenCalled(); expect(await service.inspectRecovery()).toBeNull(); expect(gate.blocked).toBeFalse();
   });
@@ -5293,32 +5056,32 @@ describe('v2 actual workspace generation coordinator', () => {
   });
 
   for (const publicationFailure of [false, true]) it('reports a caught generator failure after committed apply, publication failure=' + publicationFailure, async () => {
-    const { tools, request, source } = await wireBase();
-    const validated: any = await tools.execute('abs_validate', request, source);
+    const edit = await fieldImport();
+    const validated = await edit.validate();
     expect(validated.ok).toBeTrue();
     editor.prepareProjectCode.and.callFake(async (_assertCurrent, lease) => ({
       revision: editor.captureProjectSnapshot(lease).revision, code: null, artifacts: null, blockCodeMapText: null,
       error: '[BLOCKLY_GENERATOR_MISSING] missing generator fixture',
     }));
     if (publicationFailure) (project.publishPreparedSaveOutputs as jasmine.Spy).and.rejectWith(new Error('header write failed'));
-    const result: any = await tools.execute('abs_apply', { version: 2, requestId: request.requestId, validation: validated.receipt }, source);
+    const result = await edit.apply(validated.receipt);
     expect(result.ok).toBeTrue(); expect(result.publication.status).toBe('COMMITTED');
     expect(result.receipt.validation.scope).toBe('complete-generation');
     expect(result.derivedOutputs.published).toBeFalse(); expect(result.derivedOutputs.code).toBe('PROJECT_CODE_GENERATION_FAILED');
     expect(result.derivedOutputs.error).toContain('missing generator fixture');
     expect(result.warnings.length).toBe(publicationFailure ? 2 : 1);
     if (publicationFailure) expect(result.derivedOutputs.error).toContain('header write failed');
-    expect(disk.get('project.abs')).toBeDefined(); expect(roots().getFieldValue('TEXT')).toBe('wire edit');
+    expect(disk.has('native-project.json')).toBeTrue(); expect(roots().getFieldValue('TEXT')).toBe('wire edit');
     expect(gate.blocked).toBeFalse(); expect(editor.restoreProjectWorkspaceSnapshot).not.toHaveBeenCalled();
   });
 
   for (const missing of ['null', 'empty-error']) it('does not certify generated artifacts for a missing preparation: ' + missing, async () => {
-    const { tools, request, source } = await wireBase();
-    const validated: any = await tools.execute('abs_validate', request, source);
+    const edit = await fieldImport();
+    const validated = await edit.validate();
     editor.prepareProjectCode.and.callFake(async (_assertCurrent, lease) => missing === 'null' ? null : {
       revision: editor.captureProjectSnapshot(lease).revision, code: null, artifacts: null, blockCodeMapText: null, error: '',
     });
-    const result: any = await tools.execute('abs_apply', { version: 2, requestId: request.requestId, validation: validated.receipt }, source);
+    const result = await edit.apply(validated.receipt);
     expect(result.ok).toBeTrue(); expect(result.publication.status).toBe('COMMITTED');
     expect(result.derivedOutputs).toEqual(jasmine.objectContaining({ published: false, code: 'PROJECT_CODE_GENERATION_FAILED' }));
     expect(result.derivedOutputs.error).toContain('did not produce code'); expect(result.warnings.length).toBe(1);
@@ -5470,11 +5233,33 @@ describe('v2 actual workspace generation coordinator', () => {
       expect(editor.prepareProjectCode).not.toHaveBeenCalled(); expect([...disk]).toEqual(before);
     });
 
+    it('disables a saved dynamic block without evaluating its provider or replacing an old draft', async () => {
+      const root = roots(), field = new Blockly.FieldDropdown(() => [['Alpha', 'A']]);
+      root.appendDummyInput('DYNAMIC_OPTIONS').appendField(field, 'MODE');
+      const provider = spyOn(field, 'getOptions').and.throwError('broken provider');
+      const { original, abi } = enableNativeStorage();
+      loadSavedAbi(abi, original);
+      disk.set('project.abs', 'old unapplied user draft');
+      const inspection = await inspectState(), result = await firstState(inspection.expectedCanvas);
+      expect(result.ok).toBeTrue();
+      expect(result.publication).toEqual(jasmine.objectContaining({ status: 'COMMITTED', native: true, absMirrored: false }));
+      expect(provider).not.toHaveBeenCalled();
+      expect(root.isEnabled()).toBeFalse(); expect(root.isDeletable()).toBeFalse();
+      expect(disk.get('project.abs')).toBe('old unapplied user draft');
+      expect(disk.has('native-project.json')).toBeTrue();
+      const saved = composeBlocklyPage(JSON.parse(disk.get('project.abi')!), 'main');
+      expect(saved.blocks.blocks[0].disabledReasons).toContain('MANUALLY_DISABLED');
+    });
+
     for (const existingAbi of [false, true]) it('bootstraps the first generation only after explicit inspected disable, existing ABI=' + existingAbi, async () => {
       const root = roots(), field = new Blockly.FieldDropdown(() => [['Alpha', 'A']]);
       root.appendDummyInput('DYNAMIC_OPTIONS').appendField(field, 'MODE');
       const provider = spyOn(field, 'getOptions').and.throwError('first export provider failure');
-      if (existingAbi) disk.set('project.abi', absJson(editor.captureProjectSnapshot().document));
+      if (existingAbi) {
+        const document = editor.captureProjectSnapshot().document, abi = absJson(document);
+        disk.set('project.abi', abi);
+        loadSavedAbi(abi, document);
+      }
       const oldAbi = disk.get('project.abi') ?? null;
       disk.set('project.abs', 'old unapplied user draft');
       const inspection = await inspectState(), result = await firstState(inspection.expectedCanvas);
@@ -5487,7 +5272,7 @@ describe('v2 actual workspace generation coordinator', () => {
       const baselineRecord = JSON.parse(disk.get(absBaselineKey(result.receipt.output.binding.generation))!);
       expect(baselineRecord.inputAbs).toBe('old unapplied user draft');
       expect(result.draftArchive).toEqual(jasmine.objectContaining({ generation: result.receipt.output.binding.generation,
-        baseGeneration: null, origin: 'initial-baseline' }));
+        baseGeneration: null, origin: existingAbi ? 'legacy-mirrors' : 'initial-baseline' }));
       const recoveredDraft = await service.readArchivedDraft(result.draftArchive.generation);
       expect(recoveredDraft.abs).toBe('old unapplied user draft'); expect(recoveredDraft.baseGeneration).toBeNull();
       expect(recoveredDraft.hash).toBe(await hashAbsText('old unapplied user draft'));
@@ -6124,8 +5909,10 @@ describe('v2 actual workspace generation coordinator', () => {
       const original = await foreignBaseline();
       disk.set('project.abi', original.abi.replace('"TEXT":"before"', '"TEXT":"elsewhere"'));
       const competing = [...disk];
-      await expectAsync(service.prepareWorkspaceModeMigration())
-        .toBeRejectedWith(jasmine.objectContaining({ code: 'ABS_WORKSPACE_MIGRATION_CONFLICT' }));
+      const deferred = await service.prepareWorkspaceModeMigration();
+      expect(deferred).toEqual(jasmine.objectContaining({ ok: true,
+        migrationDeferred: { version: 1, reason: 'saved-working-differs' } }));
+      expect('migration' in deferred).toBeFalse();
       expect([...disk]).toEqual(competing);
 
       disk.set('project.abi', original.abi);

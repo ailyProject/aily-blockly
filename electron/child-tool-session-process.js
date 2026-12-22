@@ -4,6 +4,42 @@ const DEFAULT_GRACEFUL_SHUTDOWN_WAIT_MS = 5000;
 const DEFAULT_POLL_INTERVAL_MS = 50;
 const DEFAULT_SHUTDOWN_REQUEST_TIMEOUT_MS = 3000;
 
+async function prepareIdleChatRestart(url, isCurrent, { fetchImpl = globalThis.fetch, timeoutMs = 2000 } = {}) {
+  try {
+    const base = new URL(url);
+    if (base.protocol !== 'http:' || base.hostname !== '127.0.0.1' || !Number(base.port)
+      || base.username || base.password) return false;
+
+    const read = async (pathname, options) => {
+      const response = await fetchImpl(new URL(pathname, base), {
+        ...options, redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (response.status === 200) return response.json();
+      await response.body?.cancel();
+      return null;
+    };
+    const request = async (pathname, options) => {
+      const started = Date.now();
+      const result = await withTimeout(read(pathname, options), timeoutMs);
+      return Date.now() - started < timeoutMs ? result : null;
+    };
+    const health = await request('/health');
+    if (health?.ok !== true || health.state !== 'ready' || health.agent?.streamingSessions !== 0) return false;
+
+    // Older Chat releases expose only the health snapshot. A newer Runtime
+    // must also reserve the idle interval before any process can be stopped.
+    if (!Object.hasOwn(health, 'idleRestartVersion')) return true;
+    const token = base.searchParams.get('token');
+    if (health.idleRestartVersion !== 1 || !token || !isCurrent()) return false;
+    const receipt = await request('/api/prepare-update', {
+      method: 'POST', headers: { Authorization: `Bearer ${token}` },
+    });
+    return receipt?.ok === true && receipt.idleRestartVersion === 1;
+  } catch {
+    return false;
+  }
+}
+
 async function stopChildToolSessionProcess(session, dependencies = {}) {
   if (!session) return false;
 
@@ -146,6 +182,7 @@ function withTimeout(promise, milliseconds) {
 
 module.exports = {
   getSafeShutdownUrl,
+  prepareIdleChatRestart,
   stopChildToolSessionProcess,
   tryShutdownChildToolByUrl,
 };

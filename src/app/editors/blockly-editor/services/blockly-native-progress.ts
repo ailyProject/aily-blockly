@@ -2,9 +2,9 @@ import { AbsSyncError } from '../../../integrations/blockly/abs/abs-state';
 import type { AbsNativeTiming } from '../../../integrations/blockly/abs/abs-diagnostics';
 
 /** Bounded execution stages, never library source, field values or filesystem paths. */
-export const NATIVE_CANDIDATE_PHASES = ['asset', 'realm', 'replay', 'binding', 'views', 'ui', 'load', 'resources', 'generate', 'readback', 'cleanup'] as const;
+export const NATIVE_CANDIDATE_PHASES = ['asset', 'realm', 'replay', 'binding', 'models', 'views', 'ui', 'load', 'resources', 'generate', 'readback', 'cleanup'] as const;
 export type NativeCandidatePhase = typeof NATIVE_CANDIDATE_PHASES[number];
-export type NativeCandidateProgress = (phase: NativeCandidatePhase) => void;
+export type NativeCandidateProgress = (phase: NativeCandidatePhase, pass?: 'before-ui' | 'settled') => void;
 
 /** One bounded execution per fresh realm. A caller-supplied deadline still
  * bounds the complete evaluation; it is never multiplied by the pass count. */

@@ -46,6 +46,8 @@ before(() => {
     'abs-request-merge.ts',
     'abs-history-document.ts',
     'abs-strict-document-merge.ts',
+    'abs-merge-review.ts',
+    'abs-json.ts',
     'abs-conflict-values.ts',
     'abs-diagnostics.ts',
   ];
@@ -269,6 +271,138 @@ test('competing next inserts keep one common tail with its independent field edi
     const insert = root(result, 'head').next.block;
     assert.equal(insert.id, winner);
     assert.deepEqual(insert.next.block, block('tail', 42, { comment: 'ok' }));
+  }
+});
+
+function reviewFixture(count) {
+  const make = (side) => document(workspace(...Array.from({ length: count }, (_, i) => {
+    const tail = block('tail' + i, side === 'live' ? 41 : 1);
+    const next = side ? block(side + i, 5, { next: { block: tail } }) : tail;
+    return block('head' + i, 0, { next: { block: next } });
+  })));
+  const versions = [make(), make('live'), make('candidate')];
+  const version = 'sha256:' + '1'.repeat(64);
+  const request = { workingCandidate: { version: 1, id: 'draft', revisionHash: '2'.repeat(64) } };
+  const program = { pageId: 'one', text: 'draft', retained: [], removed: [], retired: [] };
+  const run = (choices = [], options = {}) => {
+    const evidence = {
+      base: { document: JSON.stringify(versions[0]) },
+      ...(choices.length && { review: { workingVersion: version, choices } }),
+    };
+    return kernel.mergeWithReview({ evidence }, options.request ?? request,
+      () => options.program ?? program, async () => options.version ?? version,
+      (reviewed = []) => kernel.mergeAbsStrictDocument(...versions, {
+        collectConflicts: true,
+        resolutions: reviewed.map(({ field, reason, choice }) => ({ field, reason, choice })),
+      }));
+  };
+  const inspect = async (choices = []) => {
+    let diagnostic;
+    await assert.rejects(run(choices), (error) => {
+      const wire = kernel.serializeAbsFailure(error);
+      assert.deepEqual(kernel.serializeAbsFailure(kernel.restoreAbsFailure(wire)), wire);
+      diagnostic = wire.diagnostic;
+      return error.code === 'ABS_DOCUMENT_MERGE_CONFLICT';
+    });
+    return diagnostic;
+  };
+  return { versions, version, request, program, run, inspect };
+}
+
+const decision = ({ field, reason, resolutionKey }, choice = 'target') => ({ field, reason, resolutionKey, choice });
+
+test('native review collects independent connections in bounded batches and keeps shared continuations', async () => {
+  const { versions, version, run, inspect } = reviewFixture(21);
+  const original = clone(versions);
+  const first = await inspect();
+  assert.equal(first.workingVersion, version);
+  assert.equal(first.conflicts.length, 16);
+  const { conflicts, workingVersion, ...top } = first;
+  assert.deepEqual(top, conflicts[0]);
+  assert.deepEqual(await inspect(), first);
+  const choices = conflicts.map((item, i) => decision(item, i % 2 ? 'target' : 'current'));
+  const next = await inspect(choices);
+  assert.equal(next.conflicts.length, 5);
+  choices.push(...next.conflicts.map(item => decision(item)));
+  assert.equal(new Set(choices.map(item => item.resolutionKey)).size, 21);
+  assert.ok(kernel.validMergeReview({ workingVersion, choices }));
+  const merged = await run(choices);
+  for (const { field, choice } of choices) {
+    const id = field.split('/')[2];
+    const insert = root(merged.pages[0].content, id).next.block;
+    assert.equal(insert.id, (choice === 'target' ? 'candidate' : 'live') + id.slice(4));
+    assert.equal(insert.next.block.fields.VALUE, 41);
+  }
+  assert.deepEqual(versions, original);
+  choices[0].choice = 'target';
+  await assert.rejects(run(choices), { code: 'ABS_MERGE_RESOLUTION_STALE' });
+});
+
+test('a prefix can be reviewed again, one key at a time, without accepting unreviewed choices', async () => {
+  const { inspect, run, versions, version, program, request } = reviewFixture(3);
+  const first = await inspect();
+  const one = decision(first, 'current');
+  const second = await inspect([one]);
+  assert.equal(second.field, first.conflicts[1].field);
+  assert.notEqual(second.resolutionKey, first.conflicts[1].resolutionKey);
+  const prefix = [one, decision(second)];
+  const third = await inspect(prefix);
+  const decisions = [...prefix, decision(third)];
+  const merged = await run(decisions);
+  assert.equal(root(merged.pages[0].content, 'head2').next.block.id, 'live2');
+  const stale = { code: 'ABS_MERGE_RESOLUTION_STALE' };
+  for (const invalid of [
+    decisions.slice(1), [...decisions].reverse(), [one, one],
+    [{ ...one, field: third.field }], [{ ...one, resolutionKey: 'sha256:' + 'a'.repeat(64) }],
+    [{ ...one, choice: 'target' }, ...decisions.slice(1)],
+    [{ ...one, choice: 'all' }], [{ ...one, inject: 'replacement' }],
+  ]) await assert.rejects(run(invalid), stale);
+  await assert.rejects(run(decisions, { version: 'sha256:' + 'b'.repeat(64) }), stale);
+  await assert.rejects(run(decisions, { request: { ...request, workingCandidate: { ...request.workingCandidate, id: 'another' } } }), stale);
+  await assert.rejects(run(decisions, { program: { ...program, text: 'changed' } }), stale);
+  const hash = text => 'sha256:' + createHash('sha256').update(text).digest('hex');
+  const legacy = (item, prior) => decision({ ...item, resolutionKey: hash(kernel.absJson({
+    version, ref: request.workingCandidate, variables: [], root: hash(kernel.absJson([JSON.stringify(versions[0]), program])),
+    field: item.field, reason: item.reason, prior,
+  })) });
+  const old = [legacy(first, [])];
+  old.push(legacy(second, old));
+  const remainder = await inspect(old);
+  await run([...old, decision(remainder)]);
+  versions[0].metadata = 'different base';
+  await assert.rejects(run(decisions), stale);
+});
+
+test('mixed field and connection review redacts secrets and never authorizes protected branches', async () => {
+  const { versions, run, inspect } = reviewFixture(2);
+  for (const [i, doc] of versions.entries()) {
+    root(doc.pages[1].content, 'b').fields = { VALUE: i, PASSWORD: 'hidden-' + i };
+  }
+  const first = await inspect();
+  assert.equal(first.conflicts.length, 4);
+  assert.doesNotMatch(JSON.stringify(first), /hidden-/);
+  const choices = first.conflicts.map(item => decision(item, item.field.endsWith('/PASSWORD') ? 'current' : 'target'));
+  const merged = await run(choices);
+  assert.deepEqual(root(merged.pages[1].content, 'b').fields, { VALUE: 2, PASSWORD: 'hidden-1' });
+  root(versions[1].pages[0].content, 'head1').next.block.deletable = false;
+  await assert.rejects(run(choices), { code: 'ABS_MERGE_RESOLUTION_STALE' });
+  const blocked = await inspect();
+  assert.ok(!blocked.conflicts?.some(item => item.field === '/nodes/head1/value/next/block'));
+  const after = await inspect(blocked.conflicts.map(item => decision(item)));
+  assert.equal(after.choiceAvailable, undefined);
+  assert.equal(after.resolutionKey, undefined);
+});
+
+test('merge batches drop malformed or conflicting keys and never expose unrelated callback fields', async () => {
+  const { inspect } = reviewFixture(2);
+  const original = await inspect();
+  const wire = conflicts => kernel.serializeAbsFailure({ code: 'ABS_DOCUMENT_MERGE_CONFLICT',
+    diagnostic: { ...original, conflicts } }).diagnostic;
+  const [a, b] = original.conflicts;
+  assert.deepEqual(wire([a, { ...b, payload: 'not allowed' }]), original);
+  for (const invalid of [[a, a], [b, a], [a, { ...b, resolutionKey: 'bad' }], [a, { ...b, choiceAvailable: false }],
+    [a, { ...b, conflictValues: {} }], [a, { ...b, field: '/' + 'x'.repeat(256) }], Array(17).fill(a)]) {
+    assert.equal(wire(invalid).conflicts, undefined);
   }
 });
 

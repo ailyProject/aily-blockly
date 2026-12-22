@@ -125,7 +125,12 @@ export async function releaseChunkedBlocklyRender(
       for (let end = blocks.length; end > 0; end -= sliceSize) {
         Blockly.utils.dom.startTextWidthCache();
         try {
-          for (let i = end - 1; i >= Math.max(0, end - sliceSize); i--) {
+          // Setting the measurement canvas font after an SVG write can force
+          // style resolution over the entire workspace. Prime the whole slice
+          // before its first drawing, within the same synchronous Blockly cache.
+          const start = Math.max(0, end - sliceSize);
+          for (let i = end - 1; i >= start; i--) measurements.prime(blocks[i]);
+          for (let i = end - 1; i >= start; i--) {
             const block = blocks[i];
             if (!canDraw(block) || !block.getSvgRoot().isConnected ||
                 !block.inputList.every(input => {
@@ -135,7 +140,6 @@ export async function releaseChunkedBlocklyRender(
               remaining.push(block);
               continue;
             }
-            measurements.prime(block);
             renderer.render(block);
             if (!canDraw(block)) continue;
             drawn.set(block, { layout: layout(block), changed: false, reused: false });

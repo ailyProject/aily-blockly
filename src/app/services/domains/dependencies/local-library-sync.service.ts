@@ -7,6 +7,7 @@ export const AILY_LOCAL_LIBRARY_SOURCES_KEY = 'ailyLocalLibrarySources';
 
 const POLL_MS = 2500;
 const SYNC_DEBOUNCE_MS = 400;
+type ImportedSource = { path: string; fingerprint: string };
 
 @Injectable({
   providedIn: 'root',
@@ -16,7 +17,9 @@ export class LocalLibrarySyncService {
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
   private projectPath: string | null = null;
   private fingerprints = new Map<string, string>();
-  private syncing = new Set<string>();
+  private generation = 0;
+  private syncing = new Map<string, Promise<void>>();
+  private importing = new Set<string>();
   private pendingSync = new Set<string>();
 
   constructor(
@@ -25,6 +28,7 @@ export class LocalLibrarySyncService {
   ) {}
 
   stop(): void {
+    this.generation++;
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
@@ -35,14 +39,33 @@ export class LocalLibrarySyncService {
     }
     this.projectPath = null;
     this.fingerprints.clear();
-    this.syncing.clear();
     this.pendingSync.clear();
+  }
+
+  /** 手动导入要独占副本，直到依赖写入及积木运行时重建完成。 */
+  async withManualImport(projectPath: string, sourcePath: string, current: () => boolean, run: () => Promise<void>): Promise<void> {
+    if (this.importing.has(projectPath)) throw new Error('请等待当前本地库导入完成。');
+    this.importing.add(projectPath);
+    this.stop();
+    const generation = this.generation;
+    let imported: ImportedSource | undefined;
+    try {
+      // 已发出的删除与复制必须成对结束，不能只清掉定时器。
+      await Promise.all(this.syncing.values());
+      if (generation !== this.generation || !current()) return;
+      const fingerprint = this.dirFingerprint(sourcePath);
+      await run();
+      imported = { path: sourcePath, fingerprint };
+    } finally {
+      this.importing.delete(projectPath);
+      if (generation === this.generation && current()) this.start(projectPath, undefined, imported);
+    }
   }
 
   /**
    * 在项目加载后调用：先比对原库与副本指纹，不一致则覆盖副本；再轮询原库变化。不自动刷新 Blockly。
    */
-  start(projectPath: string, packageJson?: any): void {
+  start(projectPath: string, packageJson?: any, imported?: ImportedSource): void {
     this.stop();
     if (!projectPath || !this.electronService.exists(projectPath)) {
       return;
@@ -80,15 +103,15 @@ export class LocalLibrarySyncService {
     this.projectPath = projectPath;
 
     // 异步：先比对原库与 local-libraries 副本，不一致则覆盖（解决关项目期间原库已改、重开未同步的问题）
-    void this.runInitialSyncThenPoll(entries, projectPath);
+    void this.runInitialSyncThenPoll(entries, projectPath, this.generation, imported);
   }
 
   /**
    * 打开项目时：无副本则从原库复制；有副本则指纹不一致时覆盖。完成后启动轮询。
    */
-  private async runInitialSyncThenPoll(entries: [string, string][], projectPath: string): Promise<void> {
+  private async runInitialSyncThenPoll(entries: [string, string][], projectPath: string, generation: number, imported?: ImportedSource): Promise<void> {
     for (const [packageName, sourcePath] of entries) {
-      if (this.projectPath !== projectPath) {
+      if (generation !== this.generation) {
         return;
       }
       if (!this.electronService.exists(sourcePath)) {
@@ -100,6 +123,11 @@ export class LocalLibrarySyncService {
         continue;
       }
       const fpSrc = this.dirFingerprint(sourcePath);
+      // 目录复制可能改变 mtime。仅跳过刚复制且原库未再变化的那一项。
+      if (imported?.path === sourcePath && imported.fingerprint === fpSrc) {
+        this.fingerprints.set(packageName, fpSrc);
+        continue;
+      }
       const fpDest = this.dirFingerprint(destPath);
       if (fpSrc !== fpDest) {
         await this.syncOne(packageName, sourcePath);
@@ -108,7 +136,7 @@ export class LocalLibrarySyncService {
       }
     }
 
-    if (this.projectPath !== projectPath) {
+    if (generation !== this.generation) {
       return;
     }
     this.pollTimer = setInterval(() => this.poll(entries), POLL_MS);
@@ -124,7 +152,7 @@ export class LocalLibrarySyncService {
     }
 
     for (const [packageName, sourcePath] of entries) {
-      if (this.syncing.has(packageName)) {
+      if (this.syncing.has(this.resolveImportedLibraryPath(this.projectPath, packageName))) {
         continue;
       }
       if (!this.electronService.exists(sourcePath)) {
@@ -164,30 +192,30 @@ export class LocalLibrarySyncService {
 
   private async syncOne(packageName: string, sourcePath: string): Promise<void> {
     const projectPath = this.projectPath;
-    if (!projectPath || this.syncing.has(packageName)) {
-      return;
-    }
-    if (!this.electronService.exists(sourcePath)) {
-      return;
-    }
-
-    this.syncing.add(packageName);
-    try {
-      const destPath = this.resolveImportedLibraryPath(projectPath, packageName);
-      if (this.electronService.exists(destPath)) {
-        await this.crossPlatformCmdService.removeItem(destPath, true, true);
-      }
-      const parent = this.electronService.pathJoin(destPath, '..');
-      await this.crossPlatformCmdService.createDirectory(parent, true);
-      await this.crossPlatformCmdService.copyItem(sourcePath, destPath, true, true);
-      if (this.electronService.exists(sourcePath)) {
+    if (!projectPath || !this.electronService.exists(sourcePath)) return;
+    const destPath = this.resolveImportedLibraryPath(projectPath, packageName);
+    if (sourcePath === destPath) return;
+    const running = this.syncing.get(destPath);
+    if (running) return running;
+    const generation = this.generation;
+    const copy = this.copySource(sourcePath, destPath).then(() => {
+      if (generation === this.generation && this.electronService.exists(sourcePath)) {
         this.fingerprints.set(packageName, this.dirFingerprint(sourcePath));
       }
-    } catch (e) {
+    }).catch(e => {
       console.error('[LocalLibrarySync] sync failed', packageName, e);
-    } finally {
-      this.syncing.delete(packageName);
+    }).finally(() => this.syncing.delete(destPath));
+    this.syncing.set(destPath, copy);
+    return copy;
+  }
+
+  private async copySource(sourcePath: string, destPath: string): Promise<void> {
+    if (this.electronService.exists(destPath)) {
+      await this.crossPlatformCmdService.removeItem(destPath, true, true);
     }
+    const parent = this.electronService.pathJoin(destPath, '..');
+    await this.crossPlatformCmdService.createDirectory(parent, true);
+    await this.crossPlatformCmdService.copyItem(sourcePath, destPath, true, true);
   }
 
   /** 目录内容指纹：相对路径 + 大小 + mtime，跳过 node_modules / .git */

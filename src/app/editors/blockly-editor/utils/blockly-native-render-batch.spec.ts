@@ -15,6 +15,26 @@ describe('native fragment ancestor rendering', () => {
     workspace.dispose(); host.remove(); delete Blockly.Blocks['fragment_parent']; delete Blockly.Blocks['fragment_value'];
   });
 
+  it('positions initial zero-offset children without sorting every connection database per block', () => {
+    const sorts = workspace.connectionDBList.filter(Boolean).map(db => spyOn(db, 'endBulkUpdates').and.callThrough());
+    const release = Blockly.renderManagement.beginWorkspaceRenderBatch(workspace);
+    Blockly.Events.disable();
+    try {
+      withNativeFragmentRenders(workspace, () => Blockly.serialization.blocks.appendInternal({
+        type: 'fragment_parent', id: 'root', x: 35, y: 40,
+        inputs: { VALUE: { block: { type: 'fragment_value', id: 'leaf' } } },
+      }, workspace));
+      for (const sort of sorts) expect(sort.calls.count()).toBe(1);
+    } finally { Blockly.Events.enable(); release(); }
+    const root = workspace.getBlockById('root')!, leaf = workspace.getBlockById('leaf')!;
+    expect(root.getRelativeToSurfaceXY()).toEqual(jasmine.objectContaining({ x: 35, y: 40 }));
+    expect(leaf.getParent()).toBe(root);
+    expect(Object.hasOwn(leaf, 'moveBy')).toBeFalse();
+    const before = leaf.outputConnection!.y;
+    root.moveBy(0, 20);
+    expect(leaf.outputConnection!.y).toBe(before + 20);
+  });
+
   it('updates an existing ancestor and restores normal rendering after attaching a fragment', () => {
     const parent = workspace.newBlock('fragment_parent'); parent.initSvg(); parent.render();
     const width = parent.width;
