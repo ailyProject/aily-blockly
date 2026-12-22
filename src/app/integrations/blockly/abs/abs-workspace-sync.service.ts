@@ -2274,15 +2274,17 @@ export class AbsWorkspaceSyncService {
         const targetDocument = replaceBlocklyPageWorkspace(baseline.document as BlocklyProjectDocument, candidatePageId,
           candidate.workspace, block => candidate.contracts.procedures?.[block.id]?.role);
         const computation = this.importWorker(baseline.map.nodes.length, context.scope, assertScope);
+        const collectConflicts = changes?.evidence.version === 2 && !!binding?.workingCandidate && !replacement && !probeOnly;
         const merge = (resolutions?: AbsMergeChoice[]) => {
-          const mergeOptions = { referenceContracts: { [candidatePageId]: candidate.contracts }, ...(resolutions ? { resolutions: resolutions.map(({ field, reason, choice }) => ({ field, reason, choice })) } : {}) };
+          const mergeOptions = { collectConflicts, referenceContracts: { [candidatePageId]: candidate.contracts },
+            ...(resolutions ? { resolutions: resolutions.map(({ field, reason, choice }) => ({ field, reason, choice })) } : {}) };
           return computation
             ? computation.merge(baseline.document as BlocklyProjectDocument, userDocument, targetDocument, mergeOptions)
             : mergeAbsStrictDocument(baseline.document as BlocklyProjectDocument, userDocument, targetDocument, mergeOptions);
         };
         let mergedDocument: BlocklyProjectDocument;
         try {
-          mergedDocument = changes?.evidence.version === 2 && binding?.workingCandidate && !replacement && !probeOnly
+          mergedDocument = collectConflicts
             ? await mergeWithReview(changes, binding, () => {
                 // Host-assigned IDs for new calls rotate between checks.
                 // Preserve the identity of every surviving original call.

@@ -812,6 +812,47 @@ describe('v2 actual workspace generation coordinator', () => {
       });
     }
 
+    it('reviews two overlaps together and applies the chosen field from each side only after validation', async () => {
+      const capture = await service.captureWorkingCandidate([], true);
+      const { document, abs, map, contracts, attachment } = capture;
+      const num = /math_number\((?:NUM=)?1\)/.exec(abs)!;
+      const start = abs.indexOf('before'), number = num.index + num[0].indexOf('1');
+      const edits = [{ start, end: start + 6, text: 'from AI' }, { start: number, end: number + 1, text: '7' }];
+      const source = abs.replace('before', 'from AI').replace(num[0], num[0].replace('1', '7'));
+      const evidence = { version: 2, base: { document, abs, map, contracts, scope: capture.scope, attachment, published: null },
+        steps: [{ kind: 'splices', edits }] };
+      const tools = new AbsGenerationToolsService(service);
+      const candidate = { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength };
+      const request = { version: 2, requestId: crypto.randomUUID(), abs: source, candidate,
+        workingCandidate: { version: 1, id: crypto.randomUUID(), revisionHash: 'a'.repeat(64) } };
+      const check = (changeEvidence: any): Promise<any> => tools.execute('abs_validate', request, source,
+        undefined, undefined, scope.projectKey, { changeEvidence });
+      const saved = disk.get('project.abi');
+      roots().setFieldValue('manual', 'TEXT');
+      editor.workspace.getBlockById('child').setFieldValue('51', 'NUM');
+      const failure = await check(evidence);
+      expect(failure.code).withContext(JSON.stringify(failure).slice(0, 700)).toBe('ABS_DOCUMENT_MERGE_CONFLICT');
+      const { conflicts, workingVersion } = failure.diagnostic;
+      expect(conflicts.length).toBe(2);
+      expect(failure.diagnostic).toEqual(jasmine.objectContaining(conflicts[0]));
+      const choices = conflicts.map(({ field, reason, resolutionKey }) =>
+        ({ field, reason, resolutionKey, choice: field.endsWith('/TEXT') ? 'target' : 'current' }));
+      const changeEvidence = { ...evidence, review: { workingVersion, choices } };
+      request.requestId = crypto.randomUUID();
+      const validated = await check(changeEvidence);
+      expect(validated.ok).withContext(JSON.stringify(validated).slice(0, 700)).toBeTrue();
+      expect(roots().getFieldValue('TEXT')).toBe('manual');
+      expect(disk.get('project.abi')).toBe(saved);
+      const validation = { ...validated.receipt, libraryRuntimeFingerprint: 'a'.repeat(64) };
+      await new OriginalRequestAdmissions(port, scope.projectKey).reserveApplication(request.requestId, candidate.hash, () => {}, validation);
+      const applied: any = await tools.execute('abs_apply', { version: 2, requestId: request.requestId, abs: source, validation },
+        source, undefined, undefined, scope.projectKey, { changeEvidence });
+      expect(applied.ok).withContext(JSON.stringify(applied).slice(0, 700)).toBeTrue();
+      expect(roots().getFieldValue('TEXT')).toBe('from AI');
+      expect(editor.workspace.getBlockById('child').getFieldValue('NUM')).toBe(51);
+      expect(disk.get('project.abi')).toContain('from AI');
+    });
+
     it('accepts one v2 change against a saved ABI before the first manual save and rejects replay chains', async () => {
       const capture = await service.captureWorkingCandidate([], true);
       const { document, abs, map, contracts, attachment } = capture;

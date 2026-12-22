@@ -27,6 +27,24 @@ it('retains the native publication lock until dispatched I/O settles after worke
 
 describe('detached import computation', () => {
   const scope = { projectKey: 'project', pageId: 'main' };
+  it('returns a bounded, redacted batch through the detached merge worker', async () => {
+    const computation = new AbsBackgroundComputation(null, scope, () => {});
+    const workspace = (n: number) => ({ blocks: { blocks: [
+      { type: 'custom', id: 'root', fields: { VALUE: n, PASSWORD: 'secret-' + n } },
+    ] } });
+    try {
+      const error = await computation.merge(workspace(0), workspace(1), workspace(2), { collectConflicts: true })
+        .then(() => fail('Unreviewed fields were merged'), reason => reason);
+      expect(error.code).toBe('ABS_DOCUMENT_MERGE_CONFLICT');
+      const { conflicts } = error.diagnostic;
+      expect(conflicts.length).toBe(2);
+      expect(conflicts[0].field).toBe(error.diagnostic.field);
+      expect(conflicts.every(item => item.choiceAvailable && !item.resolutionKey)).toBeTrue();
+      expect(JSON.stringify(conflicts)).not.toContain('secret-');
+      expect(conflicts.find(item => item.field.endsWith('/VALUE')).conflictValues.current.value).toBe(1);
+    } finally { computation.dispose(); }
+  });
+
   it('gives an import worker no storage bridge and preserves merge diagnostics', async () => {
     const replies: any[] = [];
     const diagnostic = { field: '/fields/VALUE', reason: 'concurrent-edit', choiceAvailable: true,
