@@ -480,13 +480,14 @@ describe('v2 actual workspace generation coordinator', () => {
       expect(roots().getFieldValue('TEXT')).toBe('before');
     });
 
-    it('reports only named phases of this isolated evaluation once across both native passes', async () => {
+    it('reports named phases once per independent native verification pass', async () => {
       enableNative();
       const check = await edit(), phases: string[] = [];
       const result: any = await check(stage => phases.push(stage));
       expect(result.ok).toBeTrue();
       const native = phases.slice(phases.lastIndexOf('verify') + 1, -1);
-      expect(native).toEqual(['replay', 'load', 'resources', 'ui', 'generate', 'readback']);
+      const pass = ['replay', 'load', 'resources', 'ui', 'generate', 'readback'];
+      expect(native).toEqual([...pass, ...pass]);
     });
 
     for (const concurrent of [false, true]) it('reuses only identical native verification input, concurrent=' + concurrent, async () => {
@@ -1809,18 +1810,26 @@ describe('v2 actual workspace generation coordinator', () => {
     expect(editor.workspace.getBlockById('protected')).not.toBeNull(); expect(editor.workspace.getBlockById('child')).not.toBeNull();
   });
 
-  for (const changed of [undefined, 'canvas', 'disk', 'inactive-page']) it(`records an exact native failure and guards recovery; changed=${changed ?? 'none'}`, async () => {
-    enableNative();
+  for (const changed of [undefined, 'canvas', 'disk', 'inactive-page', 'native']) it(`records an exact native failure and guards recovery; changed=${changed ?? 'none'}`, async () => {
+    const native = changed === 'native';
+    if (native) enableNativeStorage();
+    else enableNative();
     const runtime = new BlocklyGeneratorRuntimeService();
     runtime.activate({ mode: 'arduino', getWorkspace: () => editor.workspace });
     try {
-      const base = await baseline(), source = base.source + '\nnative_commit_shape(A, math_number(7))\n';
-      const capture = await service.captureWorkingCandidate();
-      const workingCandidate = await retainWorkingCandidate(capture, source, { source: capture.abs,
-        edits: [{ start: capture.abs.length, end: capture.abs.length, text: source.slice(capture.abs.length) }] });
+      if (!native) await baseline();
+      const capture = await service.captureWorkingCandidate([], native);
+      const source = capture.abs + '\nnative_commit_shape(A, math_number(7))\n';
+      const edits = [{ start: capture.abs.length, end: capture.abs.length, text: source.slice(capture.abs.length) }];
+      const workingCandidate = native ? { version: 1, id: crypto.randomUUID(), revisionHash: 'e'.repeat(64) }
+        : await retainWorkingCandidate(capture, source, { source: capture.abs, edits });
+      const { document, abs, map, contracts, attachment } = capture;
+      const execution = native ? { changeEvidence: { version: 2,
+        base: { document, abs, map, contracts, scope: capture.scope, attachment, published: null },
+        steps: [{ kind: 'splices', edits }] } } : undefined;
       const request = { version: 2 as const, requestId: crypto.randomUUID(), abs: source, workingCandidate,
         candidate: { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength } };
-      disk.set('project.abs', source);
+      if (!native) disk.set('project.abs', source);
       const originalFiles = [...disk], originalView = absJson(editor.captureProjectSnapshot().document);
       const initialInspection: any = await service.inspectGeneration();
       const tools = new AbsGenerationToolsService(service);
@@ -1844,10 +1853,18 @@ describe('v2 actual workspace generation coordinator', () => {
         // implementation is covered separately by abs-project-runtime-rebuild.
         admit(); broken = false; runtime.rebuild();
       });
-      const failed: any = await tools.execute('abs_validate', request, source);
-      expect(failed.code).withContext(JSON.stringify(failed)).toBe('ABS_NATIVE_TIMEOUT');
+      const failed: any = await tools.execute('abs_validate', request, source, undefined, undefined, scope.projectKey, execution);
+      expect(failed.code).withContext(JSON.stringify(failed).slice(0, 1024)).toBe('ABS_NATIVE_TIMEOUT');
       expect(failed.nativeCandidateFailure.candidate).toEqual(request.candidate);
       const offer = failed.nativeCandidateFailure.recovery;
+      if (native) {
+        expect(offer).toBeUndefined();
+        const { diagnostics } = await service.inspectGeneration();
+        if ('nativeCandidateFailure' in diagnostics) expect(diagnostics.nativeCandidateFailure?.recovery).toBeUndefined();
+        expect(rebuild).not.toHaveBeenCalled();
+        expect([...disk]).toEqual(originalFiles);
+        return;
+      }
       expect(offer.action).toBe('prepare_native');
       const stoppedAt = realms;
       const again: any = await tools.execute('abs_validate', { ...request, requestId: crypto.randomUUID() }, source);

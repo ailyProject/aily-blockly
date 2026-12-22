@@ -53,17 +53,27 @@ async function readTransfer({ name, bytes, requestHash }) {
       || !Number.isSafeInteger(bytes) || bytes < 1 || bytes > 128 * 1024 * 1024
       || typeof requestHash !== 'string' || !/^[a-f0-9]{64}$/.test(requestHash)) return;
   const directory = join(tmpdir(), name);
-  const owned = stat => !process.getuid || (stat.uid === process.getuid() && !(stat.mode & 0o077));
-  const parent = await lstat(directory);
+  const owned = stat => !process.getuid || (stat.uid === BigInt(process.getuid()) && !(stat.mode & 0o077n));
+  const parent = await lstat(directory, { bigint: true });
   if (!parent.isDirectory() || !owned(parent)) return;
   const file = join(directory, 'request.json');
-  const original = await lstat(file);
-  if (!original.isFile() || original.nlink !== 1 || original.size !== bytes || !owned(original)) return;
+  const original = await lstat(file, { bigint: true });
+  const valid = stat => stat.isFile() && stat.nlink === 1n && stat.size === BigInt(bytes) && owned(stat);
+  if (!valid(original)) return;
+  // Windows Electron may omit the volume on a path stat. Require the exact
+  // file ID and times, and compare the real volume on both descriptor reads.
+  const matches = (named, handle) => valid(named) && valid(handle)
+    && (named.dev === handle.dev || (process.platform === 'win32' && named.dev === 0n && named.ino !== 0n))
+    && named.ino === handle.ino && named.birthtimeNs === handle.birthtimeNs
+    && named.mtimeNs === handle.mtimeNs && named.ctimeNs === handle.ctimeNs;
   const descriptor = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
   try {
-    const current = await descriptor.stat();
-    if (original.ino !== current.ino || original.dev !== current.dev || current.size !== bytes) return;
+    const current = await descriptor.stat({ bigint: true });
+    if (!matches(original, current)) return;
     const body = await descriptor.readFile();
+    const after = await descriptor.stat({ bigint: true });
+    if (current.dev !== after.dev || !matches(current, after)
+      || !matches(await lstat(file, { bigint: true }), after)) return;
     if (body.length !== bytes || createHash('sha256').update(body).digest('hex') !== requestHash) return;
     return JSON.parse(body.toString('utf8'));
   } finally { await descriptor.close(); }

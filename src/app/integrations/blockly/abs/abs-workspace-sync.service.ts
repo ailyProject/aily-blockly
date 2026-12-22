@@ -2212,7 +2212,8 @@ export class AbsWorkspaceSyncService {
           if (failureKey && binding) {
             const remembered = await this.nativeFailures.remember({ key: failureKey, source, request,
               base: binding.base, candidate: binding.candidate, error, assertCurrent: context.assertCurrent,
-              allowRecovery: allowNativeRecovery });
+              // Native imports have no prepare_native command in the live protocol.
+              allowRecovery: allowNativeRecovery && !native });
             if (remembered) this.nativeFailureContext = { key: failureKey, source, request, changes,
               context, document: absJson(before.document), disk: expected };
           }

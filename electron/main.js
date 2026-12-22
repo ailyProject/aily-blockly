@@ -139,6 +139,8 @@ require('./project-companion').registerProjectCompanionIpc(ipcMain, shell, {
 
 // 设置应用名称，用于 Windows 系统通知显示
 applyAppIdentity(getBuildProduct());
+// The Blockly loader expires after 120s idle or 300s of active loading.
+const projectOpenTimeoutMs = getBuildProduct() === 'coder' ? 130000 : 310000;
 app.commandLine.appendSwitch('js-flags', '--max-old-space-size=4096');
 // 禁用 GPU 着色器磁盘缓存，避免 GPUCache 累积导致启动变慢
 app.commandLine.appendSwitch('disable-gpu-shader-disk-cache');
@@ -1418,7 +1420,7 @@ async function handleCliBridgeCommand(action, payload, commandSignal, workspace,
         'cli-bridge:blockly-live-operation',
         'cli-bridge:blockly-live-operation:response',
         { path: dir, operation: 'project_open', params: {}, ...(payload.lifecycle !== undefined ? { lifecycle: payload.lifecycle } : {}) },
-        130000,
+        projectOpenTimeoutMs,
       );
       return result && typeof result === 'object'
         ? result
@@ -1455,7 +1457,7 @@ async function handleCliBridgeCommand(action, payload, commandSignal, workspace,
         'cli-bridge:blockly-live-operation',
         'cli-bridge:blockly-live-operation:response',
         { path: dir, operation: 'project_open', params: {}, ...(payload.lifecycle !== undefined ? { lifecycle: payload.lifecycle } : {}) },
-        130000,
+        projectOpenTimeoutMs,
       );
       return result && typeof result === 'object'
         ? result
@@ -1652,7 +1654,7 @@ async function handleCliBridgeCommand(action, payload, commandSignal, workspace,
         : operation === 'project_create' || operation === 'project_fork'
           ? 300000
           : operation === 'project_open'
-            ? 130000
+            ? projectOpenTimeoutMs
           : operation === 'abs_apply' && payload?.params?.chunk === true
             ? 600000
           : operation === 'project_save' && payload?.params?.chunk === true

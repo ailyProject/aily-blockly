@@ -1180,6 +1180,7 @@ export class ProjectService {
   private boardSwitchLifecycle: { projectPath: string; token: symbol } | null = null;
   private boardSwitchNotice?: { projectPath: string; messageId: string };
   private loadingBlocklyProjectPath = '';
+  private blocklyLoadProgress?: { at: number };
   private loadedBlocklyProjectPath = '';
   private blocklyProjectLoadFailure: { path: string; error: string; code?: string; blocklyProjectLoadNotice?: boolean } | null = null;
   private blocklyLibraryRuntimeRebuildTask: {
@@ -1262,9 +1263,17 @@ export class ProjectService {
       return;
     }
     this.loadingBlocklyProjectPath = projectPath;
+    this.blocklyLoadProgress = { at: Date.now() };
     this.loadedBlocklyProjectPath = '';
     this.blocklyProjectLoadFailure = null;
     this.stateSubject.next('loading');
+  }
+
+  /** Called only at real loader checkpoints, after the edit and project leases pass. */
+  markBlocklyLoadProgress(projectPath: string): void {
+    if (this.blocklyLoadProgress && this.loadingBlocklyProjectPath === projectPath) {
+      this.blocklyLoadProgress.at = Date.now();
+    }
   }
 
   markBlocklyProjectLoaded(projectPath: string): void {
@@ -3166,12 +3175,24 @@ export class ProjectService {
         }
       };
       const onAbort = () => finish(Object.assign(new Error('项目依赖准备已取消。'), { code: 'PROJECT_DEPENDENCY_CANCELLED' }));
-      const timeoutId = setTimeout(() => {
+      const started = Date.now();
+      const progress = this.isSameProjectPath(projectPath, this.loadingBlocklyProjectPath)
+        ? this.blocklyLoadProgress : undefined;
+      const idleLimit = 120_000;
+      const checkTimeout = () => {
+        if (settled) return;
+        // Loading a large graph can span several idle windows. Only the same
+        // open may extend its wait, and never beyond the overall deadline.
+        if (progress && progress === this.blocklyLoadProgress && this.stateSubject.value === 'loading') {
+          const remaining = Math.min(started + 300_000, progress.at + idleLimit) - Date.now();
+          if (remaining > 0) { timeoutId = setTimeout(checkTimeout, remaining); return; }
+        }
         const error = new Error(`项目加载超时: ${projectPath}`);
         this.markBlocklyProjectLoadFailed(projectPath, error.message);
         finish(error);
         console.warn('[ProjectService] project open completion timed out:', projectPath);
-      }, 120000);
+      };
+      let timeoutId = setTimeout(checkTimeout, idleLimit);
 
       if (session?.signal.aborted) { onAbort(); return; }
       session?.signal.addEventListener('abort', onAbort, { once: true });

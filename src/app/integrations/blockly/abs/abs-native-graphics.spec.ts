@@ -35,6 +35,34 @@ describe('isolated native graphical candidate', () => {
   const run = (value: NativeCandidateRequest) => evaluateNativeCandidate(value, { assertCurrent() {} });
   afterEach(() => expect(document.querySelectorAll('[data-blockly-native-candidate]').length).toBe(0));
 
+  it('disables native tracking before assembling a chain without walking every completed suffix', async () => {
+    const count = 128;
+    const result = await run({
+      steps: [{ kind: 'script', label: 'chain-tracking-probe', source: `
+        const track = Blockly.BlockSvg.prototype.setConnectionTracking;
+        const visited = new WeakSet();
+        Blockly.BlockSvg.prototype.setConnectionTracking = function(enabled) {
+          if (!enabled) {
+            if (visited.has(this)) throw Error('recursive tracking repeated on a descendant');
+            visited.add(this);
+          }
+          return track.call(this, enabled);
+        };
+        Blockly.Blocks.graphical_chain_root = { init() { this.appendStatementInput('DO'); } };
+        Blockly.Blocks.graphical_chain_item = { init() {
+          this.setPreviousStatement(true); this.setNextStatement(true);
+          const init = this.initSvg;
+          this.initSvg = function() {
+            if (!visited.has(this)) throw Error('missing tracking setup');
+            return init.call(this);
+          };
+        } };
+      ` }],
+      blocks: [], abs: '# ABS Schema: 2\ngraphical_chain_root()\n' + '    graphical_chain_item()\n'.repeat(count),
+    });
+    expect(result.binding!.instances.length).toBe(count + 1);
+  });
+
   it('uses real SVG creation/render/connect, preserving the native default shadow under an explicit value', async () => {
     const result = await run(request());
     const root = result.state['blocks'].blocks[0];

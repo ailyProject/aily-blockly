@@ -48,9 +48,9 @@ export function createNativeCandidateGraphics(native: typeof Blockly, tasks: Nat
 export function initializeNativeCandidateBlock(block: Blockly.Block): void {
   if (!block.workspace.rendered) return;
   const svg = block as Blockly.BlockSvg;
-  // Match native deserialization: no interactive neighbour bumping while a
-  // candidate is being constructed. Explicit connection checking stays native.
-  svg.setConnectionTracking(false);
+  // Fields and mutators can have added connections since creation. Refresh
+  // only this block's visible connections, respecting native collapse rules.
+  for (const connection of svg.getConnections_(false)) connection.setTracking(false);
   svg.initSvg();
   svg.queueRender();
 }

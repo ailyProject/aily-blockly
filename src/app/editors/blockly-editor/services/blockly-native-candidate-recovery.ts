@@ -7,18 +7,18 @@ import { indexAbsAbi } from '../../../integrations/blockly/abs/abs-abi-index';
 // Match the editor's chunked-load boundary. A complete graph at this scale
 // already needs multiple render slices and full snapshots per UI callback.
 const LARGE_WORKSPACE_BLOCKS = 1000;
+const VERY_LARGE_WORKSPACE_BLOCKS = 4096;
 
-function largeWorkspace(request: NativeCandidateRequest): boolean {
+function workspaceBudget(request: NativeCandidateRequest): number | undefined {
+  let count = 0;
   if (request.abs !== undefined) {
-    let count = 0;
     for (const _node of walkAbsRawSyntax(readAbsSyntax(request.abs))) {
-      if (++count >= LARGE_WORKSPACE_BLOCKS) return true;
+      if (++count >= VERY_LARGE_WORKSPACE_BLOCKS) break;
     }
-    return false;
-  }
-  return request.verify !== undefined
-    ? indexAbsAbi(request.verify.state).size >= LARGE_WORKSPACE_BLOCKS
-    : request.blocks.length >= LARGE_WORKSPACE_BLOCKS;
+  } else count = request.verify ? indexAbsAbi(request.verify.state).size : request.blocks.length;
+  // The upper tier covers large single-root chains too. Both independent
+  // verification realms still share this one bounded execution deadline.
+  return count >= VERY_LARGE_WORKSPACE_BLOCKS ? 60000 : count >= LARGE_WORKSPACE_BLOCKS ? 30000 : undefined;
 }
 
 /** One recovery allowance for an entire preparation, shared by binding and
@@ -38,12 +38,12 @@ export function createNativeCandidateRecovery(
     assertCurrent();
     // Large complete workspaces need the existing recovery allowance up front.
     // Avoid discarding a healthy 10s run and repeating its full preparation.
-    // A 30s timeout still ends preparation; it must not trigger another 30s run.
-    const large = largeWorkspace(snapshot);
-    if (large) recovered = true;
+    // A timeout in either large tier must end preparation without a second run.
+    const timeoutMs = workspaceBudget(snapshot);
+    if (timeoutMs) recovered = true;
     try {
       // No spare copy is needed once the retry allowance is consumed.
-      return await execute(recovered ? snapshot : cloneNativeCandidateRequest(snapshot), { assertCurrent, ...(large ? { timeoutMs: 30000 } : {}) });
+      return await execute(recovered ? snapshot : cloneNativeCandidateRequest(snapshot), { assertCurrent, ...(timeoutMs ? { timeoutMs } : {}) });
     } catch (error) {
       if (error?.code !== 'ABS_NATIVE_TIMEOUT' || recovered) throw error;
       // A stale project, cancellation or changed program must not get another run.
