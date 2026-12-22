@@ -108,7 +108,7 @@ export class _ProjectService {
       throw Object.assign(new Error('The original environment outcome is not complete/current; no program was published.'),
         { code: 'LIBRARY_ENVIRONMENT_UNCERTAIN', environment: result.environment, candidateApplied: false });
     }
-    await this.rebuildOwnedEnvironment(targetDocument, lease, guard, environment.requestId);
+    await this.rebuildOwnedEnvironment(targetDocument, lease, guard, environment.requestId, 'completed', result.historyRuntimeLibraries);
   }
 
   async restoreRolledBackEnvironmentRuntime(document: BlocklyProjectDocument, lease: BlocklyWorkspaceEditLease,
@@ -117,11 +117,18 @@ export class _ProjectService {
   }
 
   private async rebuildOwnedEnvironment(targetDocument: unknown, lease: BlocklyWorkspaceEditLease,
-    guard: () => void, requestId: string, expectedStatus: 'completed' | 'restored' = 'completed'): Promise<void> {
+    guard: () => void, requestId: string, expectedStatus: 'completed' | 'restored' = 'completed',
+    requiredLocalLibraries: readonly string[] = []): Promise<void> {
     const project = this.currentProjectPath, host = window['libraryDependencies'];
     if (!this.environmentRuntimeReader) throw new Error('The matching environment runtime reader is unavailable.');
     const reader = await this.environmentRuntimeReader(project);
     guard(); reader.assertCurrent();
+    const verifyLocalLibraries = (available: string[]) => {
+      const missing = requiredLocalLibraries.filter(name => !available.includes(name));
+      if (missing.length) throw Object.assign(new Error(`History could not load local Blockly libraries: ${missing.join(', ')}.`),
+        { code: 'LIBRARY_HISTORY_RUNTIME_INCOMPLETE' });
+    };
+    if (reader.libraryNames) verifyLocalLibraries(reader.libraryNames);
     this.currentPackageData = reader.packageJson;
     window['packageJson'] = reader.packageJson;
     this.blocklyService.boardConfig = reader.boardConfig;
@@ -132,6 +139,9 @@ export class _ProjectService {
     await this.blocklyService.rebuildLibraryRuntimeInPlace({ projectPath: project, packageJson: reader.packageJson, libraryNames },
       lease, () => { guard(); reader.assertCurrent(); }, targetDocument as BlocklyProjectDocument);
     guard(); reader.assertCurrent();
+    if (requiredLocalLibraries.length) {
+      verifyLocalLibraries(Array.from(this.blocklyService.loadedLibraryInfos.values(), item => item.packageName));
+    }
     const verified = await host.observeEnvironment(project, { requestId });
     guard(); reader.assertCurrent();
     if (verified.environment?.status !== expectedStatus || verified.environment.current !== true

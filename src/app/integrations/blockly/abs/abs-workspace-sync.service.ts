@@ -394,7 +394,8 @@ export class AbsWorkspaceSyncService {
         // The journal checks the source preimage under its lock. A linked
         // change must restore the original definitions before reading back Working.
         try {
-          const runtimeChange = transformed && change && 'runtime' in change;
+          const runtimeChange = transformed && change && ('runtime' in change
+            || history?.history.environment && (error as any)?.code === 'LIBRARY_HISTORY_RUNTIME_INCOMPLETE');
           const guard = runtimeChange ? assertOwner : () => { context.assertCurrent(); lease.assertCurrent(); };
           guard();
           if (runtimeChange) storageGuard = guard;

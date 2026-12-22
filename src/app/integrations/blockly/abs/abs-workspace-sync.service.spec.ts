@@ -1370,6 +1370,54 @@ describe('v2 actual workspace generation coordinator', () => {
     expect(result.pages[0].viewState).toEqual(working.pages[0].viewState);
   });
 
+  for (const scanned of [false, true]) it(`rejects History when a required local library was ${scanned ? 'not registered' : 'not discovered'}`, async () => {
+    const saved = await service.exportGeneration({ save: true }), source = disk.get('project.abs')!;
+    const reference = { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength };
+    const name = '@aily-project/lib-local', requestId = 'pub2-' + crypto.randomUUID();
+    const manifest = { dependencies: { [name]: 'file:local-libraries/' + name } };
+    const request = { version: 2, requestId, history: { id: 'local-library-history', expected: saved.evidence!.binding,
+      base: { ...reference, source }, candidate: reference, source,
+      environment: { version: 1, requestId, files: { 'package.json': { expectedHash: null, content: JSON.stringify(manifest) } } },
+    } };
+    const previous = window['libraryDependencies'], previousPackage = window['packageJson'], previousBoard = window['boardConfig'];
+    let pending: any[] = [];
+    const events: string[] = [];
+    window['libraryDependencies'] = {
+      environmentVersion: 2,
+      pendingEnvironment: async () => pending,
+      configure: async (_path, input) => {
+        pending = [{ requestId, programRef: input.programRef }];
+        return { environment: { status: 'completed', current: true }, candidateApplied: false, historyRuntimeLibraries: [name] };
+      },
+      settleLinkedEnvironment: async (_path, input) => {
+        expect(input.observation.result.publication.status).toBe('NOT_COMMITTED');
+        events.push('rollback'); pending = [];
+      },
+      observeEnvironment: async () => ({ environment: { status: pending.length ? 'completed' : 'restored', current: true } }),
+    };
+    editor.loadedLibraryInfos = new Map();
+    editor.isLibraryRuntimeReady = () => true;
+    editor.setToolboxSortOrder = () => {};
+    editor.rebuildLibraryRuntimeInPlace = async () => { events.push(pending.length ? 'target' : 'original'); };
+    project.setEnvironmentRuntimeReader(async () => ({
+      packageJson: pending.length ? manifest : {}, boardConfig: {}, fingerprint: 'test',
+      libraryNames: pending.length && scanned ? [name] : [],
+      assertCurrent: () => {}, acknowledge: () => { events.push('acknowledged'); return true; },
+    }));
+    try {
+      const result = await service.publishHistoryProgram(request);
+      expect(result.saveReceipt.state).toBe('completed');
+      expect(result.result!['publication'].status).toBe('NOT_COMMITTED');
+      expect(result.result!['code']).toBe('LIBRARY_HISTORY_RUNTIME_INCOMPLETE');
+      expect(events).toEqual([...(scanned ? ['target'] : []), 'rollback', 'original', 'acknowledged']);
+      expect(pending).toEqual([]);
+      expect(disk.get('project.abs')).toBe(source);
+      expect(JSON.parse(disk.get('operation.json')!).state).toBe('restored');
+    } finally {
+      window['libraryDependencies'] = previous; window['packageJson'] = previousPackage; window['boardConfig'] = previousBoard;
+    }
+  });
+
   it('settles a failed local library History request before restoring its previous runtime', async () => {
     await service.exportGeneration({ save: true });
     const source = disk.get('project.abs')!;
