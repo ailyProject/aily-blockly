@@ -3,7 +3,7 @@ import { ChildToolConfig, getChildToolConfig } from '../../../configs/tool.confi
 import { ConfigService } from '@core/preferences/public-api';
 import { ProjectService } from '@domain/project/public-api';
 import { appendProjectLog, type ProjectLogLevel } from '../../../utils/project-log.utils';
-import { BehaviorSubject, distinctUntilChanged, map, type Observable } from 'rxjs';
+import { BehaviorSubject, distinctUntilChanged, map, Observable } from 'rxjs';
 import { classifyRecordedChildToolRuntimeEntry } from './models/child-tool-runtime-entry';
 
 export interface ChildToolHostInfo {
@@ -427,6 +427,33 @@ export class ChildToolProcessService implements OnDestroy {
       this.sessions.delete(toolId);
       this.publishRuntimeState(toolId, 'stopped', session);
     }
+  }
+
+  /** The host also tracks background processes and tools owned by other windows. */
+  observeRunningVersions(): Observable<ReadonlyMap<string, string>> {
+    return new Observable(subscriber => {
+      const api = window['childToolSession'];
+      if (!api?.onStateChanged || !api.list) return;
+      const publish = (sessions: SharedChildToolRuntime[]) => {
+        const versions = new Map<string, string>();
+        for (const session of sessions) {
+          const version = session.hostInfo?.runtimeConfig?.version?.trim();
+          if (session.running && session.toolId && version) versions.set(session.toolId, version);
+        }
+        subscriber.next(versions);
+      };
+
+      let receivedUpdate = false;
+      const unsubscribe = api.onStateChanged((sessions: SharedChildToolRuntime[]) => {
+        receivedUpdate = true;
+        publish(sessions);
+      });
+      // A registration or exit can overtake the initial IPC response.
+      void api.list().then((sessions: SharedChildToolRuntime[]) => {
+        if (!receivedUpdate && !subscriber.closed) publish(sessions);
+      }, () => { /* Keep using local state until the next host event. */ });
+      return unsubscribe;
+    });
   }
 
   observeRuntime(toolId: string): Observable<ChildToolRuntimeSnapshot> {

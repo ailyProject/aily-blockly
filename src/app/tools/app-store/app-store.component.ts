@@ -78,6 +78,7 @@ export class AppStoreComponent implements OnInit, AfterViewInit, OnDestroy {
   private catalogSubscription?: Subscription;
   private progressSubscription?: Subscription;
   private runtimeSubscription?: Subscription;
+  private runningVersions?: ReadonlyMap<string, string>;
   private confirmUninstallTimer?: ReturnType<typeof setTimeout>;
   private isDraggingToolbarApp = false;
   private activeSubappVersions = new Map<string, string>();
@@ -104,6 +105,13 @@ export class AppStoreComponent implements OnInit, AfterViewInit, OnDestroy {
   ) { }
 
   ngOnInit(): void {
+    this.runtimeSubscription = this.childToolProcess.runtimeStates$.subscribe(() => {
+      this.cdr.markForCheck();
+    });
+    this.runtimeSubscription.add(this.childToolProcess.observeRunningVersions().subscribe(versions => {
+      this.runningVersions = versions;
+      this.cdr.markForCheck();
+    }));
     void this.initTool();
   }
 
@@ -131,9 +139,6 @@ export class AppStoreComponent implements OnInit, AfterViewInit, OnDestroy {
         return;
       }
       this.pendingProgress = Math.max(this.pendingProgress, Math.round(progress.percent || 0));
-      this.cdr.markForCheck();
-    });
-    this.runtimeSubscription = this.childToolProcess.runtimeStates$.subscribe(() => {
       this.cdr.markForCheck();
     });
   }
@@ -310,11 +315,12 @@ export class AppStoreComponent implements OnInit, AfterViewInit, OnDestroy {
       : null;
   }
 
-  getExtensionProcessVersion(app: AppItem): string {
-    const runtime = this.childToolProcess.getRuntimeSnapshot(app.id);
-    return runtime.running && runtime.version
-      ? runtime.version
-      : String(app.subapp?.installedVersion || '');
+  getSubappDisplayVersion(app: AppItem): string {
+    if (!this.runningVersions) {
+      const runtime = this.childToolProcess.getRuntimeSnapshot(app.id);
+      if (runtime.running && runtime.version) return runtime.version;
+    }
+    return this.runningVersions?.get(app.id) || app.subapp?.installedVersion || app.subapp?.availableVersion || '';
   }
 
   isSubappRestartRequired(app: AppItem): boolean {
