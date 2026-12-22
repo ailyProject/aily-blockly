@@ -26,6 +26,7 @@ test('cold packaged Electron prepares archives and persists libraries through th
     for (const name of ['library-dependencies.js', 'library-history.js', 'library-dependency-sessions.js', 'library-dependency-worker.js',
       'library-dependency-conflicts.js', 'library-local-changes.js', 'project-file-access.js', 'project-file-lock-owner.js',
       'library-environment-journal.js', 'library-manifest-input.js', 'project-companion.js', 'child-script-path.js',
+      'library-history-local-sources.js', 'project-sync-storage.js', 'project-save-snapshot.js', 'history-abs-object.js',
       'owned-process.js', 'process-tree.js', 'platform.js']) {
       await fs.copyFile(path.join(workspace, 'electron', name), path.join(source, 'electron', name));
     }
@@ -37,12 +38,13 @@ test('cold packaged Electron prepares archives and persists libraries through th
     });
     await packageBuildLockRuntime({ destination: child, platform: process.platform, arch: process.arch });
     const project = path.join(root, 'project'), library = '@aily-project/lib-packaged-fixture';
-    const input = path.join(root, 'input');
+    const input = path.join(root, 'input'), selected = path.join(root, 'selected');
     await fs.mkdir(input); await fs.writeFile(path.join(input, 'Packaged.h'), '// packaged source\n');
-    await fs.mkdir(path.join(project, 'local-library'), { recursive: true });
+    await fs.mkdir(selected);
+    await fs.writeFile(path.join(selected, 'package.json'), JSON.stringify({ name: library, version: '1.0.0' }));
+    await run(path.join(child, '7zz'), ['a', '-t7z', path.join(selected, 'src.7z'), '.'], { cwd: input });
+    await fs.cp(selected, path.join(project, 'local-libraries', library), { recursive: true });
     await fs.writeFile(path.join(project, 'package.json'), JSON.stringify({ name: 'packaged-project', version: '1.0.0' }));
-    await fs.writeFile(path.join(project, 'local-library/package.json'), JSON.stringify({ name: library, version: '1.0.0' }));
-    await run(path.join(child, '7zz'), ['a', '-t7z', path.join(project, 'local-library/src.7z'), '.'], { cwd: input });
     await fs.writeFile(path.join(source, 'package.json'), JSON.stringify({ name: 'library-package-probe', version: '1.0.0', main: 'probe.cjs' }));
     await fs.writeFile(path.join(source, 'probe.cjs'), `
       const { app } = require('electron');
@@ -58,16 +60,21 @@ test('cold packaged Electron prepares archives and persists libraries through th
         const libraries = new LibraryDependencies(), sessions = new LibraryDependencySessions(libraries);
         const read = file => JSON.parse(fs.readFileSync(path.join(project, file), 'utf8'));
         const name = '@aily-project/lib-packaged-fixture';
+        const localSources = { [name]: path.join(path.dirname(project), 'selected') };
         const { token } = await sessions.run('historyBegin', project, { packages: [name] });
-        await sessions.run('mutate', project, { action: 'install', packages: [name + '@file:local-library'], options: { installLinks: false } });
+        await sessions.run('mutate', project, { action: 'install', packages: [name + '@file:./local-libraries/' + name],
+          options: { installLinks: false }, localSources });
         assert.equal(libraries.status(project).dirty, false);
+        assert.deepEqual(read('package.json').ailyLocalLibrarySources, localSources);
         assert.ok(read('package.json').dependencies[name]);
         assert.deepEqual(read('package-lock.json').packages[''].dependencies, read('package.json').dependencies);
         assert.equal(fs.readFileSync(path.join(project, 'node_modules', name, 'src/Packaged.h'), 'utf8'), '// packaged source\\n');
         assert.equal((await sessions.run('historyCommit', project, { token })).changed, true);
         await sessions.run('historyRestore', project, { token, forward: false });
         assert.equal(read('package.json').dependencies?.[name], undefined);
+        assert.equal(read('package.json').ailyLocalLibrarySources, undefined);
         await sessions.run('historyRestore', project, { token, forward: true });
+        assert.deepEqual(read('package.json').ailyLocalLibrarySources, localSources);
         assert.equal(fs.readFileSync(path.join(project, 'node_modules', name, 'src/Packaged.h'), 'utf8'), '// packaged source\\n');
         await sessions.run('historyDiscard', project, { token });
         await sessions.run('mutate', project, { action: 'remove', packages: [name] });

@@ -256,8 +256,10 @@ class LibraryDependencies {
       const blocklyLibraryCheck = verified ? { fingerprint: blocklyLibraryFailureFingerprint(manifest), verified } : undefined;
       this.states.set(root, { base: prior?.base || disk, manifest, options: request.options || prior?.options, metadata: prior?.metadata || {},
         ...(blocklyLibraryCheck ? { blocklyLibraryCheck } : {}) });
-      // Even an unchanged pin needs to publish its lock when reify recovered a missing package.
-      if (!Object.keys(verified || {}).length && fields.every(field => same(manifest[field] || {}, disk[field] || {}))
+      // A local reimport can replace the version behind the same file: spec.
+      // Publish npm's lock for it and for missing packages recovered by reify.
+      if (!request.localSources && !Object.keys(verified || {}).length
+        && fields.every(field => same(manifest[field] || {}, disk[field] || {}))
         && same(manifest.ailyLocalLibrarySources, disk.ailyLocalLibrarySources) && !Object.keys(prior?.metadata || {}).length) this.states.delete(root);
       return this.status(root);
     }));

@@ -713,23 +713,18 @@ export class LibManagerComponent implements AfterViewInit, OnDestroy {
 
       // 先复制库到当前项目目录下，再从项目内的副本执行安装（file: 相对路径，便于整项目拷贝/压缩）
       stage = 'copy-source';
-      const { importedLibraryPath, packageName } = await this.copyLibraryToProject(folderPath);
+      await this.localLibrarySyncService.withManualImport(projectPath, folderPath, current, async () => {
+        const { importedLibraryPath, packageName } = await this.copyLibraryToProject(folderPath);
+        if (!current()) return;
+        const fileDep = this.fileDependencyFromProject(importedLibraryPath);
+        packageSpec = `${packageName}@file:${fileDep}`;
+        stage = 'dependency-change';
+        await this.projectService.changeLibraries('install', [packageSpec], { [packageName]: folderPath });
+        if (!current()) return;
+        stage = 'runtime-rebuild';
+        await this.projectService.rebuildBlocklyRuntimeAfterLibraryChange(projectPath);
+      });
       if (!current()) return;
-
-      const fileDep = this.fileDependencyFromProject(importedLibraryPath);
-      packageSpec = `${packageName}@file:${fileDep}`;
-      stage = 'dependency-change';
-      await this.projectService.changeLibraries('install', [packageSpec], { [packageName]: folderPath });
-      if (!current()) return;
-      stage = 'runtime-rebuild';
-      await this.projectService.rebuildBlocklyRuntimeAfterLibraryChange(projectPath);
-      if (!current()) return;
-
-      stage = 'local-library-sync';
-      const packageJson = await this.projectService.getPackageJson(projectPath);
-      if (!current()) return;
-      this.localLibrarySyncService.stop();
-      this.localLibrarySyncService.start(projectPath, packageJson);
 
       // 重新检查已安装的库
       stage = 'library-list-refresh';

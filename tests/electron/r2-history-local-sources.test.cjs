@@ -176,12 +176,14 @@ test('native failure rolls back a completed local-source environment with the la
   assert.deepEqual(ctx.read(source), oldSource);
 });
 
-test('hot rollback leaves a later edit to an untouched local file active', async t => {
-  const ctx = await fixture(t, async () => {
+for (const outcome of ['success', 'failure']) test(`History preserves edits to an untouched local file after npm ${outcome}`, async t => {
+  const ctx = await fixture(t, async (_, request) => {
+    if (request.materializeSources) return;
     ctx.write(readme, 'user edit made during npm');
-    throw Error('npm worker failed');
+    if (outcome === 'failure') throw Error('npm worker failed');
   });
   await assert.rejects(ctx.libraries.configure(ctx.root, ctx.plan), recoveryConflict);
+  assert.equal((await ctx.libraries.observeEnvironment(ctx.root, ctx.plan)).environment.status, 'unknown');
   assert.equal(ctx.read(readme).toString(), 'user edit made during npm');
   assert.deepEqual(ctx.read(source), newSource);
   assert.equal(ctx.read('package.json').toString(), ctx.target);
