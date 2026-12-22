@@ -40,7 +40,7 @@ export class ChatUpdateService {
     };
   }
 
-  private candidate(): { running: string; key: string } | null {
+  private candidate(): { running: string; target: string; key: string } | null {
     const catalog = this.catalog.state;
     const item = catalog.apps.find(app => app.id === CHAT && app.toolId === CHAT);
     if (catalog.loading || !item?.installed || item.uninstalling || item.enabled === false
@@ -56,7 +56,7 @@ export class ChatUpdateService {
       || !valid(target) || prerelease(target) || !gt(target, running)
       || status.state === 'installing' || status.state === 'downloading'
       || (status.state === 'ready' && status.targetVersion !== target)) return null;
-    return { running, key: [running, target, status.downloadedAt].join('/') };
+    return { running, target, key: [running, target, status.downloadedAt].join('/') };
   }
 
   private schedule(delay = 1500): void {
@@ -77,7 +77,7 @@ export class ChatUpdateService {
     this.checking = true;
     let retry = true;
     try {
-      const result = await this.processes.restartChatIfIdle(update.running, count, async () => {
+      const result = await this.processes.restartChatIfIdle(update.running, update.target, count, async () => {
         if (surface && !await surface()) return false;
         return this.watchers > 0 && this.surfaces.size === count && (!surface || this.surfaces.has(surface))
           && this.candidate()?.key === update.key;

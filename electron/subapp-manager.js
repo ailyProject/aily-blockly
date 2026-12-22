@@ -2678,7 +2678,15 @@ function createSubappManager(options = {}) {
     });
     for (const item of state.apps) {
       const runningConfig = options.getRunningSubappConfig?.(item.id);
-      if (runningConfig) item.config = runningConfig;
+      if (!runningConfig) continue;
+      item.config = runningConfig;
+      if (item.id === CHAT_ID && options.requireBlocklyChatCompatibility
+        && runningConfig.blocklyChatFingerprint && !runningConfig.blocklyChatFingerprint.development
+        && semver.valid(runningConfig.version) && semver.valid(item.availableVersion)
+        && semver.gte(runningConfig.version, item.availableVersion)) {
+        item.updateAvailable = false;
+        item.updateStatus = { state: 'current', targetVersion: item.availableVersion };
+      }
     }
     return state;
   }
@@ -2848,6 +2856,25 @@ function createSubappManager(options = {}) {
       && (prepared.version !== entry.version || !entry.dist || prepared.integrity === entry.dist.integrity));
   }
 
+  async function verifyPreparedBlocklyChat(entry, prepared) {
+    if (prepared.installMode !== 'portable') return null;
+    const state = readInstalledState(rootDir, entry, prepared);
+    const config = state.config;
+    if (!state.installed || !config) return null;
+    try {
+      const manifest = readJson(path.join(config.packagePath, 'package.json'));
+      if (!portablePackageStatus(config.packagePath, manifest, options).portable) return null;
+    } catch {
+      return null;
+    }
+    const fingerprint = await verifyBlocklyChatArtifact(config.packagePath, [config.entry, config.uiIndex]);
+    return fingerprint ? {
+      ...config,
+      blocklyChatFingerprint: fingerprint,
+      env: { ...config.env, AILY_SUBAPP_SOURCE: 'blockly-compatibility' },
+    } : null;
+  }
+
   async function prepareBlocklyChat(entry, installed, ordinaryCatalog, meta, background = false) {
     const eligible = candidate => candidate?.id === CHAT_ID && candidate.app?.enabled !== false
       && candidate.package === CHAT_PACKAGE;
@@ -2882,8 +2909,7 @@ function createSubappManager(options = {}) {
     if (regularInstall && !background) {
       try {
         for (const prepared of newerPreparedChatReleases(entry, installed.installedVersion)) {
-          if (prepared.installMode !== 'portable') continue;
-          next = await check(readInstalledState(rootDir, entry, prepared), true);
+          next = await verifyPreparedBlocklyChat(entry, prepared);
           if (next) break;
         }
       } catch (error) {
@@ -3001,14 +3027,32 @@ function createSubappManager(options = {}) {
     if (!entry) throw new Error('Subapp is not present in the catalog');
     const selectionPath = versions.selectionLockPath(rootDir, entry);
     const lock = () => waitForUpdateLock(selectionPath, { ...options, signal, waitUntilCancelled: true });
+    const chatUpdate = payload.chatUpdate;
+    const isBlocklyChat = options.requireBlocklyChatCompatibility && entry.id === CHAT_ID;
     let chatInstall = null;
-    if (options.requireBlocklyChatCompatibility && entry.id === CHAT_ID) {
+    if (isBlocklyChat) {
       const unlock = await lock();
       try { chatInstall = readLaunchInstallation(entry); }
       finally { unlock(); }
     }
+    let updateConfig = null;
+    if (chatUpdate !== undefined) {
+      const running = options.getRunningSubappConfig?.(entry.id);
+      if (!isBlocklyChat || index.dev === true || !chatInstall?.installed
+        || chatInstall.development || chatInstall.localNext || chatInstall.uninstalling
+        || entry.package !== CHAT_PACKAGE || !running?.blocklyChatFingerprint
+        || running.blocklyChatFingerprint.development || running.version !== chatUpdate?.from
+        || !semver.valid(running.version) || !semver.valid(chatUpdate.to)
+        || !semver.gt(chatUpdate.to, running.version)) {
+        throw fault('CHAT_UPDATE_UNAVAILABLE', 'The running Blockly Chat does not have a prepared update.');
+      }
+      const prepared = newerPreparedChatReleases(entry, running.version)
+        .find(candidate => candidate.version === chatUpdate.to);
+      updateConfig = prepared && await verifyPreparedBlocklyChat(entry, prepared);
+      if (!updateConfig) throw fault('CHAT_UPDATE_UNAVAILABLE', 'The prepared Chat update could not be verified.');
+    }
     let compatibleChat = null;
-    if (chatInstall) {
+    if (chatInstall && !updateConfig) {
       try {
         compatibleChat = await prepareBlocklyChat(entry, chatInstall, index.dev !== true, meta);
       } catch (error) {
@@ -3056,6 +3100,13 @@ function createSubappManager(options = {}) {
       signal?.throwIfAborted();
       let installed = chatInstall ? readInstalledState(rootDir, entry) : readLaunchInstallation(entry);
       const runningConfig = options.getRunningSubappConfig?.(entry.id) || null;
+      if (updateConfig) {
+        if (!currentChatCatalog(meta) || !sameChatInstall(chatInstall, installed)
+          || runningConfig?.version !== chatUpdate.from || runningConfig?.packagePath !== chatUpdate.packagePath) {
+          throw fault('CHAT_UPDATE_UNAVAILABLE', 'The Blockly Chat selection changed during update preparation.');
+        }
+        return snapshot(updateConfig);
+      }
       if (compatibleChat) {
         if (!installed.installed) throw chatCompatibilityError();
         const { current, next } = compatibleChat;
@@ -3520,7 +3571,32 @@ function registerSubappManagerHandlers(getMainWindow = () => null, handlerOption
   };
 
   ipcMain.handle('subapp-manager-prepare-launch', (event, payload = {}) =>
-    subappLaunches.prepare(event.sender, validateId(payload.id), signal => defaultManager.prepareLaunch(payload, signal)));
+    subappLaunches.prepare(event.sender, validateId(payload.id), async signal => {
+      const started = performance.now();
+      const selection = await defaultManager.prepareLaunch(payload, signal);
+      if (payload.chatUpdate === undefined) return selection;
+      const { from, to, streamId, leaseId } = payload.chatUpdate;
+      console.info('[ChatUpdate] prepared Blockly Chat', { from, to, elapsedMs: Math.round(performance.now() - started) });
+      return {
+        ...selection,
+        async lockForDispatch(dispatchSignal) {
+          const unlock = await selection.lockForDispatch(dispatchSignal);
+          try {
+            const { restartChildToolSession } = require('./window');
+            const result = await restartChildToolSession({
+              toolId: CHAT_ID, streamId, leaseId, onlyIfIdle: true, expectedVersion: from,
+            }, event.sender.id);
+            if (!result.success) throw fault('CHAT_UPDATE_BUSY', 'Chat is no longer idle or available for automatic update.');
+            dispatchSignal.throwIfAborted();
+            console.info('[ChatUpdate] dispatching Blockly Chat', { from, to });
+            return unlock;
+          } catch (error) {
+            unlock();
+            throw error;
+          }
+        },
+      };
+    }));
   ipcMain.handle('subapp-manager-finish-launch', (event, token) => subappLaunches.finish(token, event.sender));
   ipcMain.handle('subapp-manager-verify-blockly-chat', (_event, { url, fingerprint, retryUnavailable } = {}) => {
     if (requireBlocklyChatCompatibility !== true) return 'unavailable';

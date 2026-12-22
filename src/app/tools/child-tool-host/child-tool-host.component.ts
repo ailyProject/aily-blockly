@@ -341,11 +341,15 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
   }
 
   get showSubappVersionAction(): boolean {
-    const updateState = this.currentSubappCatalogItem?.updateStatus.state;
-    return !!this.currentSubappCatalogItem
-      && (this.subappUpdateInProgress
+    const item = this.currentSubappCatalogItem;
+    const updateState = item?.updateStatus.state;
+    const alreadyRunning = this.isAilyChatTool() && this.hostStatus === 'ready'
+      && !!item?.updateStatus.targetVersion && item.updateStatus.targetVersion === this.childVersion;
+    return !!item
+      && (this.switchingChatVersion
+        || this.subappUpdateInProgress
         || this.subappRestartInProgress
-        || (updateState !== undefined && updateState !== 'current')
+        || (!alreadyRunning && updateState !== undefined && updateState !== 'current')
         || this.isSubappRestartRequired);
   }
 
@@ -354,7 +358,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
       const progress = this.subappUpdateProgress > 0 ? ` ${this.subappUpdateProgress}%` : '';
       return `${this.translate.instant('APP_STORE.INSTALLING_UPDATE')}${progress}`;
     }
-    if (this.subappRestartInProgress) {
+    if (this.switchingChatVersion || this.subappRestartInProgress) {
       return this.translate.instant('APP_STORE.RESTARTING');
     }
     if (this.isSubappRestartRequired) {

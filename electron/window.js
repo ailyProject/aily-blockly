@@ -533,7 +533,9 @@ async function restartChildToolSession(toolIdOrPayload, ownerId) {
             && session.leaseRevision === leaseRevision && session.hostInfo?.url === url
             && authorizeChildToolRestart(session, ownerId, payload).success
             && pid > 0 && processId() === pid;
-        if (session.idleRestartPending || !isCurrent()) return { success: false, reason: 'chat-not-idle' };
+        if (session.idleRestartPending
+            || (payload.expectedVersion && session.hostInfo?.runtimeConfig?.version !== payload.expectedVersion)
+            || !isCurrent()) return { success: false, reason: 'chat-not-idle' };
         session.idleRestartPending = true;
         try {
             if (!await prepareIdleChatRestart(url, isCurrent) || !isCurrent()) {
@@ -2462,6 +2464,7 @@ function registerWindowHandlers(mainWindow, options = {}) {
 module.exports = {
     beginWindowShutdown,
     stopAllChildToolSessions,
+    restartChildToolSession,
     registerWindowHandlers,
     forceStopChildToolByCatalogId,
     listChildToolHoldersForCatalogId,

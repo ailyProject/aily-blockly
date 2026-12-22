@@ -287,6 +287,21 @@ test('Blockly uses a verified newer prepared Chat only when idle and keeps it pi
   assert.deepEqual(deferred.blocklyChatFingerprint, current.fingerprint);
   running = deferred;
   assert.equal((await selected()).version, currentVersion);
+  assert.equal((await manager.list({ strategy: 'cache-only' })).apps[0].updateStatus.state, 'ready');
+
+  const update = await manager.prepareLaunch({
+    id: ID,
+    chatUpdate: { from: currentVersion, to: nextVersion, packagePath: deferred.packagePath },
+  });
+  assert.equal(update.config.version, nextVersion);
+  assert.deepEqual(update.config.blocklyChatFingerprint, next.fingerprint);
+  const unlock = await update.lockForDispatch();
+  unlock();
+  update.release();
+  assert.equal(running.version, currentVersion);
+  await assert.rejects(manager.prepareLaunch({
+    id: ID, chatUpdate: { from: currentVersion, to: nextVersion, packagePath: 'other' },
+  }), { code: 'CHAT_UPDATE_UNAVAILABLE' });
 
   running = null;
   const upgraded = await selected();
@@ -294,6 +309,11 @@ test('Blockly uses a verified newer prepared Chat only when idle and keeps it pi
   assert.deepEqual(upgraded.blocklyChatFingerprint, next.fingerprint);
   assert.equal(upgraded.env.AILY_SUBAPP_SOURCE, 'blockly-compatibility');
   running = upgraded;
+  const catalog = (await manager.list({ strategy: 'cache-only' })).apps[0];
+  assert.equal(catalog.installedVersion, currentVersion);
+  assert.equal(catalog.config.version, nextVersion);
+  assert.equal(catalog.updateAvailable, false);
+  assert.deepEqual(catalog.updateStatus, { state: 'current', targetVersion: nextVersion });
   assert.deepEqual(await selected({ deferPreparedUpdate: true }), upgraded);
   assert.equal(fs.readFileSync(activePath, 'utf8'), active);
 });

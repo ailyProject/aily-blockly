@@ -181,6 +181,55 @@ describe('automatic Chat update', () => {
     stop();
   }));
 
+  it('verifies the Blockly update before dispatch and checks idle again when verification finishes', fakeAsync(() => {
+    const f = fixture();
+    const originalElectronApi = (window as any).electronAPI;
+    const next = {
+      ...f.config, catalogId: id, version: '0.1.10', blocklyChatFingerprint: { outputHash: 'new' },
+    };
+    let complete: (result: { config: typeof next; token: string }) => void;
+    const prepareLaunch = jasmine.createSpy().and.returnValue(new Promise(resolve => { complete = resolve; }));
+    const finishLaunch = jasmine.createSpy().and.resolveTo();
+    (window as any).electronAPI = { subapps: { prepareLaunch, finishLaunch } };
+    f.processes.requiresBlocklyChat = () => true;
+    Object.assign(f.config, { catalogId: id });
+    const startServer = jasmine.createSpy().and.callFake(async (_config, session) => {
+      session.running = true;
+      session.hostInfo = { ...f.old, runtimeConfig: next };
+    });
+    f.processes.startServer = startServer;
+    const stop = f.watch();
+    try {
+      f.report();
+      tick(1500);
+      expect(f.processes.getRuntimeSnapshot(id).version).toBe('0.1.9');
+      expect(f.host.switchingChatVersion).toBeFalse();
+      expect(startServer).not.toHaveBeenCalled();
+      f.report('running');
+      complete({ config: next, token: 'reservation' });
+      tick();
+      expect(startServer).not.toHaveBeenCalled();
+      expect(finishLaunch).toHaveBeenCalledWith('reservation');
+
+      f.report();
+      tick(5000);
+      expect(startServer.calls.mostRecent().args[2]).toBe('reservation');
+      expect(f.restart).not.toHaveBeenCalled();
+      expect(f.processes.getRuntimeSnapshot(id).version).toBe('0.1.10');
+    } finally {
+      stop();
+      (window as any).electronAPI = originalElectronApi;
+    }
+  }));
+
+  it('hides a stale install action after the running Chat reaches the target version', () => {
+    const f = fixture();
+    Object.assign(f.host, { childVersion: '0.1.10' });
+    expect(f.host.showSubappVersionAction).toBeFalse();
+    f.host.childVersion = '0.1.9';
+    expect(f.host.showSubappVersionAction).toBeTrue();
+  });
+
   it('does not repeatedly restart if the launch selector falls back to the current version', fakeAsync(() => {
     const f = fixture();
     f.report();
