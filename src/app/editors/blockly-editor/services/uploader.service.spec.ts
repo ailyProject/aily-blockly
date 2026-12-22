@@ -415,6 +415,11 @@ describe('Uploader command lifecycle during project close', () => {
         expect(checked[0]).toBe(lastBuild);
         expect(builder.build).toHaveBeenCalledTimes(valid ? 0 : 1);
         const useLocalFirmware = (valid ? lastBuild : selected) === 'local';
+        if (editor === 'Coder' && useLocalFirmware) {
+          const config = JSON.parse(writeConfig.calls.mostRecent().args[1] as string);
+          expect(config.verifyCoderBuild).toBeTrue();
+          expect(outcome.result.selectedPort).toEqual({ type: 'serial', name: config.serialPort });
+        } else expect(outcome.result.selectedPort).toBeUndefined();
         expect(service.cmdService.spawn).toHaveBeenCalledTimes(useLocalFirmware ? 1 : 0);
         expect(service.uploadCloudResult).toHaveBeenCalledTimes(useLocalFirmware ? 0 : 1);
         if (useLocalFirmware) {
