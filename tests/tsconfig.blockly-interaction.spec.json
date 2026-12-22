@@ -9,6 +9,7 @@
     "../src/app/editors/blockly-editor/utils/workspace-minimap.spec.ts",
     "../src/app/editors/blockly-editor/utils/blockly-text-measurement.spec.ts",
     "../src/app/editors/blockly-editor/utils/blockly-native-render-batch.spec.ts",
+    "../src/app/editors/blockly-editor/services/blockly-statement-insertion.spec.ts",
     "../src/app/editors/blockly-editor/services/builder.service.spec.ts",
     "../src/app/editors/blockly-editor/services/build-upload-flow.spec.ts",
     "../src/app/editors/blockly-editor/components/blockly/generators/arduino/arduino.spec.ts",

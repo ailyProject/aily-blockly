@@ -1,6 +1,7 @@
 import * as Blockly from 'blockly';
 import { evaluateNativeCandidate } from '../../../editors/blockly-editor/services/blockly-native-candidate';
 import type { NativeCandidateRequest } from '../../../editors/blockly-editor/services/blockly-native-candidate-protocol';
+import { supportsNativeCoreWorkspace } from '../../../editors/blockly-editor/services/blockly-native-core-workspace';
 
 describe('isolated native graphical candidate', () => {
   const source = `
@@ -34,6 +35,33 @@ describe('isolated native graphical candidate', () => {
   });
   const run = (value: NativeCandidateRequest) => evaluateNativeCandidate(value, { assertCurrent() {} });
   afterEach(() => expect(document.querySelectorAll('[data-blockly-native-candidate]').length).toBe(0));
+
+  it('keeps the graphical path for unknown code, fields, extensions and layout operations', async () => {
+    const definition: any = { type: 'core_probe', message0: '%1', args0: [{ type: 'field_number', name: 'NUM' }] };
+    const candidate: NativeCandidateRequest = { blocks: [], steps: [{ kind: 'context', mode: 'arduino' },
+      { kind: 'definitions', definitions: [definition] }], abs: '# ABS Schema: 2\n' + 'core_probe(3)\n'.repeat(1000) };
+    expect(await supportsNativeCoreWorkspace(candidate)).toBeTrue();
+    definition.extensions = ['custom_onload'];
+    expect(await supportsNativeCoreWorkspace(candidate)).toBeFalse();
+    delete definition.extensions;
+    definition.args0[0].type = 'field_custom';
+    expect(await supportsNativeCoreWorkspace(candidate)).toBeFalse();
+    definition.args0[0].type = 'field_number';
+    const verified: NativeCandidateRequest = { blocks: [], steps: candidate.steps, verify: { contracts: { fields: {} },
+      state: { blocks: { blocks: Array.from({ length: 1000 }, (_, i) => ({ type: 'core_probe', id: String(i) })) } } } };
+    expect(await supportsNativeCoreWorkspace(verified)).toBeTrue();
+    verified.verify!.newRootIds = ['1'];
+    expect(await supportsNativeCoreWorkspace(verified)).toBeFalse();
+    // A script's label never proves that its init or generation is data-only.
+    const original = await run(candidate);
+    candidate.steps.push({ kind: 'script', label: '@aily-project/lib-core-math/generator.js', source: `
+      if (!Blockly.getMainWorkspace().rendered) throw Error('missing SVG workspace');
+    ` });
+    expect(await supportsNativeCoreWorkspace(candidate)).toBeFalse();
+    const graphical = await run(candidate);
+    expect(original.state).toEqual(graphical.state);
+    expect(original.binding).toEqual(graphical.binding);
+  });
 
   it('disables native tracking before assembling a chain without walking every completed suffix', async () => {
     const count = 128;

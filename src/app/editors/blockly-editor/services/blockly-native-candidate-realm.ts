@@ -16,6 +16,7 @@ import { GeneratorProjectEffects } from './generator-project-effects';
 import { NativeUiTasks, nativeUiSemanticSnapshot } from './blockly-native-ui-tasks';
 import { NativeCommentPreparation } from './blockly-native-comment-preparation';
 import { createNativeCandidateGraphics } from './blockly-native-graphics';
+import { supportsNativeCoreWorkspace } from './blockly-native-core-workspace';
 import type { NativeCandidateProgress } from './blockly-native-progress';
 import { NativeCandidateProgressReporter } from './blockly-native-observation';
 import type { NativeReplayEvent } from './blockly-native-replay-diagnostics';
@@ -103,13 +104,16 @@ export function installNativeCandidateRealm(): void {
       deleteProperty: (target, key) => { assertRegistration(); return Reflect.deleteProperty(target, key); },
     });
     const declarations = new Map<string, Record<string, any>>();
+    let core = false;
     const register = native.defineBlocksWithJsonArray.bind(native);
     native.defineBlocksWithJsonArray = (definitions: any[]) => {
       assertRegistration();
       register(definitions);
       for (const definition of definitions) {
         declarations.set(definition.type, structuredClone(definition));
-        observer.observeNativeBlockDefinition(native.Blocks[definition.type]);
+        // Only discovery consumes call-order traces. ABI verification of the
+        // audited core has its own full serializer and field-shape checks.
+        if (!core || !request.verify) observer.observeNativeBlockDefinition(native.Blocks[definition.type]);
       }
     };
     try {
@@ -128,7 +132,8 @@ export function installNativeCandidateRealm(): void {
       }) });
       values.assertReferences(request.verify?.state ?? request.abs ?? request.blocks);
       native.Events.disable();
-      workspace = createNativeCandidateGraphics(native, uiTasks, request.graphics);
+      core = await supportsNativeCoreWorkspace(request);
+      workspace = createNativeCandidateGraphics(native, uiTasks, request.graphics, core);
       installProjectDataImageCache(realm, () => workspace, assertClean);
       native.getMainWorkspace = () => workspace;
       realm.global = window;
@@ -217,8 +222,8 @@ export function installNativeCandidateRealm(): void {
         progress('views');
         // Let the host deliver completed binding/model progress before the next
         // synchronous SVG batch. Only host scheduling may run at this boundary.
-        if (binding) { await yieldUi(); assertClean(); }
-        execution.initializeViews();
+        if (binding && workspace.rendered) { await yieldUi(); assertClean(); }
+        if (workspace.rendered) execution.initializeViews();
         await comments.drain();
         await construction!.finishCooperatively(yieldUi, assertClean);
         construction!.dispose(); construction = undefined;

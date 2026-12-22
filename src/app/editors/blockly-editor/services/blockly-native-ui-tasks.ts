@@ -187,6 +187,12 @@ export class NativeUiTasks {
 /** Exclude display labels/tooltips, but include empty sockets, option keys,
  * checks, and all serializers. Empty inputs are not necessarily present in ABI. */
 export function nativeUiSemanticSnapshot(native: typeof Blockly, workspace: Blockly.Workspace): string {
+  return absJson(nativeUiSemanticState(native, workspace));
+}
+
+/** The shape objects are fresh. Treat serialized block values as read-only:
+ * an extension's saveState implementation can retain its own object. */
+export function nativeUiSemanticState(native: typeof Blockly, workspace: Blockly.Workspace) {
   captureCustomFunctionRegistration(native.Blocks)?.prepareSerialization(workspace);
   const active = createBlocklyBlockActivity();
   const state = absProgramWorkspace(native.serialization.workspaces.save(workspace));
@@ -197,7 +203,7 @@ export function nativeUiSemanticSnapshot(native: typeof Blockly, workspace: Bloc
     && typeof value === 'object' && !Array.isArray(value) && typeof value.id === 'string')) {
     state['variables'] = [...state['variables']].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
   }
-  return absJson({ state,
+  return { state,
     shapes: workspace.getAllBlocks(false).map(block => ({ id: block.id, type: block.type,
       connections: [block.outputConnection, block.previousConnection, block.nextConnection].map(value => value && [value.type, value.getCheck()]),
       inputs: block.inputList.map(input => ({ name: input.name, connection: input.connection && [input.connection.type, input.connection.getCheck()],
@@ -206,5 +212,5 @@ export function nativeUiSemanticSnapshot(native: typeof Blockly, workspace: Bloc
           return { name: field.name, ...contract,
             ...(contract.options ? { options: contract.options.map(option => option[1]) } : {}) };
         }) })),
-    })).sort((a, b) => a.id.localeCompare(b.id)) });
+    })).sort((a, b) => a.id.localeCompare(b.id)) };
 }

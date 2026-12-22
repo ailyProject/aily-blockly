@@ -1,6 +1,6 @@
 import type * as Blockly from 'blockly';
 import { absJson } from '../../../integrations/blockly/abs/abs-json';
-import { NativeUiTasks, nativeUiSemanticSnapshot } from './blockly-native-ui-tasks';
+import { NativeUiTasks, nativeUiSemanticSnapshot, nativeUiSemanticState } from './blockly-native-ui-tasks';
 import { AbsSyncError } from '../../../integrations/blockly/abs/abs-state';
 import { collectProjectBlocks } from '@domain/project/project-data/public-api';
 import { nativeSemanticChange } from './blockly-native-semantic-diagnostic';
@@ -95,8 +95,14 @@ export class NativeFieldDependencies {
     return failure;
   }
   private snapshot(allowed = this.pending): string {
-    const value = JSON.parse(nativeUiSemanticSnapshot(this.native, this.workspace));
-    const states = new Map(collectProjectBlocks(value.state).map(({ state }) => [state['id'], state]));
+    // A bound core workspace only normalizes dropdown options on fresh shape
+    // objects. Avoid serializing and reparsing its complete graph twice. When
+    // retrying fields we still need detached state before removing any values.
+    const value = !this.workspace.rendered && this.initializationQueue && !allowed.size
+      ? nativeUiSemanticState(this.native, this.workspace)
+      : JSON.parse(nativeUiSemanticSnapshot(this.native, this.workspace));
+    const blocks = collectProjectBlocks(value.state);
+    const states = new Map(blocks.map(({ state }) => [state['id'], state]));
     // Option discovery is allowed only during construction. All other shape,
     // model, topology and already-bound field state remains immutable.
     for (const shape of value.shapes) for (const input of shape.inputs) for (const field of input.fields) {
@@ -109,7 +115,7 @@ export class NativeFieldDependencies {
       // the same complete-phase semantic comparison instead of hiding it.
       if (field.preservedValue || pending?.has(field.name) || field.options?.includes(selected)) delete field.options;
     }
-    for (const { state } of collectProjectBlocks(value.state)) {
+    if (allowed.size) for (const { state } of blocks) {
       const pending = allowed.get(this.workspace.getBlockById(state['id'] as string)!);
       for (const name of pending?.keys() ?? []) if (state['fields']) delete state['fields'][name];
     }

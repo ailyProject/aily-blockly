@@ -10,7 +10,8 @@ import { AbsSyncError } from '../../../integrations/blockly/abs/abs-state';
 export class NativeCandidateModels {
   private readonly expected: NativeVariableState[];
   private symbols?: AbsSymbols;
-  private expectedById?: Map<string, NativeVariableState>;
+  private expectedById?: Map<string, { name: string; type: string; seen: number }>;
+  private observation = 0;
 
   constructor(readonly workspace: Blockly.Workspace, variables: readonly NativeVariableState[] = []) {
     this.expected = structuredClone([...variables]);
@@ -47,23 +48,27 @@ export class NativeCandidateModels {
   }
 
   assertCurrent(serialized?: unknown): void {
-    const live = serialized == null ? this.workspace.getVariableMap().getAllVariables()
-      .map(model => ({ id: model.getId(), name: model.getName(), type: model.getType() })) : undefined;
+    const live = serialized == null ? this.workspace.getVariableMap().getAllVariables() : undefined;
     // Every generator callback must still read and verify the entire live table.
     // Index only the owned side after a full comparison has proved it contains
     // exactly these three fields. Serialized snapshots always use full readback.
-    if (live && this.expectedById && live.length === this.expected.length) {
-      const seen = new Set<string>();
-      if (live.every(model => {
-        const expected = this.expectedById!.get(model.id);
-        if (!expected || seen.has(model.id)) return false;
-        seen.add(model.id);
-        return model.name === expected.name && (model.type ?? '') === (expected.type ?? '');
-      })) return;
-    }
     try {
-      assertAbsReadback({ blocks: { blocks: [] }, variables: this.expected }, { blocks: { blocks: [] }, variables: live ?? serialized });
-      if (live) this.expectedById = new Map(this.expected.map(model => [model.id, model]));
+      if (live && this.expectedById && live.length === this.expected.length) {
+        // A per-observation stamp detects duplicates without allocating a
+        // model object and a Set entry for every variable on every callback.
+        const stamp = ++this.observation;
+        for (const model of live) {
+          const id = model.getId(), expected = this.expectedById.get(id);
+          if (!expected || expected.seen === stamp || expected.name !== model.getName() || expected.type !== (model.getType() ?? '')) {
+            throw new AbsSyncError('ABS_READBACK_MISMATCH', 'Blockly changed or discarded persisted state at /variables.', undefined, [id]);
+          }
+          expected.seen = stamp;
+        }
+        return;
+      }
+      const actual = live?.map(model => ({ id: model.getId(), name: model.getName(), type: model.getType() })) ?? serialized;
+      assertAbsReadback({ blocks: { blocks: [] }, variables: this.expected }, { blocks: { blocks: [] }, variables: actual });
+      if (live) this.expectedById = new Map(this.expected.map(model => [model.id, { name: model.name, type: model.type ?? '', seen: 0 }]));
     } catch (error) {
       throw new Error(`Native candidate changed unrequested blocks or models (variable ownership): ${String(error)}`);
     }

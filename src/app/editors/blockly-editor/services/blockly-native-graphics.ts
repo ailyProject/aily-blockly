@@ -5,7 +5,8 @@ import type { NativeGraphicsContext } from './blockly-native-graphics-context';
 /** Real Blockly graphics in the disposable candidate document, never the editor.
  * Animation frames use the same bounded, semantics-checked queue as UI timers;
  * there is no browser frame race or arbitrary asynchronous library completion. */
-export function createNativeCandidateGraphics(native: typeof Blockly, tasks: NativeUiTasks, graphics?: NativeGraphicsContext): Blockly.WorkspaceSvg {
+export function createNativeCandidateGraphics(native: typeof Blockly, tasks: NativeUiTasks, graphics?: NativeGraphicsContext,
+  core = false): Blockly.Workspace {
   // Blockly renders also bump nearby disconnected roots. Deserialization turns
   // connection tracking back on in a deferred task, so disabling it only while
   // constructing blocks does not protect a later render of the saved layout.
@@ -21,6 +22,12 @@ export function createNativeCandidateGraphics(native: typeof Blockly, tasks: Nat
     value: (callback: FrameRequestCallback) => tasks.frame(() => callback(performance.now())) });
   Object.defineProperty(window, 'cancelAnimationFrame', { configurable: false, writable: false,
     value: (id: number) => tasks.clear(id) });
+  if (core) {
+    // Native serialization, model registration, FinishedLoading listeners and
+    // generator verification all still run in this realm. It has no toolbox.
+    return Object.assign(new native.Workspace(new native.Options({ oneBasedIndex: graphics?.oneBasedIndex })),
+      { getToolbox: () => null });
+  }
   const container = document.createElement('div');
   container.style.cssText = 'width:1024px;height:768px;';
   document.body.appendChild(container);

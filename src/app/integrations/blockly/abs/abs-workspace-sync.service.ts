@@ -2298,9 +2298,12 @@ export class AbsWorkspaceSyncService {
         await checkpoint();
         fullDocument = await resources.materialize();
         materialized = composeBlocklyPage(fullDocument, context.scope.pageId);
+        // Preserve absent optional tables. Manufacturing an empty procedures
+        // object here invalidates an otherwise byte-identical native check.
+        const procedures = { ...rollback.contracts.procedures, ...candidate.contracts.procedures };
         candidate.contracts = { ...candidate.contracts,
           fields: { ...rollback.contracts.fields, ...candidate.contracts.fields },
-          procedures: { ...rollback.contracts.procedures, ...candidate.contracts.procedures } };
+          ...(Object.keys(procedures).length ? { procedures } : {}) };
         assertPreparing();
       }
       // Persistence composes shared definitions before page-local roots. Apply the
