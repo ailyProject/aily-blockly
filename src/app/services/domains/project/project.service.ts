@@ -5215,14 +5215,20 @@ export class ProjectService {
   async syncCurrentBoardConfig(session?: ProjectDependencySession): Promise<boolean> {
     try {
       if (session) this.assertProjectDependencySession(session);
-      if (this.isAilyCodeProject() && !await this.getBoardModule()) {
+      const coder = this.isAilyCodeProject();
+      if (coder && !await this.getBoardModule()) {
         this.currentBoardConfig = null;
         window['boardConfig'] = null;
         this.boardConfigUpdatedSubject.next(null);
         return false;
       }
-      const boardJson = await this.getBoardJson();
+      let boardJson = await this.getBoardJson();
       if (session) this.assertProjectDependencySession(session);
+      // 本地 SDK 可能在打开工程后才就绪。依赖同步时沿用打开工程的串口映射。
+      if (!coder && boardJson.cdcSerialPort?.length && !this.isCloudBuild()) {
+        boardJson = await this.resolveBoardConfigForRuntime(boardJson, null);
+        if (session) this.assertProjectDependencySession(session);
+      }
       this.currentBoardConfig = boardJson;
       window['boardConfig'] = boardJson;
       this.boardConfigUpdatedSubject.next(boardJson);
@@ -5363,18 +5369,23 @@ export class ProjectService {
         if (!readProfile) return undefined;
       }
       const profile = this.isCloudBuild() && readProfile ? await readProfile() : undefined;
-      const option = selectedOption ?? (profile ? getCloudBoardOptions(profile)['CDCOnBoot'] : undefined);
-      if (!option) {
-        return false;
-      }
-
       const rawBoardConfig = profile ? cloudBoardProperties(profile, boardName) : await this.getRawBoardsTxtConfig(boardName, optionalSdk);
       if (!rawBoardConfig) {
         return optionalSdk ? undefined : false;
       }
 
-      const cdcOnBootKey = `${boardName}.menu.CDCOnBoot.${option}.build.cdc_on_boot`;
-      return rawBoardConfig[cdcOnBootKey] === '1';
+      // 本地未保存选项时，菜单和 Builder 都采用 SDK 首项。开关取决于编译属性，不能猜选项 ID。
+      const option = selectedOption ?? (profile
+        ? getCloudBoardOptions(profile)['CDCOnBoot']
+        : this.extractMenuOptions(rawBoardConfig, 'CDCOnBoot')[0]?.data);
+      if (option !== undefined) {
+        const key = `${boardName}.menu.CDCOnBoot.${option}`;
+        const flag = rawBoardConfig[`${key}.build.cdc_on_boot`];
+        if (flag !== undefined) return flag === '1';
+        if (rawBoardConfig[key] === undefined) return false;
+      }
+      // 无菜单或有效选项没有覆盖基础属性时，沿用本地 SDK 的板级配置。
+      return !profile && rawBoardConfig[`${boardName}.build.cdc_on_boot`] === '1';
     } catch (error) {
       if ((error as any)?.code === 'PROJECT_DEPENDENCY_CANCELLED') throw error;
       console.warn('[ProjectService] failed to resolve CDCOnBoot state:', error);
