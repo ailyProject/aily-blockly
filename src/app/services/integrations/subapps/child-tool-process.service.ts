@@ -62,6 +62,7 @@ interface SharedChildToolRuntime {
   streamId?: string;
   hostInfo?: ChildToolHostInfo | null;
   running?: boolean;
+  refCount?: number;
   exit?: { code: number | null; signal: string | null; expected: boolean };
 }
 
@@ -104,6 +105,7 @@ export class ChildToolProcessService implements OnDestroy {
   private removeSessionStateListener: (() => void) | null = null;
   private removeHostShutdownListener: (() => void) | null = null;
   private hostShuttingDown = false;
+  private chatUpdateTask: Promise<'busy' | 'restarted'> | null = null;
   readonly runtimeStates$ = this.runtimeStatesSubject.asObservable();
 
   constructor(
@@ -130,6 +132,7 @@ export class ChildToolProcessService implements OnDestroy {
   }
 
   async acquire(toolId: string, options: ChildToolAcquireOptions = {}): Promise<ChildToolHostInfo> {
+    if (toolId === 'aily-chat' && this.chatUpdateTask) await this.chatUpdateTask;
     const config = this.requireConfig(toolId);
     if (config.runtime?.processMessagePort) {
       if (
@@ -179,6 +182,7 @@ export class ChildToolProcessService implements OnDestroy {
   }
 
   async ensureRunning(toolId: string): Promise<ChildToolHostInfo> {
+    if (toolId === 'aily-chat' && this.chatUpdateTask) await this.chatUpdateTask;
     const config = this.requireConfig(toolId);
     const session = this.sessions.get(config.id);
     if (!session || session.refCount === 0) {
@@ -228,7 +232,77 @@ export class ChildToolProcessService implements OnDestroy {
     return hostInfo;
   }
 
+  get chatUpdateInProgress(): boolean {
+    return this.chatUpdateTask != null;
+  }
+
+  /** Never use forceStopSession here. Explicit restarts can replace a shared
+   * process and fall back to kill, even when another view is working. */
+  async restartChatIfIdle(
+    running: string,
+    surfaceCount: number,
+    confirmIdle: () => Promise<boolean>,
+  ): Promise<'busy' | 'absent' | 'restarted'> {
+    const toolId = 'aily-chat';
+    if (surfaceCount > 1 || this.hostShuttingDown || this.chatUpdateTask) return 'busy';
+    const api = window['childToolSession'];
+    const rows: SharedChildToolRuntime[] = await api.list().catch(() => null);
+    if (!Array.isArray(rows)) return 'busy';
+    const row = rows.find(item => item.toolId === toolId && item.running);
+    if (!row?.streamId || row.hostInfo?.runtimeConfig?.version !== running) return 'absent';
+    const current = this.sessions.get(toolId);
+    const eligible = () => !this.hostShuttingDown && !this.chatUpdateTask
+      && this.sessions.get(toolId) === current && !current?.startPromise && !current?.reconcilePromise
+      && !current?.expectedStopReason && !current?.recoveryTimer
+      && (current?.refCount ?? 0) === surfaceCount + Number(this.prewarmReleaseTimers.has(toolId))
+      && (current ? current.running && current.streamId === row.streamId && row.refCount === 1 : row.refCount === 0);
+    if (!eligible() || !await confirmIdle() || !eligible()) return 'busy';
+
+    const config = this.requireConfig(toolId);
+    const session = current ?? this.ensureSession(toolId);
+    this.cancelReleaseTimer(session);
+    const task = this.replaceIdleChat(config, session, row.streamId);
+    this.chatUpdateTask = task;
+    try {
+      return await task;
+    } finally {
+      this.chatUpdateTask = null;
+      if (!session.refCount && this.sessions.get(toolId) === session) {
+        if (session.running) this.scheduleRelease(config, session);
+        else this.sessions.delete(toolId);
+      }
+    }
+  }
+
+  private async replaceIdleChat(
+    config: ChildToolConfig,
+    session: ChildToolSession,
+    streamId: string,
+  ): Promise<'busy' | 'restarted'> {
+    // The main process marks an actual stop as expected. A crash while it
+    // probes idle state must still trigger normal recovery.
+    const result = await window['childToolSession'].restart({
+      toolId: config.id, streamId, leaseId: session.leaseId, onlyIfIdle: true,
+    }).catch(() => null);
+    if (!result?.success) return 'busy';
+
+    if (this.hostShuttingDown || this.sessions.get(config.id) !== session) return 'busy';
+    this.handleClose(session);
+    this.publishRuntimeState(config.id, 'starting', session);
+    try {
+      // Use the same local version selection and verification as a cold start.
+      await this.startSession(config, session);
+      this.publishRuntimeState(config.id, 'ready', session);
+      return 'restarted';
+    } catch (error) {
+      this.publishRuntimeState(config.id, 'error', session, error);
+      this.scheduleRecovery(config, session, String(error));
+      throw error;
+    }
+  }
+
   async restart(toolId: string): Promise<ChildToolHostInfo> {
+    if (toolId === 'aily-chat' && this.chatUpdateTask) await this.chatUpdateTask;
     const config = this.requireConfig(toolId);
     const session = this.ensureSession(config.id);
     this.cancelReleaseTimer(session);
@@ -1269,7 +1343,9 @@ export class ChildToolProcessService implements OnDestroy {
 
   private handleBackendMessage(config: ChildToolConfig, session: ChildToolSession, message: ChildToolBackendMessage): void {
     if (message.event === 'ready' && message.data?.url) {
-      if (config.blocklyChatFingerprint) {
+      // Remount Chat only after registration has attached the actual package
+      // and version. Otherwise Coder briefly mounts a second, unverified frame.
+      if (config.id === 'aily-chat' || config.blocklyChatFingerprint) {
         this.resolveReady(session, message.data as ChildToolHostInfo);
         return;
       }

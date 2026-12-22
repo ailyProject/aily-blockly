@@ -22,6 +22,7 @@ function load(relativePath) {
       Component: () => target => target,
       Injectable: () => target => target,
       ViewChild: () => () => {},
+      inject: () => ({ connectRepairHandler: () => () => {}, changeWorkspaceProject() {} }),
     };
     if (name === '@core/auth/public-api') return {
       isAuthRequiredTool: tool => tool === 'aily-chat',
@@ -88,6 +89,7 @@ function harness(t, { loggedIn = false, ready = Promise.resolve(), chat = instal
     currentProjectPath$: new rx.BehaviorSubject(null),
     coderWorkspace$: new rx.BehaviorSubject(null),
     stateSubject: new rx.Subject(),
+    projectSaveCompleted$: rx.EMPTY,
   };
   const component = new MainWindowComponent(
     ui, project, {}, {}, { detectChanges() {} },
@@ -96,7 +98,7 @@ function harness(t, { loggedIn = false, ready = Promise.resolve(), chat = instal
     { currentRegion: async () => 'cn', isElectron: false, sendRendererReady: async () => {} },
     {}, subapps, {}, {}, {},
     { loadChildTools: () => ready, load: async () => {} },
-    { record() {} },
+    {}, { record() {} },
     { selectedPort$: new rx.BehaviorSubject(null) },
   );
   component.setupGlobalOAuthListener = () => {};

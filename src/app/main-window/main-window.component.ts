@@ -42,6 +42,7 @@ import { MetricsService } from '@core/metrics/public-api';
 import {
   SubappManagerService,
   ChildToolProcessService,
+  ChatUpdateService,
   CoderEditorUpdateService,
   RequiredSubappService,
   bootstrapDefaultSubapps,
@@ -141,6 +142,7 @@ export class MainWindowComponent implements OnDestroy {
   private loginModalRef: NzModalRef<LoginComponent> | null = null;
   private authSessionInvalidationSubscription: Subscription | null = null;
   private authStateBroadcastSubscription: Subscription | null = null;
+  private stopChatUpdateWatch?: () => void;
   private ailyChatAutoOpenSubscription: Subscription | null = null;
   private destroyed = false;
   private authSessionInvalidationPromise: Promise<void> | null = null;
@@ -242,6 +244,7 @@ export class MainWindowComponent implements OnDestroy {
     });
     void this.electronService.sendRendererReady();
     this.metrics.record('app_opened');
+    if (this.electronService.isElectron) this.stopChatUpdateWatch = this.injector.get(ChatUpdateService).watch();
     this.ailyChatAutoOpenSubscription = combineLatest([
       this.authService.isLoggedIn$,
       this.subappManager.state$,
@@ -498,6 +501,7 @@ export class MainWindowComponent implements OnDestroy {
   ngOnDestroy(): void {
     this.detachOperationRepair?.();
     this.destroyed = true;
+    this.stopChatUpdateWatch?.();
     this.ailyChatAutoOpenSubscription?.unsubscribe();
     this.ailyChatAutoOpenSubscription = null;
     this.unregisterAilyChatHostAuthRuntimeBridge?.();

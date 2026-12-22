@@ -2839,6 +2839,15 @@ function createSubappManager(options = {}) {
     && a.installedVersion === b.installedVersion;
   const currentChatCatalog = meta => currentMeta === meta && meta.indexUrl === resolveIndexUrl();
 
+  // The cached catalog can lag behind a completed download or already name a
+  // release that isn't on disk yet. Both hosts consider ready releases newest first.
+  function newerPreparedChatReleases(entry, installedVersion) {
+    return versions.listPreparedReleases(rootDir, entry).filter(prepared =>
+      prepared.distribution && !semver.prerelease(prepared.version)
+      && hasUpdate(installedVersion, prepared.version)
+      && (prepared.version !== entry.version || !entry.dist || prepared.integrity === entry.dist.integrity));
+  }
+
   async function prepareBlocklyChat(entry, installed, ordinaryCatalog, meta, background = false) {
     const eligible = candidate => candidate?.id === CHAT_ID && candidate.app?.enabled !== false
       && candidate.package === CHAT_PACKAGE;
@@ -2872,14 +2881,8 @@ function createSubappManager(options = {}) {
     let next = null;
     if (regularInstall && !background) {
       try {
-        // The catalog describes the remote target. A different release may
-        // already be ready locally, even on the first launch after a host update.
-        for (const prepared of versions.listPreparedReleases(rootDir, entry)) {
-          if (prepared.installMode !== 'portable' || semver.prerelease(prepared.version)
-            || !prepared.distribution || !hasUpdate(installed.installedVersion, prepared.version)
-            || (prepared.version === entry.version && entry.dist && prepared.integrity !== entry.dist.integrity)) {
-            continue;
-          }
+        for (const prepared of newerPreparedChatReleases(entry, installed.installedVersion)) {
+          if (prepared.installMode !== 'portable') continue;
           next = await check(readInstalledState(rootDir, entry, prepared), true);
           if (next) break;
         }
@@ -3067,13 +3070,16 @@ function createSubappManager(options = {}) {
       }
       if (!runningConfig && payload.deferPreparedUpdate !== true
         && index.dev !== true && !installed.development && !installed.localNext && installed.installed
-        && entry.update?.install === 'next-launch'
-        && hasUpdate(installed.installedVersion, entry.version)) {
+        && entry.update?.install === 'next-launch') {
         try {
-          const prepared = readPreparedVersion(rootDir, entry);
+          const prepared = entry.id === CHAT_ID && entry.package === CHAT_PACKAGE
+            ? newerPreparedChatReleases(entry, installed.installedVersion)
+              .find(candidate => readInstalledState(rootDir, entry, candidate).installed)
+            : hasUpdate(installed.installedVersion, entry.version) && readPreparedVersion(rootDir, entry);
           if (prepared) {
             versions.activate(rootDir, entry, prepared);
             installed = readInstalledState(rootDir, entry);
+            if (entry.id === CHAT_ID) notifyChanged('activate', CHAT_ID);
           }
         } catch (error) {
           // A failed background update must never prevent launching the last working version.
@@ -3438,9 +3444,28 @@ function readSubappBusyDialogStringsFromI18n(getLocale = () => 'en') {
   }
 }
 
+function sendSubappChanged(mainWindow, BrowserWindow, { action, id }) {
+  const send = win => {
+    try {
+      if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+        win.webContents.send('subapp-manager-changed', { action, id });
+      }
+    } catch {
+      // A renderer can close during delivery. Its next launch reads the version store.
+    }
+  };
+  send(mainWindow);
+  if (id !== CHAT_ID) return;
+  // window.js marks each detached host on child-app-host-ready and clears the
+  // marker on navigation. Do not wake unrelated tools or pooled windows.
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (win !== mainWindow && win.__childAppHostToolId === CHAT_ID) send(win);
+  }
+}
+
 function registerSubappManagerHandlers(getMainWindow = () => null, handlerOptions = {}) {
   if (handlersRegistered) return;
-  const { ipcMain } = require('electron');
+  const { BrowserWindow, ipcMain } = require('electron');
   const {
     forceStopChildToolByCatalogId,
     listChildToolHoldersForCatalogId,
@@ -3459,12 +3484,7 @@ function registerSubappManagerHandlers(getMainWindow = () => null, handlerOption
     }
   };
 
-  const sendChanged = (payload) => {
-    const mainWindow = getMainWindow();
-    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
-      mainWindow.webContents.send('subapp-manager-changed', payload);
-    }
-  };
+  const sendChanged = payload => sendSubappChanged(getMainWindow(), BrowserWindow, payload);
 
   defaultManager = createSubappManager({
     backgroundVersionCleanup: true,
@@ -3494,10 +3514,8 @@ function registerSubappManagerHandlers(getMainWindow = () => null, handlerOption
         requiresForceClose: error?.requiresForceClose === true, keepsPreviousVersion: error?.keepsPreviousVersion === true,
         detail: error?.detail || error?.cause?.message };
     }
-    const mainWindow = getMainWindow();
-    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
-      mainWindow.webContents.send('subapp-manager-changed', { action, id: payload.id });
-    }
+    // downloadUpdateEntry already notified Chat hosts, including detached windows.
+    if (payload.id !== CHAT_ID || action !== 'downloadUpdate') sendChanged({ action, id: payload.id });
     return result;
   };
 
@@ -3564,6 +3582,7 @@ module.exports = {
   resolveSubappRoot,
   resolveSubappUpdateRoot,
   resolveUiIndex,
+  sendSubappChanged,
   stageSubappUpdate,
   validateIndex,
   verifyFileIntegrity,
