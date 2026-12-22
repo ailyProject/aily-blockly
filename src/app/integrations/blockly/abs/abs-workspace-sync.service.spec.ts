@@ -812,7 +812,7 @@ describe('v2 actual workspace generation coordinator', () => {
       });
     }
 
-    it('reviews two overlaps together and applies the chosen field from each side only after validation', async () => {
+    it('reviews two overlaps together and reopens the saved AI text and manual number in a fresh workspace', async () => {
       const capture = await service.captureWorkingCandidate([], true);
       const { document, abs, map, contracts, attachment } = capture;
       const num = /math_number\((?:NUM=)?1\)/.exec(abs)!;
@@ -848,9 +848,45 @@ describe('v2 actual workspace generation coordinator', () => {
       const applied: any = await tools.execute('abs_apply', { version: 2, requestId: request.requestId, abs: source, validation },
         source, undefined, undefined, scope.projectKey, { changeEvidence });
       expect(applied.ok).withContext(JSON.stringify(applied).slice(0, 700)).toBeTrue();
-      expect(roots().getFieldValue('TEXT')).toBe('from AI');
-      expect(editor.workspace.getBlockById('child').getFieldValue('NUM')).toBe(51);
-      expect(disk.get('project.abi')).toContain('from AI');
+      const abi = disk.get('project.abi')!;
+      const { receipt, publication } = applied;
+      expect(publication).toEqual(jasmine.objectContaining({ native: true, status: 'COMMITTED', abiSaved: true }));
+      expect(applied.requiresReload).toBeFalse();
+      expect(receipt).toEqual(jasmine.objectContaining({
+        requestId: request.requestId, workingCandidate: request.workingCandidate, candidate,
+        changeEvidenceHash: await hashAbsText(absJson(changeEvidence)), appliedRevision: applied.appliedRevision,
+        validation: { ok: true, scope: 'complete-generation' },
+      }));
+      expect(receipt.output.binding).toEqual(jasmine.objectContaining({
+        generation: publication.generation, abiHash: await hashAbsText(abi), absHash: await hashAbsText(applied.abs),
+      }));
+      expect(JSON.parse(disk.get('native-project.json')!)).toEqual(jasmine.objectContaining({
+        requestId: request.requestId, generation: publication.generation, abiSaved: true, abiHash: receipt.output.binding.abiHash,
+      }));
+      const checkReadback = async () => {
+        expect(roots().getFieldValue('TEXT')).toBe('from AI');
+        expect(roots().getInputTargetBlock('VALUE').id).toBe('child');
+        expect(editor.workspace.getBlockById('child').getFieldValue('NUM')).toBe(51);
+        const observed = await service.observeApplication(request.requestId);
+        expect(observed.applicationObservation.current).toBeTrue();
+        expect(observed.receipt.output).toEqual(receipt.output);
+      };
+      await checkReadback();
+
+      editor.workspace.dispose();
+      editor.workspace = new Blockly.Workspace();
+      project = new _ProjectService(editor, {} as any, {} as any);
+      project.currentProjectPath = scope.projectKey;
+      service = new AbsWorkspaceSyncService(editor, project);
+      const { restoreAbsProjectCaches } = await import('./abs-project-open');
+      const reopened = await restoreAbsProjectCaches({ ...port, nativeProjectVersion: 1 }, scope.projectKey, () => {},
+        { preferSavedAbi: true });
+      expect(reopened).toBe(abi);
+      const restored = JSON.parse(reopened!);
+      editor.loadProjectDocument(restored);
+      loadSavedAbi(reopened!, restored);
+      await checkReadback();
+      expect(disk.get('project.abi')).toBe(abi);
     });
 
     it('accepts one v2 change against a saved ABI before the first manual save and rejects replay chains', async () => {
