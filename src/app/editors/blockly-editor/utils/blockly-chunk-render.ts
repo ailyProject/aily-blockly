@@ -8,7 +8,7 @@ const renderers = new Set<Function>([Blockly.thrasos.Renderer, Blockly.zelos.Ren
 const native = Blockly.BlockSvg.prototype;
 const queue = native.queueRender;
 const render = native.renderEfficiently;
-const sliceSize = 32;
+const sliceSize = 64;
 
 interface Drawn {
   layout: unknown[];
@@ -68,6 +68,7 @@ export async function releaseChunkedBlocklyRender(
   blocks: Blockly.BlockSvg[],
   release: () => void,
   checkpoint: () => Promise<void>,
+  placeholder?: Comment,
 ): Promise<void> {
   const canvas = workspace.getCanvas();
   const display = canvas.style.getPropertyValue('display');
@@ -78,15 +79,43 @@ export async function releaseChunkedBlocklyRender(
   const measurements = new BlocklyTextMeasurements();
   const drawn = new Map<Blockly.BlockSvg, Drawn>();
   const remaining: Blockly.BlockSvg[] = [];
+  // In a virtualized workspace each child SVG starts as a direct canvas
+  // child. Leave roots, CSS samples and custom elements in their real DOM.
+  // Only pre-draw standard rows whose field widths are known. Blockly's
+  // beforeMeasure and viewport refresh own subsequent attachment and order.
+  const staged = document.createDocumentFragment();
+  const mount = () => placeholder?.replaceWith(canvas);
+  const supported = renderers.has(renderer.constructor) && renderer.render === renderer.constructor.prototype.render;
+  const stillCurrent = () => workspace.getRenderer() === renderer && workspace.getViewportRenderer() === viewport &&
+    workspace.getTheme() === theme && renderer.render === renderer.constructor.prototype.render;
+  const staging = supported && viewport && placeholder ? {
+    mount,
+    defer(block: Blockly.BlockSvg) {
+      const svg = block.getSvgRoot();
+      if (svg.parentNode === canvas && block.getParent() && canDraw(block)) staged.appendChild(svg);
+    },
+  } : undefined;
   let complete = false;
   let changed = false;
   const invalidated = () => { changed = true; };
   const observer = new MutationObserver(invalidated);
 
+  // Aily renderers add fixed-size icons on first draw. The full tree is
+  // already queued by the loader, including all ancestors of this row.
+  function queueRow(this: Blockly.BlockSvg) {
+    return Blockly.renderManagement.queueRender(this, false);
+  }
+
   function watchQueue(this: Blockly.BlockSvg) {
     const entry = drawn.get(this);
     if (entry) entry.changed = true;
     return queue.call(this);
+  }
+
+  function redraw(block: Blockly.BlockSvg) {
+    const svg = block.getSvgRoot();
+    if (svg.parentNode === staged) canvas.appendChild(svg);
+    render.call(block);
   }
 
   function useDrawing(this: Blockly.BlockSvg) {
@@ -96,7 +125,7 @@ export async function releaseChunkedBlocklyRender(
     // between slices and all cancellation paths retain full native rendering.
     if (!complete) {
       if (entry) entry.changed = true;
-      return render.call(this);
+      return redraw(this);
     }
     if (this.renderEfficiently === useDrawing) delete (this as any).renderEfficiently;
     if (this.queueRender === watchQueue) delete (this as any).queueRender;
@@ -106,7 +135,7 @@ export async function releaseChunkedBlocklyRender(
           const child = input.connection?.targetBlock();
           return !child || drawn.get(child as Blockly.BlockSvg)?.reused;
         })) {
-      return render.call(this);
+      return redraw(this);
     }
     // Even a pre-drawn row needs final offsets, including the following
     // statement, which may itself have been drawn by a custom renderer.
@@ -118,8 +147,10 @@ export async function releaseChunkedBlocklyRender(
     // Keep real CSS inheritance while avoiding a layout of the entire SVG at
     // every paint. Custom fields run only after the canvas is visible again.
     canvas.style.setProperty('display', 'none', 'important');
-    for (const _ of measurements.collect(blocks)) await checkpoint();
-    if (renderers.has(renderer.constructor) && renderer.render === renderer.constructor.prototype.render) {
+    if (!staging) mount();
+    for (const _ of measurements.collect(blocks, staging)) await checkpoint();
+    if (supported) {
+      if (!stillCurrent()) return;
       // getAllBlocks(false) is breadth-first in the bundled Blockly. Reverse
       // order pre-draws value inputs first. Always require the actual inputs.
       for (let end = blocks.length; end > 0; end -= sliceSize) {
@@ -132,15 +163,20 @@ export async function releaseChunkedBlocklyRender(
           for (let i = end - 1; i >= start; i--) measurements.prime(blocks[i]);
           for (let i = end - 1; i >= start; i--) {
             const block = blocks[i];
-            if (!canDraw(block) || !block.getSvgRoot().isConnected ||
+            if (!canDraw(block) || (!block.getSvgRoot().isConnected &&
+                (block.getSvgRoot().parentNode !== staged || !measurements.covers(block))) ||
                 !block.inputList.every(input => {
                   const child = input.connection?.targetBlock();
                   return !child || drawn.has(child as Blockly.BlockSvg);
                 })) {
+              const svg = block.getSvgRoot();
+              if (svg.parentNode === staged) canvas.appendChild(svg);
               remaining.push(block);
               continue;
             }
-            renderer.render(block);
+            block.queueRender = queueRow;
+            try { renderer.render(block); }
+            finally { if (block.queueRender === queueRow) delete (block as any).queueRender; }
             if (!canDraw(block)) continue;
             drawn.set(block, { layout: layout(block), changed: false, reused: false });
             block.queueRender = watchQueue;
@@ -149,20 +185,23 @@ export async function releaseChunkedBlocklyRender(
         } finally { Blockly.utils.dom.stopTextWidthCache(); }
         // Listen between slices only. Never allocate mutation records for
         // thousands of SVG writes made by the renderer itself.
-        observer.observe(canvas, { subtree: true, attributes: true, childList: true, characterData: true });
+        const observe = { subtree: true, attributes: true, childList: true, characterData: true };
+        observer.observe(canvas, observe);
+        observer.observe(staged, observe);
         // The native geometry, collision and viewport pass is indivisible.
         // Always start it in a fresh task, not at the end of a full slice.
         if (end <= sliceSize) await new Promise<void>(resolve => setTimeout(resolve, 0));
         await checkpoint();
         if (observer.takeRecords().length) changed = true;
         observer.disconnect();
-        if (changed || workspace.getRenderer() !== renderer || workspace.getViewportRenderer() !== viewport ||
-            workspace.getTheme() !== theme || renderer.render !== renderer.constructor.prototype.render) return;
+        if (changed || !stillCurrent()) return;
       }
     }
     complete = true;
   } finally {
     observer.disconnect();
+    if (!complete) canvas.appendChild(staged);
+    mount();
     canvas.style.setProperty('display', display, priority);
     Blockly.utils.dom.startTextWidthCache();
     try {
@@ -173,6 +212,7 @@ export async function releaseChunkedBlocklyRender(
         }
       } finally { release(); }
     } finally {
+      staged.replaceChildren();
       for (const block of drawn.keys()) {
         if (block.queueRender === watchQueue) delete (block as any).queueRender;
         if (block.renderEfficiently === useDrawing) delete (block as any).renderEfficiently;

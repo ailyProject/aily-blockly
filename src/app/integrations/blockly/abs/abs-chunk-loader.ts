@@ -177,16 +177,24 @@ export async function loadAbsWorkspaceInChunks(
     assertCurrent();
     complete = true;
   } finally {
-    if (placeholder) placeholder.replaceWith(canvas!);
-    const blocks = complete && beginBatch && canvas?.isConnected ? workspace.getAllBlocks(false) : [];
-    if (blocks.length >= 1000) {
-      await releaseChunkedBlocklyRender(workspace, blocks, release, async () => {
-        await budget.checkpoint('abs.native-draw');
-        assertCurrent();
-      });
-    } else {
-      release();
-    }
+    // The sliced draw mounts its CSS samples before releasing the native
+    // queue. Restore both even if collecting the block list fails first.
+    let released = false;
+    const finish = () => {
+      if (released) return;
+      released = true;
+      try { placeholder?.replaceWith(canvas!); }
+      finally { release(); }
+    };
+    try {
+      const blocks = complete && beginBatch && placeholder?.isConnected ? workspace.getAllBlocks(false) : [];
+      if (blocks.length >= 1000) {
+        await releaseChunkedBlocklyRender(workspace, blocks, finish, async () => {
+          await budget.checkpoint('abs.native-draw');
+          assertCurrent();
+        }, placeholder!);
+      }
+    } finally { finish(); }
   }
   assertCurrent();
   return { blockCount, batchCount };

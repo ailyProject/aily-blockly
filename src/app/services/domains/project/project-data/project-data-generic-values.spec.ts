@@ -4,9 +4,40 @@ import { AilyDataRef, createAilyProjectDataValue } from './project-data.types';
 import { canonicalJsonStringify } from './project-data-codec.registry';
 import * as Blockly from 'blockly';
 import { ProjectDataStore } from './project-data-store';
-import { cloneProjectDataJson } from './project-data-payloads';
+import { cloneProjectDataJson, collectProjectBlockLocations, collectProjectBlocks, collectProjectDataPayloads } from './project-data-payloads';
 
 describe('generic Project Data payload boundaries', () => {
+  it('keeps block order, escaped paths and shadow ownership independent of payload collection', () => {
+    const shadow = { id: 'fallback', next: { block: { id: 'nested' } } };
+    const root = { id: 'root', fields: { 'a/~': 1 }, inputs: { 'A~/': { shadow, block: { id: 'real' } } },
+      next: { block: { id: 'next' } } };
+    const document = { pages: [{ content: { blocks: { blocks: [root] } } }],
+      sharedModel: { procedureBlocks: [{ id: 'shared' }] } };
+    const path = '/pages/0/content/blocks/blocks/0', slot = path + '/inputs/A~0~1';
+    const locations = collectProjectBlockLocations(document);
+    expect(locations.map(({ state, jsonPointer, hiddenOwner }) => [state['id'], jsonPointer, hiddenOwner])).toEqual([
+      ['root', path, undefined], ['real', slot + '/block', undefined], ['fallback', slot + '/shadow', slot],
+      ['nested', slot + '/shadow/next/block', slot], ['next', path + '/next/block', undefined],
+      ['shared', '/sharedModel/procedureBlocks/0', undefined],
+    ]);
+    expect(collectProjectBlocks(document)).toEqual(locations.map(({ state, jsonPointer }) => ({ state, jsonPointer })));
+    expect(collectProjectDataPayloads(document).map(item => item.jsonPointer)).toEqual([path + '/fields/a~1~0']);
+    root.next.block = { id: 'edited' };
+    expect(collectProjectBlocks(document)[4].state['id']).toBe('edited');
+  });
+
+  it('checks cycles and shared field maps, connections and variable models on every traversal', () => {
+    const shared = {};
+    const cyclic: any = { type: 'statement' };
+    cyclic.next = { block: cyclic };
+    for (const collect of [collectProjectBlocks, collectProjectBlockLocations, collectProjectDataPayloads]) {
+      for (const document of [cyclic, { blocks: { blocks: [{ fields: shared }, { fields: shared }] } },
+        { type: 'statement', inputs: { A: shared, B: shared } }, { variables: [shared, shared] }]) {
+        expect(() => collect(document)).toThrowError(/cycle or shared object/);
+      }
+    }
+  });
+
   it('copies project payloads through long statement chains without changing JSON semantics', () => {
     let block: any = { type: 'text', fields: { TEXT: '界' }, data: [undefined, Infinity] };
     for (let index = 0; index < 3000; index++) block = { type: 'text', next: { block } };

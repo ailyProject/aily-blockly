@@ -108,14 +108,14 @@ describe('cooperative ABS drawing', () => {
     (window as any).__ailyBlockDefinitionsMap = previousIcons;
   });
 
-  function state(rows: number, stacks: number) {
+  function state(rows: number, stacks: number, repeatValues = false) {
     return {variables: [{name: '温度', id: 'temperature'}], blocks: {languageVersion: 0, blocks:
       Array.from({length: stacks}, (_, stack) => {
         let next: Blockly.serialization.blocks.ConnectionState | undefined;
         for (let i = rows - 1; i >= 0; i--) {
           next = {block: {
             type: 'variables_set', id: 'set-' + stack + '-' + i, fields: {VAR: {id: 'temperature'}},
-            inputs: {VALUE: {block: {type: 'math_number', id: 'value-' + stack + '-' + i, fields: {NUM: i + stack / 100}}}},
+            inputs: {VALUE: {block: {type: 'math_number', id: 'value-' + stack + '-' + i, fields: {NUM: repeatValues ? i : i + stack / 100}}}},
             ...(next ? {next} : {}),
           }};
         }
@@ -134,24 +134,67 @@ describe('cooperative ABS drawing', () => {
   }
 
   for (const [renderer, rtl, viewport] of [
-    ['aily-thrasos', false, true], ['aily-zelos', true, false],
-  ] as const) it('matches the original stack and connection geometry with ' + renderer, async () => {
+    ['aily-thrasos', false, true], ['aily-zelos', true, false], ['aily-zelos', true, true],
+  ] as const) it(`matches stack and connection geometry with ${renderer}, viewport=${viewport}`, async () => {
     workspace = Blockly.inject(host, {renderer, rtl, sounds: false});
     workspace.setViewportRendering(viewport);
-    const input = state(13, 38);
+    const input = state(13, 38, viewport);
     loadBlocklyWorkspace(workspace, input);
     const original = geometry();
     const saved = Blockly.serialization.workspaces.save(workspace);
-    let during = 0;
+    let during = 0, drawnOffline = false;
     await loadAbsWorkspaceInChunks(input, workspace, undefined, () => {
-      if (workspace.getCanvas().style.display === 'none' && workspace.getBlockById('value-37-12')?.width) during++;
+      if (workspace.getCanvas().style.display !== 'none') return;
+      const block = workspace.getBlockById('value-37-12');
+      if (!block?.width) return;
+      during++;
+      drawnOffline ||= block.getSvgRoot().parentNode instanceof DocumentFragment;
     });
     await Blockly.renderManagement.finishQueuedRenders();
     expect(during).toBeGreaterThan(1);
+    expect(drawnOffline).toBe(viewport);
+    if (viewport) {
+      const renderer = workspace.getViewportRenderer()!;
+      const svg = workspace.getBlockById('value-37-12')!.getSvgRoot();
+      expect(svg.isConnected).toBeFalse();
+      renderer.ensureElement(svg);
+      expect(svg.isConnected).toBeTrue();
+      renderer.refresh();
+      expect(svg.isConnected).toBeFalse();
+    }
     expect(geometry()).toEqual(original);
     expect(Blockly.serialization.workspaces.save(workspace)).toEqual(saved);
     expect(workspace.getAllBlocks(false).some(block => Object.hasOwn(block, 'queueRender') ||
       Object.hasOwn(block, 'renderEfficiently'))).toBeFalse();
+  }, 30000);
+
+  for (const phase of ['collect', 'draw', 'redraw']) it(`restores staged rows on ${phase} interruption`, async () => {
+    workspace = Blockly.inject(host, {renderer: 'thrasos', sounds: false});
+    workspace.setViewportRendering(true);
+    const canvas = workspace.getCanvas();
+    let interrupted = false;
+    const result = loadAbsWorkspaceInChunks(state(13, 38, true), workspace, undefined, () => {
+      if (interrupted) return;
+      const block = workspace.getBlockById('value-1-0');
+      if (!block || !(block.getSvgRoot().parentNode instanceof DocumentFragment)) return;
+      if (phase === 'collect' ? canvas.isConnected : !block.width) return;
+      interrupted = true;
+      if (phase !== 'redraw') throw new Error('cancel staging');
+      const before = block.width;
+      block.setFieldValue(1234567890, 'NUM');
+      block.renderEfficiently();
+      expect(block.getSvgRoot().isConnected).toBeTrue();
+      expect(block.width).toBeGreaterThan(before);
+    });
+    if (phase === 'redraw') await result;
+    else await expectAsync(result).toBeRejectedWithError('cancel staging');
+    await Blockly.renderManagement.finishQueuedRenders();
+    expect(interrupted).toBeTrue();
+    expect(canvas.isConnected).toBeTrue();
+    expect(canvas.style.display).toBe('');
+    const after = geometry();
+    loadBlocklyWorkspace(workspace, Blockly.serialization.workspaces.save(workspace));
+    expect(geometry()).toEqual(after);
   }, 30000);
 
   for (const cancel of [false, true]) it('keeps only a non-interactive viewport while replacing a large page, cancel=' + cancel, async () => {
