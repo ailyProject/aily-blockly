@@ -1149,15 +1149,14 @@ export class BlocklyService {
         check();
         const load = () => loadAbsWorkspaceInChunks(workspaceJson, workspace, undefined, check,
           block => nativeFieldOrder(block, definitions), fragment => comments.run(() =>
-            definitions.withSynchronousLoad ? definitions.withSynchronousLoad(fragment) : fragment()), !previous, type => definitions.get(type),
-          owner.openingFields ? roots => {
-            check();
-            if (owner.openingFields!.mount(workspace, roots)) this.setAiWritingActive('workspace-edit-lease', false);
-          } : undefined);
+            definitions.withSynchronousLoad ? definitions.withSynchronousLoad(fragment) : fragment()), !previous, type => definitions.get(type));
         if (previous) await withPreviousAbsViewport(workspace, load);
         else await load();
         check();
-        fields.finish();
+        // The graph is complete. Drain pending library initialization in
+        // slices, keeping the edit lease until the final field readback.
+        await fields.finishCooperatively(yieldToBrowser, check);
+        check();
         captureCustomFunctionRegistration(Blockly.Blocks)?.prepareSerialization(workspace, true);
         this.functionView?.loaded();
         await comments.finish(check);
@@ -1341,9 +1340,7 @@ export class BlocklyService {
 
   getProjectDocument(owner?: BlocklyWorkspaceEditLease): BlocklyProjectDocument {
     this.assertWorkspaceEditAvailable(owner);
-    const snapshot = this.workspace ? this.getWorkspaceJson() : undefined;
-    owner?.openingFields?.readBaseline(snapshot);
-    return this.readProjectDocumentSnapshot(snapshot);
+    return this.readProjectDocumentSnapshot(this.workspace ? this.getWorkspaceJson() : undefined);
   }
 
   private readProjectDocumentSnapshot(workspace: any): BlocklyProjectDocument {
@@ -1579,10 +1576,8 @@ export class BlocklyService {
     } catch { return false; }
   }
 
-  acquireWorkspaceEditLease(options: { background?: boolean; openingFields?: BlocklyWorkspaceEditLease['openingFields'] } = {}): BlocklyWorkspaceEditLease {
-    const lease = this.workspaceEditGate.acquire();
-    if (options.openingFields) lease.openingFields = options.openingFields;
-    return this.fenceEditLease(lease, options);
+  acquireWorkspaceEditLease(options: { background?: boolean } = {}): BlocklyWorkspaceEditLease {
+    return this.fenceEditLease(this.workspaceEditGate.acquire(), options);
   }
 
   acquireWorkspaceRecoveryLease(grant: BlocklyWorkspaceRecoveryGrant): BlocklyWorkspaceRecoveryLease {
@@ -1616,7 +1611,7 @@ export class BlocklyService {
     const quarantine = lease.quarantine;
     let releaseActivity = () => {};
     try {
-      cleanup = fenceBlocklyWorkspaceInput(workspace?.getParentSvg?.()?.parentElement ?? undefined, { allowNavigation: options.background, openingFields: lease.openingFields });
+      cleanup = fenceBlocklyWorkspaceInput(workspace?.getParentSvg?.()?.parentElement ?? undefined, { allowNavigation: options.background });
       if (!options.background) {
         workspace?.cancelCurrentGesture?.();
         workspace?.hideChaff?.();
@@ -3452,12 +3447,16 @@ export class BlocklyService {
     };
     if (staged) return (async () => {
       try {
+        // Only non-active pages consume cached reference contracts. A
+        // single-page load has none. Leaving or adding a page still captures
+        // the outgoing workspace, and the full load checks below still run.
+        if (document.pages.length === 1) return;
         const serialized = composeBlocklyPage(document, pageId);
         // A non-cacheable page still goes through both full native readbacks.
         // Leave the existing page-exit capture and shared-edit guards intact.
         if (!this.pageReferenceContracts.canRetainCapture(serialized)) return;
         const contract = await captureAbsPageReferenceContractSettled(workspace, serialized,
-          assertCurrent, this.captureDeclarativeBlockDefinitions(), staged.pause, owner?.openingFields);
+          assertCurrent, this.captureDeclarativeBlockDefinitions(), staged.pause);
         await staged.pause();
         remember(contract);
       } catch (error) { unavailable(error); }

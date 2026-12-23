@@ -8,7 +8,7 @@ import { BlocklyEditError } from './blockly-workspace-edit-lease';
 /** Only literal blocks with the native field implementation have no dependent
  * model/shape changes. A validator, per-instance override or subclass must go
  * through the full native loader and its field dependency protocol. */
-export function nativeLiteral(block: Blockly.Block, name: string, value: unknown): Blockly.Field | undefined {
+function nativeLiteral(block: Blockly.Block, name: string, value: unknown): Blockly.Field | undefined {
   if (block.isDisposed() || block.isShadow() || !isBlocklyBlockActive(block) ||
     block.isCollapsed() || block.loadExtraState || block.saveExtraState) return;
   const field = block.getField(name);

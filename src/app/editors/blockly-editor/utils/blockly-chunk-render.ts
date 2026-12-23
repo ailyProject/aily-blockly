@@ -109,7 +109,17 @@ export async function releaseChunkedBlocklyRender(
   } : undefined;
   let complete = false;
   let changed = false;
-  const invalidated = () => { changed = true; };
+  // Blockly translates the entire canvas on resize, even when its contents
+  // are hidden. Pan does not change row geometry in workspace coordinates.
+  // Keep the native fallback for zoom, block transforms and all other writes.
+  const scale = workspace.scale;
+  const canvasTransform = () => canvas.getAttribute('transform')?.replace(/^translate\([^)]+\)\s*/, '');
+  const initialTransform = canvasTransform();
+  const invalidated = (records: MutationRecord[]) => {
+    if (workspace.scale !== scale || records.some(record =>
+        record.type !== 'attributes' || record.target !== canvas ||
+        record.attributeName !== 'transform' || canvasTransform() !== initialTransform)) changed = true;
+  };
   const observer = new MutationObserver(invalidated);
 
   // Aily renderers add fixed-size icons on first draw. The full tree is
@@ -214,7 +224,7 @@ export async function releaseChunkedBlocklyRender(
         // Always start it in a fresh task, not at the end of a full slice.
         if (end <= sliceSize) await new Promise<void>(resolve => setTimeout(resolve, 0));
         await checkpoint();
-        if (observer.takeRecords().length) changed = true;
+        invalidated(observer.takeRecords());
         observer.disconnect();
         if (changed || !stillCurrent()) return;
       }

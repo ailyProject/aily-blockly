@@ -15,57 +15,6 @@ interface PendingFragment {
 
 const BLOCKS_PER_BATCH = 64;
 const BLOCKS_PER_FRAGMENT = 32;
-const FIRST_PAINT_BLOCK_LIMIT = 6 * BLOCKS_PER_BATCH;
-const FIRST_PAINT_ROOT_LIMIT = 16;
-
-/** Only split at a complete root boundary, in native deserialization order.
- * Bound the lookahead even for a project consisting of one very long stack. */
-function firstVisiblePrefix(roots: BlockState[], workspace: Blockly.WorkspaceSvg): number {
-  if (roots.length < 2) return 0;
-  const view = workspace.getMetricsManager().getViewMetrics(true);
-  if (!view.width || !view.height) return 0;
-  let count = 0, end = 0;
-  for (let i = 0; i < Math.min(roots.length - 1, FIRST_PAINT_ROOT_LIMIT); i++) {
-    const root = roots[i];
-    const pending = [root];
-    while (pending.length) {
-      if (++count > FIRST_PAINT_BLOCK_LIMIT) return end;
-      const block = pending.pop()!;
-      for (const slot of Object.values(block.inputs ?? {})) {
-        const child = slot.block ?? slot.shadow;
-        if (child) pending.push(child);
-      }
-      const next = block.next?.block ?? block.next?.shadow;
-      if (next) pending.push(next);
-    }
-    const x = root.x ?? 0, y = root.y ?? 0;
-    if (x >= view.left && x < view.left + view.width && y >= view.top && y < view.top + view.height) end = i + 1;
-  }
-  return end;
-}
-
-/** The viewport mounts visible descendants under their root SVG. Move those
- * SVGs intact while the regular canvas is detached for the remaining stacks.
- * Restore their original paint order before the final viewport refresh. */
-function holdOpeningRoots(canvas: SVGGElement, roots: readonly Blockly.BlockSvg[]): () => void {
-  const layer = canvas.cloneNode(false) as SVGGElement;
-  layer.removeAttribute('id');
-  layer.setAttribute('data-blockly-opening-roots', '');
-  const restore = () => {
-    const anchor = canvas.firstChild;
-    try {
-      for (const svg of Array.from(layer.children)) canvas.insertBefore(svg, anchor);
-    } finally { layer.remove(); }
-  };
-  try {
-    canvas.before(layer);
-    for (const root of roots) {
-      const svg = root.getSvgRoot();
-      if (svg.parentNode === canvas) layer.append(svg);
-    }
-    return restore;
-  } catch (error) { restore(); throw error; }
-}
 
 /** Cut only real connections; fields, mutators and fallback shadow trees stay intact. */
 function takeFragment(source: BlockState, budget: number): {
@@ -139,7 +88,6 @@ export async function loadAbsWorkspaceInChunks(
   withFragment: <T>(load: () => T) => T = load => load(),
   lazyViews = false,
   singleField?: (type: string) => void,
-  onFirstPaint?: (roots: readonly Blockly.BlockSvg[]) => void,
 ): Promise<{ blockCount: number; batchCount: number }> {
   // appendInternal is exported by the bundled Blockly runtime. It preserves
   // parent-before-field loading and queues rendering instead of forcing it.
@@ -167,7 +115,7 @@ export async function loadAbsWorkspaceInChunks(
   const beginBatch = (Blockly.renderManagement as typeof Blockly.renderManagement & {
     beginWorkspaceRenderBatch?: (workspace: Blockly.WorkspaceSvg) => () => void;
   }).beginWorkspaceRenderBatch;
-  let release: (() => void) | undefined = beginBatch?.(workspace) ?? (() => Blockly.renderManagement.triggerQueuedRenders(workspace));
+  const release = beginBatch?.(workspace) ?? (() => Blockly.renderManagement.triggerQueuedRenders(workspace));
   // A yielded frame must not lay out thousands of partially connected SVGs.
   // Restore the canvas before measuring fonts/final geometry. Only presentation
   // is hidden: every model and native connection is still created normally.
@@ -177,40 +125,10 @@ export async function loadAbsWorkspaceInChunks(
   const budget = createBrowserFrameBudget({ budgetMs: 16 });
   let rows: BlocklyViewportRows | undefined;
   let connections: BlocklyLoadConnections | undefined;
-  let painted: Set<Blockly.BlockSvg> | undefined;
-  let restorePaint: (() => void) | undefined;
   let complete = false;
-  // The native render queue, connection index and row templates belong to
-  // one batch each. Always release them, including on a rejected first paint.
-  const flush = async (draw: boolean, first = false) => {
-    const finish = () => {
-      const end = release;
-      if (!end) return;
-      release = undefined;
-      try {
-        placeholder?.replaceWith(canvas!);
-        restorePaint?.();
-      } finally { try { end(); } finally { connections?.finish(); } }
-    };
-    try {
-      const blocks = draw && beginBatch && placeholder?.isConnected ? workspace.getAllBlocks(false) : [];
-      if (blocks.length >= 1000 || first && blocks.length) {
-        const remaining = painted ? blocks.filter(block => !painted!.has(block)) : blocks;
-        await releaseChunkedBlocklyRender(workspace, remaining, finish, async () => {
-          await budget.checkpoint('abs.native-draw');
-          assertCurrent();
-        }, placeholder!, rows);
-      }
-    } finally {
-      try { rows?.restoreAll(); } finally { finish(); }
-    }
-  };
   try {
     if (lazyViews && placeholder && beginBatch) rows = BlocklyViewportRows.create(workspace);
     if (rows && !Blockly.Events.isEnabled()) connections = new BlocklyLoadConnections();
-    const prefix = onFirstPaint && connections && placeholder?.isConnected && !replacingLargePage
-      ? firstVisiblePrefix(abi['blocks']?.blocks ?? [], workspace) : 0;
-    const remaining = pending.length - prefix;
     Blockly.serialization.workspaces.load({
       ...abi,
       blocks: { ...abi['blocks'], blocks: [] },
@@ -257,20 +175,6 @@ export async function loadAbsWorkspaceInChunks(
         const elapsed = performance.now() - fragmentStarted;
         fragmentLimit = Math.max(1, Math.min(BLOCKS_PER_FRAGMENT,
           Math.floor(fragment.blockCount * 16 / Math.max(1, elapsed))));
-        if (prefix && !painted && pending.length === remaining && !pending.at(-1)?.parent &&
-            onFirstPaint && beginBatch && canvas && placeholder?.isConnected) {
-          await flush(true, true);
-          assertCurrent();
-          const roots = workspace.getTopBlocks(false);
-          painted = new Set(workspace.getAllBlocks(false));
-          release = beginBatch(workspace);
-          rows = BlocklyViewportRows.create(workspace);
-          connections = rows ? new BlocklyLoadConnections() : undefined;
-          restorePaint = holdOpeningRoots(canvas, roots);
-          canvas.replaceWith(placeholder);
-          if (roots.some(root => root.getSvgRoot().isConnected)) onFirstPaint(roots);
-          assertCurrent();
-        }
         await budget.checkpoint('abs.native-load');
         assertCurrent();
       }
@@ -283,7 +187,26 @@ export async function loadAbsWorkspaceInChunks(
     assertCurrent();
     complete = true;
   } finally {
-    await flush(complete);
+    // The sliced draw mounts its CSS samples before releasing the native
+    // queue. Restore both even if collecting the block list fails first.
+    let released = false;
+    const finish = () => {
+      if (released) return;
+      released = true;
+      try { placeholder?.replaceWith(canvas!); }
+      finally { try { release(); } finally { connections?.finish(); } }
+    };
+    try {
+      const blocks = complete && beginBatch && placeholder?.isConnected ? workspace.getAllBlocks(false) : [];
+      if (blocks.length >= 1000) {
+        await releaseChunkedBlocklyRender(workspace, blocks, finish, async () => {
+          await budget.checkpoint('abs.native-draw');
+          assertCurrent();
+        }, placeholder!, rows);
+      }
+    } finally {
+      try { rows?.restoreAll(); } finally { finish(); }
+    }
   }
   assertCurrent();
   return { blockCount, batchCount };

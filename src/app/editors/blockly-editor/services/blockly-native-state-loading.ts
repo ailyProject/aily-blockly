@@ -297,6 +297,38 @@ export function withNativeStateLoading<T>(native: typeof Blockly, workspace: Blo
   return withNativeFieldDependencies(native, workspace, () => loadNativeState(native, workspace, state, load, order, single));
 }
 
+/** A native variable validates against the live variable map, then its dropdown
+ * asks for all menu entries just to look up the selected label. Supply only
+ * that lookup during the synchronous restore. Never cache a partial menu. */
+function loadSingleField(native: typeof Blockly, block: Blockly.Block, field: Blockly.Field, state: any): void {
+  if (!(field instanceof native.FieldVariable) || field.constructor !== native.FieldVariable ||
+      !state || typeof state.id !== 'string' || block.workspace.isFlyout || !Object.isExtensible(field) ||
+      Object.hasOwn(field, 'getOptions') || field.getOptions !== native.FieldDropdown.prototype.getOptions ||
+      field.getVariable !== native.FieldVariable.prototype.getVariable ||
+      (field as any).menuGenerator_ !== native.FieldVariable.dropdownCreate || (field as any).generatedOptions) {
+    field.loadState(state);
+    return;
+  }
+  const variable = block.workspace.getVariableMap().getVariableById(state.id);
+  if (!variable || field.getSourceBlock() !== block) {
+    field.loadState(state);
+    return;
+  }
+  const options = field.getOptions;
+  const selected: typeof options = function(this: Blockly.FieldVariable, useCache) {
+    if (this === field && useCache === true && this.getVariable() === variable &&
+        (this as any).menuGenerator_ === native.FieldVariable.dropdownCreate) {
+      return [[variable.getName(), variable.getId()]];
+    }
+    return options.call(this, useCache);
+  };
+  field.getOptions = selected;
+  try { field.loadState(state); }
+  finally {
+    if (Object.getOwnPropertyDescriptor(field, 'getOptions')?.value === selected) Reflect.deleteProperty(field, 'getOptions');
+  }
+}
+
 function loadNativeState<T>(native: typeof Blockly, workspace: Blockly.Workspace,
   state: unknown, load: () => T, order?: FieldOrder, single?: (type: string) => void): T {
   const simple = new Set<Function>([native.FieldNumber, native.FieldTextInput, native.FieldVariable]);
@@ -398,7 +430,7 @@ function loadNativeState<T>(native: typeof Blockly, workspace: Blockly.Workspace
                 !Object.hasOwn(field, 'doValueUpdate_') && !Object.hasOwn(field, 'doClassValidation_') &&
                 !Object.hasOwn(field, 'doValueInvalid_') && !field.getValidator()) {
               single(block.type);
-              owned(entry['id'] as string, () => field.loadState(structuredClone(values[only])));
+              owned(entry['id'] as string, () => loadSingleField(native, block, field, structuredClone(values[only])));
               const result = absJson(field.saveState());
               if (block.getField(only) === field) {
                 if (result !== absJson(field.saveState())) {

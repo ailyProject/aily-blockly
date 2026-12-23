@@ -30,7 +30,6 @@ import { _UploaderService } from './services/uploader.service';
 import { _BuilderService } from './services/builder.service';
 import { BitmapUploadService } from './services/bitmap-upload.service';
 import { BoardAuthPromptService, hasBlocklyProjectLoadNotice, ProjectService, projectDataRuntime, ProjectDataError, type AilyDataRef, type DeferredProjectDataNormalization } from '@domain/project/public-api';
-import { BlocklyOpeningFields } from './services/blockly-opening-fields';
 import type { BlocklyWorkspaceEditLease } from './services/blockly-workspace-edit-lease';
 import { DevToolComponent } from './components/dev-tool/dev-tool.component';
 import { BLOCKLY_ONBOARDING_CONFIG } from '../../configs/onboarding.config';
@@ -295,7 +294,6 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
     // Blockly mirrors console.error into another actionable notice. Keep the
     // original diagnostics in the console without replacing the right-side card.
     console.warn('加载项目失败', error);
-    this.uiService.updateFooterState({ owner: 'blockly-project-load', text: '' });
     const code = (error as { code?: string } | null)?.code;
     this.projectService.markBlocklyProjectLoadFailed(projectPath, detail,
       code === 'ABS_OPERATION_LOCATION_UNPROVEN' ? code : undefined, true);
@@ -548,12 +546,8 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
         console.warn('[ProjectLoad] opening missing Blockly library recovery:', missingLibraries);
       }
     }
-    // 3. 加载开发板module中的board.json
-    this.uiService.updateFooterState({
-      owner: 'blockly-project-load',
-      state: 'doing',
-      text: this.translate.instant('BLOCKLY_EDITOR.LOADING_BOARD_CONFIG'),
-    });
+    // MainWindow owns the opening progress message until the project is
+    // loaded or fails. Keep the footer available for independent operations.
     const boardJson = installedBoard ?? await readBoard();
     assertCurrent();
 
@@ -561,13 +555,6 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
     this.blocklyService.boardConfig = boardJson;
     window['boardConfig'] = boardJson;
     this.runtimeCdcEnabled = !!boardJson?._cdcEnabled;
-    // 4. 加载blockly library
-    this.uiService.updateFooterState({
-      owner: 'blockly-project-load',
-      state: 'doing',
-      text: this.translate.instant('BLOCKLY_EDITOR.LOADING_BLOCKLY_LIB'),
-    });
-    // 获取项目目录下的所有blockly库
     const libraryModuleList = (
       await this.npmService.getAllInstalledLibraries(projectPath)
     ).map((item) => item.name).filter(name => !isolatedLibraries.has(name));
@@ -590,15 +577,7 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
           await budget.checkpoint('project.open.libraries');
           assertCurrent();
         }
-        const libPackageName = libraryModuleList[index];
-        this.uiService.updateFooterState({
-          owner: 'blockly-project-load',
-          state: 'doing',
-          text: this.translate.instant('BLOCKLY_EDITOR.LOADING_LIB', {
-            name: libPackageName,
-          }),
-        });
-        await this.blocklyService.loadLibrary(libPackageName, projectPath);
+        await this.blocklyService.loadLibrary(libraryModuleList[index], projectPath);
         assertCurrent();
       }
     });
@@ -617,12 +596,6 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
     assertCurrent: () => void, isolatedLibraries: ReadonlyMap<string, BlocklyLibraryInstallFailure>,
     missingDeclaredLibraries: readonly string[], dependencyInstallError: string,
   ): Promise<void> {
-    // 5. 加载project.abi数据
-    this.uiService.updateFooterState({
-      owner: 'blockly-project-load',
-      state: 'doing',
-      text: this.translate.instant('BLOCKLY_EDITOR.LOADING_BLOCKLY_PROGRAM'),
-    });
     const {
       document: projectDocument,
       usedBoardTemplate: usedBoardTemplateAbi,
@@ -664,14 +637,7 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
         `积木定义缺失：${missingBlockDefinitions.join(', ')}。已加载可用工具箱；请恢复对应积木库后重新打开项目。`,
       );
     }
-    // Recovery, schema publication and templates must first establish their
-    // own disk generation. Only ordinary opens may edit the live first batch.
-    const openingFields = recoveredOperation || usedBoardTemplateAbi || loadNormalization || deferredNormalization
-      ? undefined : new BlocklyOpeningFields(assertCurrent, () => this.uiService.updateFooterState({
-          owner: 'blockly-project-load', state: 'doing',
-          text: this.translate.instant('BLOCKLY_EDITOR.OPENING_FIELDS'),
-        }));
-    const loadLease = this.blocklyService.acquireWorkspaceEditLease({ openingFields });
+    const loadLease = this.blocklyService.acquireWorkspaceEditLease();
     try {
       await this.ngZone.runOutsideAngular(() =>
         this.blocklyService.loadProjectDocumentForOpen(projectDocument, loadLease, () => {
@@ -692,13 +658,7 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
         this.blocklyService.captureProjectSnapshot(loadLease))) {
         throw new Error('The normalized native load acknowledgement could not be bound to its original snapshot.');
       }
-      loadLease.openingFields?.commit();
-    } catch (error) {
-      if (openingFields?.changed) this.message.warning(this.translate.instant('BLOCKLY_EDITOR.OPENING_EDITS_CANCELLED'));
-      throw error;
-    } finally {
-      try { openingFields?.dispose(); } finally { loadLease.release(); }
-    }
+    } finally { loadLease.release(); }
     if (loadNormalization) {
       const outcome = await this._projectService.publishLoadedNormalization(loadNormalization);
       assertCurrent();
@@ -730,14 +690,9 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
       this.applyProjectPackageJson(packageJson);
     }
 
-    // 6. 加载项目目录中project.abi（这是blockly格式的json文本必须要先安装库才能加载这个json，因为其中可能会用到一些库）
     if (this.isolatedPreviewDocument) this.blocklyService.clearMissingLibraryProjectPreview();
     this.isolatedPreviewDocument = undefined;
     this.isolatedPreviewAbi = undefined;
-    this.uiService.updateFooterState({
-      state: 'done',
-      text: this.translate.instant('BLOCKLY_EDITOR.PROJECT_LOAD_SUCCESS'),
-    });
     this.projectService.markBlocklyProjectLoaded(projectPath);
     this.generatorRuntime.markReady(projectPath);
     this.projectService.markBlocklyLibraryRuntimeReady(projectPath);
@@ -1301,24 +1256,27 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
     return new Promise((resolve, reject) => {
       let frame: number | undefined;
       let timer: ReturnType<typeof setTimeout> | undefined;
-      const onAbort = () => {
+      const cleanup = () => {
         if (frame !== undefined) cancelAnimationFrame(frame);
         if (timer !== undefined) clearTimeout(timer);
         signal?.removeEventListener('abort', onAbort);
+      };
+      const onAbort = () => {
+        cleanup();
         reject(signal?.reason);
       };
       const complete = () => {
-        signal?.removeEventListener('abort', onAbort);
+        cleanup();
         resolve();
       };
       if (signal?.aborted) { onAbort(); return; }
       signal?.addEventListener('abort', onAbort, { once: true });
+      // An occluded Electron window can stop delivering paint callbacks.
+      // This is a scheduling yield, never a substitute for model readiness.
       if (typeof requestAnimationFrame === 'function') {
+        timer = setTimeout(complete, 100);
         frame = requestAnimationFrame(complete);
-        return;
-      }
-
-      timer = setTimeout(complete, 0);
+      } else timer = setTimeout(complete, 0);
     });
   }
 
@@ -2210,7 +2168,6 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
   private handleMissingProjectLibrariesCancelled(missingLibraries: MissingLibInfo[]): void {
     const libraryNames = missingLibraries.map((lib) => lib.name).join(', ');
     const text = `项目缺少仍在使用的积木库：${libraryNames}`;
-    this.uiService.updateFooterState({ owner: 'blockly-project-load', text: '' });
     this.noticeService.update({
       projectPath: this.projectService.currentProjectPath,
       title: '项目加载已暂停',

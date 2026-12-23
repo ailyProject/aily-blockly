@@ -175,7 +175,7 @@ describe('failed Blockly open recovery', () => {
           jasmine.stringMatching(settingsChanged ? /Compile settings changed/ : /extraState/), undefined, true);
         expect(component.noticeService.update).toHaveBeenCalledOnceWith(jasmine.objectContaining({ state: 'error' }));
         expect(component.message.error).not.toHaveBeenCalled();
-        expect(component.uiService.updateFooterState).toHaveBeenCalledWith({ owner: 'blockly-project-load', text: '' });
+        expect(component.uiService.updateFooterState).not.toHaveBeenCalled();
         if (toolboxReady) {
           expect(component.abortFailedProjectLoad).not.toHaveBeenCalled();
           expect(component.toolboxOnlyProjectPath).toBe('/failed');
@@ -199,7 +199,7 @@ describe('failed Blockly open recovery', () => {
     component.reportProjectLoadFailure('/active', error);
     expect(component.noticeService.update).not.toHaveBeenCalled();
     expect(component.message.error).not.toHaveBeenCalled();
-    expect(component.uiService.updateFooterState).toHaveBeenCalledOnceWith({ owner: 'blockly-project-load', text: '' });
+    expect(component.uiService.updateFooterState).not.toHaveBeenCalled();
     expect(component.projectService.markBlocklyProjectLoadFailed).toHaveBeenCalledOnceWith('/active',
       jasmine.stringMatching(/missing definitions/), undefined, true);
   });

@@ -1000,8 +1000,6 @@
         "LOADING_BLOCKLY_LIB": "Blocklyライブラリを読み込み中",
         "LOADING_LIB": "{{name}}を読み込み中",
         "LOADING_BLOCKLY_PROGRAM": "Blocklyプログラムを読み込み中",
-        "OPENING_FIELDS": "表示中の数値とテキストを編集できます。読み込み完了後にドラッグと保存ができます。",
-        "OPENING_EDITS_CANCELLED": "読み込みが中断されました。読み込み中の編集内容は保存されていません。",
         "PROJECT_LOAD_SUCCESS": "プロジェクトの読み込みが完了しました",
         "BOARD_CLOUD_AUTH_REQUIRED": "このハードウェアの開発にはクラウドサービスが必要です。正常に開発を行うにはログインしてください。",
         "EXPLAIN_BLOCK_PROMPT": "このブロックの役割、動作原理、および現在のプログラムでの用途を説明してください。",
