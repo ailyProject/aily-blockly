@@ -1,4 +1,5 @@
 import * as Blockly from 'blockly';
+import { BlocklyLoadConnections } from './blockly-load-connections';
 import { withNativeFragmentRenders } from './blockly-native-render-batch';
 
 describe('native fragment ancestor rendering', () => {
@@ -13,6 +14,53 @@ describe('native fragment ancestor rendering', () => {
   });
   afterEach(() => {
     workspace.dispose(); host.remove(); delete Blockly.Blocks['fragment_parent']; delete Blockly.Blocks['fragment_value'];
+  });
+
+  it('coalesces deferred tracking at final coordinates and preserves reconnection after a move', () => {
+    const root = workspace.newBlock('fragment_parent');
+    const leaf = workspace.newBlock('fragment_value');
+    const input = root.getInput('VALUE')!.connection as Blockly.RenderedConnection;
+    const output = leaf.outputConnection!;
+    root.initSvg(); leaf.initSvg();
+    input.connect(output);
+    Blockly.renderManagement.triggerQueuedRenders(workspace);
+    root.setConnectionTracking(false);
+    const batch = new BlocklyLoadConnections();
+    batch.afterAppend(root);
+    batch.afterAppend(leaf);
+    root.setConnectionTracking(true);
+    leaf.setConnectionTracking(true);
+    root.moveBy(50, 75);
+    expect(input.neighbours(3)).not.toContain(output);
+    batch.finish();
+    expect(input.neighbours(3)).toContain(output);
+    expect(output.neighbours(3)).toContain(input);
+    expect(Object.hasOwn(leaf, 'setConnectionTracking')).toBeFalse();
+    expect(Object.hasOwn(root, 'setConnectionTracking')).toBeFalse();
+    input.disconnect();
+    leaf.moveBy(70, 80);
+    expect(input.neighbours(3)).not.toContain(output);
+    expect(input.connect(output)).toBeTrue();
+    expect(leaf.getParent()).toBe(root);
+  });
+
+  it('retains an extension installed after a pending tracking request, including cancellation and disposal', () => {
+    const batch = new BlocklyLoadConnections();
+    const removed = workspace.newBlock('fragment_value');
+    const retained = workspace.newBlock('fragment_value');
+    const cancelled = workspace.newBlock('fragment_value');
+    for (const block of [removed, retained, cancelled]) {
+      batch.afterAppend(block); block.setConnectionTracking(true);
+    }
+    removed.dispose(false); cancelled.setConnectionTracking(false);
+    const active = jasmine.createSpy('enable');
+    const inactive = jasmine.createSpy('cancelled');
+    retained.setConnectionTracking = active;
+    cancelled.setConnectionTracking = inactive;
+    batch.finish();
+    expect(retained.setConnectionTracking).toBe(active);
+    expect(active).toHaveBeenCalledOnceWith(true);
+    expect(inactive).not.toHaveBeenCalled();
   });
 
   it('positions initial zero-offset children without sorting every connection database per block', () => {

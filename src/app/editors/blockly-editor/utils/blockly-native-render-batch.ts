@@ -9,7 +9,7 @@ const nativeMoveBy = Blockly.BlockSvg.prototype.moveBy;
  * children. Native moveBy sorts every workspace connection DB, even for a
  * single unrendered block at (0,0). Use the same translation and component
  * updates with ordinary per-connection indexing for that initial placement. */
-function initialPlacement(block: Blockly.BlockSvg, restore: Array<() => void>): void {
+function initialPlacement(block: Blockly.BlockSvg, restore: Array<() => void>, deferIndex: boolean): void {
   if (block.constructor !== Blockly.BlockSvg || block.moveBy !== nativeMoveBy || Object.hasOwn(block, 'moveBy')) return;
   const reset = () => {
     if (Object.getOwnPropertyDescriptor(block, 'moveBy')?.value === place) delete (block as any).moveBy;
@@ -21,6 +21,11 @@ function initialPlacement(block: Blockly.BlockSvg, restore: Array<() => void>): 
         block.translate !== Blockly.BlockSvg.prototype.translate ||
         block.updateComponentLocations !== Blockly.BlockSvg.prototype.updateComponentLocations) {
       return nativeMoveBy.call(this, dx, dy, reason);
+    }
+    // The native reader disables tracking just after loading the fields.
+    // Avoid inserting and immediately removing connections at (0, 0).
+    if (deferIndex && block.setConnectionTracking === Blockly.BlockSvg.prototype.setConnectionTracking) {
+      block.setConnectionTracking(false);
     }
     const { x, y } = block.getRelativeToSurfaceXY();
     block.translate(x, y);
@@ -41,7 +46,7 @@ export function withNativeFragmentRenders<T>(workspace: Blockly.WorkspaceSvg, lo
   try {
     return withNativeBlockCreation(workspace, () => load(), block => {
       if (!(block instanceof Blockly.BlockSvg) || block.queueRender !== nativeQueueRender) return;
-      initialPlacement(block, restore);
+      initialPlacement(block, restore, !!rows);
       rows?.intercept(block, restore);
       const descriptor = Object.getOwnPropertyDescriptor(block, 'queueRender');
       const original = block.queueRender;

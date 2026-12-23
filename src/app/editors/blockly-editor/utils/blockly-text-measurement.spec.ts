@@ -134,6 +134,38 @@ describe('cooperative ABS drawing', () => {
     ]);
   }
 
+  it('keeps enclosing disabled state, variable identity, labels and connection tracking after deferred drawing', async () => {
+    workspace = Blockly.inject(host, {renderer: 'aily-thrasos', sounds: false, scrollbars: true});
+    workspace.setViewportRendering(true);
+    const input = state(13, 38, true);
+    Object.assign(input.blocks.blocks[37], {disabledReasons: ['MANUALLY_DISABLED']});
+    const check = jasmine.createSpy('definition');
+    await loadAbsWorkspaceInChunks(input, workspace, undefined, undefined, undefined, undefined, true, check);
+    await Blockly.renderManagement.finishQueuedRenders();
+    expect(check).toHaveBeenCalledWith('variables_set');
+    expect(check).toHaveBeenCalledWith('math_number');
+    const container = workspace.getBlockById('container-37')!;
+    const row = workspace.getBlockById('set-37-12')!;
+    const value = workspace.getBlockById('value-37-12')!;
+    expect(row.getFieldValue('VAR')).toBe('temperature');
+    expect(row.getInheritedDisabled()).toBeTrue();
+    expect(value.getInheritedDisabled()).toBeTrue();
+    const inputConnection = row.getInput('VALUE')!.connection as Blockly.RenderedConnection;
+    expect(inputConnection.neighbours(3)).toContain(value.outputConnection!);
+    for (const block of [row, value]) {
+      for (const key of ['setParent', 'setShadow', 'setConnectionTracking', 'updateDisabled']) {
+        expect(Object.hasOwn(block, key)).withContext(key).toBeFalse();
+      }
+    }
+    workspace.getViewportRenderer()!.ensureElement(row.getSvgRoot());
+    expect(row.getSvgRoot().textContent).toContain('温度');
+    expect(row.getFocusableElement().getAttribute('aria-label')).toBeTruthy();
+    container.setDisabledReason(false, 'MANUALLY_DISABLED');
+    expect(row.getInheritedDisabled()).toBeFalse();
+    expect(value.getInheritedDisabled()).toBeFalse();
+    expect(row.getFieldValue('VAR')).toBe('temperature');
+  });
+
   // Reading a field's SVG can itself materialize a deferred row.
   function modelGeometry() {
     return workspace.getAllBlocks(false).map(block => [

@@ -1,4 +1,5 @@
 import * as Blockly from 'blockly';
+import { isBlocklyBlockActive } from '../services/blockly-block-activity';
 import { AilyIcon, getBlockDefinition, withVisibleAilyIcon } from '../components/blockly/renderer/aily-icon/acon';
 import { Renderer as AilyThrasos } from '../components/blockly/renderer/aily-thrasos/renderer';
 import { BlocklyTextMeasurements, fixedImage, hasNativeTextMeasurement } from './blockly-text-measurement';
@@ -13,8 +14,8 @@ const fields = [Blockly.FieldLabel, Blockly.FieldLabelSerializable, Blockly.Fiel
 
 // Only native text and fixed-size image fields have idempotent model initialization and
 // draw without library callbacks. Custom views must run at load time.
-function eligible(block: Row): boolean {
-  return !!block.getParent() && !block.isCollapsed() &&
+function eligible(block: Row, attaching = false): boolean {
+  return (attaching || !!block.getParent()) && !block.isCollapsed() &&
     !block.isInsertionMarker() && block.isEnabled() && !block.getIcons().length &&
     !(block.outputConnection && block.nextConnection) && block.addIcon === native.addIcon &&
     block.getIcons === native.getIcons && !Object.hasOwn(block, 'getIcons') &&
@@ -23,13 +24,51 @@ function eligible(block: Row): boolean {
       input.init === Blockly.inputs.Input.prototype.init && input.initModel === Blockly.inputs.Input.prototype.initModel &&
       input.fieldRow.every(field => {
         const proto = field.constructor.prototype;
-        return (hasNativeTextMeasurement(field) || fixedImage(field)) && field.isVisible() && Object.isExtensible(field) &&
+        // FieldVariable acquires its selected label only after loadState.
+        // Recheck without this provision before accepting a layout sample.
+        return (hasNativeTextMeasurement(field, attaching) || fixedImage(field)) && field.isVisible() && Object.isExtensible(field) &&
           field.init === proto.init && field.initModel === proto.initModel &&
           !Object.hasOwn(field, 'updateSize_') && !Object.hasOwn(field, 'shouldAddBorderRect_') &&
           !Object.hasOwn(field, 'dispose') && !Object.hasOwn(field, 'initView') && !Object.hasOwn(field, 'getFocusableElement') &&
           !Object.hasOwn(field, 'showEditor') && !Object.hasOwn(field, 'getSvgRoot') &&
           !Object.hasOwn(field, 'getSize') && !field.getSvgRoot();
       }));
+}
+
+function initialShadow(this: Row, shadow: boolean) {
+  delete (this as any).setShadow;
+  if (shadow || this.isShadow() || this.initialized) native.setShadow.call(this, shadow);
+}
+
+function initialParent(this: Row, parent: Row | null) {
+  delete (this as any).setParent;
+  const viewport = this.workspace.getViewportRenderer();
+  if (!viewport || !parent || this.initialized || this.getParent() || this.isShadow() ||
+      !this.isEnabled() || this.isCollapsed() || this.getIcons().length) {
+    return native.setParent.call(this, parent);
+  }
+  Blockly.Block.prototype.setParent.call(this, parent);
+  viewport.invalidate();
+  if (this.updateDisabled === native.updateDisabled && !Object.hasOwn(this, 'updateDisabled') &&
+      this.getInheritedDisabled === native.getInheritedDisabled && this.getSurroundParent === native.getSurroundParent &&
+      !this.getChildren(false).length) this.updateDisabled = initialDisabled;
+}
+
+// RenderedConnection calls updateDisabled on both ends of each link. A
+// just-created row starts visually enabled and has no child views yet.
+// Coalesce only this paint (not isEnabled/getInheritedDisabled) until the
+// native reader finishes the row. Actual disabled transitions stay eager.
+function initialDisabled(this: Row) {
+  if (this.initialized || !this.isEnabled() || !this.getParent()) {
+    delete (this as any).updateDisabled;
+    native.updateDisabled.call(this);
+  }
+}
+
+function finishDisabled(block: Row) {
+  if (block.updateDisabled !== initialDisabled) return;
+  delete (block as any).updateDisabled;
+  if (!block.isDeadOrDying() && !isBlocklyBlockActive(block)) native.updateDisabled.call(block);
 }
 
 function connections(block: Row) {
@@ -256,10 +295,31 @@ export class BlocklyViewportRows {
   intercept(block: Row, restore: Array<() => void>) {
     if (block.constructor !== Blockly.BlockSvg || block.initSvg !== native.initSvg ||
         block.initModel !== native.initModel || Object.hasOwn(block, 'initSvg') || !Object.isExtensible(block)) return;
+    // setShadow(false) and the first attachment both normally colour and
+    // label a block before its fields are loaded. Native initSvg supplies the
+    // final colour, ARIA roles and labels after all selectors have settled.
+    if (!block.initialized && block.setParent === native.setParent && !Object.hasOwn(block, 'setParent') &&
+        block.setShadow === native.setShadow && !Object.hasOwn(block, 'setShadow') &&
+        !block.loadExtraState && !block.domToMutation &&
+        block.inputList.every(input => input.fieldRow.every(field => field.applyColour === field.constructor.prototype.applyColour)) &&
+        block.applyColour === native.applyColour && block.getAriaLabel === native.getAriaLabel &&
+        block.getFocusableElement === native.getFocusableElement && !block.getParent() && !block.isShadow() &&
+        !Blockly.Events.isEnabled() && eligible(block, true)) {
+      block.setShadow = initialShadow;
+      block.setParent = initialParent;
+      restore.push(() => {
+        if (block.setShadow === initialShadow) delete (block as any).setShadow;
+        if (block.setParent === initialParent) delete (block as any).setParent;
+        if (block.updateDisabled === initialDisabled) delete (block as any).updateDisabled;
+      });
+    }
     const pending = this.pending;
     const reset = () => { if (block.initSvg === init) delete (block as any).initSvg; };
     function init(this: Row) {
       reset();
+      finishDisabled(block);
+      if (block.setShadow === initialShadow) delete (block as any).setShadow;
+      if (block.setParent === initialParent) delete (block as any).setParent;
       if (this !== block || this.initialized || !eligible(this)) return native.initSvg.call(this);
       this.initModel();
       pending.add(this);

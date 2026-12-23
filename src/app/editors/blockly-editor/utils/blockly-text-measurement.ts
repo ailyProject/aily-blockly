@@ -5,13 +5,14 @@ const standardFields = new Set<Function>([
   Blockly.FieldNumber, Blockly.FieldDropdown, Blockly.FieldVariable,
 ]);
 
-export function hasNativeTextMeasurement(field: Blockly.Field): boolean {
+export function hasNativeTextMeasurement(field: Blockly.Field, beforeModel = false): boolean {
   if (!standardFields.has(field.constructor)) return false;
   const prototype = field.constructor.prototype;
   return field.getSize === prototype.getSize && field.isVisible === prototype.isVisible &&
     field.getText === prototype.getText && (field as any).getText_ === prototype.getText_ &&
     (field as any).render_ === prototype.render_ && (field as any).getDisplayText_ === prototype.getDisplayText_ &&
-    (!(field instanceof Blockly.FieldDropdown) || typeof (field as any).selectedOption?.[0] === 'string');
+    (!(field instanceof Blockly.FieldDropdown) || typeof (field as any).selectedOption?.[0] === 'string' ||
+      (beforeModel && field instanceof Blockly.FieldVariable));
 }
 
 /** Native images have a fixed size from construction, independent of the

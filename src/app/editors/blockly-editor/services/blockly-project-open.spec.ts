@@ -147,6 +147,33 @@ describe('cooperative project opening', () => {
     } finally { lease.release(); }
   });
 
+  it('leaves oversized reference models uncached but still checks the complete live page', async () => {
+    const lease = gate.acquire(), contracts = new AbsReferenceContractCache(1);
+    const hydrated = jasmine.createSpy('hydrated');
+    const applied = (service as any).applyProjectDocument;
+    spyOn(contracts, 'remember').and.callThrough();
+    let writes = 0;
+    Object.assign(service, {
+      finishActivePageLoad: BlocklyService.prototype['finishActivePageLoad'],
+      selectedBlockSubject: { next() {} }, selectedBlockIdsSubject: { next() {} },
+      closeWorkspaceBlockSearch() {}, getActivePageId: () => 'one', pageReferenceContracts: contracts,
+      projectPageHydrated: { next: hydrated }, mountExternalToolbox() {},
+      loadLibraryFinishedLoadingSubject: { next: published }, requestWorkspaceVisualRefresh() {},
+      applyProjectDocument(value: BlocklyProjectDocument) {
+        applied(value);
+        if (++writes === 2) workspace.getBlockById('step1000')!.setFieldValue('late change', 'TEXT');
+      },
+    });
+    const project = documentWith(1050);
+    project.pages[0].viewState = { scale: 1, scrollX: 0, scrollY: 0 };
+    try {
+      await expectAsync(service.loadProjectDocumentForOpen(project, lease, () => {})).toBeRejectedWithError(/page changed/);
+      expect(contracts.remember).not.toHaveBeenCalled();
+      expect(hydrated).not.toHaveBeenCalled();
+      expect(published).not.toHaveBeenCalled();
+    } finally { lease.release(); }
+  });
+
   for (const size of [2, 1100]) for (const pinned of [false, true]) {
     it(`settles ${pinned ? 'open' : 'closed'} explicit comment coordinates before publishing ${size} blocks`, async () => {
       const project = documentWith(size);

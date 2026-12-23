@@ -90,7 +90,7 @@ function prepareReadback(expected: AbsAbiWorkspace, options: AbsReadbackOptions)
     return result;
   };
   const expectedOwners = owners(expected);
-  const expectedIds = [...before.keys()].sort();
+  const expectedIds = complete ? [...before.keys()].sort() : [];
   const expectedRoots = expected.blocks.blocks.map(block => block.id);
   const models = (workspace: AbsAbiWorkspace) => {
     const value = workspace['variables'];
@@ -150,7 +150,7 @@ function prepareReadback(expected: AbsAbiWorkspace, options: AbsReadbackOptions)
       if (!loaded || loaded.type !== block.type) fail('/type', block.id);
       equal(expectedOwners.get(block.id), actualOwners.get(block.id), '/connection', block.id);
       record(entry.attributes, attributes(loaded, block), complete, '/attributes', block.id);
-      const fields = (value: AbsAbiBlock) => Object.fromEntries(Object.entries(value.fields ?? {}).map(([name, stored]) => {
+      const fields = (value: AbsAbiBlock) => !options.fieldDefinition ? value.fields ?? {} : Object.fromEntries(Object.entries(value.fields ?? {}).map(([name, stored]) => {
         const definition = options.fieldDefinition?.(block.type, name, block.id);
         if (definition?.symbol?.kind === 'variable' && definition.symbol.storage === 'variable-state') {
           const state = stored as Record<string, unknown>;

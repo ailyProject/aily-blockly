@@ -1149,7 +1149,7 @@ export class BlocklyService {
         check();
         const load = () => loadAbsWorkspaceInChunks(workspaceJson, workspace, undefined, check,
           block => nativeFieldOrder(block, definitions), fragment => comments.run(() =>
-            definitions.withSynchronousLoad ? definitions.withSynchronousLoad(fragment) : fragment()), !previous);
+            definitions.withSynchronousLoad ? definitions.withSynchronousLoad(fragment) : fragment()), !previous, type => definitions.get(type));
         if (previous) await withPreviousAbsViewport(workspace, load);
         else await load();
         check();
@@ -3441,7 +3441,11 @@ export class BlocklyService {
     };
     if (staged) return (async () => {
       try {
-        const contract = await captureAbsPageReferenceContractSettled(workspace, composeBlocklyPage(document, pageId),
+        const serialized = composeBlocklyPage(document, pageId);
+        // A non-cacheable page still goes through both full native readbacks.
+        // Leave the existing page-exit capture and shared-edit guards intact.
+        if (!this.pageReferenceContracts.canRetainCapture(serialized)) return;
+        const contract = await captureAbsPageReferenceContractSettled(workspace, serialized,
           assertCurrent, this.captureDeclarativeBlockDefinitions(), staged.pause);
         await staged.pause();
         remember(contract);

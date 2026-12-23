@@ -134,6 +134,28 @@ describe('generic Project Data payload boundaries', () => {
     expect(prepared.externalized[0].canonicalLength).toBe(33000);
   });
 
+  it('keeps simple records independent, validates reserved keys and still resolves nested resources in order', async () => {
+    const first = await put({ codec: 'utf8-v1', value: 'A' }), last = await put({ codec: 'utf8-v1', value: 'B' });
+    const fields = { A: createAilyProjectDataValue(first), VAR: { id: 'a' }, TEXT: 'inline', NUM: 42,
+      ARRAY: [null, 0, 'inline'], B: { nested: [createAilyProjectDataValue(last)] } };
+    const seen: string[] = [];
+    const result: any = await materializeGenericProjectDataValues(workspace({ fields }), {
+      resolve: async <T>(ref: AilyDataRef) => { seen.push(ref.$ailyData.id); return read(ref) as T; },
+    });
+    const loaded = result.blocks.blocks[0].fields;
+    expect(seen).toEqual([first.$ailyData.id, last.$ailyData.id]);
+    expect(loaded).toEqual({ ...fields, A: 'A', B: { nested: ['B'] } });
+    expect(loaded.VAR).not.toBe(fields.VAR);
+    expect(loaded.ARRAY).not.toBe(fields.ARRAY);
+    for (const invalid of [{ $ailyData: false }, { $ailyProjectDataValue: 'broken' }]) {
+      const document = workspace({ fields: { X: invalid } });
+      await expectAsync(materializeGenericProjectDataValues(document, reader))
+        .toBeRejectedWith(jasmine.objectContaining({ code: 'invalid-ref' }));
+      await expectAsync(externalizeGenericProjectDataValues(document, { put }))
+        .toBeRejectedWith(jasmine.objectContaining({ code: 'invalid-ref' }));
+    }
+  });
+
   it('externalizes opaque workspace serializers even with no blocks, not duck-typed fields within them', async () => {
     const document = { 'custom/serializer~1': { type: 'not_a_block', id: 'opaque', fields: { TEXT: '界'.repeat(20000) } } };
     const prepared = await externalizeGenericProjectDataValues(document, { put });

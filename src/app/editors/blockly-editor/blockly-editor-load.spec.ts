@@ -738,6 +738,31 @@ describe('Blockly project load with isolated registry dependencies', () => {
       changeLibraries: (action: 'install' | 'remove', spec: string) => changeLibraries(action, spec) };
   }
 
+  it('stops between library registrations when a scheduled navigation replaces the project', async () => {
+    const { component, session, host, workspace } = fixture();
+    const previousHost = window['libraryDependencies'], previousBoard = window['boardConfig'];
+    let current = true, elapsed = 0;
+    spyOn(performance, 'now').and.callFake(() => elapsed);
+    window['libraryDependencies'] = host;
+    component.npmService.getAllInstalledLibraries = async () => [{ name: working }, { name: '@aily-project/lib-next' }];
+    workspace.loadLibrary.and.callFake(async () => {
+      elapsed += 60;
+      setTimeout(() => { current = false; }, 0);
+    });
+    const ready = spyOn(component.generatorRuntime, 'markReady');
+    try {
+      await expectAsync(component.prepareProject(project, session, () => {
+        if (!current) throw new Error('replaced project');
+      })).toBeRejectedWithError('replaced project');
+      expect(workspace.loadLibrary.calls.allArgs()).toEqual([[working, project]]);
+      expect(workspace.loadProjectDocumentForOpen).not.toHaveBeenCalled();
+      expect(ready).not.toHaveBeenCalled();
+    } finally {
+      window['libraryDependencies'] = previousHost;
+      window['boardConfig'] = previousBoard;
+    }
+  });
+
   it('opens with two unused missing libraries and retries just the selected package in place', async () => {
     const { component, session, callbacks, host, workspace } = fixture();
     const previousHost = window['libraryDependencies'], previousBoard = window['boardConfig'];

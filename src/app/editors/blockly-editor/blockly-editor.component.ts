@@ -36,6 +36,7 @@ import { BLOCKLY_ONBOARDING_CONFIG } from '../../configs/onboarding.config';
 import { CodeViewerIpcService } from './services/code-viewer-ipc.service';
 import { MissingLibInfo, PasteInstallDialogComponent } from './components/paste-install-dialog/paste-install-dialog.component';
 import { Subscription } from 'rxjs';
+import { createBrowserFrameBudget } from '@shared/public-api';
 import { projectResourceGc } from './services/project-resource-gc.service';
 import { BlocklyGeneratorRuntimeService } from './services/blockly-generator-runtime.service';
 import { isBuildWorkspaceBusyError } from './services/generated-code-artifacts';
@@ -535,7 +536,13 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
     });
 
     await this.blocklyService.withToolboxRefreshBatch(async () => {
+      const budget = createBrowserFrameBudget({ budgetMs: 16 });
       for (let index = 0; index < libraryModuleList.length; index++) {
+        // Keep generator dependencies ordered and flush only the final toolbox.
+        if (index) {
+          await budget.checkpoint('project.open.libraries');
+          assertCurrent();
+        }
         const libPackageName = libraryModuleList[index];
         this.uiService.updateFooterState({
           owner: 'blockly-project-load',
@@ -548,6 +555,7 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
         assertCurrent();
       }
     });
+    assertCurrent();
     this.toolboxReadyProjectPath = projectPath;
     const loadPrepared = (currentSession: ProjectDependencySession, check: () => void) => this.loadPreparedProject(
       projectPath, this.readProjectPackageJson(projectPath) || packageJson, boardJson, currentSession, check,

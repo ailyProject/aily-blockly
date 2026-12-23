@@ -44,6 +44,7 @@ import {
   isAilyCoreLibraryPackageName,
   isAilyLibraryPackageName,
   isAilyScopedPackageName,
+  createBrowserFrameBudget,
   requireProjectProgramPublication,
   type ProjectStorageAttachment,
 } from '@shared/public-api';
@@ -2114,7 +2115,9 @@ export class ProjectService {
     };
     check();
     // Bind one independent store to this path. Never reselect the global runtime after await.
-    const result = await normalizeProjectDataDocument({ projectPath, document, originalContent, materialize: true },
+    const budget = createBrowserFrameBudget({ budgetMs: 16 });
+    const result = await normalizeProjectDataDocument({ projectPath, document, originalContent, materialize: true,
+      checkpoint: () => budget.checkpoint('project.open.normalize') },
       this.createProjectDataStore(projectPath), check);
     this.reportProjectDataNormalization(projectPath, result);
     const repair = this.independentRepairNormalization;
