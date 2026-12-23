@@ -469,3 +469,9 @@
     background: transparent;
   }
 }
+
+// The opening lease still intercepts gestures. Its fading overlay must let
+// real field targets receive pointerdown immediately after the first paint.
+:host ::ng-deep .blocklyBox:has([data-blockly-opening-edit]) ~ .blockly-spin.fade-out {
+  pointer-events: none;
+}

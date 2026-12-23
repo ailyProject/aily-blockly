@@ -999,6 +999,8 @@
         "LOADING_BLOCKLY_LIB": "Blockly-Bibliotheken werden geladen",
         "LOADING_LIB": "{{name}} wird geladen",
         "LOADING_BLOCKLY_PROGRAM": "Blockly-Programm wird geladen",
+        "OPENING_FIELDS": "Sichtbare Zahlen und Texte sind bearbeitbar. Nach dem Laden kannst du Blöcke verschieben und speichern.",
+        "OPENING_EDITS_CANCELLED": "Ladevorgang abgebrochen. Änderungen während des Ladens wurden nicht gespeichert.",
         "PROJECT_LOAD_SUCCESS": "Projekt erfolgreich geladen",
         "BOARD_CLOUD_AUTH_REQUIRED": "Die Entwicklung mit dieser Hardware ist von Cloud-Diensten abhängig. Bitte melden Sie sich an, um normal weiterzuentwickeln.",
         "EXPLAIN_BLOCK_PROMPT": "Bitte erklären Sie, was dieser Block macht, wie er funktioniert und welche Rolle er im aktuellen Programm spielt.",

@@ -1000,6 +1000,8 @@
         "LOADING_BLOCKLY_LIB": "Blockly 라이브러리 로드 중",
         "LOADING_LIB": "{{name}} 로드 중",
         "LOADING_BLOCKLY_PROGRAM": "Blockly 프로그램 로드 중",
+        "OPENING_FIELDS": "화면에 보이는 숫자와 텍스트를 편집할 수 있습니다. 로딩이 끝나면 블록을 옮기고 저장할 수 있습니다.",
+        "OPENING_EDITS_CANCELLED": "로딩이 중단되어 로딩 중 변경한 내용이 저장되지 않았습니다.",
         "PROJECT_LOAD_SUCCESS": "프로젝트 로드 완료",
         "BOARD_CLOUD_AUTH_REQUIRED": "이 하드웨어 개발에는 클라우드 서비스가 필요합니다. 정상적으로 개발하려면 로그인해 주세요.",
         "EXPLAIN_BLOCK_PROMPT": "이 블록의 역할, 동작 원리, 현재 프로그램에서의 용도를 설명해 주세요.",

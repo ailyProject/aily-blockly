@@ -1,3 +1,5 @@
+import type { BlocklyOpeningFields } from './blockly-opening-fields';
+
 export class BlocklyEditError extends Error {
   constructor(readonly code: 'BLOCKLY_EDIT_BUSY' | 'BLOCKLY_EDIT_STALE' | 'BLOCKLY_WORKSPACE_TAINTED', message: string) {
     super(message); this.name = 'BlocklyEditError';
@@ -5,6 +7,7 @@ export class BlocklyEditError extends Error {
 }
 
 export interface BlocklyWorkspaceEditLease {
+  openingFields?: BlocklyOpeningFields;
   assertCurrent(): void;
   /** Release the short capture fence; publication still owns the writer gate. */
   allowUserEdits?(): void;
@@ -88,11 +91,12 @@ export class BlocklyWorkspaceEditGate {
 }
 
 /** Input fence only: never changes block flags or workspace.readOnly, which affect serialization. */
-export function fenceBlocklyWorkspaceInput(root: Element | undefined, options: { allowNavigation?: boolean } = {}): () => void {
+export function fenceBlocklyWorkspaceInput(root: Element | undefined, options: { allowNavigation?: boolean; openingFields?: BlocklyOpeningFields } = {}): () => void {
   if (!root) return () => undefined;
   const document = root.ownerDocument;
   const block = (event: Event) => { event.preventDefault(); event.stopImmediatePropagation(); };
   const pointer = (event: Event) => {
+    if (options.openingFields?.ownsInput(event)) return;
     const target = event.target as Element | null;
     // npm/history I/O does not replace the canvas. Keep its background pan,
     // scrollbars and zoom usable while editing its soon-to-change definitions
@@ -100,8 +104,10 @@ export function fenceBlocklyWorkspaceInput(root: Element | undefined, options: {
     if (options.allowNavigation && target?.closest && ['pointerdown', 'mousedown', 'touchstart', 'click', 'wheel'].includes(event.type)
       && target.closest('.blocklyMainBackground, .blocklyScrollbarHandle, .blocklyScrollbarBackground, .blocklyZoom')) return;
     block(event);
+    if (event.type === 'pointerdown') options.openingFields?.pointer(event as PointerEvent);
   };
   const keys = (event: Event) => {
+    if (options.openingFields?.ownsInput(event)) return;
     const key = event as KeyboardEvent;
     // Saving is admitted by the project coordinator, not Blockly editing.
     // Keep Ctrl/Cmd+S reachable so a quarantined canvas can offer its complete

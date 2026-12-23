@@ -58,6 +58,9 @@ interface ProjectDependencyInstallOptions {
   onProjectInstallFailure?: (detail: string, stage: 'install' | 'sources') => void;
   /** The complete project workflow prepares sources after the SDK and tools. */
   deferCoderSources?: boolean;
+  /** Read board metadata while existing local library sources are prepared.
+   * No generator registration or editing until both checks have succeeded. */
+  readInstalledBoard?: () => Promise<void>;
   deferSuccessNotice?: boolean;
   /** 只在本次统一准备流程内传递扫描结果，独立检查和下次编译仍重新读取磁盘。 */
   cloudInventory?: { value?: CloudDependencyInventory };
@@ -2413,7 +2416,16 @@ export class NpmService {
     const installed = await this.installedOk(projectPath, session, inventory, managedBlockly);
     this.assertDependencySession(session);
     if (installed) {
-      return this.ensureCoderDependencyLibrarySources(projectPath, options, session, inventory.value);
+      const sources = this.ensureCoderDependencyLibrarySources(projectPath, options, session, inventory.value);
+      if (!managedBlockly || !options?.readInstalledBoard || this.isCloudBuild(projectPath)) return sources;
+      // Drain both jobs on cancellation or failure. A source error retains
+      // the same retry notification and takes precedence over board reads.
+      const [prepared, board] = await Promise.allSettled([sources, options.readInstalledBoard()]);
+      this.assertDependencySession(session);
+      if (prepared.status === 'rejected') throw prepared.reason;
+      if (!prepared.value) return false;
+      if (board.status === 'rejected') throw board.reason;
+      return true;
     }
 
     this.application.updateNotice({

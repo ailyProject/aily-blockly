@@ -454,6 +454,33 @@ describe('NpmService Coder dependency sources', () => {
     expect(window['libraryDependencies'].prepare).toHaveBeenCalledOnceWith('/tmp/blockly-template');
   });
 
+  for (const fail of [false, true]) {
+    it(`overlaps board discovery with verified local source preparation and drains both jobs (failure: ${fail})`, fakeAsync(() => {
+      const service = createService(false, true);
+      service.isCloudBuild = () => false;
+      const prepare = window['libraryDependencies'].prepare;
+      let finish!: () => void, wake!: () => void;
+      prepare.and.returnValue(new Promise<void>((resolve, reject) => {
+        finish = fail ? () => reject(new Error('invalid archive')) : resolve;
+      }));
+      const readInstalledBoard = jasmine.createSpy('board').and.callFake(() => new Promise<void>(resolve => { wake = resolve; }));
+      const onProjectInstallFailure = jasmine.createSpy('report');
+      let ready: boolean | undefined;
+      service.ensureProjectDependenciesInstalled('/tmp/blockly-template', { readInstalledBoard, onProjectInstallFailure })
+        .then(result => ready = result);
+      flushMicrotasks();
+      expect(prepare).toHaveBeenCalledTimes(1);
+      expect(readInstalledBoard).toHaveBeenCalledTimes(1);
+      finish();
+      flushMicrotasks();
+      expect(ready).toBeUndefined();
+      wake();
+      flushMicrotasks();
+      expect(ready).toBe(!fail);
+      if (fail) expect(onProjectInstallFailure).toHaveBeenCalledOnceWith('invalid archive', 'sources');
+    }));
+  }
+
   it('reuses prepared sources only for the just-verified local installation', async () => {
     const service = createService(false);
     service.isCloudBuild = () => false;

@@ -1140,6 +1140,8 @@
         "LOADING_BLOCKLY_LIB": "Loading Blockly libraries",
         "LOADING_LIB": "Loading {{name}}",
         "LOADING_BLOCKLY_PROGRAM": "Loading Blockly program",
+        "OPENING_FIELDS": "Edit visible numbers and text now. Drag and save when loading finishes.",
+        "OPENING_EDITS_CANCELLED": "Loading stopped. Your edits during loading were not saved.",
         "PROJECT_LOAD_SUCCESS": "Project loaded successfully",
         "BOARD_CLOUD_AUTH_REQUIRED": "Development with this hardware depends on cloud services. Please sign in to continue developing normally.",
         "EXPLAIN_BLOCK_PROMPT": "Please explain what this block does, how it works, and its role in the current program.",

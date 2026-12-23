@@ -14,12 +14,12 @@ const board = '@aily-project/board-open-fixture';
 const library = '@aily-project/lib-open-fixture';
 const nested = '@aily-project/lib-open-transitive';
 
-async function fixture(t) {
+async function fixture(t, beforeMetadata) {
   const parent = path.resolve('tests/test-results/blockly-open-dependencies');
   fs.mkdirSync(parent, { recursive: true });
   const directory = fs.mkdtempSync(path.join(parent, 'case-'));
   const packages = new Map(), archives = new Map(), hits = [];
-  const server = http.createServer((request, response) => {
+  const server = http.createServer(async (request, response) => {
     const key = decodeURIComponent(request.url.slice(1));
     hits.push(key);
     if (archives.has(key)) {
@@ -28,6 +28,7 @@ async function fixture(t) {
     }
     const versions = packages.get(key);
     if (!versions) { response.writeHead(404); return response.end(); }
+    if (beforeMetadata) await beforeMetadata(key);
     response.setHeader('Cache-Control', 'no-cache');
     response.setHeader('Content-Type', 'application/json');
     response.end(JSON.stringify({ name: key, 'dist-tags': { latest: Object.keys(versions).at(-1) }, versions }));
@@ -110,13 +111,35 @@ async function fixture(t) {
   return { publish, project, hits };
 }
 
+test('fresh installs overlap direct registry metadata reads and reuse the same responses in npm', async t => {
+  let release;
+  const bothRequested = new Promise(resolve => { release = resolve; });
+  const pending = new Set();
+  let overlap = false;
+  const f = await fixture(t, async name => {
+    pending.add(name);
+    if (pending.size === 2) { overlap = true; release(); }
+    const timeout = setTimeout(release, 2500);
+    try { await bothRequested; }
+    finally { clearTimeout(timeout); pending.delete(name); }
+  });
+  await f.publish(board, '1.0.0');
+  await f.publish(library, '1.0.1');
+  const project = f.project({ [board]: '1.0.0', [library]: '^1.0.0' });
+  await project.open();
+  assert.equal(overlap, true);
+  assert.deepEqual(f.hits.filter(key => !key.endsWith('.tgz')).sort(), [board, library].sort());
+  project.assertInstalled(library, '1.0.1');
+  project.assertPreserved();
+});
+
 test('one managed worker installs, locks and expands a new Blockly project while npm still resolves ranges on cache hits', async t => {
   const f = await fixture(t);
   const dependencies = { [board]: '1.0.0', [library]: '^1.0.0' };
   await f.publish(board, '1.0.0');
   await f.publish(board, '2.0.0');
   await f.publish(nested, '1.0.0', { source: '// transitive source\n' });
-  await f.publish(library, '1.0.0', { dependencies: { [nested]: '1.0.0' } });
+  await f.publish(library, '1.0.0', { source: '// direct source\n', dependencies: { [nested]: '1.0.0' } });
   const first = f.project(dependencies);
   const result = await first.open();
   assert.equal(result.sourcesPrepared, true);
@@ -130,6 +153,7 @@ test('one managed worker installs, locks and expands a new Blockly project while
   first.assertInstalled(board, '1.0.0');
   first.assertInstalled(library, '1.0.0');
   first.assertInstalled(nested, '1.0.0');
+  assert.equal(first.read(`node_modules/${library}/src/fixture.h`), '// direct source\n');
   assert.equal(first.read(`node_modules/${nested}/src/fixture.h`), '// transitive source\n');
   assert.ok(fs.statSync(path.join(first.root, 'node_modules/.package-lock.json')).mtimeMs
     >= fs.statSync(path.join(first.root, 'node_modules', nested)).mtimeMs, 'expansion must keep the written hidden lock usable');
@@ -156,14 +180,15 @@ test('one managed worker installs, locks and expands a new Blockly project while
 test('a failed first source expansion restores both npm locks and the installed tree before reporting failure', async t => {
   const f = await fixture(t);
   await f.publish(board, '1.0.0');
-  await f.publish(library, '1.0.0', { source: 'invalid' });
+  await f.publish(nested, '1.0.0', { source: '// sibling being extracted\n' });
+  await f.publish(library, '1.0.0', { source: 'invalid', dependencies: { [nested]: '1.0.0' } });
   const project = f.project({ [board]: '1.0.0', [library]: '1.0.0' });
   await assert.rejects(project.open(), /解压失败/);
   assert.equal(project.workers.length, 1);
   assert.ok(project.writes.has('package-lock.json'));
   assert.ok(project.writes.has('node_modules/.package-lock.json'));
   project.assertPreserved();
-  for (const file of ['package-lock.json', 'node_modules/.package-lock.json', `node_modules/${board}`, `node_modules/${library}`]) {
+  for (const file of ['package-lock.json', 'node_modules/.package-lock.json', `node_modules/${board}`, `node_modules/${library}`, `node_modules/${nested}`]) {
     assert.equal(fs.existsSync(path.join(project.root, file)), false, file);
   }
 });

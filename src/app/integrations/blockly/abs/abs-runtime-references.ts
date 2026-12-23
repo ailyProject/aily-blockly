@@ -1,3 +1,4 @@
+import type { BlocklyOpeningFields } from '../../../editors/blockly-editor/services/blockly-opening-fields';
 import '../../../editors/blockly-editor/utils/blockly-legacy-library-compat';
 import * as Blockly from 'blockly';
 import { AbsAbiWorkspace, AbsSyncError } from './abs-state';
@@ -43,9 +44,9 @@ export function captureAbsPageReferenceContract(
  * boundary. The generator's final full save also runs on early exit. */
 export async function captureAbsPageReferenceContractSettled(
   workspace: Blockly.Workspace, serialized: AbsAbiWorkspace, assertCurrent: () => void,
-  definitions: DeclarativeBlockSnapshot, pause: () => Promise<void>,
+  definitions: DeclarativeBlockSnapshot, pause: () => Promise<void>, openingFields?: BlocklyOpeningFields,
 ): Promise<AbsPageReferenceContract> {
-  const steps = capturePageReferences(workspace, serialized, assertCurrent, definitions);
+  const steps = capturePageReferences(workspace, serialized, assertCurrent, definitions, openingFields);
   try {
     for (;;) {
       assertCurrent();
@@ -58,11 +59,15 @@ export async function captureAbsPageReferenceContractSettled(
 
 function* capturePageReferences(
   workspace: Blockly.Workspace, serialized: AbsAbiWorkspace, assertCurrent: () => void, definitions?: DeclarativeBlockSnapshot,
+  openingFields?: BlocklyOpeningFields,
 ): Generator<void, AbsPageReferenceContract> {
   assertCurrent();
   definitions?.customFunctions?.prepareSerialization(workspace);
   const save = () => {
     const value = Blockly.serialization.workspaces.save(workspace);
+    // Compare both ends against the same verified opening baseline, including
+    // a native literal changed while the reference walk yielded to the UI.
+    openingFields?.readBaseline(value);
     return { ...value, blocks: value['blocks'] ?? { blocks: [] } } as AbsAbiWorkspace;
   };
   const original = save();

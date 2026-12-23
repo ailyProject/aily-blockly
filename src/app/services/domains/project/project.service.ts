@@ -5495,12 +5495,14 @@ export class ProjectService {
   }
 
   /** Load the optional menu and translations shipped by the current board package. */
-  async loadBoardMenuConfig(): Promise<IMenuItem[]> {
+  async loadBoardMenuConfig(assertCurrent: () => void = () => {}): Promise<IMenuItem[]> {
+    assertCurrent();
     this.currentBoardMenuConfig = [];
     this.currentBoardMenuI18nDir = '';
 
     try {
       const boardPackagePath = await this.getBoardPackagePath();
+      assertCurrent();
       const menuPath = this.electronService.pathJoin(boardPackagePath, 'menu.json');
       if (!this.electronService.exists(menuPath)) {
         return [];
@@ -5514,8 +5516,10 @@ export class ProjectService {
       this.currentBoardMenuConfig = menuConfig as IMenuItem[];
       this.currentBoardMenuI18nDir = this.electronService.pathJoin(boardPackagePath, 'i18n');
       await this.loadCurrentBoardMenuTranslations();
+      assertCurrent();
       return this.cloneCurrentBoardMenuConfig();
     } catch (error) {
+      assertCurrent();
       console.warn('[ProjectService] failed to load board menu config:', error);
       this.currentBoardMenuConfig = [];
       this.currentBoardMenuI18nDir = '';

@@ -1,6 +1,5 @@
 import { canonicalProjectJsonStringify, cloneBlocklyJson } from '@domain/project/project-document/public-api';
-import type { BlocklyOpeningPreview } from '../utils/blockly-opening-preview';
-import { Injectable, NgZone, signal } from '@angular/core';
+import { Injectable, NgZone } from '@angular/core';
 import { BehaviorSubject, Subject, debounceTime, filter, firstValueFrom, fromEvent, map, switchMap, take, takeUntil, timer } from 'rxjs';
 import * as Blockly from 'blockly';
 import { loadBlocklyWorkspace, isBlocklyWorkspaceInteracting } from '../utils/blockly-performance';
@@ -321,7 +320,6 @@ export class BlocklyService {
   private libraryLoadQueue: Promise<void> = Promise.resolve();
   private libraryLoadEpoch = 0;
   private failedLibraryLoads = new Map<string, FailedBlocklyLibraryRuntime | FailedBlocklyLibraryInstallation>();
-  readonly openingPreview = signal<BlocklyOpeningPreview | undefined>(undefined);
   private readonly missingLibraryProjectPreviewSubject = new BehaviorSubject<string | null>(null);
   readonly missingLibraryProjectPreview$ = this.missingLibraryProjectPreviewSubject.asObservable();
   private missingLibraryProjectPreview?: { url: string; releaseInput: () => void };
@@ -1151,7 +1149,11 @@ export class BlocklyService {
         check();
         const load = () => loadAbsWorkspaceInChunks(workspaceJson, workspace, undefined, check,
           block => nativeFieldOrder(block, definitions), fragment => comments.run(() =>
-            definitions.withSynchronousLoad ? definitions.withSynchronousLoad(fragment) : fragment()), !previous, type => definitions.get(type));
+            definitions.withSynchronousLoad ? definitions.withSynchronousLoad(fragment) : fragment()), !previous, type => definitions.get(type),
+          owner.openingFields ? roots => {
+            check();
+            if (owner.openingFields!.mount(workspace, roots)) this.setAiWritingActive('workspace-edit-lease', false);
+          } : undefined);
         if (previous) await withPreviousAbsViewport(workspace, load);
         else await load();
         check();
@@ -1339,7 +1341,9 @@ export class BlocklyService {
 
   getProjectDocument(owner?: BlocklyWorkspaceEditLease): BlocklyProjectDocument {
     this.assertWorkspaceEditAvailable(owner);
-    return this.readProjectDocumentSnapshot(this.workspace ? this.getWorkspaceJson() : undefined);
+    const snapshot = this.workspace ? this.getWorkspaceJson() : undefined;
+    owner?.openingFields?.readBaseline(snapshot);
+    return this.readProjectDocumentSnapshot(snapshot);
   }
 
   private readProjectDocumentSnapshot(workspace: any): BlocklyProjectDocument {
@@ -1575,8 +1579,10 @@ export class BlocklyService {
     } catch { return false; }
   }
 
-  acquireWorkspaceEditLease(options: { background?: boolean } = {}): BlocklyWorkspaceEditLease {
-    return this.fenceEditLease(this.workspaceEditGate.acquire(), options);
+  acquireWorkspaceEditLease(options: { background?: boolean; openingFields?: BlocklyWorkspaceEditLease['openingFields'] } = {}): BlocklyWorkspaceEditLease {
+    const lease = this.workspaceEditGate.acquire();
+    if (options.openingFields) lease.openingFields = options.openingFields;
+    return this.fenceEditLease(lease, options);
   }
 
   acquireWorkspaceRecoveryLease(grant: BlocklyWorkspaceRecoveryGrant): BlocklyWorkspaceRecoveryLease {
@@ -1610,7 +1616,7 @@ export class BlocklyService {
     const quarantine = lease.quarantine;
     let releaseActivity = () => {};
     try {
-      cleanup = fenceBlocklyWorkspaceInput(workspace?.getParentSvg?.()?.parentElement ?? undefined, { allowNavigation: options.background });
+      cleanup = fenceBlocklyWorkspaceInput(workspace?.getParentSvg?.()?.parentElement ?? undefined, { allowNavigation: options.background, openingFields: lease.openingFields });
       if (!options.background) {
         workspace?.cancelCurrentGesture?.();
         workspace?.hideChaff?.();
@@ -3451,7 +3457,7 @@ export class BlocklyService {
         // Leave the existing page-exit capture and shared-edit guards intact.
         if (!this.pageReferenceContracts.canRetainCapture(serialized)) return;
         const contract = await captureAbsPageReferenceContractSettled(workspace, serialized,
-          assertCurrent, this.captureDeclarativeBlockDefinitions(), staged.pause);
+          assertCurrent, this.captureDeclarativeBlockDefinitions(), staged.pause, owner?.openingFields);
         await staged.pause();
         remember(contract);
       } catch (error) { unavailable(error); }

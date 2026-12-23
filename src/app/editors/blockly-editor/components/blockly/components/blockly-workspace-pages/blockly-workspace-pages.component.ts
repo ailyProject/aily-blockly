@@ -7,7 +7,7 @@ import { NzTabsModule } from 'ng-zorro-antd/tabs';
 import { TranslateModule } from '@ngx-translate/core';
 import { CdkMenuModule } from '@angular/cdk/menu';
 import { BlocklyPageSnapshot, BlocklyService } from '../../../../services/blockly.service';
-import { BlocklyFunctionViewState, emptyBlocklyFunctionView, entryBlockLabel } from '../../../../utils/blockly-function-view';
+import { BlocklyFunctionViewState, emptyBlocklyFunctionView } from '../../../../utils/blockly-function-view';
 
 @Component({
   selector: 'app-blockly-workspace-pages',
@@ -24,8 +24,6 @@ import { BlocklyFunctionViewState, emptyBlocklyFunctionView, entryBlockLabel } f
   styleUrl: './blockly-workspace-pages.component.scss',
 })
 export class BlocklyWorkspacePagesComponent {
-  readonly openingPreview = inject(BlocklyService).openingPreview;
-  readonly entryBlockLabel = entryBlockLabel;
   readonly missingLibraryProjectPreview$ = inject(BlocklyService).missingLibraryProjectPreview$;
   @Input() pages: BlocklyPageSnapshot[] = [];
   @Input() closedPages: BlocklyPageSnapshot[] = [];

@@ -43,7 +43,7 @@ async function run(request) {
   }
   async function prepareSources(manifest, hiddenLockSha256 = request.hiddenLockSha256) {
     const fs = require('node:fs');
-    const { collectLibraryPackages, extractLibrarySourceArchive, createLibrarySourceFingerprint } = require(request.preprocessPath);
+    const { collectLibraryPackages, extractLibrarySourceArchive, extractLibrarySourceArchiveAsync, createLibrarySourceFingerprint } = require(request.preprocessPath);
     const dependencies = Object.assign({}, ...['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'].map(field => manifest[field]));
     const libraries = collectLibraryPackages(dependencies, process.cwd());
     // History binds the canonical files exactly. The compiler can read
@@ -54,12 +54,16 @@ async function run(request) {
       && fs.existsSync(path.join(packagePath, 'src.7z')) && (!canonical.size || !canonical.has(realpath(packagePath))));
     const expandable = new Set(expansions.map(library => library.packagePath));
     if (expansions.length) await checkpoint(expansions.map(library => path.posix.join('node_modules', library.packageName)));
-    for (const library of libraries) {
+    const parallel = request.freshInstall && expansions.length > 1 && typeof extractLibrarySourceArchiveAsync === 'function';
+    const prepare = async library => {
       const source = path.join(library.packagePath, 'src');
       const archive = path.join(library.packagePath, 'src.7z');
       try {
         if (!fs.existsSync(source) && expandable.has(library.packagePath)) {
-          try { extractLibrarySourceArchive(request.extractor, archive, source); }
+          try {
+            if (parallel) await extractLibrarySourceArchiveAsync(request.extractor, archive, source);
+            else extractLibrarySourceArchive(request.extractor, archive, source);
+          }
           catch (error) { throw new Error(`库 ${library.packageName} 解压失败: ${error.message}`); }
         }
         if (fs.existsSync(source)) {
@@ -72,6 +76,15 @@ async function run(request) {
         if (request.isolatableSources?.includes(library.packageName)) error.sourceLibrary = library.packageName;
         throw error;
       }
+    };
+    // Fresh registry trees have disjoint, checkpointed package directories.
+    // Drain every running extractor before a failure can trigger rollback.
+    // Existing trees and library isolation keep deterministic sequential I/O.
+    const width = parallel ? 3 : 1;
+    for (let i = 0; i < libraries.length; i += width) {
+      const results = await Promise.allSettled(libraries.slice(i, i + width).map(prepare));
+      const failure = results.find(result => result.status === 'rejected');
+      if (failure) throw failure.reason;
     }
     // Source extraction changes package-directory mtimes after npm reify.
     // Without renewing this exact hidden lock, Arborist discards the registry
@@ -130,6 +143,24 @@ async function run(request) {
     }
     if (request.environmentCheckpoint) {
       const actual = await arb.loadActual({ forceActual: !isolation });
+      if (fresh && arb.options?.packumentCache) {
+        // On a fresh tree Arborist otherwise revalidates direct dependencies
+        // serially, even when every tarball is cached. Use this very install's
+        // registry, credentials, cache policy and in-memory metadata cache.
+        // Arborist still resolves versions and verifies the downloaded bytes.
+        const names = Object.keys(request.freshInstall.dependencies || {});
+        const pacote = require(path.join(request.npmRoot, 'node_modules/pacote'));
+        const width = Math.min(6, Math.max(1, arb.options.maxSockets || 6));
+        for (let i = 0; i < names.length; i += width) {
+          const results = await Promise.allSettled(names.slice(i, i + width).map(async name => {
+            const spec = npa.resolve(name, request.freshInstall.dependencies[name]);
+            if (spec.registry) await pacote.packument(spec, { ...arb.options, fullMetadata: true });
+          }));
+          // Stop prefetching on a miss. The normal resolver owns diagnostics,
+          // fallback metadata, failure isolation and retries.
+          if (results.some(result => result.status === 'rejected')) break;
+        }
+      }
       const ideal = await arb.buildIdealTree(options);
       const identity = node => JSON.stringify([node.version, node.resolved, node.integrity,
         node.isLink, node.realpath, node.package?.dependencies, node.package?.optionalDependencies]);

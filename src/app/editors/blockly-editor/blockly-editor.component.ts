@@ -30,6 +30,7 @@ import { _UploaderService } from './services/uploader.service';
 import { _BuilderService } from './services/builder.service';
 import { BitmapUploadService } from './services/bitmap-upload.service';
 import { BoardAuthPromptService, hasBlocklyProjectLoadNotice, ProjectService, projectDataRuntime, ProjectDataError, type AilyDataRef, type DeferredProjectDataNormalization } from '@domain/project/public-api';
+import { BlocklyOpeningFields } from './services/blockly-opening-fields';
 import type { BlocklyWorkspaceEditLease } from './services/blockly-workspace-edit-lease';
 import { DevToolComponent } from './components/dev-tool/dev-tool.component';
 import { BLOCKLY_ONBOARDING_CONFIG } from '../../configs/onboarding.config';
@@ -40,7 +41,6 @@ import { createBrowserFrameBudget } from '@shared/public-api';
 import { projectResourceGc } from './services/project-resource-gc.service';
 import { BlocklyGeneratorRuntimeService } from './services/blockly-generator-runtime.service';
 import { isBuildWorkspaceBusyError } from './services/generated-code-artifacts';
-import { describeSavedBlocks } from './utils/blockly-opening-preview';
 import { canTransferProjectAbi } from './utils/project-abi-transfer';
 import { assertKnownMissingLibraryRecoverySources, installMissingLibrariesManaged, type MissingLibraryInstall } from './services/missing-project-libraries';
 import { readManagedLibraryEnvironment } from '../../services/domains/project/project-managed-library-environment';
@@ -329,33 +329,19 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
   /** Read the saved ABI in parallel with the dependency worker. This read
    * has no publication authority. Recovery and a fresh disk read still decide
    * which bytes to open and only identical bytes can reuse the parsed object. */
-  private startOpeningRead(projectPath: string, title: string, session: ProjectDependencySession, check: () => void): void {
+  private startOpeningRead(projectPath: string, session: ProjectDependencySession, check: () => void): void {
     this.openingRead?.close();
-    const display = this.blocklyService.openingPreview;
     const controller = new AbortController();
     const close = () => {
-      clearTimeout(timer);
       session.signal.removeEventListener('abort', close);
       controller.abort();
       if (this.openingRead === read) {
         this.openingRead = undefined;
-        display.set(undefined);
       }
     };
     const read: NonNullable<BlocklyEditorComponent['openingRead']> = { session, owner: check, close };
     this.openingRead = read;
     session.signal.addEventListener('abort', close, { once: true });
-    // Avoid flashing an outline on a quick reopen. Late or malformed reads
-    // cannot replace another project or change its normal recovery path.
-    let mayDisplay = false;
-    const show = () => {
-      if (!read.saved || this.openingRead !== read || !mayDisplay) return;
-      try {
-        check();
-        display.set(describeSavedBlocks(read.saved.abi, title));
-      } catch { close(); }
-    };
-    const timer = setTimeout(() => { mayDisplay = true; show(); }, 320);
     void (async () => {
       const text = await this.electronService.readFileAsync(this.electronService.pathJoin(projectPath, 'project.abi'));
       if (this.openingRead !== read) return;
@@ -363,7 +349,6 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
       const abi = await this.parseProjectAbiContent(text, controller.signal);
       if (this.openingRead !== read) return;
       read.saved = { text, abi };
-      show();
     })().catch(close);
   }
 
@@ -427,6 +412,13 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
     );
     // package.json.devmode 是项目模式的唯一来源；旧项目缺失时保持 Arduino 兼容。
     this.devmode = normalizeProjectMode(packageJson) || 'arduino';
+    // 与 Aily Code（code-editor-pro）共用：node_modules 不齐则 npm install
+    const hasMissingLocalLibrary = [...this.getDeclaredBlocklyLibraryDependencies(packageJson)]
+      .some(([name, version]) => version.startsWith('file:')
+        && !this.isBlocklyLibraryPackageReady(projectPath, name));
+    if (!libraryWritesDeferred && !hasMissingLocalLibrary && typeof this.electronService.readFileAsync === 'function') {
+      this.startOpeningRead(projectPath, session, assertCurrent);
+    }
     // Python 项目在库管理器使用前按需加载 Linux 目录；Arduino 继续使用启动时的默认目录。
     await this.configService.ensureLibraryListForProject(packageJson);
     assertCurrent();
@@ -440,20 +432,22 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
     });
     // 设置当前项目路径和package.json数据
     this.applyProjectPackageJson(packageJson);
-    // 与 Aily Code（code-editor-pro）共用：node_modules 不齐则 npm install
-    const hasMissingLocalLibrary = [...this.getDeclaredBlocklyLibraryDependencies(packageJson)]
-      .some(([name, version]) => version.startsWith('file:')
-        && !this.isBlocklyLibraryPackageReady(projectPath, name));
-    if (!libraryWritesDeferred && !hasMissingLocalLibrary && this.blocklyService.openingPreview) {
-      this.startOpeningRead(projectPath, packageJson.nickname || packageJson.name, session, assertCurrent);
-    }
     const host = window['libraryDependencies'];
+    const readBoard = async () => {
+      await this.projectService.loadBoardMenuConfig(assertCurrent);
+      assertCurrent();
+      const board = await this.projectService.resolveBoardConfigForRuntime(undefined, null);
+      assertCurrent();
+      return board;
+    };
+    let installedBoard: Awaited<ReturnType<typeof readBoard>> | undefined;
     let npmFailure: { detail: string; stage: 'install' | 'sources' } | undefined;
     const dependenciesInstalled = hasMissingLocalLibrary ? false : libraryWritesDeferred
       ? await this.npmService.installedOk(projectPath, session)
       : await this.npmService.ensureProjectDependenciesInstalled(projectPath, {
         deferSuccessNotice: true,
         onRetryInstall,
+        readInstalledBoard: async () => { installedBoard = await readBoard(); },
         onProjectInstallFailure: (detail, stage) => { npmFailure = { detail, stage }; },
       }, session);
     assertCurrent();
@@ -560,9 +554,7 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
       state: 'doing',
       text: this.translate.instant('BLOCKLY_EDITOR.LOADING_BOARD_CONFIG'),
     });
-    await this.projectService.loadBoardMenuConfig();
-    assertCurrent();
-    const boardJson = await this.projectService.resolveBoardConfigForRuntime(undefined, null);
+    const boardJson = installedBoard ?? await readBoard();
     assertCurrent();
 
     this.projectService.currentBoardConfig = boardJson;
@@ -576,7 +568,7 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
       text: this.translate.instant('BLOCKLY_EDITOR.LOADING_BLOCKLY_LIB'),
     });
     // 获取项目目录下的所有blockly库
-    let libraryModuleList = (
+    const libraryModuleList = (
       await this.npmService.getAllInstalledLibraries(projectPath)
     ).map((item) => item.name).filter(name => !isolatedLibraries.has(name));
     assertCurrent();
@@ -638,13 +630,10 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
     } = await this.loadProjectAbiDocument(projectPath, assertCurrent, session.signal);
     assertCurrent();
 
-    if (this.openingRead?.session === session && (recoveredOperation || usedBoardTemplateAbi || this.openingRead.saved?.text !== diskText)) {
-      this.openingRead.close();
-    }
+    if (this.openingRead?.session === session) this.openingRead.close();
     const missingProjectLibraries = this.getMissingProjectLibraries(projectPath, packageJson, projectDocument)
       .filter(lib => !isolatedLibraries.has(lib.name));
     if (missingProjectLibraries.length > 0) {
-      if (this.openingRead?.session === session) this.openingRead.close();
       const restored = await this.restoreMissingProjectLibraries(projectPath, missingProjectLibraries, session);
       assertCurrent();
       if (!restored) {
@@ -675,18 +664,21 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
         `积木定义缺失：${missingBlockDefinitions.join(', ')}。已加载可用工具箱；请恢复对应积木库后重新打开项目。`,
       );
     }
-    const revealCanvas = () => {
-      if (this.openingRead?.session === session) this.openingRead.close();
-    };
-    const loadLease = this.blocklyService.acquireWorkspaceEditLease();
+    // Recovery, schema publication and templates must first establish their
+    // own disk generation. Only ordinary opens may edit the live first batch.
+    const openingFields = recoveredOperation || usedBoardTemplateAbi || loadNormalization || deferredNormalization
+      ? undefined : new BlocklyOpeningFields(assertCurrent, () => this.uiService.updateFooterState({
+          owner: 'blockly-project-load', state: 'doing',
+          text: this.translate.instant('BLOCKLY_EDITOR.OPENING_FIELDS'),
+        }));
+    const loadLease = this.blocklyService.acquireWorkspaceEditLease({ openingFields });
     try {
       await this.ngZone.runOutsideAngular(() =>
         this.blocklyService.loadProjectDocumentForOpen(projectDocument, loadLease, () => {
           assertCurrent();
           this.projectService.markBlocklyLoadProgress(projectPath);
-        }, this.projectService.isCloudBuild(), revealCanvas));
+        }, this.projectService.isCloudBuild()));
       assertCurrent();
-      revealCanvas();
       // Comments settle after rendering. Keep queued pointer/keyboard input out
       // of this frame gap: a drag can detach a child before /roots admission.
       await this.waitForNextFrame(session.signal);
@@ -700,8 +692,12 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
         this.blocklyService.captureProjectSnapshot(loadLease))) {
         throw new Error('The normalized native load acknowledgement could not be bound to its original snapshot.');
       }
+      loadLease.openingFields?.commit();
+    } catch (error) {
+      if (openingFields?.changed) this.message.warning(this.translate.instant('BLOCKLY_EDITOR.OPENING_EDITS_CANCELLED'));
+      throw error;
     } finally {
-      loadLease.release();
+      try { openingFields?.dispose(); } finally { loadLease.release(); }
     }
     if (loadNormalization) {
       const outcome = await this._projectService.publishLoadedNormalization(loadNormalization);

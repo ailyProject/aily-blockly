@@ -21,7 +21,7 @@ function procedureLabel(name: string | null | undefined): string {
   return name ? `${name}()` : 'BLOCKLY_FUNCTION_VIEW.UNNAMED';
 }
 
-export function entryBlockLabel(type: string): string | undefined {
+function entryBlockLabel(type: string): string | undefined {
   const entry: Record<string, string> = { arduino_global: 'BLOCKLY_FUNCTION_VIEW.GLOBAL', arduino_setup: 'setup()', arduino_loop: 'loop()' };
   return Object.hasOwn(entry, type) ? entry[type] : undefined;
 }

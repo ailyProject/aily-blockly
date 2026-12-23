@@ -999,6 +999,8 @@
         "LOADING_BLOCKLY_LIB": "Cargando bibliotecas Blockly",
         "LOADING_LIB": "Cargando {{name}}",
         "LOADING_BLOCKLY_PROGRAM": "Cargando programa Blockly",
+        "OPENING_FIELDS": "Puedes editar los números y el texto visibles. Podrás arrastrar y guardar al terminar la carga.",
+        "OPENING_EDITS_CANCELLED": "La carga se interrumpió. Los cambios realizados durante la carga no se guardaron.",
         "PROJECT_LOAD_SUCCESS": "Proyecto cargado correctamente",
         "BOARD_CLOUD_AUTH_REQUIRED": "El desarrollo con este hardware depende de servicios en la nube. Inicia sesión para continuar desarrollando con normalidad.",
         "EXPLAIN_BLOCK_PROMPT": "Explica qué hace este bloque, cómo funciona y cuál es su papel en el programa actual.",

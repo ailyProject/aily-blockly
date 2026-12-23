@@ -180,6 +180,92 @@ describe('cooperative ABS drawing', () => {
       !block.getSvgRoot().querySelector('text, .blocklyField, .blocklyEditableField');
   }
 
+  for (const cancel of [false, true]) it(`keeps the real first stack visible while other stacks load (cancel=${cancel})`, async () => {
+    host.style.cssText += ';position:fixed;top:0;left:0';
+    workspace = Blockly.inject(host, {renderer: 'aily-thrasos', sounds: false, scrollbars: true});
+    workspace.setViewportRendering(true);
+    workspace.setScale(0.9);
+    workspace.scroll(7, 12, false);
+    const input = state(13, 38, true);
+    // Leave room for the longer number after the final native reflow.
+    input.blocks.blocks.forEach((root, i) => root.x = i * 420);
+    const layer = () => host.querySelector('[data-blockly-opening-roots]');
+    let first: Blockly.BlockSvg | undefined, late = false, draw = false;
+    const verify = () => {
+      expect(first?.getSvgRoot().isConnected).toBeTrue();
+      const target = first!.getField('NUM')!.getSvgRoot()!;
+      const rect = target.getBoundingClientRect();
+      expect(rect.width).toBeGreaterThan(0);
+      const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+      expect(target.contains(hit)).withContext(`hit ${hit?.closest('[data-id]')?.getAttribute('data-id')}`).toBeTrue();
+      expect(workspace.getBlockById('value-0-0')).toBe(first!);
+    };
+    const painting = jasmine.createSpy('first').and.callFake((roots: readonly Blockly.BlockSvg[]) => {
+      expect(roots[0]).toBe(workspace.getBlockById('container-0')!);
+      expect(workspace.getBlockById('value-0-12')).not.toBeNull();
+      expect(workspace.getBlockById('container-37')).toBeNull();
+      first = workspace.getBlockById('value-0-0')!;
+      expect(layer()?.contains(first.getSvgRoot())).toBeTrue();
+      verify();
+      first.setFieldValue(97531, 'NUM');
+    });
+    const load = loadAbsWorkspaceInChunks(input, workspace, count => {
+      if (count < 256 || late) return;
+      late = true;
+      verify();
+      if (cancel) throw new Error('cancel after first paint');
+    }, () => {
+      if (late && !draw && workspace.getCanvas().style.display === 'none') {
+        draw = true;
+        verify();
+      }
+    }, undefined, undefined, true, undefined, painting);
+    if (cancel) await expectAsync(load).toBeRejectedWithError('cancel after first paint');
+    else await load;
+    await Blockly.renderManagement.finishQueuedRenders();
+    expect(painting).toHaveBeenCalledTimes(1);
+    expect(late).toBeTrue();
+    expect(layer()).toBeNull();
+    expect(workspace.getCanvas().contains(first!.getSvgRoot())).toBeTrue();
+    verify();
+    expect(first!.getFieldValue('NUM')).toBe(97531);
+    expect(workspace.scale).toBe(0.9);
+    if (!cancel) {
+      expect(draw).toBeTrue();
+      expect(workspace.getAllBlocks(false).length).toBe(1026);
+      expect(workspace.getTopBlocks(false).map(block => block.id)).toEqual(input.blocks.blocks.map(root => root.id));
+    }
+  }, 30000);
+
+  it('leaves a long first root or an offscreen prefix to the normal final render', async () => {
+    workspace = Blockly.inject(host, {renderer: 'thrasos', sounds: false, scrollbars: true});
+    workspace.setViewportRendering(true);
+    const paint = jasmine.createSpy('first');
+    const offscreen = state(5, 3);
+    offscreen.blocks.blocks.forEach(root => root.x += 2500);
+    for (const input of [state(193, 2), offscreen]) {
+      await loadAbsWorkspaceInChunks(input, workspace, undefined, undefined, undefined, undefined, true, undefined, paint);
+      expect(workspace.getTopBlocks(false).map(root => root.id)).toEqual(input.blocks.blocks.map(root => root.id));
+      expect(workspace.getCanvas().isConnected).toBeTrue();
+      expect(host.querySelector('[data-blockly-opening-roots]')).toBeNull();
+    }
+    expect(paint).not.toHaveBeenCalled();
+  }, 30000);
+
+  it('returns the mounted roots and releases the viewport if the opening owner rejects the callback', async () => {
+    workspace = Blockly.inject(host, {renderer: 'thrasos', sounds: false, scrollbars: true});
+    workspace.setViewportRendering(true);
+    const input = state(13, 5);
+    const load = loadAbsWorkspaceInChunks(input, workspace, undefined, undefined, undefined, undefined, true, undefined,
+      () => { throw new Error('stale opening'); });
+    await expectAsync(load).toBeRejectedWithError('stale opening');
+    await Blockly.renderManagement.finishQueuedRenders();
+    expect(host.querySelector('[data-blockly-opening-roots]')).toBeNull();
+    expect(workspace.getCanvas().isConnected).toBeTrue();
+    await loadAbsWorkspaceInChunks(input, workspace, undefined, undefined, undefined, undefined, true);
+    expect(workspace.getBlockById('value-0-0')?.getSvgRoot().isConnected).toBeTrue();
+  });
+
   for (const renderer of ['thrasos', 'aily-thrasos']) it(`keeps complete layout while creating ${renderer} views on demand`, async () => {
     workspace = Blockly.inject(host, {renderer, sounds: false, scrollbars: true});
     workspace.setViewportRendering(true);

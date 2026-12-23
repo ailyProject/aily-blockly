@@ -1,10 +1,12 @@
 import * as Blockly from 'blockly';
 import 'blockly/blocks';
+import { BlocklyOpeningFields } from './blockly-opening-fields';
 import { BlocklyService } from './blockly.service';
 import { BlocklyDeclarativeBlockCatalog } from './blockly-declarative-block-catalog';
 import { BlocklyWorkspaceEditGate } from './blockly-workspace-edit-lease';
 import { BlocklyProjectDocument } from './blockly-project-model';
 import { getActiveProjectGenerator } from './blockly-generator-runtime.service';
+import { captureAbsPageReferenceContractSettled } from '../../../integrations/blockly/abs/abs-runtime-references';
 import { AbsReferenceContractCache } from '../../../integrations/blockly/abs/abs-reference-contract-cache';
 
 describe('cooperative project opening', () => {
@@ -59,6 +61,129 @@ describe('cooperative project opening', () => {
     roots.find(block => block.id === 'word').fields.TEXT = '保持连接';
     return next;
   };
+
+  it('preserves undo order for repeat edits and a separate open field across handoff', async () => {
+    const openingFields = new BlocklyOpeningFields(() => lease.assertCurrent());
+    const lease = service.acquireWorkspaceEditLease({ openingFields });
+    try {
+      await service.loadProjectDocumentForOpen(literalProject(), lease, () => {});
+      workspace.clearUndo();
+      const number = workspace.getBlockById('number')!.getField('NUM')!;
+      const text = workspace.getBlockById('word')!.getField('TEXT')!;
+      expect(openingFields.mount(workspace, workspace.getTopBlocks(false))).toBeTrue();
+      const enter = (field: Blockly.Field, value: string) => {
+        field.getSvgRoot()!.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, isPrimary: true }));
+        const input = Blockly.WidgetDiv.getDiv()!.querySelector<HTMLInputElement>('.blocklyHtmlInput')!;
+        input.value = value;
+        input.dispatchEvent(new InputEvent('input', { bubbles: true }));
+        return () => input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      };
+      enter(number, '35')();
+      enter(number, '40')();
+      const submit = enter(text, 'after');
+      openingFields.commit();
+      lease.release();
+      submit();
+      await new Promise(resolve => setTimeout(resolve, 60));
+      expect(workspace.getUndoStack().length).toBe(3);
+      workspace.undo(false);
+      expect(text.getValue()).toBe('before');
+      expect(number.getValue()).toBe(40);
+      workspace.undo(false);
+      expect(number.getValue()).toBe(35);
+      workspace.undo(false);
+      expect(number.getValue()).toBe(12);
+    } finally { openingFields.dispose(); lease.release(); }
+  });
+
+  for (const during of [false, true]) {
+    it(`checks the clean reference snapshot when a text edit begins ${during ? 'during' : 'before'} capture`, async () => {
+      const openingFields = new BlocklyOpeningFields(() => lease.assertCurrent());
+      const lease = service.acquireWorkspaceEditLease({ openingFields });
+      try {
+        await service.loadProjectDocumentForOpen(literalProject(), lease, () => {});
+        const word = workspace.getBlockById('word')!.getField('TEXT')!;
+        expect(openingFields.mount(workspace, workspace.getTopBlocks(false))).toBeTrue();
+        const baseline = Blockly.serialization.workspaces.save(workspace);
+        const edit = () => {
+          word.getSvgRoot()!.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, isPrimary: true }));
+          const input = Blockly.WidgetDiv.getDiv()!.querySelector<HTMLInputElement>('.blocklyHtmlInput')!;
+          input.value = '新文本';
+          input.dispatchEvent(new InputEvent('input', { bubbles: true }));
+          input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+          expect(word.getValue()).toBe('新文本');
+          expect(word.getSvgRoot()!.textContent).toContain('新文本');
+        };
+        if (!during) edit();
+        const contract = await captureAbsPageReferenceContractSettled(workspace, baseline as any, () => {},
+          service.captureDeclarativeBlockDefinitions(), async () => { if (during) edit(); }, openingFields);
+        expect(contract.complete).toBeTrue();
+        const readback = Blockly.serialization.workspaces.save(workspace);
+        openingFields.readBaseline(readback);
+        expect(readback).toEqual(baseline);
+        expect(word.getValue()).toBe('新文本');
+      } finally { openingFields.dispose(); lease.release(); }
+    });
+  }
+
+  for (const action of ['enter', 'escape', 'handoff', 'cancel', 'stale', 'validator']) {
+    it(`owns a native opening field without publishing a partial graph: ${action}`, async () => {
+      const openingFields = new BlocklyOpeningFields(() => lease.assertCurrent());
+      const lease = service.acquireWorkspaceEditLease({ openingFields });
+      try {
+        await service.loadProjectDocumentForOpen(literalProject(), lease, () => {});
+        workspace.clearUndo();
+        const block = workspace.getBlockById('number')!;
+        const field = block.getField('NUM')!;
+        if (action === 'validator') field.setValidator(() => null);
+        expect(openingFields.mount(workspace, workspace.getTopBlocks(false))).toBeTrue();
+        const press = new PointerEvent('pointerdown', { bubbles: true, cancelable: true, isPrimary: true });
+        field.getSvgRoot()!.dispatchEvent(press);
+        expect(press.defaultPrevented).toBeTrue();
+        expect(() => gate.acquire()).toThrowError(/正在应用更改/);
+        const input = Blockly.WidgetDiv.getDiv()?.querySelector<HTMLInputElement>('.blocklyHtmlInput');
+        if (action === 'validator') {
+          expect(input).toBeFalsy();
+          return;
+        }
+        expect(input).toBeTruthy();
+        input!.value = '73';
+        input!.dispatchEvent(new InputEvent('input', { bubbles: true }));
+        expect(field.getValue()).toBe(73);
+        const key = (key: string) => input!.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+        if (action === 'cancel') return;
+        if (action === 'stale') {
+          field.setValue(71, false);
+          expect(() => openingFields.readBaseline(Blockly.serialization.workspaces.save(workspace))).toThrowError(/outside/);
+          return;
+        }
+        if (action !== 'handoff') key(action === 'escape' ? 'Escape' : 'Enter');
+        const saved: any = Blockly.serialization.workspaces.save(workspace);
+        openingFields.readBaseline(saved);
+        expect(saved.blocks.blocks.find(b => b.id === 'root').inputs.TEXT.block.fields.NUM).toBe(12);
+        expect(field.getValue()).toBe(action === 'escape' ? 12 : 73);
+        expect(workspace.getUndoStack().length).toBe(0);
+        openingFields.commit();
+        lease.release();
+        if (action === 'handoff') key('Enter');
+        expect(input!.isConnected).toBeFalse();
+        await new Promise(resolve => setTimeout(resolve, 60));
+        expect(workspace.getUndoStack().length).toBe(action === 'escape' ? 0 : 1);
+        if (action !== 'escape') {
+          workspace.undo(false);
+          expect(field.getValue()).toBe(12);
+          workspace.undo(true);
+          expect(field.getValue()).toBe(73);
+        }
+      } finally {
+        openingFields.dispose();
+        lease.release();
+        expect(Blockly.Events.isEnabled()).toBeTrue();
+        expect(workspace.getInjectionDiv().hasAttribute('data-blockly-opening-edit')).toBeFalse();
+        expect(Blockly.WidgetDiv.isVisible()).toBeFalse();
+      }
+    });
+  }
 
   it('updates only native literals in place and performs a full load for rollback and reopen', async () => {
     const lease = gate.acquire(), events = Blockly.Events.isEnabled();
