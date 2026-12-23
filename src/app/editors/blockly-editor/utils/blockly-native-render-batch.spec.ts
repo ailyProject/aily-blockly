@@ -44,6 +44,21 @@ describe('native fragment ancestor rendering', () => {
     expect(leaf.getParent()).toBe(root);
   });
 
+  it('indexes the last fragment before the native append timer can run', () => {
+    const batch = new BlocklyLoadConnections();
+    const root = Blockly.serialization.blocks.appendInternal({
+      type: 'fragment_parent', inputs: { VALUE: { block: { type: 'fragment_value' } } },
+    }, workspace) as Blockly.BlockSvg;
+    batch.afterAppend(root);
+    Blockly.renderManagement.triggerQueuedRenders(workspace);
+    const input = root.getInput('VALUE')!.connection as Blockly.RenderedConnection;
+    const output = input.targetBlock()!.outputConnection!;
+    expect(input.neighbours(3)).not.toContain(output);
+    batch.finish();
+    expect(input.neighbours(3)).toContain(output);
+    expect(Object.hasOwn(root, 'setConnectionTracking')).toBeFalse();
+  });
+
   it('retains an extension installed after a pending tracking request, including cancellation and disposal', () => {
     const batch = new BlocklyLoadConnections();
     const removed = workspace.newBlock('fragment_value');

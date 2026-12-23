@@ -1,5 +1,6 @@
 import { canonicalProjectJsonStringify, cloneBlocklyJson } from '@domain/project/project-document/public-api';
-import { Injectable, NgZone } from '@angular/core';
+import type { BlocklyOpeningPreview } from '../utils/blockly-opening-preview';
+import { Injectable, NgZone, signal } from '@angular/core';
 import { BehaviorSubject, Subject, debounceTime, filter, firstValueFrom, fromEvent, map, switchMap, take, takeUntil, timer } from 'rxjs';
 import * as Blockly from 'blockly';
 import { loadBlocklyWorkspace, isBlocklyWorkspaceInteracting } from '../utils/blockly-performance';
@@ -320,6 +321,7 @@ export class BlocklyService {
   private libraryLoadQueue: Promise<void> = Promise.resolve();
   private libraryLoadEpoch = 0;
   private failedLibraryLoads = new Map<string, FailedBlocklyLibraryRuntime | FailedBlocklyLibraryInstallation>();
+  readonly openingPreview = signal<BlocklyOpeningPreview | undefined>(undefined);
   private readonly missingLibraryProjectPreviewSubject = new BehaviorSubject<string | null>(null);
   readonly missingLibraryProjectPreview$ = this.missingLibraryProjectPreviewSubject.asObservable();
   private missingLibraryProjectPreview?: { url: string; releaseInput: () => void };
@@ -1081,16 +1083,16 @@ export class BlocklyService {
   /** Initial opens can yield while the existing edit lease fences incomplete
    * topology. Publish readiness only after complete native readback. */
   async loadProjectDocumentForOpen(document: BlocklyProjectDocument, owner: BlocklyWorkspaceEditLease,
-    assertCurrent: () => void, preserveBoardSelections = false): Promise<void> {
+    assertCurrent: () => void, preserveBoardSelections = false, onLayout?: () => void): Promise<void> {
     if (preserveBoardSelections) rememberSavedBoardSelections(this.workspace, document);
     else forgetSavedBoardSelections(this.workspace);
-    return this.loadProjectDocumentSettled(document, owner, assertCurrent);
+    return this.loadProjectDocumentSettled(document, owner, assertCurrent, undefined, undefined, onLayout);
   }
 
   /** Open/rebuild/recovery share one completion boundary; no partial native
    * projection is persisted or announced while core comments are settling. */
   async loadProjectDocumentSettled(document: BlocklyProjectDocument, owner: BlocklyWorkspaceEditLease,
-    assertCurrent: () => void, rootOrder?: readonly string[], previous?: BlocklyProjectDocument): Promise<void> {
+    assertCurrent: () => void, rootOrder?: readonly string[], previous?: BlocklyProjectDocument, onLayout?: () => void): Promise<void> {
     const workspace = this.workspace;
     const check = () => { assertCurrent(); owner.assertCurrent(); };
     check();
@@ -1161,6 +1163,9 @@ export class BlocklyService {
       // The canvas is mounted again now. Restore the saved zoom/pan before
       // yielding a paint; otherwise large projects flash at the default scale.
       this.restoreWorkspaceViewState(this.getActivePage()?.viewState);
+      // Reveal the laid-out page under the existing edit lease. The remaining
+      // reference and readback checks still own the readiness decision.
+      if (onLayout) { check(); onLayout(); }
       // Yield after complete geometry, before collecting the page's
       // reference contracts. The caller still holds the input/transaction lease.
       await yieldToBrowser();

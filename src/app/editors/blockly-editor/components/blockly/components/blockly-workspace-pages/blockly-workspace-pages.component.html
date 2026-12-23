@@ -73,6 +73,38 @@
       </div>
     </ng-template>
     <div class="blocklyBox" data-onboarding="blockly-workspace" #blocklyDiv></div>
+    @if (openingPreview?.(); as preview) {
+      <section class="project-opening-preview" [attr.aria-label]="preview.title">
+        <div class="saved-outline">
+          <header>
+            <i class="fa-light fa-file-code" aria-hidden="true"></i>
+            <strong>{{ preview.title }}</strong>
+            <span>{{ preview.page }} · {{ preview.count }} {{ 'BLOCKLY_FUNCTION_VIEW.BLOCKS' | translate }}</span>
+          </header>
+          <div class="outline-status"><i class="fa-light fa-lock" aria-hidden="true"></i>
+            {{ 'MAIN_WINDOW.PROJECT_LOADING' | translate }}
+          </div>
+          @for (group of preview.roots; track $index) {
+            <details [open]="$first">
+              <summary>
+                @if (entryBlockLabel(group.type); as label) { {{ label | translate }} }
+                @else { {{ group.type }} }
+                <span>{{ group.count }} {{ 'BLOCKLY_FUNCTION_VIEW.BLOCKS' | translate }}</span>
+              </summary>
+              @for (row of group.rows; track $index) {
+                <div class="outline-row" [style.padding-inline-start.px]="18 + row.depth * 15">
+                  <code>{{ row.type }}</code>
+                  @if (row.name) { <bdi>{{ row.name }}</bdi> }
+                </div>
+              }
+              @if (group.count > group.rows.length) {
+                <div class="outline-row">…</div>
+              }
+            </details>
+          }
+        </div>
+      </section>
+    }
     @if (missingLibraryProjectPreview$ | async; as preview) {
       <section class="workspace-preview" aria-label="可加载积木的只读预览">
         <div class="workspace-preview__label">可加载的积木（只读）</div>

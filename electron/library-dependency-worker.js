@@ -6,7 +6,7 @@ async function run(request) {
   const { createHash } = require('node:crypto');
   const hash = bytes => createHash('sha256').update(bytes).digest('hex');
   const hiddenLockPath = 'node_modules/.package-lock.json';
-  let writtenHiddenLock;
+  let writtenHiddenLock, writtenPackageLock;
   const checkpoint = async (locations, writes) => {
     if (!request.environmentCheckpoint) return;
     const token = require('node:crypto').randomUUID();
@@ -35,15 +35,15 @@ async function run(request) {
         await checkpoint([], { [relative]: content });
         const result = await write.call(promises, file, bytes, ...args);
         if (relative === hiddenLockPath) writtenHiddenLock = hash(bytes);
+        if (relative === 'package-lock.json') writtenPackageLock = hash(bytes);
         return result;
       }
       return write.call(promises, file, bytes, ...args);
     };
   }
-  if (request.materializeSources) {
+  async function prepareSources(manifest, hiddenLockSha256 = request.hiddenLockSha256) {
     const fs = require('node:fs');
     const { collectLibraryPackages, extractLibrarySourceArchive, createLibrarySourceFingerprint } = require(request.preprocessPath);
-    const manifest = request.manifest;
     const dependencies = Object.assign({}, ...['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'].map(field => manifest[field]));
     const libraries = collectLibraryPackages(dependencies, process.cwd());
     // History binds the canonical files exactly. The compiler can read
@@ -77,13 +77,13 @@ async function run(request) {
     // Without renewing this exact hidden lock, Arborist discards the registry
     // integrity of just-installed packages and offers to unpack them again.
     // Canonical package-lock.json is unaffected.
-    if (expansions.length && request.hiddenLockSha256) {
+    if (expansions.length && hiddenLockSha256) {
       const stat = fs.lstatSync(hiddenLockPath, { throwIfNoEntry: false });
       if (stat?.isFile() && stat.nlink === 1 && !fs.lstatSync('node_modules').isSymbolicLink()) {
         const fd = fs.openSync(hiddenLockPath, fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW || 0));
         try {
           const bound = fs.fstatSync(fd);
-          if (bound.dev === stat.dev && bound.ino === stat.ino && hash(fs.readFileSync(fd)) === request.hiddenLockSha256) {
+          if (bound.dev === stat.dev && bound.ino === stat.ino && hash(fs.readFileSync(fd)) === hiddenLockSha256) {
             const latestExpansion = Math.max(...expansions.map(library => fs.statSync(library.packagePath).mtimeMs));
             fs.futimesSync(fd, bound.atime, new Date(Math.max(Date.now(), Math.ceil(latestExpansion))));
           }
@@ -92,9 +92,10 @@ async function run(request) {
     }
     return { manifest };
   }
+  if (request.materializeSources) return prepareSources(request.manifest);
   const Arborist = require(path.join(request.npmRoot, 'node_modules/@npmcli/arborist'));
   const npa = require(path.join(request.npmRoot, 'node_modules/npm-package-arg'));
-  if (request.reconcileOnly && !request.save && !request.add?.length && !request.remove?.length && !request.install?.length) {
+  if (request.reconcileOnly && !request.freshInstall && !request.save && !request.add?.length && !request.remove?.length && !request.install?.length) {
     const manifest = await readUnchangedDependencyTree(Arborist, npa);
     if (manifest) return { manifest, unchanged: true };
   }
@@ -105,12 +106,16 @@ async function run(request) {
   const npm = new Npm({ argv: ['install', '--no-audit', '--no-fund', '--foreground-scripts'] });
   try {
     await npm.load();
+    // On an empty project npm can install and write its own matching lock
+    // from one ideal tree. A package-lock-only request must never install.
+    const fresh = request.freshInstall && request.environmentCheckpoint && request.reconcileOnly
+      && !request.save && !npm.flatOptions.dryRun && npm.flatOptions.packageLock !== false;
     const additions = new Map((request.add || []).map(spec => [npa(spec).name, spec]));
     for (const spec of request.install || []) additions.set(npa(spec).name, spec);
     let options = { ...npm.flatOptions, ...request.options, path: process.cwd(),
       global: false, workspaces: false, audit: false, fund: false,
       ...(request.reconcileOnly ? { forceActual: true } : {}),
-      add: [...additions.values()], rm: (request.remove || []).filter(name => !additions.has(name)), save: request.save === true,
+      add: [...additions.values()], rm: (request.remove || []).filter(name => !additions.has(name)), save: request.save === true || !!fresh,
       savePrefix: '', packageLockOnly: request.save === true, foregroundScripts: true,
       // Managed changes promise a bounded filesystem mutation set. Arbitrary
       // lifecycle scripts cannot participate in that promise; source expansion
@@ -185,6 +190,20 @@ async function run(request) {
         const spec = manifest[field]?.[name];
         if (spec && node?.version && npa.resolve(name, spec).registry) manifest[field][name] = node.version;
       }
+    }
+    if (fresh) {
+      const fs = require('node:fs');
+      // Bind preparation to npm's checkpointed bytes, including the interval
+      // between writing the root lock and the hidden lock.
+      const verifyLock = () => {
+        if (!writtenPackageLock || hash(fs.readFileSync('package-lock.json')) !== writtenPackageLock) {
+          throw new Error('Dependency lock changed while preparing library sources.');
+        }
+      };
+      verifyLock();
+      await prepareSources(request.freshInstall, writtenHiddenLock);
+      verifyLock();
+      return { manifest, preparedLock: writtenPackageLock };
     }
     const verifiedBlocklyLibraryManifests = {};
     for (const name of request.verifyBlocklyLibraries || []) {

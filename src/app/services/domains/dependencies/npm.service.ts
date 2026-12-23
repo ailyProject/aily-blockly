@@ -2437,12 +2437,20 @@ export class NpmService {
     // 修复项目依赖时仍按当前项目 devmode 选择仓库，避免混装两类板包。
     this.invalidateCloudDependencyInventory(session);
     let installFailure: unknown;
+    let sourcesPrepared = false;
+    let publicationFailed = false;
     try {
       if (managedBlockly) {
         const host = window['libraryDependencies'];
         if (host?.environmentVersion !== 2 || typeof host.reconcile !== 'function') throw new Error('The matching dependency environment publisher is unavailable.');
         const registry = this.configService.getNpmRegistryForProject(projectPackageJson);
-        await host.reconcile(projectPath, { options: registry ? { '@aily-project:registry': registry } : {} });
+        const result = await host.reconcile(projectPath, { options: registry ? { '@aily-project:registry': registry } : {} });
+        if (result?.environment && (result.environment.status !== 'completed' || !result.environment.current)) {
+          throw new Error('项目依赖在安装期间发生变化，请检查依赖后重试。');
+        }
+        // This receipt only covers this call. Reopens, old hosts, cloud source
+        // inventories and failed installs must still perform their own check.
+        sourcesPrepared = result?.sourcesPrepared === true && !this.isCloudBuild(projectPath);
       } else {
         const result = await this.cmdService.runAsync(this.configService.withProjectNpmRegistry('npm install', projectPackageJson),
           projectPath, true, true, session);
@@ -2450,12 +2458,15 @@ export class NpmService {
       }
     } catch (error) {
       installFailure = error;
+      publicationFailed = managedBlockly;
     }
     this.assertDependencySession(session);
 
     const installedAfterAttempt = await this.installedOk(projectPath, session, inventory, managedBlockly);
     this.assertDependencySession(session);
-    if (!installedAfterAttempt) {
+    // A rejected publication can leave matching package versions on disk,
+    // for example when an external lock edit prevents automatic rollback.
+    if (publicationFailed || !installedAfterAttempt) {
       const detail = projectDependencyInstallDiagnostic(installFailure) || 'npm install 执行完成但依赖检查未通过';
       if (options?.onProjectInstallFailure) {
         options.onProjectInstallFailure(detail, 'install');
@@ -2478,7 +2489,7 @@ export class NpmService {
       return false;
     }
 
-    if (!(await this.ensureCoderDependencyLibrarySources(projectPath, options, session, inventory.value))) {
+    if (!sourcesPrepared && !(await this.ensureCoderDependencyLibrarySources(projectPath, options, session, inventory.value))) {
       return false;
     }
     this.assertDependencySession(session);

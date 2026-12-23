@@ -130,8 +130,9 @@ function npmFixture(
   version = actualVersion(),
   installed = false,
   coder = false,
+  registry = "https://registry.invalid/owned",
 ) {
-  const calls = [],
+  const calls = [], notices = [],
     window = { fs: { readFileSync: () => '{"devmode":"arduino"}' }, path };
   if (version !== null)
     window.libraryDependencies = {
@@ -143,12 +144,19 @@ function npmFixture(
     };
   const run = load(
     actualDeclaration(files.npm, "installProjectDependencies", true),
-    { window, setTimeout() {} },
+    { window, setTimeout(callback) { callback(); },
+      projectDependencyInstallDiagnostic: load(actualDeclaration(
+        "src/app/utils/project-dependency-diagnostic.utils.ts", "projectDependencyInstallDiagnostic",
+      ), { URL }) },
   );
   const service = {
+    application: { updateNotice: notice => notices.push(notice) },
+    translate: { instant: key => key },
+    isCloudBuild: () => false,
+    isDependencySessionCurrent: () => true,
     configService: {
       isCoderProduct: () => coder,
-      getNpmRegistryForProject: () => "https://registry.invalid/owned",
+      getNpmRegistryForProject: () => registry,
     },
     installedOk: async () => installed,
     assertDependencySession() {},
@@ -169,6 +177,8 @@ function npmFixture(
   return {
     calls,
     window,
+    notices,
+    install: run.bind(service),
     run: () =>
       run.call(service, "exact-project", undefined, { original: "load-owner" }),
   };
@@ -189,7 +199,9 @@ test("NpmService actual Blockly install method delegates once to the current env
 test("NpmService rejects old/missing capability and never runs a raw mutation fallback", async () => {
   for (const version of [1, null]) {
     const f = npmFixture(version);
-    await assert.rejects(f.run(), /publisher is unavailable/);
+    assert.equal(await f.run(), false);
+    assert.deepEqual(f.notices.map(n => n.state), ["doing", "error"]);
+    assert.match(f.notices.at(-1).detail, /publisher is unavailable/);
     assert.deepEqual(f.calls, []);
   }
 });
@@ -209,8 +221,10 @@ test("already installed and Coder dependency paths retain their existing lightwe
 });
 
 function editorFixture(version = actualVersion(), installed = false) {
-  const calls = [],
-    warnings = [],
+  // Drive the actual renderer preparation through the actual install
+  // method. A stub returning true would bypass the entire admission check.
+  const { calls, window, notices, install } = npmFixture(version, installed, false, "");
+  const warnings = [],
     checkpoint = Error(
       "after dependency admission; no renderer loading executed",
     );
@@ -218,17 +232,9 @@ function editorFixture(version = actualVersion(), installed = false) {
     name: "fixture",
     dependencies: { "@aily-project/board-test": "1.0.0" },
   };
-  const window = {};
-  if (version !== null)
-    window.libraryDependencies = {
-      environmentVersion: version,
-      async reconcile(project, request) {
-        calls.push(["reconcile", project, JSON.parse(JSON.stringify(request))]);
-        installed = true;
-      },
-    };
   const run = load(actualDeclaration(files.editor, "prepareProject", true), {
     window,
+    ReportedProjectDependencyError: class extends Error {},
     setTimeout() {},
     normalizeProjectMode: () => "arduino",
     console: { warn: (...args) => warnings.push(args), error() {} },
@@ -236,6 +242,9 @@ function editorFixture(version = actualVersion(), installed = false) {
   const service = {
     stopPackageJsonDependencyWatch() {},
     clearProjectLoadedCodeRefreshTimer() {},
+    restoreSavedLibrariesForOpen: async () => false,
+    blocklyService: {},
+    noticeService: { update: notice => notices.push(notice) },
     projectService: {
       discardLibraryChanges: async () => {},
       addRecentlyProject() {},
@@ -255,8 +264,7 @@ function editorFixture(version = actualVersion(), installed = false) {
     applyProjectPackageJson() {},
     getDeclaredBlocklyLibraryDependencies: () => [],
     npmService: {
-      ensureProjectDependenciesInstalled: async () => true,
-      installedOk: async () => installed,
+      ensureProjectDependenciesInstalled: install,
     },
     readProjectPackageJson: () => manifest,
     getMissingDeclaredDependencies: () => ["@aily-project/board-test"],
@@ -267,6 +275,7 @@ function editorFixture(version = actualVersion(), installed = false) {
   return {
     calls,
     warnings,
+    notices,
     window,
     checkpoint,
     run: () => run.call(service, "exact-project", {}, () => {}),
@@ -281,14 +290,17 @@ test("Blockly editor actual preparation admits Main version 2 before proceeding 
 test("Blockly editor old/missing capability cannot mutate dependencies or silently continue with missing board dependencies", async () => {
   for (const version of [1, null]) {
     const f = editorFixture(version);
-    await assert.rejects(f.run(), /项目依赖不完整/);
+    await assert.rejects(f.run(), /项目依赖安装未完成/);
     assert.deepEqual(f.calls, []);
-    assert.match(String(f.warnings[0]?.[1]), /publisher is unavailable/);
+    assert.deepEqual(f.notices.map(n => n.state), ["doing", "error"]);
+    assert.match(f.notices.at(-1).detail, /publisher is unavailable/);
   }
 });
 test("Blockly editor already-installed path does not read a dependency mutation capability", async () => {
   const f = editorFixture(null, true);
-  Object.defineProperty(f.window, "libraryDependencies", {
+  // The namespace is shared with readonly recovery. Neither the mutation
+  // capability nor the mutator itself may be requested on a clean reopen.
+  f.window.libraryDependencies = new Proxy({}, {
     get() {
       assert.fail("No install is needed");
     },

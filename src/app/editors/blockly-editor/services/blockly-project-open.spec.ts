@@ -138,9 +138,18 @@ describe('cooperative project opening', () => {
     const project = documentWith(1050);
     project.pages[0].viewState = { scale: 1, scrollX: 0, scrollY: 0 };
     try {
-      const load = service.loadProjectDocumentForOpen(project, lease, () => {});
+      const reveal = jasmine.createSpy('reveal').and.callFake(() => {
+        expect(workspace.getCanvas().isConnected).toBeTrue();
+        expect(workspace.getBlockById('step1049')).toBeTruthy();
+        expect(gate.blocked).toBeTrue();
+        expect(() => gate.acquire()).toThrowError(/正在应用更改/);
+        expect(hydrated).not.toHaveBeenCalled();
+        expect(published).not.toHaveBeenCalled();
+      });
+      const load = service.loadProjectDocumentForOpen(project, lease, () => {}, false, reveal);
       if (change) await expectAsync(load).toBeRejectedWithError(/page changed/);
       else await load;
+      expect(reveal).toHaveBeenCalledTimes(1);
       expect(contracts.remember).toHaveBeenCalledTimes(1);
       expect(hydrated).toHaveBeenCalledTimes(change ? 0 : 1);
       expect(published).toHaveBeenCalledTimes(change ? 0 : 1);

@@ -40,6 +40,7 @@ import { createBrowserFrameBudget } from '@shared/public-api';
 import { projectResourceGc } from './services/project-resource-gc.service';
 import { BlocklyGeneratorRuntimeService } from './services/blockly-generator-runtime.service';
 import { isBuildWorkspaceBusyError } from './services/generated-code-artifacts';
+import { describeSavedBlocks } from './utils/blockly-opening-preview';
 import { canTransferProjectAbi } from './utils/project-abi-transfer';
 import { assertKnownMissingLibraryRecoverySources, installMissingLibrariesManaged, type MissingLibraryInstall } from './services/missing-project-libraries';
 import { readManagedLibraryEnvironment } from '../../services/domains/project/project-managed-library-environment';
@@ -115,6 +116,12 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
   private isolatedPreviewDocument?: BlocklyProjectDocument;
   private isolatedPreviewAbi?: string;
   private releaseIsolatedLibraryRepair?: () => void;
+  private openingRead?: {
+    session: ProjectDependencySession;
+    owner: () => void;
+    saved?: { text: string; abi: unknown };
+    close: () => void;
+  };
   private projectLoadSequence = 0;
   private projectRouteSubscription: Subscription | null = null;
 
@@ -154,6 +161,7 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
 
   ngOnInit(): void {
     this.projectRouteSubscription = this.activatedRoute.queryParams.subscribe(async (params) => {
+      this.openingRead?.close();
       const sequence = ++this.projectLoadSequence;
       if (params['path']) {
         const requestedProjectPath = params['path'];
@@ -294,6 +302,7 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.openingRead?.close();
     this.releaseIsolatedLibraryRepair?.();
     this.releasePreprocessSaveGuard?.();
     this.releasePreprocessSaveGuard = undefined;
@@ -317,6 +326,47 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
     projectDataRuntime.reset();
   }
 
+  /** Read the saved ABI in parallel with the dependency worker. This read
+   * has no publication authority. Recovery and a fresh disk read still decide
+   * which bytes to open and only identical bytes can reuse the parsed object. */
+  private startOpeningRead(projectPath: string, title: string, session: ProjectDependencySession, check: () => void): void {
+    this.openingRead?.close();
+    const display = this.blocklyService.openingPreview;
+    const controller = new AbortController();
+    const close = () => {
+      clearTimeout(timer);
+      session.signal.removeEventListener('abort', close);
+      controller.abort();
+      if (this.openingRead === read) {
+        this.openingRead = undefined;
+        display.set(undefined);
+      }
+    };
+    const read: NonNullable<BlocklyEditorComponent['openingRead']> = { session, owner: check, close };
+    this.openingRead = read;
+    session.signal.addEventListener('abort', close, { once: true });
+    // Avoid flashing an outline on a quick reopen. Late or malformed reads
+    // cannot replace another project or change its normal recovery path.
+    let mayDisplay = false;
+    const show = () => {
+      if (!read.saved || this.openingRead !== read || !mayDisplay) return;
+      try {
+        check();
+        display.set(describeSavedBlocks(read.saved.abi, title));
+      } catch { close(); }
+    };
+    const timer = setTimeout(() => { mayDisplay = true; show(); }, 320);
+    void (async () => {
+      const text = await this.electronService.readFileAsync(this.electronService.pathJoin(projectPath, 'project.abi'));
+      if (this.openingRead !== read) return;
+      check();
+      const abi = await this.parseProjectAbiContent(text, controller.signal);
+      if (this.openingRead !== read) return;
+      read.saved = { text, abi };
+      show();
+    })().catch(close);
+  }
+
   async loadProject(projectPath, assertCurrent: () => void = () => {}) {
     // A direct renderer refresh can reach this route before stored cloud
     // preferences and their login state have settled.
@@ -331,6 +381,7 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
     try {
       await this.projectService.runProjectDependencyTask(session, () => this.prepareProject(projectPath, session, assertSession, onRetryInstall));
     } finally {
+      if (this.openingRead?.owner === assertSession) this.openingRead.close();
       this.projectService.finishProjectDependencyPreparation(session);
     }
   }
@@ -393,6 +444,9 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
     const hasMissingLocalLibrary = [...this.getDeclaredBlocklyLibraryDependencies(packageJson)]
       .some(([name, version]) => version.startsWith('file:')
         && !this.isBlocklyLibraryPackageReady(projectPath, name));
+    if (!libraryWritesDeferred && !hasMissingLocalLibrary && this.blocklyService.openingPreview) {
+      this.startOpeningRead(projectPath, packageJson.nickname || packageJson.name, session, assertCurrent);
+    }
     const host = window['libraryDependencies'];
     let npmFailure: { detail: string; stage: 'install' | 'sources' } | undefined;
     const dependenciesInstalled = hasMissingLocalLibrary ? false : libraryWritesDeferred
@@ -403,6 +457,7 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
         onProjectInstallFailure: (detail, stage) => { npmFailure = { detail, stage }; },
       }, session);
     assertCurrent();
+    if (!dependenciesInstalled && this.openingRead?.session === session) this.openingRead.close();
     const isolatedLibraries = new Map<string, BlocklyLibraryInstallFailure>();
     this.isolatedLibraryInstallFailures = isolatedLibraries;
     this.isolatedPreviewDocument = undefined;
@@ -583,9 +638,13 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
     } = await this.loadProjectAbiDocument(projectPath, assertCurrent, session.signal);
     assertCurrent();
 
+    if (this.openingRead?.session === session && (recoveredOperation || usedBoardTemplateAbi || this.openingRead.saved?.text !== diskText)) {
+      this.openingRead.close();
+    }
     const missingProjectLibraries = this.getMissingProjectLibraries(projectPath, packageJson, projectDocument)
       .filter(lib => !isolatedLibraries.has(lib.name));
     if (missingProjectLibraries.length > 0) {
+      if (this.openingRead?.session === session) this.openingRead.close();
       const restored = await this.restoreMissingProjectLibraries(projectPath, missingProjectLibraries, session);
       assertCurrent();
       if (!restored) {
@@ -616,13 +675,18 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
         `积木定义缺失：${missingBlockDefinitions.join(', ')}。已加载可用工具箱；请恢复对应积木库后重新打开项目。`,
       );
     }
+    const revealCanvas = () => {
+      if (this.openingRead?.session === session) this.openingRead.close();
+    };
     const loadLease = this.blocklyService.acquireWorkspaceEditLease();
     try {
       await this.ngZone.runOutsideAngular(() =>
         this.blocklyService.loadProjectDocumentForOpen(projectDocument, loadLease, () => {
           assertCurrent();
           this.projectService.markBlocklyLoadProgress(projectPath);
-        }, this.projectService.isCloudBuild()));
+        }, this.projectService.isCloudBuild(), revealCanvas));
+      assertCurrent();
+      revealCanvas();
       // Comments settle after rendering. Keep queued pointer/keyboard input out
       // of this frame gap: a drag can detach a child before /roots admission.
       await this.waitForNextFrame(session.signal);
@@ -1054,7 +1118,9 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
     }
     let abiContent = savedAbi ?? derivedAbi ?? await this.electronService.readFileAsync(abiPath);
     assertCurrent();
-    let projectAbi = await this.parseProjectAbiContent(abiContent, signal);
+    const prefetched = this.openingRead?.session.signal === signal ? this.openingRead?.saved : undefined;
+    let projectAbi = prefetched && prefetched.text === abiContent
+      ? prefetched.abi : await this.parseProjectAbiContent(abiContent, signal);
     assertCurrent();
     let diskText = abiContent;
     let normalization: DeferredProjectDataNormalization | undefined;

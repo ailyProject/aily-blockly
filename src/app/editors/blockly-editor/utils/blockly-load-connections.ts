@@ -30,6 +30,10 @@ export class BlocklyLoadConnections {
         !Object.isExtensible(block)) return;
     block.setConnectionTracking = this.defer;
     this.installed.add(block);
+    // appendInternal already scheduled tracking for this root. Its timer
+    // may run after the last fragment has drawn and the edit lease ends.
+    // Register it now so finish() can index it even on a timer-free frame.
+    this.pending.add(block);
   }
 
   finish() {

@@ -43,6 +43,31 @@
   min-width: 0;
 }
 
+.project-opening-preview {
+  position: absolute;
+  z-index: 3;
+  inset: 0;
+  overflow: auto;
+  background: var(--aily-bg-primary);
+  color: var(--aily-text-primary);
+  font-size: 13px;
+  overscroll-behavior: contain;
+
+  .saved-outline { max-width: 660px; margin: 4vh auto; padding: 0 24px; }
+  header { display: flex; align-items: center; gap: 10px; font-size: 16px; }
+  strong, .outline-row { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  span { white-space: nowrap; font-size: 12px; color: var(--aily-text-secondary); }
+  header span { margin-inline-start: auto; }
+  .outline-status { margin: 10px 0 18px; color: var(--aily-text-secondary); }
+  .outline-status i { margin-inline-end: 6px; }
+  details { border-top: 1px solid var(--aily-border-secondary); padding-block: 6px; }
+  summary { cursor: pointer; line-height: 32px; overflow-wrap: anywhere; }
+  summary span { float: right; }
+  .outline-row { line-height: 24px; border-inline-start: 1px solid var(--aily-border-secondary); margin-inline-start: 5px; }
+  code { font-size: 12px; color: var(--aily-text-secondary); }
+  bdi { margin-inline-start: 10px; }
+}
+
 .workspace-preview {
   position: absolute;
   z-index: 3;
