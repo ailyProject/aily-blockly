@@ -14,9 +14,16 @@ export function hasNativeTextMeasurement(field: Blockly.Field): boolean {
     (!(field instanceof Blockly.FieldDropdown) || typeof (field as any).selectedOption?.[0] === 'string');
 }
 
-function displayText(field: Blockly.Field, block: Blockly.BlockSvg): string {
+/** Native images have a fixed size from construction, independent of the
+ * file, its loading state or a click handler. Custom subclasses stay eager. */
+export function fixedImage(field: Blockly.Field): boolean {
+  return field.constructor === Blockly.FieldImage && !Object.hasOwn(field, 'getSize') &&
+    !Object.hasOwn(field, 'render_') && !Object.hasOwn(field, 'updateSize_');
+}
+
+function displayText(field: Blockly.Field, block: Blockly.BlockSvg, sample = field): string {
   const display = (field as any).getDisplayText_() as string;
-  const arrow = field instanceof Blockly.FieldDropdown ? (field as any).arrow?.textContent || '' : '';
+  const arrow = sample instanceof Blockly.FieldDropdown ? (sample as any).arrow?.textContent || '' : '';
   return block.RTL ? arrow + display : display + arrow;
 }
 
@@ -26,6 +33,7 @@ interface Measurement {
   size: string;
   weight: string;
   family: string;
+  width?: number;
 }
 
 /** Store font data, never a live CSSStyleDeclaration or a global Blockly cache,
@@ -83,6 +91,7 @@ export class BlocklyTextMeasurements {
     const group = this.byBlock.get(block);
     let i = 0;
     for (const input of block.inputList) for (const field of input.fieldRow) {
+      if (fixedImage(field)) continue;
       const measurement = group?.[i++];
       const text = (field as any).textElement_ as SVGTextElement | null;
       if (!measurement?.size || !text || measurement.className !== (text.getAttribute('class') || '') ||
@@ -91,15 +100,51 @@ export class BlocklyTextMeasurements {
     return true;
   }
 
+  /** Use the actual sample's CSS, arrow and Blockly width function. No
+   * font arithmetic or assumption about equal-length strings is needed. */
+  measureRow(block: Blockly.BlockSvg, sample: Blockly.BlockSvg) {
+    const styles = this.byBlock.get(sample);
+    const row: Measurement[] = [];
+    let i = 0;
+    for (let j = 0; j < block.inputList.length; j++) {
+      const fields = block.inputList[j].fieldRow;
+      for (let k = 0; k < fields.length; k++) {
+        if (fixedImage(fields[k])) continue;
+        const style = styles?.[i++];
+        if (!style?.size) return;
+        const source = sample.inputList[j].fieldRow[k];
+        if (!source || source.constructor !== fields[k].constructor) return;
+        const content = displayText(fields[k], block, source);
+        const key = content + '\n' + style.className;
+        let m = this.widths.get(key);
+        if (!m) {
+          m = {...style, content, width: undefined};
+          this.widths.set(key, m);
+        }
+        if (m.width === undefined) m.width = primeMeasurement(this.probe, m);
+        row.push(m);
+      }
+    }
+    return {widths: row.map(m => m.width!), prime: makePrimer(this.probe, row)};
+  }
+
   /** Call only inside a synchronous startTextWidthCache / stopTextWidthCache pair. */
   prime(block?: Blockly.BlockSvg): void {
-    for (const measurement of block ? this.byBlock.get(block) ?? [] : this.widths.values()) {
-      if (!measurement.size) continue;
-      this.probe.textContent = measurement.content;
-      this.probe.setAttribute('class', measurement.className);
-      Blockly.utils.dom.getFastTextWidthWithSizeString(this.probe, measurement.size, measurement.weight, measurement.family);
+    for (const m of block ? this.byBlock.get(block) ?? [] : this.widths.values()) {
+      if (m.size) primeMeasurement(this.probe, m);
     }
   }
+}
+
+function primeMeasurement(probe: SVGTextElement, m: Measurement) {
+  probe.textContent = m.content;
+  probe.setAttribute('class', m.className);
+  return Blockly.utils.dom.getFastTextWidthWithSizeString(probe, m.size, m.weight, m.family);
+}
+
+// Do not capture the loader, the sample block or its workspace-wide maps.
+function makePrimer(probe: SVGTextElement, samples: Measurement[]) {
+  return () => { for (const m of samples) primeMeasurement(probe, m); };
 }
 
 export function primeBlocklyTextWidths(workspace: Blockly.WorkspaceSvg): void {

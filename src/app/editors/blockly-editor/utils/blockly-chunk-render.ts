@@ -2,7 +2,8 @@ import * as Blockly from 'blockly';
 import { AilyIcon, getBlockDefinition } from '../components/blockly/renderer/aily-icon/acon';
 import { Renderer as AilyThrasos } from '../components/blockly/renderer/aily-thrasos/renderer';
 import { Renderer as AilyZelos } from '../components/blockly/renderer/aily-zelos/renderer';
-import { BlocklyTextMeasurements, hasNativeTextMeasurement } from './blockly-text-measurement';
+import type { BlocklyViewportRows } from './blockly-viewport-rows';
+import { BlocklyTextMeasurements, fixedImage, hasNativeTextMeasurement } from './blockly-text-measurement';
 
 const renderers = new Set<Function>([Blockly.thrasos.Renderer, Blockly.zelos.Renderer, AilyThrasos, AilyZelos]);
 const native = Blockly.BlockSvg.prototype;
@@ -16,13 +17,22 @@ interface Drawn {
   reused: boolean;
 }
 
-/** Only ordinary value inputs and statement rows. A statement container also
- * measures the whole stack below an input; let Blockly do that on release.
- * In these renderers a next connection contributes to width only if the
- * block ALSO has an output. Connections are always tightened on release. */
-function canDraw(block: Blockly.BlockSvg): boolean {
+/** Every row contributing to the size of an input must have a known
+ * layout, including the entire following chain of a statement input. */
+function inputsReady(block: Blockly.BlockSvg, ready: (child: Blockly.BlockSvg) => boolean) {
+  for (const input of block.inputList) {
+    let child = input.connection?.targetBlock() as Blockly.BlockSvg | null;
+    while (child) {
+      if (!ready(child)) return false;
+      child = child.getNextBlock();
+    }
+  }
+  return true;
+}
+
+function canDraw(block: Blockly.BlockSvg, rows?: BlocklyViewportRows): boolean {
   if (block.constructor !== Blockly.BlockSvg || !block.initialized || block.isDisposed() ||
-      !Object.isExtensible(block) || block.statementInputCount || (block.outputConnection && block.nextConnection) ||
+      !Object.isExtensible(block) || (block.statementInputCount && !rows?.manages(block)) || (block.outputConnection && block.nextConnection) ||
       block.renderEfficiently !== render || block.queueRender !== queue ||
       Object.hasOwn(block, 'queueRender') || Object.hasOwn(block, 'renderEfficiently') ||
       block.tightenChildrenEfficiently !== native.tightenChildrenEfficiently ||
@@ -30,7 +40,7 @@ function canDraw(block: Blockly.BlockSvg): boolean {
       block.addIcon !== native.addIcon || block.isCollapsed() || !block.isEnabled() ||
       block.getIcons().some(icon => icon.constructor !== AilyIcon)) return false;
   return block.inputList.every(input => input.isVisible() &&
-    input.fieldRow.every(field => hasNativeTextMeasurement(field) && field.isVisible()));
+    input.fieldRow.every(field => (hasNativeTextMeasurement(field) || (rows && fixedImage(field))) && field.isVisible()));
 }
 
 /** A synchronous check independent of Blockly events (disabled during load).
@@ -69,6 +79,7 @@ export async function releaseChunkedBlocklyRender(
   release: () => void,
   checkpoint: () => Promise<void>,
   placeholder?: Comment,
+  rows?: BlocklyViewportRows,
 ): Promise<void> {
   const canvas = workspace.getCanvas();
   const display = canvas.style.getPropertyValue('display');
@@ -92,7 +103,8 @@ export async function releaseChunkedBlocklyRender(
     mount,
     defer(block: Blockly.BlockSvg) {
       const svg = block.getSvgRoot();
-      if (svg.parentNode === canvas && block.getParent() && canDraw(block)) staged.appendChild(svg);
+      if ((svg.parentNode === canvas || (!svg.parentNode && rows?.missingFields(block))) &&
+          block.getParent() && canDraw(block, rows)) staged.appendChild(svg);
     },
   } : undefined;
   let complete = false;
@@ -115,6 +127,7 @@ export async function releaseChunkedBlocklyRender(
   function redraw(block: Blockly.BlockSvg) {
     const svg = block.getSvgRoot();
     if (svg.parentNode === staged) canvas.appendChild(svg);
+    rows?.restore(block);
     render.call(block);
   }
 
@@ -130,24 +143,32 @@ export async function releaseChunkedBlocklyRender(
     if (this.renderEfficiently === useDrawing) delete (this as any).renderEfficiently;
     if (this.queueRender === watchQueue) delete (this as any).queueRender;
     else if (entry) entry.changed = true;
-    if (!entry || entry.changed || !canDraw(this) || !sameLayout(this, entry.layout) ||
-        !this.inputList.every(input => {
-          const child = input.connection?.targetBlock();
-          return !child || drawn.get(child as Blockly.BlockSvg)?.reused;
-        })) {
+    if (!entry || entry.changed || !canDraw(this, rows) || !sameLayout(this, entry.layout) ||
+        !inputsReady(this, child => !!drawn.get(child)?.reused)) {
       return redraw(this);
     }
     // Even a pre-drawn row needs final offsets, including the following
     // statement, which may itself have been drawn by a custom renderer.
     this.tightenChildrenEfficiently();
     entry.reused = true;
+    rows?.commit(this);
   }
 
   try {
     // Keep real CSS inheritance while avoiding a layout of the entire SVG at
     // every paint. Custom fields run only after the canvas is visible again.
     canvas.style.setProperty('display', 'none', 'important');
+    if (rows && (!staging || !rows.supports(workspace))) {
+      rows.restoreAll();
+      rows = undefined;
+    }
     if (!staging) mount();
+    if (rows) {
+      for (let i = 0; i < blocks.length; i++) {
+        rows.prepare(blocks[i]);
+        if ((i + 1) % sliceSize === 0) await checkpoint();
+      }
+    }
     for (const _ of measurements.collect(blocks, staging)) await checkpoint();
     if (supported) {
       if (!stillCurrent()) return;
@@ -163,21 +184,22 @@ export async function releaseChunkedBlocklyRender(
           for (let i = end - 1; i >= start; i--) measurements.prime(blocks[i]);
           for (let i = end - 1; i >= start; i--) {
             const block = blocks[i];
-            if (!canDraw(block) || (!block.getSvgRoot().isConnected &&
-                (block.getSvgRoot().parentNode !== staged || !measurements.covers(block))) ||
-                !block.inputList.every(input => {
-                  const child = input.connection?.targetBlock();
-                  return !child || drawn.has(child as Blockly.BlockSvg);
-                })) {
+            if (!canDraw(block, rows) || (!block.getSvgRoot().isConnected &&
+                (block.getSvgRoot().parentNode !== staged || (!rows?.missingFields(block) && !measurements.covers(block)))) ||
+                !inputsReady(block, child => drawn.has(child))) {
               const svg = block.getSvgRoot();
               if (svg.parentNode === staged) canvas.appendChild(svg);
+              rows?.restore(block);
               remaining.push(block);
               continue;
             }
             block.queueRender = queueRow;
-            try { renderer.render(block); }
+            try {
+              if (rows) rows.draw(block, measurements, () => renderer.render(block));
+              else renderer.render(block);
+            }
             finally { if (block.queueRender === queueRow) delete (block as any).queueRender; }
-            if (!canDraw(block)) continue;
+            if (!canDraw(block, rows)) continue;
             drawn.set(block, { layout: layout(block), changed: false, reused: false });
             block.queueRender = watchQueue;
             block.renderEfficiently = useDrawing;
@@ -206,11 +228,15 @@ export async function releaseChunkedBlocklyRender(
     Blockly.utils.dom.startTextWidthCache();
     try {
       try {
+        rows?.restoreAll(complete ? block => block.renderEfficiently === useDrawing : undefined);
         if (complete) {
           if (!drawn.size) measurements.prime();
           else for (const block of remaining) measurements.prime(block);
         }
-      } finally { release(); }
+      } finally {
+        if (complete && rows) rows.release(workspace, release);
+        else release();
+      }
     } finally {
       staged.replaceChildren();
       for (const block of drawn.keys()) {

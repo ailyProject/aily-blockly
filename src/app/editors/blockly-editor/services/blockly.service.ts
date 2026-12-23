@@ -1149,7 +1149,7 @@ export class BlocklyService {
         check();
         const load = () => loadAbsWorkspaceInChunks(workspaceJson, workspace, undefined, check,
           block => nativeFieldOrder(block, definitions), fragment => comments.run(() =>
-            definitions.withSynchronousLoad ? definitions.withSynchronousLoad(fragment) : fragment()));
+            definitions.withSynchronousLoad ? definitions.withSynchronousLoad(fragment) : fragment()), !previous);
         if (previous) await withPreviousAbsViewport(workspace, load);
         else await load();
         check();

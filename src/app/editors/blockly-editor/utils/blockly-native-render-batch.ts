@@ -1,4 +1,5 @@
 import * as Blockly from 'blockly';
+import type { BlocklyViewportRows } from './blockly-viewport-rows';
 import { withNativeBlockCreation } from '../services/blockly-native-block-effects';
 
 const nativeQueueRender = Blockly.BlockSvg.prototype.queueRender;
@@ -34,13 +35,14 @@ function initialPlacement(block: Blockly.BlockSvg, restore: Array<() => void>): 
  * each new block, not walk the already loaded ancestor chain for every field.
  * Queue that chain once after the fragment, before the workspace batch flushes.
  * Custom queueRender implementations and existing blocks keep their semantics. */
-export function withNativeFragmentRenders<T>(workspace: Blockly.WorkspaceSvg, load: () => T): T {
+export function withNativeFragmentRenders<T>(workspace: Blockly.WorkspaceSvg, load: () => T, rows?: BlocklyViewportRows): T {
   const restore: Array<() => void> = [];
   const created = new Set<Blockly.BlockSvg>();
   try {
     return withNativeBlockCreation(workspace, () => load(), block => {
       if (!(block instanceof Blockly.BlockSvg) || block.queueRender !== nativeQueueRender) return;
       initialPlacement(block, restore);
+      rows?.intercept(block, restore);
       const descriptor = Object.getOwnPropertyDescriptor(block, 'queueRender');
       const original = block.queueRender;
       const queued = block.queueRender = function() {
