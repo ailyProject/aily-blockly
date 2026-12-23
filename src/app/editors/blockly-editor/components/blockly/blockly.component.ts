@@ -446,7 +446,7 @@ export class BlocklyComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   get functionViewState() { return this.blocklyService.functionViewSubject.value; }
-  get functionViewDisabled() { return this.aiWriting || this.blocklyService.isWorkspaceEditBlocked(); }
+  get functionViewDisabled() { return this.aiWriting || this.projectService.isProjectOpening || this.blocklyService.isWorkspaceEditBlocked(); }
 
   onFunctionViewSelected(scopeId: string): void {
     this.blocklyService.setFunctionView(scopeId);
