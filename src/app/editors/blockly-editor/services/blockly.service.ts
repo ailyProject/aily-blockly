@@ -48,7 +48,7 @@ import { SerialOperationQueue } from '@shared/public-api';
 import {
   BlocklyWorkspaceViewState, BlocklySharedModel, BlocklyPageSnapshot, BlocklyProjectDocument,
   captureBlocklyIdentityRecoveryDocument, composeBlocklyPage, normalizeBlocklyOwnership, normalizeBlocklyWorkspace,
-  normalizeBlocklyViewState, replaceBlocklyPageWorkspace,
+  BlocklyProjectModelError, normalizeBlocklyViewState, replaceBlocklyPageWorkspace,
 } from './blockly-project-model';
 import { planBlocklyIdentityRecovery } from './blockly-identity-recovery';
 import { captureBlocklyRootClassifier } from './blockly-root-role';
@@ -1381,8 +1381,25 @@ export class BlocklyService {
   }
 
   captureBuildSnapshot(owner?: BlocklyWorkspaceEditLease) {
-    const document = this.getProjectDocument(owner);
-    return this.buildRevision.observeBuild(document, this.workspace?.getTopBlocks?.(true).map(block => block.id));
+    const workspace = this.workspace;
+    let document: BlocklyProjectDocument;
+    try {
+      document = this.getProjectDocument(owner);
+    } catch (error) {
+      if (!workspace || !(error instanceof BlocklyProjectModelError) || error.code !== 'BLOCKLY_DUPLICATE_ID') throw error;
+      // Compile and upload may precede the next native save. Only project a
+      // proven dormant default into the detached build input. The live cache,
+      // undo stack and persisted IDs remain exclusively owned by native save.
+      const state = Blockly.serialization.workspaces.save(workspace);
+      const candidate = captureBlocklyIdentityRecoveryDocument(this.readStoredProjectDocument(), state,
+        captureBlocklyRootClassifier(workspace, Blockly.Blocks), this.captureWorkspaceViewState());
+      // Repeated captures must agree throughout preparation and upload checks.
+      let serial = 0;
+      const { repair } = planBlocklyIdentityRecovery(candidate, workspace, () => 'build-shadow-' + ++serial);
+      if (!repair) throw error;
+      document = repair.document;
+    }
+    return this.buildRevision.observeBuild(document, workspace?.getTopBlocks?.(true).map(block => block.id));
   }
 
   /** Inspect the latest native canvas without admitting an invalid document

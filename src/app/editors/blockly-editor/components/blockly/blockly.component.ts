@@ -2326,7 +2326,7 @@ export class BlocklyComponent implements OnInit, AfterViewInit, OnDestroy {
             this.previousDependencies = currentDependencies;
           }
         }, () => this.destroy$.isStopped || workspace !== this.workspace
-          || isBlocklyWorkspaceInteracting(workspace), force);
+          || isBlocklyWorkspaceInteracting(workspace), force, 'build');
         if (published && current()) this.projectFailureNotice?.clearWorkspaceFailure('generation');
         if (!published && current()) {
           this.forceNextCodeGeneration ||= force;
