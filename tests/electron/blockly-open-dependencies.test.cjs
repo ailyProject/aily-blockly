@@ -28,7 +28,8 @@ async function fixture(t, beforeMetadata) {
     }
     const versions = packages.get(key);
     if (!versions) { response.writeHead(404); return response.end(); }
-    if (beforeMetadata) await beforeMetadata(key);
+    if (beforeMetadata) await beforeMetadata(key, response);
+    if (response.writableEnded) return;
     response.setHeader('Cache-Control', 'no-cache');
     response.setHeader('Content-Type', 'application/json');
     response.end(JSON.stringify({ name: key, 'dist-tags': { latest: Object.keys(versions).at(-1) }, versions }));
@@ -131,6 +132,20 @@ test('fresh installs overlap direct registry metadata reads and reuse the same r
   assert.deepEqual(f.hits.filter(key => !key.endsWith('.tgz')).sort(), [board, library].sort());
   project.assertInstalled(library, '1.0.1');
   project.assertPreserved();
+});
+
+test('a registry outage does not start a second retry schedule during metadata prefetch', async t => {
+  const f = await fixture(t, async (_name, response) => {
+    response.writeHead(503);
+    response.end('registry temporarily unavailable');
+  });
+  fs.writeFileSync(process.env.NPM_CONFIG_USERCONFIG,
+    'fetch-retries=1\nfetch-retry-mintimeout=10\nfetch-retry-maxtimeout=10\n');
+  await f.publish(board, '1.0.0');
+  const project = f.project({ [board]: '1.0.0' });
+  await assert.rejects(project.open(), /503|temporarily unavailable/i);
+  project.assertPreserved();
+  assert.equal(f.hits.filter(key => key === board).length, 3, 'one prefetch and npm with its normal retry');
 });
 
 test('one managed worker installs, locks and expands a new Blockly project while npm still resolves ranges on cache hits', async t => {

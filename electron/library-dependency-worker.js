@@ -154,7 +154,11 @@ async function run(request) {
         for (let i = 0; i < names.length; i += width) {
           const results = await Promise.allSettled(names.slice(i, i + width).map(async name => {
             const spec = npa.resolve(name, request.freshInstall.dependencies[name]);
-            if (spec.registry) await pacote.packument(spec, { ...arb.options, fullMetadata: true });
+            // A speculative read must not wait through an additional npm
+            // backoff cycle. The resolver below retains its configured retries.
+            if (spec.registry) await pacote.packument(spec, {
+              ...arb.options, fullMetadata: true, retry: { retries: 0 },
+            });
           }));
           // Stop prefetching on a miss. The normal resolver owns diagnostics,
           // fallback metadata, failure isolation and retries.
