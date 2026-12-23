@@ -122,7 +122,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
 
   currentUrl = '';
   resolvedToolId = '';
-  titleKey = '';
+  titleKey = 'SUBAPP_DOCK.TITLE';
   routePath = '';
   hostStatus: HostStatus = 'idle';
   get isNativeObserver(): boolean { return this.config?.runtime?.observer === true; }
@@ -235,9 +235,9 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
     private operationFailures: OperationFailureNoticeService,
     private chatUpdates: ChatUpdateService,
   ) {
-    this.standaloneWinBtns = platformService.isWindows()
-      ? ['go-main', 'minimize', 'maximize', 'close']
-      : ['go-main'];
+    this.standaloneWinBtns = platformService.isMac()
+      ? ['go-main']
+      : ['go-main', 'minimize', 'maximize', 'close'];
     this.langSubscription = this.translate.onLangChange.subscribe(() => {
       if (this.aiOperationNotice) this.refreshAiOperationNotice(true);
       this.syncHostContext();
@@ -321,7 +321,11 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
   }
 
   get canReloadChildUi(): boolean {
-    return !!this.childToolUrl && this.acquired;
+    return this.canRetryInitialization || (!!this.childToolUrl && this.acquired);
+  }
+
+  private get canRetryInitialization(): boolean {
+    return this.initialized && !this.closing && !this.acquired && this.hostStatus === 'error';
   }
 
   get reloadChildUiText(): string {
@@ -537,12 +541,13 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
       return { ok: true, toolId: this.resolvedToolId, action: 'close', mode: 'window' };
     }
 
-    if (this.resolvedToolId) {
-      this.uiService.completeToolClose(this.resolvedToolId);
+    const toolId = this.resolvedToolId || this.toolId;
+    if (toolId) {
+      this.uiService.completeToolClose(toolId);
     } else {
       this.closing = false;
     }
-    return { ok: true, toolId: this.resolvedToolId, action: 'close', mode: 'embedded' };
+    return { ok: true, toolId, action: 'close', mode: 'embedded' };
   }
 
   restart(): Promise<Record<string, unknown>> {
@@ -563,6 +568,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
   }
 
   async restartFromSurface(): Promise<void> {
+    if (this.canRetryInitialization) return this.initTool(true);
     const item = this.currentSubappCatalogItem;
     try {
       const result = await this.restart();
@@ -610,6 +616,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
   }
 
   async reloadChildUi(): Promise<void> {
+    if (this.canRetryInitialization) return this.initTool(true);
     if (!this.config || !this.acquired || this.closing || this.hostStatus === 'closed') return;
     const previous = this.serverInfo;
     try {
@@ -781,10 +788,27 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
     this.startPenpalConnection(iframe);
   }
 
-  private async initTool(): Promise<void> {
-    await this.subappManager.initialize();
-    if (!this.initialized) return;
-    const nextToolId = this.resolveToolId();
+  private async initTool(retry = false): Promise<void> {
+    // Mount the native close bridge before waiting for the catalog, even when
+    // the requested app is missing or initialization fails.
+    this.currentUrl = this.router.url;
+    this.hostStatus = 'starting';
+    this.errorMessage = '';
+    const toolId = this.resolveToolId();
+    try {
+      // initialize() caches its first result. Retry the catalog lookup without
+      // restarting a shared Runtime owned by other windows.
+      if (retry) await this.subappManager.refresh(false, true);
+      else await this.subappManager.initialize();
+      if (!this.initialized || this.closing || this.resolveToolId() !== toolId) return;
+      await this.initializeToolFromCatalog(toolId);
+    } catch (error) {
+      if (!this.initialized || this.closing || this.resolveToolId() !== toolId) return;
+      this.showConfigError(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  private async initializeToolFromCatalog(nextToolId: string): Promise<void> {
     if (!nextToolId) {
       this.showConfigError('Child tool id is missing');
       return;
@@ -843,7 +867,6 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
     this.subappRestartRequired = false;
     this.titleKey = config.titleKey;
     this.routePath = config.routePath || `/child-tool/${config.id}`;
-    this.currentUrl = this.router.url;
     this.registerHostController();
 
     if (this.isNativeObserver) {
@@ -856,6 +879,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
       this.initializeStandaloneProjectContext(),
       this.initializeStandaloneAuthContext(),
     ]);
+    if (!this.initialized || this.closing || this.config !== config) return;
 
     this.log('config loaded', {
       id: config.id,
@@ -868,7 +892,11 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
       this.toolI18n.load(config.id),
       this.toolI18n.load('app-store'),
     ]);
+    if (!this.initialized || this.closing || this.config !== config) return;
     this.log('i18n loaded');
+    this.operationFailures.resolve('subapp.start', 'resolve-config', { toolId: config.id });
+    // The runtime start owns its own 'starting' state and duplicate-start guard.
+    this.hostStatus = 'idle';
     this.syncSubappRestartRequirement();
     await this.startServer(false);
   }
@@ -1162,9 +1190,15 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
     try {
       const deferPreparedUpdate = !restart && (Boolean(repairedVersion) || this.deferPreparedUpdateOnInitialLaunch);
       this.deferPreparedUpdateOnInitialLaunch = false;
-      this.serverInfo = restart
+      const hostInfo = restart
         ? await this.processService.restart(toolId)
         : await this.processService.acquire(toolId, { deferPreparedUpdate });
+      if (!restart && (!this.initialized || this.closing || this.resolvedToolId !== toolId)) {
+        // A close during acquire runs ngOnDestroy before the lease is available.
+        await this.processService.release(toolId);
+        return;
+      }
+      this.serverInfo = hostInfo;
       this.acquired = true;
       this.adoptRuntimeConfig(this.serverInfo);
       const childToolUrl = this.buildChildToolUrl(this.serverInfo.url);
@@ -2920,7 +2954,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
   private showConfigError(message: string): void {
     this.hostStatus = 'error';
     this.errorMessage = message;
-    this.titleKey = 'MENU.TOOL';
+    this.titleKey = 'SUBAPP_DOCK.TITLE';
     this.routePath = '';
     this.logError('config error', message);
     this.reportSubappFailure('subapp.start', 'resolve-config', { code: 'SUBAPP_CONFIG_UNAVAILABLE', message });

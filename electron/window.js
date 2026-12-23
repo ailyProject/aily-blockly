@@ -1504,7 +1504,7 @@ function registerWindowHandlers(mainWindow, options = {}) {
     };
 
     const resolveSubWindowRouteUrl = (routePath) => {
-        if (isDevServeSubWindow()) {
+        if (!resolveRendererUrl && isDevServeSubWindow()) {
             return buildDevSubWindowRouteUrl(routePath);
         }
         if (!resolveRendererUrl) {
@@ -1529,7 +1529,10 @@ function registerWindowHandlers(mainWindow, options = {}) {
                     subWindow.webContents.send('window-close-request');
                 }
             },
-            { isQuitting: () => applicationIsQuitting },
+            {
+                isQuitting: () => applicationIsQuitting,
+                waitForChildHost: normalizeSubWindowRoutePath(windowUrl).startsWith('child-tool/'),
+            },
         );
 
         subWindow.on('enter-full-screen', () => {
@@ -1987,7 +1990,18 @@ function registerWindowHandlers(mainWindow, options = {}) {
         subWindow.webContents.once('did-navigate-in-page', revealAfterRendererPaint);
         revealFallbackTimer = setTimeout(revealAfterRendererPaint, 3000);
 
-        subWindow.loadURL(resolveSubWindowRouteUrl(data.path));
+        // Electron can reject loadURL with ERR_FAILED before a closing window
+        // reports isDestroyed(). Do not issue a second close for that navigation.
+        let closingDuringLoad = false;
+        const onNavigationClose = event => { closingDuringLoad = !event.defaultPrevented; };
+        subWindow.on('close', onNavigationClose);
+        subWindow.loadURL(resolveSubWindowRouteUrl(data.path)).catch(error => {
+            if (closingDuringLoad || subWindow.isDestroyed() || error.code === 'ERR_ABORTED') return;
+            console.error('[SubWindow] Renderer load failed', error.code || error.message);
+            if (!subWindow.__childAppHostToolId && normalizeSubWindowRoutePath(windowUrl).startsWith('child-tool/')) {
+                subWindow.close();
+            }
+        }).finally(() => subWindow.removeListener('close', onNavigationClose));
     });
 
     ipcMain.handle("window-focus-by-url", (_event, windowUrl) => {

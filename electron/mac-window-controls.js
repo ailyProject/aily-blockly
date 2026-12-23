@@ -26,12 +26,17 @@ function attachMacWindowCloseBridge(win, requestRendererClose, options = {}) {
     const isQuitting = typeof options.isQuitting === 'function'
         ? options.isQuitting
         : () => false;
+    // An opening child window may paint before Angular has installed the close
+    // listener. No subapp can hold a draft or a device before host registration.
+    // Once registered, always honor beforeClose, including during a reload.
+    let awaitingHost = options.waitForChildHost === true;
+    if (awaitingHost) win.once('child-app-host-ready', () => { awaitingHost = false; });
     const onClose = event => {
         if (win[RENDERER_CLOSE_AUTHORIZED]) {
             delete win[RENDERER_CLOSE_AUTHORIZED];
             return;
         }
-        if (isQuitting()) return;
+        if (isQuitting() || awaitingHost) return;
         event?.preventDefault?.();
         requestRendererClose?.();
     };
