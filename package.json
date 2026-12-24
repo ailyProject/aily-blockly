@@ -179,6 +179,7 @@
     "build:cn": "node ./scripts/build-electron.js --flavor cn",
     "build:global": "node ./scripts/build-electron.js --flavor global",
     "build:coder": "node ./scripts/build-electron.js --product coder",
+    "build:sim:win": "node scripts/build-windows-sim.cjs",
     "build:mac": "node scripts/run-angular.cjs build --base-href ./ && electron-builder --mac --arm64 --x64",
     "build:mac:universal": "node scripts/run-angular.cjs build --base-href ./ && electron-builder --mac --universal",
     "test:e2e": "node ./e2e/scripts/run-e2e.mjs test",

@@ -40,6 +40,16 @@ Blockly 核心从 npm 安装：[aily-project-blockly@1.0.5](https://www.npmjs.co
 npm run electron
 ```
 
+**Windows 独立仿真版**
+
+准备好 `aily-blockly`、`aily-simulator` 和支持仿真编译的 `aily-builder` 三个仓库的开发依赖后，在主仓库根目录执行
+
+```sh
+npm run build:sim:win
+```
+
+默认从同级目录读取后两个仓库，也可以设置 `AILY_SIMULATOR_SOURCE_ROOT` 和 `AILY_BUILDER_SOURCE_ROOT`。脚本使用当前源码，生成 `dist/aily-blockly-sim-<版本>-win-x64.zip`。解压到可写目录，运行 `aily Blockly Sim.exe`。同版本重新构建会在 ZIP 校验通过后替换旧包。
+
 **electron打包**
 ```
 npm run build
