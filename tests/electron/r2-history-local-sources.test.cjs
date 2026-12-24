@@ -38,7 +38,8 @@ test.before(() => {
 
 test.after(() => { if (testRoot) fs.rmSync(testRoot, { recursive: true, force: true }); });
 
-async function fixture(t, run, { localSources, spec = `file:./${packageRoot}`, deferStart = false, originalOrder, targetOrder } = {}) {
+async function fixture(t, run, { localSources, spec = `file:./${packageRoot}`, originalSpec = '1.0.0',
+  legacy = false, deferStart = false, originalOrder, targetOrder } = {}) {
   const root = fs.mkdtempSync(path.join(testRoot, 'project-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const absolute = relative => path.join(root, relative);
@@ -49,7 +50,7 @@ async function fixture(t, run, { localSources, spec = `file:./${packageRoot}`, d
   };
   execFileSync(process.execPath, [path.resolve('tests/electron/fixtures/r0-publication-worker.cjs'), 'fixture', root, bundle]);
   const input = JSON.parse(read('r0-input.json'));
-  const original = JSON.stringify({ name: 'r2-project', dependencies: { [packageName]: '1.0.0' }, blocklyToolboxOrder: originalOrder });
+  const original = JSON.stringify({ name: 'r2-project', dependencies: { [packageName]: originalSpec }, blocklyToolboxOrder: originalOrder });
   const target = JSON.stringify({ name: 'r2-project', dependencies: { [packageName]: spec }, blocklyToolboxOrder: targetOrder });
   const originalLock = '{"lockfileVersion":3,"packages":{}}';
   write('package.json', original);
@@ -69,6 +70,10 @@ async function fixture(t, run, { localSources, spec = `file:./${packageRoot}`, d
   const storage = await openProjectSyncStorage(root, guard);
   const request = { version: 2, requestId: 'pub2-' + randomUUID(), operation: 'history_restore',
     inputDigest: digest('original publication'), historyEnvironmentDigest: historyEnvironmentDigest(plan) };
+  if (legacy) {
+    delete request.historyEnvironmentDigest;
+    delete plan.localSources;
+  }
   const operations = new kernel.AbsOperationJournal(storage, root);
   if (deferStart) return { root, absolute, read, write, original, target, originalLock, storage, operations, plan, request,
     libraries: new LibraryDependencies({ run }) };
@@ -87,6 +92,44 @@ async function failNative(ctx) {
   return { requestId, programRef, observation };
 }
 
+test('legacy History cannot add a canonical local library before its files exist', async t => {
+  let calls = 0;
+  const ctx = await fixture(t, async () => { calls++; }, { legacy: true, spec: `file:${packageRoot}` });
+  const metadata = ctx.read(`${packageRoot}/package.json`);
+  fs.unlinkSync(ctx.absolute(`${packageRoot}/package.json`));
+  for (const [file, contents] of Object.entries({
+    'package.json': metadata, 'toolbox.json': '{}', 'block.json': '[]', 'generator.js': '// generator',
+  })) {
+    await assert.rejects(ctx.libraries.configure(ctx.root, ctx.plan), error =>
+      error.code === invalid.code && error.message.includes(packageName) && error.message.includes(file));
+    assert.equal(calls, 0);
+    assert.equal(ctx.read('package.json').toString(), ctx.original);
+    assert.equal(ctx.libraries.environment.find(ctx.root, ctx.plan.requestId), null);
+    assert.deepEqual(await ctx.libraries.pendingEnvironment(ctx.root), []);
+    ctx.write(`${packageRoot}/${file}`, contents);
+  }
+  const result = await ctx.libraries.configure(ctx.root, ctx.plan);
+  assert.deepEqual(result.historyRuntimeLibraries, [packageName]);
+  assert.equal(result.environment.status, 'completed');
+});
+
+test('source-only History still requires a reload when the canonical dependency did not change', async t => {
+  const ctx = await fixture(t, async () => {}, { originalSpec: `file:./${packageRoot}` });
+  assert.equal(ctx.original, ctx.target);
+  const result = await ctx.libraries.configure(ctx.root, ctx.plan);
+  assert.deepEqual(result.historyRuntimeLibraries, [packageName]);
+  assert.deepEqual(ctx.read(source), newSource);
+});
+
+test('History can leave a missing library unchanged, remove its local binding or select an external source', async t => {
+  for (const spec of [`file:${packageRoot}`, '1.0.0', 'file:../external']) {
+    const ctx = await fixture(t, async () => {}, { legacy: true, originalSpec: `file:./${packageRoot}`, spec });
+    const result = await ctx.libraries.configure(ctx.root, ctx.plan);
+    assert.equal(result.historyRuntimeLibraries, undefined);
+    assert.equal(result.environment.status, 'completed');
+  }
+});
+
 test('exact binary sources and permissions reach npm after journal preservation and before runtime preparation', async t => {
   const steps = [];
   const ctx = await fixture(t, async (_, request) => {
@@ -104,10 +147,13 @@ test('exact binary sources and permissions reach npm after journal preservation 
   const bridge = await openProjectSyncStorageBridge(ctx.root, guard);
   assert.equal(bridge.readHistoryObjectBytes, undefined, 'binary storage remains private to Main');
   const first = await ctx.libraries.configure(ctx.root, ctx.plan);
+  assert.deepEqual(first.historyRuntimeLibraries, [packageName]);
   assert.equal(first.environment.current, true);
   assert.equal(first.environment.status, 'completed');
   assert.deepEqual(steps, ['npm', 'sources']);
-  assert.equal((await ctx.libraries.configure(ctx.root, ctx.plan)).environment.status, 'completed');
+  const replay = await ctx.libraries.configure(ctx.root, ctx.plan);
+  assert.deepEqual(replay.historyRuntimeLibraries, [packageName]);
+  assert.equal(replay.environment.status, 'completed');
   await assert.rejects(ctx.libraries.configure(ctx.root, { ...ctx.plan, localSources: {
     [source]: { ...ctx.plan.localSources[source], mode: 0o777 },
   } }), invalid);
@@ -176,12 +222,14 @@ test('native failure rolls back a completed local-source environment with the la
   assert.deepEqual(ctx.read(source), oldSource);
 });
 
-test('hot rollback leaves a later edit to an untouched local file active', async t => {
-  const ctx = await fixture(t, async () => {
+for (const outcome of ['success', 'failure']) test(`History preserves edits to an untouched local file after npm ${outcome}`, async t => {
+  const ctx = await fixture(t, async (_, request) => {
+    if (request.materializeSources) return;
     ctx.write(readme, 'user edit made during npm');
-    throw Error('npm worker failed');
+    if (outcome === 'failure') throw Error('npm worker failed');
   });
   await assert.rejects(ctx.libraries.configure(ctx.root, ctx.plan), recoveryConflict);
+  assert.equal((await ctx.libraries.observeEnvironment(ctx.root, ctx.plan)).environment.status, 'unknown');
   assert.equal(ctx.read(readme).toString(), 'user edit made during npm');
   assert.deepEqual(ctx.read(source), newSource);
   assert.equal(ctx.read('package.json').toString(), ctx.target);

@@ -54,7 +54,9 @@ function sourceFunctions(names, globals) {
   const tree = sourceTree('electron/main.js');
   return evaluate(
     tree.statements
-      .filter((item) => ts.isFunctionDeclaration(item) && names.includes(item.name.text))
+      .filter((item) => ts.isFunctionDeclaration(item) && names.includes(item.name.text)
+        || names.includes('handleCliBridgeCommand') && ts.isVariableStatement(item)
+          && item.declarationList.declarations.some(declaration => declaration.name.getText(tree) === 'projectOpenTimeoutMs'))
       .map((item) => item.getText(tree))
       .join('\n') +
       '\nmodule.exports={' +
@@ -198,6 +200,7 @@ function mainRouteFixture(sourceProject = '/source', transport = async () => ({ 
 }) {
   const calls = [],
     globals = {
+      rendererGeneration: 7,
       fs: { existsSync: () => true },
       path,
       projectLock,
@@ -208,10 +211,11 @@ function mainRouteFixture(sourceProject = '/source', transport = async () => ({ 
         return transport(...args);
       },
       ...require('../../../electron/live-operation-project-routing'),
+      ...require('../../../electron/workspace-operation'),
     };
   return { ...sourceFunctions(['handleCliBridgeCommand'], globals), calls };
 }
-function mainRequestFixture(generation = 7) {
+function mainRequestFixture(generation = 7, manual = false) {
   const sent = [],
     ipcMain = new EventEmitter(),
     webContents = {
@@ -219,6 +223,7 @@ function mainRequestFixture(generation = 7) {
       isDestroyed: () => false,
       send(channel, value) {
         sent.push(value);
+        if (manual) return;
         setImmediate(() =>
           ipcMain.emit(
             'response',
@@ -229,6 +234,7 @@ function mainRequestFixture(generation = 7) {
       },
     };
   const globals = {
+    Date,
     rendererGeneration: generation,
     readyRendererGeneration: generation,
     RENDERER_STARTUP_WAIT_MS: 20,
@@ -240,7 +246,7 @@ function mainRequestFixture(generation = 7) {
   };
   return {
     ...sourceFunctions(['rendererCommandAvailability', 'requestMainWindow'], globals),
-    sent,
+    sent, ipcMain, webContents,
   };
 }
 module.exports = { bridgeFixture, mainRouteFixture, mainRequestFixture, readPureModule, sourceClass };

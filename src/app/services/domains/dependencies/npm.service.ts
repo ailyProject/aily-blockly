@@ -58,6 +58,9 @@ interface ProjectDependencyInstallOptions {
   onProjectInstallFailure?: (detail: string, stage: 'install' | 'sources') => void;
   /** The complete project workflow prepares sources after the SDK and tools. */
   deferCoderSources?: boolean;
+  /** Read board metadata while existing local library sources are prepared.
+   * No generator registration or editing until both checks have succeeded. */
+  readInstalledBoard?: () => Promise<void>;
   deferSuccessNotice?: boolean;
   /** 只在本次统一准备流程内传递扫描结果，独立检查和下次编译仍重新读取磁盘。 */
   cloudInventory?: { value?: CloudDependencyInventory };
@@ -965,7 +968,7 @@ export class NpmService {
   async ensureProjectAndBoardDeps(
     projectPath: string,
     options?: { onRetryInstall?: () => void; onBoardDepsSettled?: () => void | Promise<void>;
-      onRetryLocally?: () => void | Promise<unknown> },
+      onRetryLocally?: () => void | Promise<unknown>; verifyInstalledProject?: boolean },
     session = this.prjService.getProjectDependencySession(projectPath),
   ): Promise<boolean> {
     const cloudInventory: { value?: CloudDependencyInventory } = {};
@@ -999,7 +1002,7 @@ export class NpmService {
     const onRetryInstall = () => {
       if (this.isDependencySessionCurrent(session) && !pending.has(session)) {
         if (options?.onRetryInstall) options.onRetryInstall();
-        else void this.ensureProjectAndBoardDeps(projectPath, options, session).catch(() => {});
+        else void this.ensureProjectAndBoardDeps(projectPath, { ...options, verifyInstalledProject: false }, session).catch(() => {});
       }
     };
     const promise = this.prjService.runProjectDependencyTask(session, async () => {
@@ -1008,7 +1011,15 @@ export class NpmService {
       let platformFailure: PlatformDependencyFailure | undefined;
       try {
         // One owner reports completion; npm success alone does not unlock builds.
-        if (!await this.ensureProjectDependenciesInstalled(projectPath, {
+        if (options?.verifyInstalledProject) {
+          // A completed Coder library transaction owns the manifest and lockfile.
+          // Verify them in place so a second npm install cannot invalidate its history receipt.
+          this.invalidateCloudDependencyInventory(session);
+          const installed = await this.installedOk(projectPath, session, cloudInventory, true);
+          this.assertDependencySession(session);
+          if (!installed) throw new Error(this.translate.instant('NPM.DEPS_RETRY_REQUIRED'));
+          this.projectNpmFailures?.delete(session);
+        } else if (!await this.ensureProjectDependenciesInstalled(projectPath, {
           onRetryInstall, deferCoderSources: true, deferSuccessNotice: true, cloudInventory,
         }, session)) return false;
         this.assertDependencySession(session);
@@ -2405,7 +2416,16 @@ export class NpmService {
     const installed = await this.installedOk(projectPath, session, inventory, managedBlockly);
     this.assertDependencySession(session);
     if (installed) {
-      return this.ensureCoderDependencyLibrarySources(projectPath, options, session, inventory.value);
+      const sources = this.ensureCoderDependencyLibrarySources(projectPath, options, session, inventory.value);
+      if (!managedBlockly || !options?.readInstalledBoard || this.isCloudBuild(projectPath)) return sources;
+      // Drain both jobs on cancellation or failure. A source error retains
+      // the same retry notification and takes precedence over board reads.
+      const [prepared, board] = await Promise.allSettled([sources, options.readInstalledBoard()]);
+      this.assertDependencySession(session);
+      if (prepared.status === 'rejected') throw prepared.reason;
+      if (!prepared.value) return false;
+      if (board.status === 'rejected') throw board.reason;
+      return true;
     }
 
     this.application.updateNotice({
@@ -2429,12 +2449,20 @@ export class NpmService {
     // 修复项目依赖时仍按当前项目 devmode 选择仓库，避免混装两类板包。
     this.invalidateCloudDependencyInventory(session);
     let installFailure: unknown;
+    let sourcesPrepared = false;
+    let publicationFailed = false;
     try {
       if (managedBlockly) {
         const host = window['libraryDependencies'];
         if (host?.environmentVersion !== 2 || typeof host.reconcile !== 'function') throw new Error('The matching dependency environment publisher is unavailable.');
         const registry = this.configService.getNpmRegistryForProject(projectPackageJson);
-        await host.reconcile(projectPath, { options: registry ? { '@aily-project:registry': registry } : {} });
+        const result = await host.reconcile(projectPath, { options: registry ? { '@aily-project:registry': registry } : {} });
+        if (result?.environment && (result.environment.status !== 'completed' || !result.environment.current)) {
+          throw new Error('项目依赖在安装期间发生变化，请检查依赖后重试。');
+        }
+        // This receipt only covers this call. Reopens, old hosts, cloud source
+        // inventories and failed installs must still perform their own check.
+        sourcesPrepared = result?.sourcesPrepared === true && !this.isCloudBuild(projectPath);
       } else {
         const result = await this.cmdService.runAsync(this.configService.withProjectNpmRegistry('npm install', projectPackageJson),
           projectPath, true, true, session);
@@ -2442,12 +2470,15 @@ export class NpmService {
       }
     } catch (error) {
       installFailure = error;
+      publicationFailed = managedBlockly;
     }
     this.assertDependencySession(session);
 
     const installedAfterAttempt = await this.installedOk(projectPath, session, inventory, managedBlockly);
     this.assertDependencySession(session);
-    if (!installedAfterAttempt) {
+    // A rejected publication can leave matching package versions on disk,
+    // for example when an external lock edit prevents automatic rollback.
+    if (publicationFailed || !installedAfterAttempt) {
       const detail = projectDependencyInstallDiagnostic(installFailure) || 'npm install 执行完成但依赖检查未通过';
       if (options?.onProjectInstallFailure) {
         options.onProjectInstallFailure(detail, 'install');
@@ -2470,7 +2501,7 @@ export class NpmService {
       return false;
     }
 
-    if (!(await this.ensureCoderDependencyLibrarySources(projectPath, options, session, inventory.value))) {
+    if (!sourcesPrepared && !(await this.ensureCoderDependencyLibrarySources(projectPath, options, session, inventory.value))) {
       return false;
     }
     this.assertDependencySession(session);

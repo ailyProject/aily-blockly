@@ -449,7 +449,7 @@ export class BlocklyComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   get functionViewState() { return this.blocklyService.functionViewSubject.value; }
-  get functionViewDisabled() { return this.aiWriting || this.blocklyService.isWorkspaceEditBlocked(); }
+  get functionViewDisabled() { return this.aiWriting || this.projectService.isProjectOpening || this.blocklyService.isWorkspaceEditBlocked(); }
 
   onFunctionViewSelected(scopeId: string): void {
     this.blocklyService.setFunctionView(scopeId);
@@ -2395,7 +2395,7 @@ export class BlocklyComponent implements OnInit, AfterViewInit, OnDestroy {
             this.previousDependencies = currentDependencies;
           }
         }, () => this.destroy$.isStopped || workspace !== this.workspace
-          || isBlocklyWorkspaceInteracting(workspace), force);
+          || isBlocklyWorkspaceInteracting(workspace), force, 'build');
         if (published && current()) this.projectFailureNotice?.clearWorkspaceFailure('generation');
         if (!published && current()) {
           this.forceNextCodeGeneration ||= force;

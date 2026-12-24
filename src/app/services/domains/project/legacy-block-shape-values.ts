@@ -13,8 +13,14 @@ export interface LegacyBlockShapeChange {
 export function migrateLegacyBlockShapeValues<T>(source: T): { document: T; changes: LegacyBlockShapeChange[] } {
   if (!source || typeof source !== 'object' || Array.isArray(source)) return { document: source, changes: [] };
   const document = cloneProjectDataJson(source);
+  const changes = applyLegacyBlockShapeValues(collectProjectBlocks(document));
+  return changes.length ? { document, changes } : { document: source, changes };
+}
+
+/** Apply to a private normalization snapshot in document order. */
+export function applyLegacyBlockShapeValues(blocks: ReturnType<typeof collectProjectBlocks>): LegacyBlockShapeChange[] {
   const changes: LegacyBlockShapeChange[] = [];
-  for (const { state, jsonPointer } of collectProjectBlocks(document)) {
+  for (const { state, jsonPointer } of blocks) {
     const extraState = state['extraState'], inputs = state['inputs'];
     const extra = extraState && typeof extraState === 'object' && !Array.isArray(extraState)
       ? extraState as Record<string, any> : undefined;
@@ -53,5 +59,5 @@ export function migrateLegacyBlockShapeValues<T>(source: T): { document: T; chan
         blockType: 'controls_ifelse', addedHasElse: true });
     }
   }
-  return changes.length ? { document, changes } : { document: source, changes };
+  return changes;
 }

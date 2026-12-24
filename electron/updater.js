@@ -831,6 +831,10 @@ function registerUpdaterHandlers(mainWindow) {
   //   autoUpdater.logger.transports.file.level = "debug";
   // }
 
+  if (app.isPackaged && process.platform === 'win32') {
+    // NsisUpdater passes this directory to both immediate and on-quit installs.
+    autoUpdater.installDirectory = path.win32.dirname(process.execPath);
+  }
   autoUpdater.autoDownload = false;  // 禁用自动下载
   autoUpdater.allowDowngrade = false;
   autoUpdater.useMultipleRangeRequest = false; // 禁用多范围请求

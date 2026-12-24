@@ -1,4 +1,5 @@
 import { isReservedAbsWorkspaceCode, trustedAbsWorkspaceFailure } from './abs-workspace-availability';
+import { boundedConflictValues, boundedMergeConflicts, type AbsConflictValues, type AbsMergeConflict } from './abs-conflict-values';
 
 /** Data-only diagnostics shared by the isolated runtime and tool boundary. No Blockly runtime dependency. */
 export interface AbsDiagnostic {
@@ -6,6 +7,10 @@ export interface AbsDiagnostic {
   blockType?: string;
   parentBlockType?: string;
   field?: string;
+  conflictValues?: AbsConflictValues;
+  choiceAvailable?: boolean;
+  workingVersion?: string;
+  resolutionKey?: string;
   received?: string | number | boolean | null;
   expected?: string | number | boolean | null;
   allowedValues?: readonly (string | number | boolean)[];
@@ -14,7 +19,7 @@ export interface AbsDiagnostic {
   actualTypes?: readonly string[];
   modelName?: string;
   availableName?: string;
-  conflicts?: AbsModelConflict[];
+  conflicts?: (AbsModelConflict | AbsMergeConflict)[];
   hint?: string;
   reason?: string;
   phase?: string;
@@ -175,6 +180,19 @@ export function serializeAbsFailure(error: unknown): AbsFailure {
   for (const key of ['blockId', 'blockType', 'parentBlockType', 'field', 'modelName', 'availableName', 'hint', 'reason', 'phase'] as const) {
     if (typeof input[key] === 'string') diagnostic[key] = text(input[key]);
   }
+  if (code === 'ABS_DOCUMENT_MERGE_CONFLICT' && diagnostic.field && diagnostic.reason) {
+    const values = boundedConflictValues(input.conflictValues, input.field);
+    if (values) diagnostic.conflictValues = values;
+    if (input.choiceAvailable === true && diagnostic.field === input.field && diagnostic.reason === input.reason)
+      diagnostic.choiceAvailable = true;
+    for (const key of ['workingVersion', 'resolutionKey'] as const)
+      if (typeof input[key] === 'string' && /^sha256:[0-9a-f]{64}$/.test(input[key])) diagnostic[key] = input[key];
+    const conflicts = boundedMergeConflicts(input.conflicts, diagnostic);
+    if (conflicts) {
+      diagnostic.conflicts = conflicts;
+      diagnostic.conflictValues = conflicts[0].conflictValues;
+    }
+  }
   if (typeof input.path === 'string' && input.path.startsWith('/')) {
     if (input.path.length > 512) truncated = true;
     diagnostic.path = input.path.slice(0, 512);
@@ -193,7 +211,7 @@ export function serializeAbsFailure(error: unknown): AbsFailure {
       }
     } catch { /* Reject malformed, oversized or executable resource URLs. */ }
   }
-  if (Array.isArray(input.conflicts)) {
+  if (code !== 'ABS_DOCUMENT_MERGE_CONFLICT' && Array.isArray(input.conflicts)) {
     if (input.conflicts.length > 16) truncated = true;
     diagnostic.conflicts = input.conflicts.slice(0, 16).filter(item => item && typeof item === 'object').map(item => {
       const conflict: AbsModelConflict = {};

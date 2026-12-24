@@ -361,6 +361,8 @@ describe('Coder build metadata', () => {
           const result = await compiler.runCompileFromDisk({ requestId: 'local-only', backend: 'local', preprocessOnly });
           expect(result.success).toBeTrue();
           expect(result.result.buildLog.requestId).toBe('local-only');
+          const requestFile = compiler.runOneShotCommand.calls.first().args[0].configFilePath;
+          expect(JSON.parse(files.get(requestFile)!).buildRequestId).toBe(preprocessOnly ? undefined : 'local-only');
           expect(compiler.runCloudCompile).not.toHaveBeenCalled();
           expect(compiler.npmService.prepareLocalCompileBackend).toHaveBeenCalledOnceWith(root, jasmine.any(Function),
             jasmine.any(Function), { preserveCloudArtifact: preprocessOnly });

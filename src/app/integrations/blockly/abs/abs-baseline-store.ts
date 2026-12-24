@@ -33,6 +33,7 @@ export interface AbsSyncStorageAccess {
 }
 
 export interface AbsSyncStoragePort {
+  readonly nativeProjectVersion?: 1;
   retireMalformedPointers?(includeCommitted?: boolean): Promise<void>;
 
   readonly attachment?: AbsProjectAttachment;
@@ -137,6 +138,7 @@ interface CommittedMirrorRestoration {
 }
 
 export interface AbsPublishResult {
+  native?: true;
   status: 'COMMITTED' | 'NOT_COMMITTED' | 'MIRROR_PENDING' | 'CONFLICT';
   generation: string;
   abiSaved: boolean;
@@ -203,6 +205,12 @@ export class AbsBaselineStore {
     }
 
     return { record, pointer };
+  }
+
+  async captureNativeDisk(): Promise<AbsDiskSnapshot> {
+    if (await this.port.read('native-prepared.json') !== null)
+      throw new AbsSyncError('ABS_TRANSACTION_PENDING', 'A native program publication is pending.');
+    return { abi: await this.port.read('project.abi'), abs: null, map: null };
   }
 
   async captureDisk(storage: Pick<AbsSyncStorageAccess, 'read'> = this.port): Promise<AbsDiskSnapshot> {

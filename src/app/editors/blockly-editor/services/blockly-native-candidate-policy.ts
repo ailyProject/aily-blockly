@@ -6,7 +6,7 @@ import { assertNativeRequestCapacity } from './blockly-native-request-capacity';
 import { readAbsBlockConfiguration } from '../../../integrations/blockly/abs/abs-configured-block';
 
 /** Validate the synchronous replay subset without rewriting library source. */
-export function assertSynchronousNativeCandidate(request: NativeCandidateRequest): void {
+export function assertSynchronousNativeCandidate(request: NativeCandidateRequest, detached = false): void {
   if (request.modelRequestId !== undefined && (request.abs === undefined || !/^[a-zA-Z0-9-]{16,80}$/.test(request.modelRequestId))) {
     throw new Error('Native model preparation requires an internal ABS request namespace.');
   }
@@ -30,14 +30,29 @@ export function assertSynchronousNativeCandidate(request: NativeCandidateRequest
       throw new Error('Native block inspection cannot be mixed with candidate program data.');
     }
   }
-  assertNativeRequestCapacity(request);
+  assertNativeRequestCapacity(request, detached);
   for (const [key, resource] of [['blocks', 'blocks'], ['identities', 'identities'], ['variables', 'variables'],
-    ['creations', 'defaultCreations'], ['hostCalls', 'hostCalls'], ['values', 'resources']] as const) {
+    ['creations', 'defaultCreations'], ['values', 'resources']] as const) {
     if (Array.isArray(request[key])) assertNativeBudget(resource, request[key]!.length, 'request');
   }
+  // An unchanged root carries only syntax and an existing identity per call.
+  // It cannot supply adapter state, consume a host slot or change identity on replay.
+  const retained = new Set<string>();
+  const replay = Array.isArray(request.identities) ? new Map(request.identities.map(item => [item?.start, item?.id])) : undefined;
+  let adapters = 0;
   for (const call of Array.isArray(request.hostCalls) ? request.hostCalls : []) {
+    if (call?.retainedId !== undefined) {
+      const id = call.retainedId;
+      if (!request.modelRequestId || typeof id !== 'string' || !id || retained.has(id) || call.extraState !== undefined ||
+          call.preserveInactive !== undefined || (replay && replay.get(call.start) !== id)) {
+        throw new Error('Retained syntax requires a unique unchanged identity.');
+      }
+      retained.add(id);
+    } else adapters++;
     if (Array.isArray(call?.argumentOrder)) assertNativeBudget('arguments', call.argumentOrder.length, 'request');
   }
+  assertNativeBudget('hostCalls', adapters, 'request');
+  assertNativeBudget('identities', retained.size, 'request');
   if (request.abs !== undefined && (typeof request.abs !== 'string' || request.blocks.length)) {
     throw new Error('Native candidate requires either ABS source or explicit blocks, not both.');
   }

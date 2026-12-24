@@ -196,6 +196,7 @@ describe('fresh prepared code debug consistency projection', () => {
     editor = Object.create(BlocklyService.prototype);
     Object.assign(editor, {
       _workspace: workspace, workspaceCodeRevision: 1, generatedCodeRevision: -1,
+      workspaceContentRevisionChanged: new Subject<number>(),
       latestGeneratedCode: 'unverified cached code', codeSubject: new BehaviorSubject('unverified cached code'),
       debugExecutionMarkerSubject: new BehaviorSubject(null), blockCodeMapSubject: new BehaviorSubject(new Map()),
       selectedBlockSubject: new BehaviorSubject(null), selectedBlockIdsSubject: new BehaviorSubject([]),

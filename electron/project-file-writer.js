@@ -153,10 +153,14 @@ async function replaceProjectText(request, assertCurrent, options = {}) {
       checkParents();
 
       if (fileName !== '.ailyignore') assertNoPendingAbsGeneration(access);
-      if (migrateLegacyShadowIds) assertNoAbsIdentityContext(access);
-
       const previous = read();
-
+      // The loader verifies its unchanged ABI under the same lock after
+      // resolving resources. It must not acquire any authority to write it.
+      const verifyAbi = fileName === 'project.abi' && !backup && previous?.equals(bytes);
+      if (!verifyAbi && ['project.abs', 'project.abs.map.json', 'project.abi'].includes(fileName)
+        && readRegular(path.join(root, '.aily', 'abs-sync', 'native-project.json')) !== null)
+        throw fault('NATIVE_PROJECT_REQUIRED', 'Use a native save for the canvas. Exchange files are managed separately.');
+      if (migrateLegacyShadowIds) assertNoAbsIdentityContext(access);
       if (hash(previous) !== expectedHash) result = { status: 'CONFLICT', error: 'Project file changed before commit; external content was retained.' };
       else {
         if (backup) {

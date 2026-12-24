@@ -5,12 +5,37 @@ import { nativeRequestFootprint } from '../../../editors/blockly-editor/services
 import type { NativeCandidateRequest } from '../../../editors/blockly-editor/services/blockly-native-candidate-protocol';
 import { cloneNativeCandidateRequest, encodeNativeCandidateRequest, decodeNativeCandidateRequest } from '../../../editors/blockly-editor/services/blockly-native-transfer';
 import { restoreAbsFailure, serializeAbsFailure } from './abs-diagnostics';
+import { canRediscoverNativeBindings } from './abs-native-reconciliation';
 import { AbsGenerationToolsService } from './abs-generation-tools.service';
 
 describe('native request capacity accounting', () => {
   const limit = NATIVE_CANDIDATE_LIMITS.requestCharacters;
   const request = (value: unknown): NativeCandidateRequest => ({ steps: [], blocks: [], values: [{ ref: {} as any, value }] });
   const oversizedRuntime = (): NativeCandidateRequest => ({ steps: [{ kind: 'context', messages: { FIXTURE: 'x'.repeat(limit) } }], blocks: [], abs: 'fixture()' });
+
+  it('bounds retained syntax by unique identities without relaxing the adapter budget', () => {
+    const calls = Array.from({ length: NATIVE_CANDIDATE_LIMITS.hostCalls + 1 },
+      (_, start) => ({ type: 'fixture', start, retainedId: 'id-' + start }));
+    const input = { steps: [], blocks: [], modelRequestId: 'internal-binding-1', abs: 'fixture()\n'.repeat(calls.length) };
+    const check = (overrides: Partial<NativeCandidateRequest>) =>
+      assertSynchronousNativeCandidate({ ...input, hostCalls: calls, ...overrides });
+    expect(() => check({})).not.toThrow();
+    expect(() => check({ hostCalls: calls.map(({ type, start }) => ({ type, start })) }))
+      .toThrowMatching((e: any) => e.diagnostic.capacity.resource === 'hostCalls');
+    expect(() => check({ hostCalls: [calls[0], { ...calls[1], retainedId: calls[0].retainedId }] })).toThrow();
+    expect(() => check({ hostCalls: [{ ...calls[0], extraState: {} }] })).toThrow();
+    expect(() => check({ identities: [{ start: 0, id: 'swapped' }] })).toThrow();
+    expect(() => check({ modelRequestId: undefined })).toThrow();
+  });
+
+  it('only retries recoverable shape discovery and its additional request footprint', () => {
+    expect(canRediscoverNativeBindings({ code: 'ABS_FIELD_OPTION_INVALID' })).toBeTrue();
+    expect(canRediscoverNativeBindings({ code: 'ABS_LIMIT', diagnostic: { capacity: { resource: 'requestCharacters' } } })).toBeTrue();
+    for (const code of ['ABS_LIMIT', 'ABS_GENERATION_UNSTABLE', 'ABS_REVISION_STALE', 'ABS_NATIVE_TIMEOUT',
+      'ABS_NATIVE_EFFECT_UNSUPPORTED', 'ABS_NATIVE_RESOURCE_INVALID', 'ABS_NATIVE_ASSET_MISMATCH', 'ABS_CHECK_CANCELLED']) {
+      expect(canRediscoverNativeBindings({ code })).toBeFalse();
+    }
+  });
 
   it('retains inclusive UTF-16 text limits, without switching Chinese source to UTF-8 bytes', () => {
     const input: NativeCandidateRequest = { steps: [], blocks: [], abs: '' };
@@ -57,6 +82,18 @@ describe('native request capacity accounting', () => {
       const fake = { [Symbol.toStringTag]: 'ArrayBuffer', byteLength: limit * 2 };
       expect(nativeRequestFootprint(request(fake)).backingBytes).toBe(0);
     } finally { frame.remove(); }
+  });
+
+  it('counts even disguised raw buffers after the fast detached-record check', () => {
+    const raw = Object.setPrototypeOf(new ArrayBuffer(1234), Object.prototype);
+    const input = request({ raw, nested: [{ plain: true }], fake: { [Symbol.toStringTag]: 'ArrayBuffer' } });
+    const cloned = cloneNativeCandidateRequest(input);
+    expect(nativeRequestFootprint(input).backingBytes).toBe(1234);
+    expect(nativeRequestFootprint(cloned, true)).toEqual(nativeRequestFootprint(input));
+    if (typeof SharedArrayBuffer !== 'undefined') {
+      const shared = cloneNativeCandidateRequest(request(new SharedArrayBuffer(16)));
+      expect(() => assertSynchronousNativeCandidate(shared, true)).toThrowMatching((e: any) => e.code === 'ABS_NATIVE_RESOURCE_INVALID');
+    }
   });
 
   it('does not mutate data or change structured-clone/send alias semantics', () => {

@@ -1,5 +1,6 @@
 import { BlocklyProjectDocument, composeBlocklyPage } from '../../../editors/blockly-editor/services/blockly-project-model';
-import { absJson } from './abs-identity-map';
+import { absJson, indexAbsAbi } from './abs-identity-map';
+import type { AbsAbiWorkspace } from './abs-state';
 import { AbsPageReferenceContract } from './abs-project-references';
 
 /** Serializable evidence, not live fields or callbacks. A different session/state cannot borrow it. */
@@ -25,6 +26,21 @@ export class AbsReferenceContractCache {
     if (entry) this.size -= entry.workspace.length + entry.contract.length;
     this.pages.delete(pageId);
   }
+  /** A successful links-v1 capture necessarily stores the workspace, the
+   * id -> type table and an id -> serialized local state table. Count only
+   * mandatory strings. Escaping, child links, fields and contracts can only
+   * increase the size. This never grants coverage or evicts other pages. */
+  canRetainCapture(workspace: AbsAbiWorkspace): boolean {
+    let minimum = absJson(workspace).length;
+    for (const [id, block] of indexAbsAbi(workspace)) {
+      // Even an empty block requires {"id":"","type":""}. Its enclosing
+      // string and both table entries each add their JSON punctuation.
+      minimum += id.length * 3 + block.type.length * 2 + '{"id":"","type":""}'.length + 2 * '"":""'.length;
+      if (minimum > this.maxCharacters) return false;
+    }
+    return minimum <= this.maxCharacters;
+  }
+
   remember(document: BlocklyProjectDocument, pageId: string, contract: AbsPageReferenceContract): void {
     this.forget(pageId);
     const entry = { workspace: absJson(composeBlocklyPage(document, pageId)), contract: absJson(contract) };

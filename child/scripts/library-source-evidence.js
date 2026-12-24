@@ -23,6 +23,9 @@ const identity = filename => hash(process.platform === 'win32' ? filename.toLowe
 function captureLibrarySource(sourcePath, { include = () => true, maxFiles = 4096, maxBytes = MAX_LIBRARY_SOURCE_BYTES } = {}) {
     const root = realpath(sourcePath), active = new Set(), digest = crypto.createHash('sha256');
     const states = [];
+    // Reads and digest updates are synchronous. Share scratch space across
+    // files in this traversal only, without caching any source contents.
+    let buffer;
     let fileCount = 0, sizeBytes = 0, maxRelativePathBytes = 0;
     const visit = (filename, relative, depth) => {
         if (depth > 64) fail('Source depth exceeds limit.');
@@ -45,7 +48,8 @@ function captureLibrarySource(sourcePath, { include = () => true, maxFiles = 409
                 const opened = fs.fstatSync(fd);
                 if (!opened.isFile() || !sameFile(before, opened)) fail('Source changed before reading.');
                 digest.update(`file\0${normalized}\0${opened.size}\0`);
-                const buffer = Buffer.allocUnsafe(Math.min(64 * 1024, opened.size + 1));
+                const capacity = Math.min(64 * 1024, opened.size + 1);
+                if (!buffer || buffer.length < capacity) buffer = Buffer.allocUnsafe(capacity);
                 let size = 0, count;
                 while ((count = fs.readSync(fd, buffer, 0, buffer.length, null)) > 0) {
                     if ((size += count) > opened.size) fail('Source grew while hashing.');

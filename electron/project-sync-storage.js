@@ -17,7 +17,7 @@ const baseline = /^baselines\/[A-Za-z0-9_-]{1,96}\.json$/;
 const recovery = /^recoveries\/[A-Za-z0-9_-]{1,96}\.json$/;
 const rawMirrorArchive = /^recoveries\/(abs|map)-raw-[a-f0-9]{64}\.bin$/;
 const repairableMirror = new Map([['project.abs', 'abs'], ['project.abs.map.json', 'map']]);
-const metadata = new Set(['operation.json', 'lineage.json']);
+const metadata = new Set(['operation.json', 'lineage.json', 'native-project.json', 'native-prepared.json']);
 const workspaceMetadata = new Set(['workspace-mode.json']);
 const historyObject = /^history-objects\/([a-f0-9]{64})$/;
 const historyHash = key => {
@@ -236,6 +236,7 @@ async function openProjectSyncStorage(projectPath, assertCurrent, options = {}) 
     if (warnings.length) throw fault('ABS_COMMIT_UNCERTAIN', warnings.join('; '));
   };
   return {
+    nativeProjectVersion: 1,
     attachment: access.attachment,
     executor,
     observeExecutor: async original => {
@@ -324,9 +325,38 @@ async function openProjectSyncStorage(projectPath, assertCurrent, options = {}) 
         locate(key);
         if (key === 'history-workspace.json' || readOnlyInputs.has(key) || workspaceMetadata.has(key) || !(expectedHash === null || isDigest(expectedHash))
           || !(content === null || typeof content === 'string')
-          || (content === null && key !== 'prepared.json' && key !== 'operation.json')
+          || (content === null && key !== 'prepared.json' && key !== 'operation.json' && key !== 'native-prepared.json')
           || ((baseline.test(key) || recovery.test(key)) && expectedHash !== null)) {
           throw fault('ABS_STORAGE_WRITE_INVALID', 'Invalid conditional sync write or immutable baseline mutation.');
+        }
+        if ((repairableMirror.has(key) || key === 'prepared.json' && content !== null || key === 'committed.json')
+          && (readBytes('native-project.json') !== null || readBytes('native-prepared.json') !== null))
+          throw fault('NATIVE_PROJECT_REQUIRED', 'A migrated project cannot publish legacy ABS companions.');
+        if (key === 'project.abi' && readBytes('native-project.json') !== null) {
+          const pending = readText('native-prepared.json');
+          const owner = JSON.parse(pending ?? readText('native-project.json'));
+          // Only an exact pending CAS, or recovery of a missing primary from
+          // the verified current receipt, can publish through this capability.
+          if (owner?.kind !== 'native-project' || owner.version !== 1 || owner.abiHash !== hash(content)
+            || (pending === null ? expectedHash !== null : owner.previousAbiHash !== expectedHash))
+            throw fault('NATIVE_PROJECT_REQUIRED', 'The native document does not match its publication journal.');
+        }
+        // Hand off the public exchange files exactly once. Never decode, move
+        // or replace them, even when the legacy draft is invalid UTF-8.
+        if (key === 'native-prepared.json' && content !== null && readBytes('native-project.json') === null) {
+          for (const [name, kind] of repairableMirror) {
+            let bytes;
+            try { bytes = readBytes(name); }
+            catch (error) {
+              // Over-limit and non-regular inputs must remain untouched in place.
+              if (['PROJECT_FILE_TOO_LARGE', 'PROJECT_FILE_INVALID', 'PROJECT_FILE_UNSAFE_PATH'].includes(error.code)) continue;
+              throw error;
+            }
+            if (!bytes) continue;
+            const archive = `recoveries/${kind}-raw-${hash(bytes).slice(7)}.bin`;
+            if (!await replaceBytes(archive, null, bytes, true) && !readBytes(archive, true)?.equals(bytes))
+              throw fault('NATIVE_HANDOFF_CONFLICT', 'Retained legacy copy differs from the original exchange file.');
+          }
         }
         return replaceBytes(key, expectedHash, content === null ? null : Buffer.from(content, 'utf8'));
       };
@@ -340,6 +370,8 @@ async function openProjectSyncStorage(projectPath, assertCurrent, options = {}) 
         }
         const verify = () => {
           assertNoPendingAbsGeneration(access);
+          if (readBytes('native-project.json') !== null)
+            throw fault('NATIVE_PROJECT_REQUIRED', 'Native projects do not repair exchange files.');
           if (hash(readBytes('project.abi')) !== abiHash || hash(readBytes('committed.json')) !== committedHash
             || hash(readBytes('operation.json')) !== operationHash
             || absHash !== undefined && hash(readBytes('project.abs')) !== absHash)
@@ -430,6 +462,7 @@ async function openProjectSyncStorageBridge(projectPath, assertCurrent, options)
       } catch (error) { reject(error); }
     }), true);
   return {
+    nativeProjectVersion: 1,
     attachment: storage.attachment,
     executor: storage.executor,
     observeExecutor: original => storage.observeExecutor(original),

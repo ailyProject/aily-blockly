@@ -34,6 +34,7 @@ import {
   ChildToolProcessService,
   ChildAppHostRegistryService,
   CoderEditorUpdateService,
+  subappNeedsRestart,
 } from '@integration/subapps/public-api';
 import { MainUiAutomationService } from '@integration/automation/public-api';
 import { resolveSubappMoreMenuPosition } from './subapp-more-menu-layout';
@@ -78,6 +79,7 @@ export class AppStoreComponent implements OnInit, AfterViewInit, OnDestroy {
   private catalogSubscription?: Subscription;
   private progressSubscription?: Subscription;
   private runtimeSubscription?: Subscription;
+  private runningVersions?: ReadonlyMap<string, string>;
   private confirmUninstallTimer?: ReturnType<typeof setTimeout>;
   private isDraggingToolbarApp = false;
   private activeSubappVersions = new Map<string, string>();
@@ -104,6 +106,13 @@ export class AppStoreComponent implements OnInit, AfterViewInit, OnDestroy {
   ) { }
 
   ngOnInit(): void {
+    this.runtimeSubscription = this.childToolProcess.runtimeStates$.subscribe(() => {
+      this.cdr.markForCheck();
+    });
+    this.runtimeSubscription.add(this.childToolProcess.observeRunningVersions().subscribe(versions => {
+      this.runningVersions = versions;
+      this.cdr.markForCheck();
+    }));
     void this.initTool();
   }
 
@@ -131,9 +140,6 @@ export class AppStoreComponent implements OnInit, AfterViewInit, OnDestroy {
         return;
       }
       this.pendingProgress = Math.max(this.pendingProgress, Math.round(progress.percent || 0));
-      this.cdr.markForCheck();
-    });
-    this.runtimeSubscription = this.childToolProcess.runtimeStates$.subscribe(() => {
       this.cdr.markForCheck();
     });
   }
@@ -310,26 +316,19 @@ export class AppStoreComponent implements OnInit, AfterViewInit, OnDestroy {
       : null;
   }
 
-  getExtensionProcessVersion(app: AppItem): string {
-    const runtime = this.childToolProcess.getRuntimeSnapshot(app.id);
-    return runtime.running && runtime.version
-      ? runtime.version
-      : String(app.subapp?.installedVersion || '');
+  getSubappDisplayVersion(app: AppItem): string {
+    if (!this.runningVersions) {
+      const runtime = this.childToolProcess.getRuntimeSnapshot(app.id);
+      if (runtime.running && runtime.version) return runtime.version;
+    }
+    return this.runningVersions?.get(app.id) || app.subapp?.installedVersion || app.subapp?.availableVersion || '';
   }
 
   isSubappRestartRequired(app: AppItem): boolean {
-    const installedVersion = String(app.subapp?.installedVersion || '').trim();
-    const activeVersion = this.getSubappActiveVersion(app);
     const hasOpenUi = this.isSubappActive(app) || this.activeSubappVersions.has(app.id);
-    const preparedVersion = app.subapp?.updateStatus.ready === true
-      || app.subapp?.updateStatus.state === 'ready'
-      ? String(app.subapp?.availableVersion || '').trim()
-      : '';
-    const targetVersion = preparedVersion || installedVersion;
-    return hasOpenUi
-      && !!activeVersion
-      && !!targetVersion && activeVersion !== targetVersion
-      && !this.isRunningNewerVerifiedBlocklyChat(app, activeVersion, targetVersion);
+    if (!hasOpenUi) return false;
+    const config = this.childToolProcess.getRuntimeSnapshot(app.id).hostInfo?.runtimeConfig ?? getChildToolConfig(app.id);
+    return subappNeedsRestart(app.subapp, this.getSubappActiveVersion(app), config);
   }
 
   toggleSubappMore(app: AppItem, event: Event): void {
@@ -943,6 +942,8 @@ export class AppStoreComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   private getSubappActiveVersion(app: AppItem): string {
+    const runningVersion = this.runningVersions?.get(app.id);
+    if (runningVersion) return runningVersion;
     const runtime = this.childToolProcess.getRuntimeSnapshot(app.id);
     if (app.extension && runtime.running && runtime.version) {
       return runtime.version;

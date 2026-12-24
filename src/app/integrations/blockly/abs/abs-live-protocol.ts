@@ -49,14 +49,23 @@ export function rejectAbsLiveRequest(operation: string, input: Record<string, an
       return null;
     }
     assertGenerationRequest(input);
+    if (['abs_validate', 'abs_apply'].includes(operation)
+      && (Object.hasOwn(input, 'changeEvidence') || Object.hasOwn(input, 'changeEvidenceHash'))) {
+      throw new AbsSyncError('ABS_REQUEST_INVALID', 'Workspace change evidence is not an ABS operation parameter.');
+    }
     if (operation === 'abs_recovery' && input['action'] === 'candidate_capture') {
       readMergedAuthorSources(input['mergedAuthorSources']);
+      if (input['reviewVersion'] !== undefined && (input['reviewVersion'] !== true || input['view'] !== 'canvas'
+        || input['replacementVersion'] !== undefined))
+        throw new AbsSyncError('ABS_REQUEST_INVALID', 'Review requires an independent read-only canvas capture.');
       if (input['replacementVersion'] !== undefined && typeof input['replacementVersion'] !== 'boolean')
         throw new AbsSyncError('ABS_REQUEST_INVALID', 'Invalid full replacement version option.');
     }
-    if (operation === 'abs_recovery' && input['action'] === 'history_inspect'
-      && input['checkWorking'] !== undefined && typeof input['checkWorking'] !== 'boolean') {
-      throw new AbsSyncError('ABS_REQUEST_INVALID', 'History Working inspection requires a boolean option.');
+    if (operation === 'abs_recovery' && input['action'] === 'history_inspect') {
+      if (['checkWorking', 'verifyNativeCanvas'].some(key => input[key] !== undefined && typeof input[key] !== 'boolean'))
+        throw new AbsSyncError('ABS_REQUEST_INVALID', 'History Working inspection requires a boolean option.');
+      if (input['nativeProjectVersion'] !== undefined && input['nativeProjectVersion'] !== 1)
+        throw new AbsSyncError('ABS_REQUEST_INVALID', 'Unsupported native project history version.');
     }
     if (operation === 'abs_recovery' && input['action'] === 'reconcile_program') {
       if (Object.keys(input).some(key => !['version', 'requestId', 'action', 'observation'].includes(key)))
@@ -67,6 +76,11 @@ export function rejectAbsLiveRequest(operation: string, input: Record<string, an
       assertGenerationProjectionRequest(input);
       throw new AbsSyncError('ABS_PROTOCOL_REQUIRED', 'Legacy projection is retired; capture the current Working view using the current tools.',
         undefined, [], { reason: 'legacy-projection-retired' });
+    }
+    if (Object.hasOwn(input, 'probeOnly') && (operation !== 'abs_validate' || input['probeOnly'] !== true
+      || typeof input['abs'] !== 'string'
+      || Object.keys(input).some(key => !['version', 'requestId', 'candidate', 'workingCandidate', 'abs', 'probeOnly'].includes(key)))) {
+      throw new AbsSyncError('ABS_REQUEST_INVALID', 'An isolated probe accepts only inline ABS and its exact Working candidate.');
     }
     if (operation === 'abs_validate') { assertGenerationCandidate(input); requireCurrentWriter(input['workingCandidate']); }
     if (operation === 'abs_apply') {

@@ -20,7 +20,7 @@ import { type BlockCodeMapping } from '../components/blockly/generators/arduino/
 import { BlocklyService } from './blockly.service';
 import { _ProjectService as BlocklyProjectService } from './project.service';
 import { canDeferGeneratedArtifactRecovery, isBuildWorkspaceBusyError, writePreparedArduinoGeneratedArtifacts } from './generated-code-artifacts';
-import { BuilderService, CompileValidationService, persistBuildResult, buildCancelledResult, createProjectBuildLog, capturedBuildInput, type ProjectBuildLog, type BuildCheckpoint, type BuildInput, type BlocklyBuildInput, type BuildSnapshot, type ResolvedBuildExecution } from '@domain/build/public-api';
+import { BuilderService, CompileValidationService, persistBuildResult, buildCancelledResult, createProjectBuildLog, capturedBuildInput, resolveCurrentBuildExecution, runUploadVerification, type ProjectBuildLog, type BuildCheckpoint, type BuildInput, type BlocklyBuildInput, type BuildSnapshot, type ResolvedBuildExecution } from '@domain/build/public-api';
 import { NpmService } from '@domain/dependencies/public-api';
 import { firstValueFrom } from 'rxjs';
 import { debounceTime, filter } from 'rxjs/operators';
@@ -38,6 +38,7 @@ import { parseToolLoadFailure } from '../../../utils/aily-builder-tool-load';
 import { appendProjectLog, type ProjectLogLevel } from '../../../utils/project-log.utils';
 import { writeBuildRequest, captureBuildRequestGuard, buildManifestForGuard, buildSourceStale } from '../../../utils/build-request.utils';
 import { BlocklyCodePreparationInvalidatedError, type PreparedBlocklyCode } from './prepared-project-code';
+import { assertBlocklyBuildSource } from './blockly-build-source';
 import { publishGeneratorMacros } from './prepared-generator-config';
 import { isBlocklyWorkspaceInteracting } from '../utils/blockly-performance';
 import { patchBuildMetadata, captureBuildSource } from '../../../utils/build-publication.utils';
@@ -100,10 +101,10 @@ export class _BuilderService {
     catch (error) { console.warn('Could not retire unstarted background preprocess inputs:', error); }
   }
 
-  getCurrentBuildPath(): Promise<string> {
-    const execution = this.isolatedBuilds() && window['builder'].resolveBuildExecution(this.projectService.currentProjectPath);
-
-    return this.isolatedBuilds() ? Promise.resolve(execution?.buildPath ?? '') : this.projectService.getBuildPath();
+  async getCurrentBuildPath(signal?: AbortSignal): Promise<string> {
+    if (!this.isolatedBuilds()) return this.projectService.getBuildPath();
+    const execution = await resolveCurrentBuildExecution(this.projectService.currentProjectPath, signal);
+    return execution?.buildPath ?? '';
   }
 
   constructor(
@@ -318,7 +319,7 @@ export class _BuilderService {
       if (projectPath !== this.projectService.currentProjectPath || session !== projectDataRuntime.getSessionToken()) {
         throw buildSourceStale('project', 'Project changed before code capture.');
       }
-
+      assertBlocklyBuildSource(this.projectService, 'compile');
       if (sequence !== this.codePreparationSequence || workspace !== this.blocklyService.workspace) {
         throw buildSourceStale('workspace', 'Workspace changed before code capture.');
       }
@@ -1434,14 +1435,16 @@ export class _BuilderService {
   /** Upload owns scheduling before it owns the device. Let an already-running
    * preprocess finish; queued background work must not start during this handoff. */
   async waitForUploadPreprocess(isCancelled: () => boolean): Promise<void> {
-    if (this.isCloudBuild()) { await this.stopPreprocess(); return; }
-
-    ++this.preprocessRunGeneration;
-
-    const projectPath = this.projectService.currentProjectPath;
-
-    this.detachIsolatedPreprocess();
-    await this.waitForPreprocessDrain(projectPath, isCancelled, 'upload');
+    const started = performance.now();
+    try {
+      if (this.isCloudBuild()) { await this.stopPreprocess(); return; }
+      ++this.preprocessRunGeneration;
+      const projectPath = this.projectService.currentProjectPath;
+      this.detachIsolatedPreprocess();
+      await this.waitForPreprocessDrain(projectPath, isCancelled, 'upload');
+    } finally {
+      console.info('[upload] waitForUploadPreprocess', { durationMs: Math.round(performance.now() - started) });
+    }
   }
 
   async canReuseBuildForUpload(
@@ -1449,8 +1452,10 @@ export class _BuilderService {
     captureExecution?: (execution: ResolvedBuildExecution) => void,
     backend?: 'local' | 'cloud',
     captureSourceGuard?: (assertFresh: () => void | Promise<void>) => void,
+    signal?: AbortSignal,
   ): Promise<boolean> {
     const projectPath = this.projectService.currentProjectPath;
+    const projectCurrent = this.projectService.captureCurrentProjectGuard();
     const settingsKey = this.compileSettingsKey();
     const cloud = backend ? backend === 'cloud' : this.isCloudBuild();
     const isolatedLocal = !cloud && this.isolatedBuilds();
@@ -1460,57 +1465,51 @@ export class _BuilderService {
     // editor instance. Always compare its inputs with the active canvas.
     if (!cloud && !isolatedLocal && (!this.passed || projectPath !== this.currentProjectPath)) return false;
     if (!cloud && !verifyLocal) return false;
-
-    const boardModule = await this.projectService.getBoardModule();
-
-    if (isCancelled() || projectPath !== this.projectService.currentProjectPath) throw new Error('Upload project changed or cancelled.');
-
     const workspace = this.blocklyService.workspace;
-
-    return this.runWithInteractiveProjectCode(workspace, async (prepared, assertCurrent) => {
-      assertCurrent();
-
-      // Pure read: do not publish headers/macros or acquire a build workspace
-      // merely to decide whether to upload an existing firmware.
-      // 云产物是否可复用由主进程按完整项目/库内容核对，不能只比较生成的 sketch 代码。
-      const config = { currentProjectPath: projectPath, boardModule, code: prepared.code,
-        projectMacros: prepared.projectMacros, generatedArtifacts: prepared.artifacts,
-        ...(cloud && this.cloudBuildUsesIsolatedWorkspace ? { isolatedCloudBuild: true } : {}) };
-
-      let reusable: boolean;
-      let execution: ResolvedBuildExecution | null = null;
-
-      if (cloud) {
-        if (!window['cloudBuild']?.reusable) return false;
-        if (!prepared.sourceWorkspace) return false;
-
-        // 与实际编译使用相同的工作区快照；遗漏该字段会让主进程始终判定固件已过期。
-        const sourceCapture = captureBuildSource(config, prepared.sourceWorkspace);
-
-        reusable = await window['cloudBuild'].reusable({ config: { ...config, sourceCapture }, forUpload: true });
-      } else if (captureExecution) {
-        execution = await window['builder'].resolveBuildExecution(projectPath, config);
-        reusable = !!execution;
-      } else {
-        reusable = (isolatedLocal || prepared.code === this.lastCode) && await verifyLocal(config);
+    const runtimeBoard = this.projectService.getRuntimeBoardModule?.();
+    const boardModule = await this.projectService.getBoardModule();
+    const assertContext = () => {
+      signal?.throwIfAborted();
+      if (isCancelled() || !projectCurrent() || projectPath !== this.projectService.currentProjectPath) {
+        throw buildSourceStale('project', 'Upload project changed or cancelled.');
       }
-
-      assertCurrent();
-
       if (settingsKey !== this.compileSettingsKey() || (!backend && cloud !== this.isCloudBuild())) {
-        throw new Error('Upload build configuration changed.');
+        throw buildSourceStale('settings', 'Upload build configuration changed.');
       }
-
-      if (execution) captureExecution?.(execution);
-
-      if (reusable && captureSourceGuard) {
-        const assertFresh = this.captureBuildSourceGuard(workspace, projectPath, prepared.revision);
-
-        captureSourceGuard(() => this.blocklyService.readAfterWorkspaceEdit(assertFresh));
+      if (this.projectService.getRuntimeBoardModule?.() !== runtimeBoard || (runtimeBoard && runtimeBoard !== boardModule)) {
+        throw buildSourceStale('inputs', 'Upload board changed.');
       }
-
-      return reusable === true;
+    };
+    assertContext();
+    // Release the editor operation queue before checking firmware on disk.
+    // A save or edit during that check must invalidate the old result.
+    const { prepared, assertFresh } = await this.runWithInteractiveProjectCode(workspace, async (prepared, assertCurrent) => {
+      assertCurrent();
+      return { prepared, assertFresh: this.captureBuildSourceGuard(workspace, projectPath, prepared.revision) };
     }, false, isCancelled);
+    assertContext();
+    const assertInputs = () => this.blocklyService.readAfterWorkspaceEdit(() => { assertContext(); assertFresh(); });
+    // Pure read: do not publish generated files or acquire a build workspace.
+    const config = { currentProjectPath: projectPath, boardModule, code: prepared.code,
+      projectMacros: prepared.projectMacros, generatedArtifacts: prepared.artifacts,
+      ...(cloud && this.cloudBuildUsesIsolatedWorkspace ? { isolatedCloudBuild: true } : {}) };
+    let reusable: boolean;
+    let execution: ResolvedBuildExecution | null = null;
+    if (cloud) {
+      if (!window['cloudBuild']?.reusable || !prepared.sourceWorkspace) return false;
+      const sourceCapture = captureBuildSource(config, prepared.sourceWorkspace);
+      reusable = await window['cloudBuild'].reusable({ config: { ...config, sourceCapture }, forUpload: true });
+    } else if (captureExecution) {
+      execution = await runUploadVerification(signal, (...id) => window['builder'].resolveBuildExecution(projectPath, config, ...id));
+      reusable = !!execution;
+    } else {
+      reusable = (isolatedLocal || prepared.code === this.lastCode)
+        && await runUploadVerification<boolean>(signal, (...id) => verifyLocal(config, ...id));
+    }
+    await assertInputs();
+    if (execution) captureExecution?.(execution);
+    if (reusable) captureSourceGuard?.(assertInputs);
+    return reusable === true;
   }
 
   private async waitForAilyBuilderReady(): Promise<void> {
@@ -1674,6 +1673,7 @@ export class _BuilderService {
     }
 
   private buildErrorText(error: any, duringTargetLookup: boolean): string {
+    if (error?.code === 'BUILD_BOOT_ID_UNAVAILABLE') return this.t('BOOT_ID_UNAVAILABLE');
     const gatewayUnavailable = duringTargetLookup && (['GATEWAY_TIMEOUT', 'GATEWAY_UNREACHABLE'].includes(error?.code)
       || error?.httpStatus === 408 || error?.httpStatus === 429 || error?.httpStatus >= 500 && error?.httpStatus < 600);
 
@@ -1751,7 +1751,7 @@ export class _BuilderService {
       || (preparation.clearCache && !preparation.projectPath)) {
       throw Object.assign(new Error('The requested Blockly build project is no longer active.'), { buildOutcome: 'not-started' });
     }
-
+    assertBlocklyBuildSource(this.projectService, 'compile');
     if (
       graphSemanticRevision !== undefined
       && !/^[a-f0-9]{64}$/.test(graphSemanticRevision)
@@ -2727,7 +2727,7 @@ export class _BuilderService {
                       this.logService.update({ detail: fullStdErr.trim(), state: 'error' });
                       this.appendCompileLog(fullStdErr.trim(), 'ERROR');
                     }
-                    const failureText = toolLoadFailure ? this.t(toolLoadFailure) : storageError || error.message || String(error);
+                    const failureText = toolLoadFailure ? this.t(toolLoadFailure) : storageError || this.buildErrorText(error, false);
                     this.handleCompileError(failureText, true, detail, undefined, true);
                     this.workflowService.finishBuild(false, failureText);
                     reject({ state: 'error', text: failureText, fullStdErr: detail,
@@ -2821,9 +2821,10 @@ export class _BuilderService {
 
                       if (original?.status === 'not-started' && original.executionId === identity.id
                         && original.buildRequestId === requestId && original.inputDigest === identity.inputDigest) {
-                        this.handleCompileError(original.message, true, fullStdErr);
-                        this.workflowService.finishBuild(false, original.message);
-                        reject({ state: 'error', text: original.message, code: original.code,
+                        const message = this.buildErrorText(original, false);
+                        this.handleCompileError(message, true, fullStdErr || original.message);
+                        this.workflowService.finishBuild(false, message);
+                        reject({ state: 'error', text: message, code: original.code,
                           buildOutcome: 'not-started', buildHistory: original.buildHistory, fullStdErr });
 
                         return;
@@ -3207,9 +3208,10 @@ export class _BuilderService {
         // Cancellation may precede input capture. Its request log already owns
         // the stop; there is no execution manifest to publish and no root fallback.
         if (!execution?.execution) return;
-
-        observed = window['builder'].inspectBuildExecution(projectPath, execution.execution.buildRequestId);
-
+        const builder = window['builder'];
+        observed = builder.inspectBuildExecutionInWorker
+          ? await builder.inspectBuildExecutionInWorker(projectPath, execution.execution.buildRequestId)
+          : builder.inspectBuildExecution(projectPath, execution.execution.buildRequestId);
         if (observed?.executionId !== execution.execution.id || observed?.buildRequestId !== execution.execution.buildRequestId) {
           throw new Error('Build metadata does not belong to the observed execution.');
         }
@@ -3539,7 +3541,7 @@ export class _BuilderService {
         }
 
         if (observed.status === 'not-started') {
-          throw Object.assign(new Error(observed.message), { code: observed.code, buildOutcome: 'not-started',
+          throw Object.assign(new Error(this.buildErrorText(observed, false)), { code: observed.code, buildOutcome: 'not-started',
             buildHistory: history, fullStdErr: exit?.stderr });
         }
 

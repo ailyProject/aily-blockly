@@ -126,6 +126,9 @@ function acquireOwner(session, ownerId, leaseId) {
     leaseId: normalizedLeaseId,
     acquiredAt: Date.now(),
   });
+  // An idle probe cannot span a new acquisition, even if that lease is
+  // released before the probe replies and the original owner count returns.
+  session.leaseRevision = (session.leaseRevision || 0) + 1;
   electMessageControllerOwner(session);
   return { success: true, added, refCount: owners.size, key };
 }
@@ -148,6 +151,7 @@ function releaseOwner(session, ownerId, leaseId) {
       released += 1;
     }
   }
+  if (released) session.leaseRevision = (session.leaseRevision || 0) + 1;
   electMessageControllerOwner(session);
   return {
     success: released > 0,

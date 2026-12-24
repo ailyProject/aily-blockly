@@ -127,23 +127,29 @@ function scorePort(
   boardConfig: Record<string, unknown> | null | undefined,
 ): { score: number; reasons: string[]; boardUsbMatch: boolean } {
   const text = normalizedSearchText(port);
+  const vendorId = normalizeUsbId(port.vendorId);
+  const productId = normalizeUsbId(port.productId);
+  const nonFlash = NON_FLASH_PORT_HINTS.some(hint => text.includes(hint));
   const reasons: string[] = [];
   let score = 0;
   let boardUsbMatch = false;
 
-  if (NON_FLASH_PORT_HINTS.some(hint => text.includes(hint))) {
+  if (nonFlash) {
     score -= 100;
     reasons.push('疑似非烧录用蓝牙/系统串口');
   }
   if (SERIAL_DEVICE_HINTS.some(hint => text.includes(hint))) {
     score += 20;
     reasons.push('名称或路径符合 USB 串口特征');
+  } else if (!nonFlash && vendorId === '0000' && productId === '0000'
+    && /^\/dev\/(?:cu|tty)\./i.test(normalizePortName(port.name))) {
+    // macOS also presents paired accessories under /dev/cu.* and /dev/tty.*.
+    score -= 100;
+    reasons.push('缺少 USB 串口特征，请确认设备后显式指定端口');
   }
 
   const vendorIds = configuredUsbIds(boardConfig, 'vendor');
   const productIds = configuredUsbIds(boardConfig, 'product');
-  const vendorId = normalizeUsbId(port.vendorId);
-  const productId = normalizeUsbId(port.productId);
   const vendorMatch = !!vendorId && vendorIds.has(vendorId);
   const productMatch = !!productId && productIds.has(productId);
   if (vendorMatch && productMatch) {

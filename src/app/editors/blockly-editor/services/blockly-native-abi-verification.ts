@@ -5,11 +5,12 @@ import { createAbsReadbackVerifier } from '../../../integrations/blockly/abs/abs
 import { normalizeAbsSerializedWorkspace } from '../../../integrations/blockly/abs/abs-serialized-workspace';
 import { orderAbsNativeFields } from '../../../integrations/blockly/abs/abs-native-field-order';
 import { withNativeStateLoading } from './blockly-native-state-loading';
+import { loadBlocklyWorkspace } from '../utils/blockly-performance';
 import { prepareNativeProjectDataFields } from '@domain/project/project-data/public-api';
 import type { PreparedDataReader } from '@domain/project/project-data/public-api';
 import { NativeUiTasks, nativeUiSemanticSnapshot } from './blockly-native-ui-tasks';
 import { captureArduinoGeneratedArtifacts } from './generated-code-artifacts';
-import { verifyNativeModelRegistrations } from './blockly-native-model-effects';
+import { createNativeModelVerifier } from './blockly-native-model-effects';
 import { captureGeneratorProjectEffects } from './generator-project-effects';
 import { retainAbsRootLayout } from '../../../integrations/blockly/abs/abs-program-state';
 import type { NativeCandidateProgress } from './blockly-native-progress';
@@ -33,7 +34,12 @@ export async function verifyNativeAbi(native: typeof Blockly, workspace: Blockly
   try {
     progress('load');
     orderAbsNativeFields(detached, request.contracts);
-    withNativeStateLoading(native, workspace, detached, () => native.serialization.workspaces.load(detached, workspace));
+    // A normal Blockly append flushes layout for every root. Use the editor's
+    // real batched serializer inside this realm, including native SVG and
+    // custom serializer hooks. Keep headless/test workspaces on their loader.
+    withNativeStateLoading(native, workspace, detached, () => workspace.rendered && detached.blocks.blocks.length > 1
+      ? loadBlocklyWorkspace(workspace as Blockly.WorkspaceSvg, detached)
+      : native.serialization.workspaces.load(detached, workspace));
     construction.prepare();
     const customFunctions = captureCustomFunctionRegistration(native.Blocks);
     await prepareComments();
@@ -78,7 +84,8 @@ export async function verifyNativeAbi(native: typeof Blockly, workspace: Blockly
     const readOutput = (code: string) => uiTasks.withoutScheduling(() => ({
       code, artifacts: captureArduinoGeneratedArtifacts(generator), projectMacros: captureGeneratorProjectEffects(generator, workspace),
     }));
-    const generate = () => verifyNativeModelRegistrations(window, generator, request.modelDeclarations ?? [], workspace, () => {
+    const verifyModels = createNativeModelVerifier(window, generator, request.modelDeclarations ?? [], workspace);
+    const generate = () => verifyModels(() => {
       progress('generate');
       const code = generator.workspaceToCode(workspace);
       if (typeof code !== 'string') throw new Error('Native generator did not complete synchronously.');
@@ -87,7 +94,7 @@ export async function verifyNativeAbi(native: typeof Blockly, workspace: Blockly
       return output;
     });
     const scheduled = uiTasks.scheduledCount;
-    const output = generate();
+    const { output } = generate();
     const generatedUi = uiTasks.scheduledCount !== scheduled;
     const generationEvidence: NativeGenerationEvidence = { ...output, deferredUi: deferredUi || uiTasks.hasPending || generatedUi };
     progress('ui');
@@ -97,7 +104,8 @@ export async function verifyNativeAbi(native: typeof Blockly, workspace: Blockly
       if (settlesAfterGeneration) assertNativeOutputStable(output, readOutput(output.code));
       // Compare the same invocation in independent realms, with and without
       // settlement. A callback can change future code through a closure alone.
-      generationEvidence.afterGenerationUi = generate();
+      const replay = generate();
+      generationEvidence.afterGenerationUi = { ...replay.output, reusedModels: replay.reused };
       settlesAfterGeneration = request.uiPhase !== 'before-ui' && uiTasks.hasPending;
       if (settlesAfterGeneration) {
         await settleUi();

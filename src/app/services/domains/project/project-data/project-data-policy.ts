@@ -5,7 +5,8 @@ import {
   isAilyProjectDataValue,
   ProjectDataError,
 } from './project-data.types';
-import { assertProjectDataEnvelope, collectProjectDataPayloads, containsProjectDataReference, projectDataChildPointer } from './project-data-payloads';
+import { assertProjectDataEnvelope, collectProjectDataPayloads, containsProjectDataReference,
+  projectDataChildPointer, type ProjectDataPayload } from './project-data-payloads';
 
 export interface ProjectDataSlotPolicy<TValue = unknown> {
   readonly id: string;
@@ -26,11 +27,6 @@ export interface OversizedInlineValueDiagnostic {
   readonly threshold: number;
 }
 
-interface BlockContext {
-  readonly blockId?: string;
-  readonly blockType?: string;
-}
-
 const encoder = new TextEncoder();
 
 export function findOversizedInlineValues(
@@ -42,24 +38,24 @@ export function findOversizedInlineValues(
   const inspectCandidate = (
     value: unknown,
     jsonPointer: string,
-    context: BlockContext,
-    fieldName?: string,
+    payload: ProjectDataPayload,
   ) => {
     assertProjectDataEnvelope(value, jsonPointer);
     if (value === null || value === undefined || isAilyDataRef(value) || isAilyProjectDataValue(value)) return;
-    if (containsProjectDataReference(value)) {
+    if (typeof value === 'object' && containsProjectDataReference(value)) {
       for (const [key, member] of Object.entries(value as object)) {
-        inspectCandidate(member, projectDataChildPointer(jsonPointer, key), context, fieldName);
+        inspectCandidate(member, projectDataChildPointer(jsonPointer, key), payload);
       }
       return;
     }
     const canonicalLength = getCanonicalLength(value);
     if (canonicalLength <= threshold) return;
+    const { owner: _owner, key: _key, jsonPointer: _pointer, fieldName, ...context } = payload;
     diagnostics.push({ ...context, fieldName, jsonPointer, canonicalLength, threshold });
   };
 
-  for (const { owner, key, jsonPointer, fieldName, ...context } of collectProjectDataPayloads(document)) {
-    inspectCandidate(owner[key], jsonPointer, context, fieldName);
+  for (const payload of collectProjectDataPayloads(document)) {
+    inspectCandidate(payload.owner[payload.key], payload.jsonPointer, payload);
   }
   return diagnostics;
 }

@@ -108,7 +108,7 @@ export class _ProjectService {
       throw Object.assign(new Error('The original environment outcome is not complete/current; no program was published.'),
         { code: 'LIBRARY_ENVIRONMENT_UNCERTAIN', environment: result.environment, candidateApplied: false });
     }
-    await this.rebuildOwnedEnvironment(targetDocument, lease, guard, environment.requestId);
+    await this.rebuildOwnedEnvironment(targetDocument, lease, guard, environment.requestId, 'completed', result.historyRuntimeLibraries);
   }
 
   async restoreRolledBackEnvironmentRuntime(document: BlocklyProjectDocument, lease: BlocklyWorkspaceEditLease,
@@ -117,11 +117,18 @@ export class _ProjectService {
   }
 
   private async rebuildOwnedEnvironment(targetDocument: unknown, lease: BlocklyWorkspaceEditLease,
-    guard: () => void, requestId: string, expectedStatus: 'completed' | 'restored' = 'completed'): Promise<void> {
+    guard: () => void, requestId: string, expectedStatus: 'completed' | 'restored' = 'completed',
+    requiredLocalLibraries: readonly string[] = []): Promise<void> {
     const project = this.currentProjectPath, host = window['libraryDependencies'];
     if (!this.environmentRuntimeReader) throw new Error('The matching environment runtime reader is unavailable.');
     const reader = await this.environmentRuntimeReader(project);
     guard(); reader.assertCurrent();
+    const verifyLocalLibraries = (available: string[]) => {
+      const missing = requiredLocalLibraries.filter(name => !available.includes(name));
+      if (missing.length) throw Object.assign(new Error(`History could not load local Blockly libraries: ${missing.join(', ')}.`),
+        { code: 'LIBRARY_HISTORY_RUNTIME_INCOMPLETE' });
+    };
+    if (reader.libraryNames) verifyLocalLibraries(reader.libraryNames);
     this.currentPackageData = reader.packageJson;
     window['packageJson'] = reader.packageJson;
     this.blocklyService.boardConfig = reader.boardConfig;
@@ -132,6 +139,9 @@ export class _ProjectService {
     await this.blocklyService.rebuildLibraryRuntimeInPlace({ projectPath: project, packageJson: reader.packageJson, libraryNames },
       lease, () => { guard(); reader.assertCurrent(); }, targetDocument as BlocklyProjectDocument);
     guard(); reader.assertCurrent();
+    if (requiredLocalLibraries.length) {
+      verifyLocalLibraries(Array.from(this.blocklyService.loadedLibraryInfos.values(), item => item.packageName));
+    }
     const verified = await host.observeEnvironment(project, { requestId });
     guard(); reader.assertCurrent();
     if (verified.environment?.status !== expectedStatus || verified.environment.current !== true
@@ -345,8 +355,10 @@ export class _ProjectService {
         const fs = window['fs'], abiPath = `${options.projectPath}/project.abi`;
         const disk = fs.readFileSync(abiPath, 'utf8');
         this.cleanState.compare(scope, disk, before);
+        const port = await openAbsHostStorage(options.projectPath, assertCurrent);
+        const native = port.nativeProjectVersion === 1;
         const sourceFiles = await captureProjectRecoveryFiles(options.projectPath,
-          ['project.abi', 'project.abs', 'project.abs.map.json'], assertCurrent);
+          native ? ['project.abi'] : ['project.abi', 'project.abs', 'project.abs.map.json'], assertCurrent);
         const materialized = await materializeGenericProjectDataValues(before, {
           resolve: async <T>(ref: AilyDataRef) => { const value = await projectDataRuntime.resolve<T>(ref); assertCurrent(); return value; },
         });
@@ -356,10 +368,10 @@ export class _ProjectService {
         const recoveryPath = `${directory}/library-runtime-${crypto.randomUUID()}.recovery.json`;
         // A detached, materialized document is recoverable even if a new library cannot load it.
         const documentText = JSON.stringify(materialized);
-        const port = await openAbsHostStorage(options.projectPath, assertCurrent);
         const journal = new AbsOperationJournal(port, options.projectPath);
         const id = await journal.begin({ kind: 'runtime-rebuild', document: materialized,
-          disk: { abi: sourceFiles.files['project.abi'], abs: sourceFiles.files['project.abs'], map: sourceFiles.files['project.abs.map.json'] } }, assertCurrent);
+          ...(native ? { nativeProjectVersion: 1 as const } : {}),
+          disk: { abi: sourceFiles.files['project.abi'], abs: sourceFiles.files['project.abs'] ?? null, map: sourceFiles.files['project.abs.map.json'] ?? null } }, assertCurrent);
         operation = { journal, id };
         fs.writeFileSync(recoveryPath, documentText, { encoding: 'utf8', flag: 'wx' });
         recovery = { project: options.projectPath, path: recoveryPath, documentText, sourceFiles, scope,
@@ -776,7 +788,13 @@ export class _ProjectService {
       if (window['builder']?.isolatedBuildExecutionVersion === 1) {
         // Builds consume their captured inputs in private execution directories.
         // Saving a document must not acquire an older build's root-output lease.
+        // A large acknowledged snapshot, library manifest and code preview
+        // each perform their own integrity checks. Do not combine all three
+        // into one frame. The consumers recheck the current project on entry.
+        const large = prepared.documentText.length >= 256 * 1024;
+        if (large) await new Promise<void>(resolve => setTimeout(resolve, 0));
         await this.publishUsedLibraryManifest(path, JSON.parse(prepared.documentText), assertCurrent);
+        if (large) await new Promise<void>(resolve => setTimeout(resolve, 0));
         return await this.publishPreparedCode(path, generated, assertCurrent, options);
       }
       if (generated?.code !== null) await publishGeneratorMacros(path, generated?.projectMacros, assertCurrent);

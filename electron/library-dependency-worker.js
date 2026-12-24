@@ -6,7 +6,7 @@ async function run(request) {
   const { createHash } = require('node:crypto');
   const hash = bytes => createHash('sha256').update(bytes).digest('hex');
   const hiddenLockPath = 'node_modules/.package-lock.json';
-  let writtenHiddenLock;
+  let writtenHiddenLock, writtenPackageLock;
   const checkpoint = async (locations, writes) => {
     if (!request.environmentCheckpoint) return;
     const token = require('node:crypto').randomUUID();
@@ -35,15 +35,15 @@ async function run(request) {
         await checkpoint([], { [relative]: content });
         const result = await write.call(promises, file, bytes, ...args);
         if (relative === hiddenLockPath) writtenHiddenLock = hash(bytes);
+        if (relative === 'package-lock.json') writtenPackageLock = hash(bytes);
         return result;
       }
       return write.call(promises, file, bytes, ...args);
     };
   }
-  if (request.materializeSources) {
+  async function prepareSources(manifest, hiddenLockSha256 = request.hiddenLockSha256) {
     const fs = require('node:fs');
-    const { collectLibraryPackages, extractLibrarySourceArchive, createLibrarySourceFingerprint } = require(request.preprocessPath);
-    const manifest = request.manifest;
+    const { collectLibraryPackages, extractLibrarySourceArchive, extractLibrarySourceArchiveAsync, createLibrarySourceFingerprint } = require(request.preprocessPath);
     const dependencies = Object.assign({}, ...['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'].map(field => manifest[field]));
     const libraries = collectLibraryPackages(dependencies, process.cwd());
     // History binds the canonical files exactly. The compiler can read
@@ -54,12 +54,16 @@ async function run(request) {
       && fs.existsSync(path.join(packagePath, 'src.7z')) && (!canonical.size || !canonical.has(realpath(packagePath))));
     const expandable = new Set(expansions.map(library => library.packagePath));
     if (expansions.length) await checkpoint(expansions.map(library => path.posix.join('node_modules', library.packageName)));
-    for (const library of libraries) {
+    const parallel = request.freshInstall && expansions.length > 1 && typeof extractLibrarySourceArchiveAsync === 'function';
+    const prepare = async library => {
       const source = path.join(library.packagePath, 'src');
       const archive = path.join(library.packagePath, 'src.7z');
       try {
         if (!fs.existsSync(source) && expandable.has(library.packagePath)) {
-          try { extractLibrarySourceArchive(request.extractor, archive, source); }
+          try {
+            if (parallel) await extractLibrarySourceArchiveAsync(request.extractor, archive, source);
+            else extractLibrarySourceArchive(request.extractor, archive, source);
+          }
           catch (error) { throw new Error(`库 ${library.packageName} 解压失败: ${error.message}`); }
         }
         if (fs.existsSync(source)) {
@@ -72,18 +76,27 @@ async function run(request) {
         if (request.isolatableSources?.includes(library.packageName)) error.sourceLibrary = library.packageName;
         throw error;
       }
+    };
+    // Fresh registry trees have disjoint, checkpointed package directories.
+    // Drain every running extractor before a failure can trigger rollback.
+    // Existing trees and library isolation keep deterministic sequential I/O.
+    const width = parallel ? 3 : 1;
+    for (let i = 0; i < libraries.length; i += width) {
+      const results = await Promise.allSettled(libraries.slice(i, i + width).map(prepare));
+      const failure = results.find(result => result.status === 'rejected');
+      if (failure) throw failure.reason;
     }
     // Source extraction changes package-directory mtimes after npm reify.
     // Without renewing this exact hidden lock, Arborist discards the registry
     // integrity of just-installed packages and offers to unpack them again.
     // Canonical package-lock.json is unaffected.
-    if (expansions.length && request.hiddenLockSha256) {
+    if (expansions.length && hiddenLockSha256) {
       const stat = fs.lstatSync(hiddenLockPath, { throwIfNoEntry: false });
       if (stat?.isFile() && stat.nlink === 1 && !fs.lstatSync('node_modules').isSymbolicLink()) {
         const fd = fs.openSync(hiddenLockPath, fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW || 0));
         try {
           const bound = fs.fstatSync(fd);
-          if (bound.dev === stat.dev && bound.ino === stat.ino && hash(fs.readFileSync(fd)) === request.hiddenLockSha256) {
+          if (bound.dev === stat.dev && bound.ino === stat.ino && hash(fs.readFileSync(fd)) === hiddenLockSha256) {
             const latestExpansion = Math.max(...expansions.map(library => fs.statSync(library.packagePath).mtimeMs));
             fs.futimesSync(fd, bound.atime, new Date(Math.max(Date.now(), Math.ceil(latestExpansion))));
           }
@@ -92,9 +105,10 @@ async function run(request) {
     }
     return { manifest };
   }
+  if (request.materializeSources) return prepareSources(request.manifest);
   const Arborist = require(path.join(request.npmRoot, 'node_modules/@npmcli/arborist'));
   const npa = require(path.join(request.npmRoot, 'node_modules/npm-package-arg'));
-  if (request.reconcileOnly && !request.save && !request.add?.length && !request.remove?.length && !request.install?.length) {
+  if (request.reconcileOnly && !request.freshInstall && !request.save && !request.add?.length && !request.remove?.length && !request.install?.length) {
     const manifest = await readUnchangedDependencyTree(Arborist, npa);
     if (manifest) return { manifest, unchanged: true };
   }
@@ -105,12 +119,16 @@ async function run(request) {
   const npm = new Npm({ argv: ['install', '--no-audit', '--no-fund', '--foreground-scripts'] });
   try {
     await npm.load();
+    // On an empty project npm can install and write its own matching lock
+    // from one ideal tree. A package-lock-only request must never install.
+    const fresh = request.freshInstall && request.environmentCheckpoint && request.reconcileOnly
+      && !request.save && !npm.flatOptions.dryRun && npm.flatOptions.packageLock !== false;
     const additions = new Map((request.add || []).map(spec => [npa(spec).name, spec]));
     for (const spec of request.install || []) additions.set(npa(spec).name, spec);
     let options = { ...npm.flatOptions, ...request.options, path: process.cwd(),
       global: false, workspaces: false, audit: false, fund: false,
       ...(request.reconcileOnly ? { forceActual: true } : {}),
-      add: [...additions.values()], rm: (request.remove || []).filter(name => !additions.has(name)), save: request.save === true,
+      add: [...additions.values()], rm: (request.remove || []).filter(name => !additions.has(name)), save: request.save === true || !!fresh,
       savePrefix: '', packageLockOnly: request.save === true, foregroundScripts: true,
       // Managed changes promise a bounded filesystem mutation set. Arbitrary
       // lifecycle scripts cannot participate in that promise; source expansion
@@ -125,6 +143,28 @@ async function run(request) {
     }
     if (request.environmentCheckpoint) {
       const actual = await arb.loadActual({ forceActual: !isolation });
+      if (fresh && arb.options?.packumentCache) {
+        // On a fresh tree Arborist otherwise revalidates direct dependencies
+        // serially, even when every tarball is cached. Use this very install's
+        // registry, credentials, cache policy and in-memory metadata cache.
+        // Arborist still resolves versions and verifies the downloaded bytes.
+        const names = Object.keys(request.freshInstall.dependencies || {});
+        const pacote = require(path.join(request.npmRoot, 'node_modules/pacote'));
+        const width = Math.min(6, Math.max(1, arb.options.maxSockets || 6));
+        for (let i = 0; i < names.length; i += width) {
+          const results = await Promise.allSettled(names.slice(i, i + width).map(async name => {
+            const spec = npa.resolve(name, request.freshInstall.dependencies[name]);
+            // A speculative read must not wait through an additional npm
+            // backoff cycle. The resolver below retains its configured retries.
+            if (spec.registry) await pacote.packument(spec, {
+              ...arb.options, fullMetadata: true, retry: { retries: 0 },
+            });
+          }));
+          // Stop prefetching on a miss. The normal resolver owns diagnostics,
+          // fallback metadata, failure isolation and retries.
+          if (results.some(result => result.status === 'rejected')) break;
+        }
+      }
       const ideal = await arb.buildIdealTree(options);
       const identity = node => JSON.stringify([node.version, node.resolved, node.integrity,
         node.isLink, node.realpath, node.package?.dependencies, node.package?.optionalDependencies]);
@@ -185,6 +225,20 @@ async function run(request) {
         const spec = manifest[field]?.[name];
         if (spec && node?.version && npa.resolve(name, spec).registry) manifest[field][name] = node.version;
       }
+    }
+    if (fresh) {
+      const fs = require('node:fs');
+      // Bind preparation to npm's checkpointed bytes, including the interval
+      // between writing the root lock and the hidden lock.
+      const verifyLock = () => {
+        if (!writtenPackageLock || hash(fs.readFileSync('package-lock.json')) !== writtenPackageLock) {
+          throw new Error('Dependency lock changed while preparing library sources.');
+        }
+      };
+      verifyLock();
+      await prepareSources(request.freshInstall, writtenHiddenLock);
+      verifyLock();
+      return { manifest, preparedLock: writtenPackageLock };
     }
     const verifiedBlocklyLibraryManifests = {};
     for (const name of request.verifyBlocklyLibraries || []) {

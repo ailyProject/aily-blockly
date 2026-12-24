@@ -50,15 +50,29 @@ function prepareReadback(expected: AbsAbiWorkspace, options: AbsReadbackOptions)
     }
     return { path, expected: left, actual: right };
   };
+  const scalar = (value: unknown) => value === null || typeof value === 'string' ||
+    typeof value === 'boolean' || typeof value === 'number' && Number.isFinite(value);
   const equal = (left: unknown, right: unknown, path: string, id?: string) => {
+    // Most checks are unchanged scalar defaults and ownership tuples.
+    // Keep the strict canonical codec for objects, malformed values, and
+    // differences that need a precise diagnostic.
+    if (left === right && scalar(left)) return;
+    if (Array.isArray(left) && Array.isArray(right) && left.length === right.length) {
+      let index = 0;
+      while (index < left.length && scalar(left[index]) && left[index] === right[index]) index++;
+      if (index === left.length) return;
+    }
     if (left === undefined || right === undefined ? left !== right : absJson(left) !== absJson(right)) {
       const mismatch = difference(left, right, path);
       fail(mismatch.path, id, mismatch);
     }
   };
   const record = (left: Record<string, unknown>, right: Record<string, unknown>, exact: boolean, path: string, id?: string) => {
-    for (const key of exact ? new Set([...Object.keys(left), ...Object.keys(right)]) : Object.keys(left)) {
+    for (const key of Object.keys(left)) {
       equal(Object.hasOwn(left, key) ? left[key] : undefined, Object.hasOwn(right, key) ? right[key] : undefined, `${path}/${key}`, id);
+    }
+    if (exact) for (const key of Object.keys(right)) {
+      if (!Object.hasOwn(left, key)) equal(undefined, right[key], `${path}/${key}`, id);
     }
   };
   const owners = (workspace: AbsAbiWorkspace) => {
@@ -76,7 +90,7 @@ function prepareReadback(expected: AbsAbiWorkspace, options: AbsReadbackOptions)
     return result;
   };
   const expectedOwners = owners(expected);
-  const expectedIds = [...before.keys()].sort();
+  const expectedIds = complete ? [...before.keys()].sort() : [];
   const expectedRoots = expected.blocks.blocks.map(block => block.id);
   const models = (workspace: AbsAbiWorkspace) => {
     const value = workspace['variables'];
@@ -136,7 +150,7 @@ function prepareReadback(expected: AbsAbiWorkspace, options: AbsReadbackOptions)
       if (!loaded || loaded.type !== block.type) fail('/type', block.id);
       equal(expectedOwners.get(block.id), actualOwners.get(block.id), '/connection', block.id);
       record(entry.attributes, attributes(loaded, block), complete, '/attributes', block.id);
-      const fields = (value: AbsAbiBlock) => Object.fromEntries(Object.entries(value.fields ?? {}).map(([name, stored]) => {
+      const fields = (value: AbsAbiBlock) => !options.fieldDefinition ? value.fields ?? {} : Object.fromEntries(Object.entries(value.fields ?? {}).map(([name, stored]) => {
         const definition = options.fieldDefinition?.(block.type, name, block.id);
         if (definition?.symbol?.kind === 'variable' && definition.symbol.storage === 'variable-state') {
           const state = stored as Record<string, unknown>;

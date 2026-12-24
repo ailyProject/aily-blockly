@@ -420,6 +420,43 @@ describe('Project Data normalization publication boundary', () => {
     expect((await pending).document['extra']).toBe('before');
   });
 
+  it('uses one private migration snapshot even when the caller edits the source during a yield', async () => {
+    const document = { $ailyProjectData: createProjectDataMarker(), blocks: { blocks: [
+      { id: 'field', type: 'serial_read', fields: { TYPE: 'read' } },
+      { id: 'shape', type: 'controls_ifelse', inputs: { ELSE: {} } },
+      { id: 'type', type: 'fastled_refresh' },
+    ] } };
+    disk = JSON.stringify(document);
+    let yields = 0;
+    const result = await normalizeProjectDataDocument({ projectPath: path, document, originalContent: disk,
+      materialize: true, checkpoint: async () => {
+        if (++yields === 1) document.blocks.blocks.length = 0;
+      } }, store, guard, files);
+    expect(yields).toBeGreaterThan(1);
+    expect(result.legacyFieldMigration.map(change => change.blockId)).toEqual(['field']);
+    expect(result.legacyShapeMigration.map(change => change.blockId)).toEqual(['shape']);
+    expect(result.legacyTypeMigration.map(change => change.blockId)).toEqual(['type']);
+    expect(result.deferredNormalization?.mode).toBe('load');
+    expect(JSON.parse(result.deferredNormalization!.persistedText).blocks.blocks).toEqual([
+      { id: 'field', type: 'serial_read', fields: { TYPE: 'read()' } },
+      { id: 'shape', type: 'controls_ifelse', inputs: { ELSE: {} }, extraState: { hasElse: true } },
+      { id: 'type', type: 'fastled_show' },
+    ]);
+    expect(files.replaceProjectText).not.toHaveBeenCalled();
+  });
+
+  for (const cancelAt of [1, 2, 3, 4]) it(`stops stale open work after normalization checkpoint ${cancelAt}`, async () => {
+    let count = 0;
+    const document = { $ailyProjectData: createProjectDataMarker(), blocks: { blocks: [] } };
+    disk = JSON.stringify(document);
+    await expectAsync(normalizeProjectDataDocument({ projectPath: path, document, originalContent: disk,
+      materialize: true, checkpoint: async () => { if (++count === cancelAt) current = false; },
+    }, store, guard, files)).toBeRejectedWithError('stale');
+    expect(count).toBe(cancelAt);
+    expect(store.resolve).not.toHaveBeenCalled();
+    expect(files.replaceProjectText).not.toHaveBeenCalled();
+  });
+
   describe('ProjectService entry points', () => {
     let service: any;
     let previous: any;

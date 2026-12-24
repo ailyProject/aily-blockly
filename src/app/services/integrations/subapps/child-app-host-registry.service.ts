@@ -100,6 +100,10 @@ export class ChildAppHostRegistryService {
       'SUBAPP_WEB_REVOKED', 'The original Web Agent presentation instance was replaced.'));
     registrations.set(instanceId, registration);
     this.controllers.set(id, registrations);
+    if (this.removeCommandListener) {
+      const api = (window as any)['childAppHost'] || (window as any).electronAPI?.childAppHost;
+      api?.ready?.(id);
+    }
 
     return () => {
       const currentRegistrations = this.controllers.get(id);

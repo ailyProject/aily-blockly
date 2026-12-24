@@ -43,8 +43,42 @@ export function readPreparedBuildInput(value: unknown): BuildInput {
     inputDigest: input.inputDigest, abiHash: input.abiHash };
 }
 
-export function requirePreparedBuildExecution(project: string, input: BuildInput): ResolvedBuildExecution {
-  const observed = window['builder']?.inspectBuildExecution?.(project, input.buildRequestId);
+/** Keep AbortSignal in the renderer. A stop belongs only to this read, even if
+ * another verification starts on the same project before its reply arrives. */
+export async function runUploadVerification<T>(
+  signal: AbortSignal | undefined, verify: (...id: [] | [string]) => Promise<T>,
+): Promise<T> {
+  signal?.throwIfAborted();
+  const cancel = window['builder']?.cancelUploadVerification;
+  if (!signal || !cancel) return verify();
+  const id = crypto.randomUUID();
+  const stop = () => cancel(id);
+  signal.addEventListener('abort', stop, { once: true });
+  try {
+    const result = await verify(id);
+    signal.throwIfAborted();
+    return result;
+  } finally {
+    signal.removeEventListener('abort', stop);
+  }
+}
+
+export async function resolveCurrentBuildExecution(
+  project: string, signal?: AbortSignal,
+): Promise<ResolvedBuildExecution | null> {
+  const builder = window['builder'];
+  return builder.resolveBuildExecutionInWorker
+    ? runUploadVerification(signal, (...id) => builder.resolveBuildExecutionInWorker(project, ...id))
+    : builder.resolveBuildExecution(project);
+}
+
+export async function requirePreparedBuildExecution(
+  project: string, input: BuildInput, signal?: AbortSignal,
+): Promise<ResolvedBuildExecution> {
+  const builder = window['builder'];
+  const observed = builder?.inspectBuildExecutionInWorker
+    ? await runUploadVerification<any>(signal, (...id) => builder.inspectBuildExecutionInWorker(project, input.buildRequestId, ...id))
+    : builder?.inspectBuildExecution?.(project, input.buildRequestId);
   const execution = observed?.result;
   if (observed?.status !== 'completed' || observed.current !== true
     || observed.executionId !== input.executionId || observed.buildRequestId !== input.buildRequestId

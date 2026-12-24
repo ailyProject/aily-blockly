@@ -22,6 +22,7 @@ function load(relativePath) {
       Component: () => target => target,
       Injectable: () => target => target,
       ViewChild: () => () => {},
+      inject: () => ({ connectRepairHandler: () => () => {}, changeWorkspaceProject() {} }),
     };
     if (name === '@core/auth/public-api') return {
       isAuthRequiredTool: tool => tool === 'aily-chat',
@@ -31,6 +32,7 @@ function load(relativePath) {
       DEFAULT_AILY_CHAT_SUBAPP_TOOL_ID: 'aily-chat',
     };
     if (name.endsWith('/configs/tool.config')) return {
+      usesProjectToolView: () => false,
       isAppAvailableForApplication: only => !only || only === 'all' || only === 'aily blockly',
       getChildToolConfig: tool => tool === 'aily-chat'
         ? { id: tool, app: {}, routePath: '/child-tool/aily-chat' }
@@ -73,6 +75,7 @@ function harness(t, { loggedIn = false, ready = Promise.resolve(), chat = instal
   const ui = Object.assign(Object.create(UiService.prototype), {
     actionSubject: new rx.Subject(),
     openToolList: [],
+    toolPresentationIds: {},
     authService: auth,
     isMainWindow: false,
     updateFooterState() {},
@@ -88,6 +91,7 @@ function harness(t, { loggedIn = false, ready = Promise.resolve(), chat = instal
     currentProjectPath$: new rx.BehaviorSubject(null),
     coderWorkspace$: new rx.BehaviorSubject(null),
     stateSubject: new rx.Subject(),
+    projectSaveCompleted$: rx.EMPTY,
   };
   const component = new MainWindowComponent(
     ui, project, {}, {}, { detectChanges() {} },
@@ -95,8 +99,9 @@ function harness(t, { loggedIn = false, ready = Promise.resolve(), chat = instal
     { configNotice$: rx.EMPTY, getApplicationName: () => 'aily blockly' }, {}, { show$: rx.EMPTY, config$: rx.EMPTY }, auth,
     { currentRegion: async () => 'cn', isElectron: false, sendRendererReady: async () => {} },
     {}, subapps, {}, {}, {},
+    { start() {}, stop() {}, readyBaseWorkspace$: rx.of(null) },
     { loadChildTools: () => ready, load: async () => {} },
-    { record() {} },
+    {}, { record() {} },
     { selectedPort$: new rx.BehaviorSubject(null) },
   );
   component.setupGlobalOAuthListener = () => {};

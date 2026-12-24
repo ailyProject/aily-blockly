@@ -32,6 +32,7 @@ const { createProjectViewNavigation } = require('./project-view-navigation');
 const { createProjectCrashResume, readProjectCreateRecovery, readProjectNavigationRecovery } = require('./project-crash-resume');
 const { observeProjectWorkspaceMigration, replacePreparedWorkspaceMigration } = require('./project-workspace-mode');
 const { startCliBridge } = require("./cli-bridge");
+const { dispatchWorkspace } = require('./workspace-operation');
 const { routeLiveOperationProject, routeProjectReload, projectLifecycleRequestRejection } = require('./live-operation-project-routing');
 const { createProjectUploadReceipts } = require('./project-upload-receipts');
 let projectUploadReceipts;
@@ -154,6 +155,8 @@ require('./project-companion').registerProjectCompanionIpc(ipcMain, shell, {
 
 // 设置应用名称，用于 Windows 系统通知显示
 applyAppIdentity(getBuildProduct());
+// The Blockly loader expires after 120s idle or 300s of active loading.
+const projectOpenTimeoutMs = getBuildProduct() === 'coder' ? 130000 : 310000;
 app.commandLine.appendSwitch('js-flags', '--max-old-space-size=4096');
 // 禁用 GPU 着色器磁盘缓存，避免 GPUCache 累积导致启动变慢
 app.commandLine.appendSwitch('disable-gpu-shader-disk-cache');
@@ -1062,6 +1065,7 @@ const { registerBleHandlers, registerWebBluetoothChooser } = require("./ble");
 const {
   buildSubappIndexUrl,
   registerSubappManagerHandlers,
+  resolveSubappRoot,
 } = require("./subapp-manager");
 
 const {
@@ -1081,7 +1085,7 @@ let projectContextState = {
   coderWorkspace: null,
   version: 0,
 };
-
+let readHostAccessToken;
 let hostAuthState = {
   authenticated: false,
   version: 0,
@@ -1366,7 +1370,7 @@ function rendererCommandAvailability() {
   return isCurrentRendererGenerationReady() ? 'ready' : '';
 }
 
-function requestMainWindow(channel, responseChannel, payload, timeoutMs = 12000, signal, onDispatchedTimeout, onDispatch, onDispatchedAbort) {
+function requestMainWindow(channel, responseChannel, payload, timeoutMs = 12000, signal, onDispatchedTimeout, onDispatch, onDispatchedAbort, onCheckProgress) {
   const deadline = Date.now() + timeoutMs;
   const startupDeadline = Date.now() + Math.min(Math.max(timeoutMs, 0), RENDERER_STARTUP_WAIT_MS);
 
@@ -1408,14 +1412,28 @@ function requestMainWindow(channel, responseChannel, payload, timeoutMs = 12000,
 
     const requestGeneration = rendererGeneration;
     const requestId = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    const expire = () => {
-      signal?.removeEventListener('abort', onAbort);
+    const monitor = channel === 'cli-bridge:blockly-live-operation' && remaining > 30000 && !onCheckProgress;
+    let healthTimer, lastPulse = Date.now();
+    const cleanup = () => {
+      clearTimeout(timer);
+      clearTimeout(healthTimer);
       ipcMain.removeListener(responseChannel, listener);
-
-      const result = { ok: false, errorCode: 'RENDERER_RESPONSE_TIMEOUT', message: '等待渲染进程响应超时' };
-
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const expire = reason => {
+      cleanup();
+      // A lost renderer cannot prove whether a dispatched writer committed.
+      // Keep the original operation eligible for receipt lookup only.
+      const result = { ok: false, errorCode: 'RENDERER_RESPONSE_TIMEOUT', message: '等待渲染进程响应超时',
+        ...(reason ? { reason } : {}) };
       if (!onDispatchedTimeout || rendererGeneration !== requestGeneration) { resolve(result); return; }
       Promise.resolve().then(() => onDispatchedTimeout(requestGeneration, requestId)).finally(() => resolve(result)).catch(() => {});
+    };
+    const watchRenderer = () => {
+      if (rendererGeneration !== requestGeneration || rendererCommandAvailability() !== 'ready')
+        return expire('renderer-disconnected');
+      if (monitor && Date.now() - lastPulse >= 30000) return expire('renderer-unresponsive');
+      healthTimer = setTimeout(watchRenderer, 1000);
     };
     let timer = setTimeout(expire, remaining);
     let dispatched = false;
@@ -1430,22 +1448,30 @@ function requestMainWindow(channel, responseChannel, payload, timeoutMs = 12000,
         || Number(message.rendererGeneration) !== requestGeneration) {
         return;
       }
-
-      signal?.removeEventListener('abort', onAbort);
-      clearTimeout(timer);
-      ipcMain.removeListener(responseChannel, listener);
+      if (message.ok === undefined && (message.rendererPulse === true || typeof message.checkStage === 'string')) {
+        if (monitor && message.rendererPulse === true) lastPulse = Date.now();
+        if (typeof message.checkStage === 'string') onCheckProgress?.(message.checkStage);
+        return;
+      }
+      cleanup();
       resolve(message);
     };
 
     const onAbort = () => {
       clearTimeout(timer);
+      if (dispatched && onCheckProgress) {
+        cleanup();
+        try { onDispatchedTimeout?.(requestGeneration, requestId); } catch { /* renderer already gone */ }
+        resolve({ ok: false, code: 'ABS_CHECK_CANCELLED', candidateApplied: false });
+        return;
+      }
       if (dispatched && onDispatchedAbort) {
         // Give the original operation time to report its actual settlement.
         timer = setTimeout(expire, Math.min(remaining, 15000));
         onDispatchedAbort(requestGeneration, requestId);
         return;
       }
-      ipcMain.removeListener(responseChannel, listener);
+      cleanup();
       resolve({
         ok: false,
         ...(onDispatchedAbort ? { commandDispatched: false } : {}),
@@ -1467,19 +1493,23 @@ function requestMainWindow(channel, responseChannel, payload, timeoutMs = 12000,
     const refusal = onDispatch?.(requestGeneration);
 
     if (refusal?.commandDispatched === false) {
-      signal?.removeEventListener('abort', onAbort);
-      clearTimeout(timer);
-      ipcMain.removeListener(responseChannel, listener);
+      cleanup();
       resolve(refusal);
 
       return;
     }
     dispatched = true;
-    mainWindow.webContents.send(channel, {
-      ...payload,
-      requestId,
-      rendererGeneration: requestGeneration,
-    });
+    if (remaining > 1000) healthTimer = setTimeout(watchRenderer, 1000);
+    try {
+      mainWindow.webContents.send(channel, {
+        ...payload,
+        ...(monitor ? { rendererPulseDeadline: deadline } : {}),
+        requestId,
+        rendererGeneration: requestGeneration,
+      });
+    } catch {
+      expire('renderer-disconnected');
+    }
   };
 
   return new Promise((resolve) => {
@@ -1565,7 +1595,7 @@ async function queryCloudBuildAuth(request, signal) {
 }
 
 /** 处理来自 CLI 的命令 */
-async function handleCliBridgeCommand(action, payload, commandSignal) {
+async function handleCliBridgeCommand(action, payload, commandSignal, workspace, checkProgress) {
   const requestedPath = payload && typeof payload.path === 'string' ? payload.path : '';
 
   switch (action) {
@@ -1611,7 +1641,7 @@ async function handleCliBridgeCommand(action, payload, commandSignal) {
         'cli-bridge:blockly-live-operation',
         'cli-bridge:blockly-live-operation:response',
         { path: dir, operation: 'project_open', params: {}, ...(payload.lifecycle !== undefined ? { lifecycle: payload.lifecycle } : {}) },
-        130000,
+        projectOpenTimeoutMs,
       );
 
       return result && typeof result === 'object'
@@ -1656,7 +1686,7 @@ async function handleCliBridgeCommand(action, payload, commandSignal) {
         'cli-bridge:blockly-live-operation',
         'cli-bridge:blockly-live-operation:response',
         { path: dir, operation: 'project_open', params: {}, ...(payload.lifecycle !== undefined ? { lifecycle: payload.lifecycle } : {}) },
-        130000,
+        projectOpenTimeoutMs,
       );
 
       return result && typeof result === 'object'
@@ -1681,6 +1711,14 @@ async function handleCliBridgeCommand(action, payload, commandSignal) {
 
     case 'blockly-live-operation': {
       const operation = payload && payload.operation;
+      if (operation === 'workspace') {
+        const generation = payload.lifecycle?.rendererGeneration;
+        if (payload.params?.checkControl && generation !== rendererGeneration)
+          return { ok: false, code: 'ABS_CHECK_EXPIRED', commandDispatched: false };
+        return dispatchWorkspace(requestedPath, payload.params, (native, params, context, job) =>
+          handleCliBridgeCommand(action, { ...payload, operation: native, params }, job?.signal ?? commandSignal,
+            context, job?.progress), commandSignal, generation);
+      }
       if (operation === 'block_identity_recovery' && !path.isAbsolute(requestedPath)) {
         return { ok: false, operation, commandDispatched: false, code: 'ABS_REQUEST_INVALID',
           message: 'Block identity recovery requires the absolute path of the currently opened Blockly project.' };
@@ -1897,11 +1935,13 @@ async function handleCliBridgeCommand(action, payload, commandSignal) {
         : operation === 'project_create' || operation === 'project_fork'
           ? 300000
           : operation === 'project_open'
-            ? 130000
+            ? projectOpenTimeoutMs
           : operation === 'abs_apply' && payload?.params?.chunk === true
             ? 600000
           : operation === 'project_save' && payload?.params?.chunk === true
             ? 140000
+          : operation === 'abs_recovery' && ['candidate_capture', 'candidate_legacy_capture'].includes(payload?.params?.action)
+            ? 45000
           : operation === 'abs_recovery' && ['repair', 'history_publish', 'observe_apply'].includes(payload?.params?.action)
             ? 120000
           : operation === 'abs_apply' || operation === 'abs_validate' || operation === 'abs_projection' || operation === 'library_runtime_sync' || operation === 'set_board_config' || operation === 'blocks_set_state'
@@ -1956,10 +1996,20 @@ async function handleCliBridgeCommand(action, payload, commandSignal) {
           mainWindow.webContents.send('cli-bridge:project-upload-stop', { requestId, rendererGeneration: generation, timedOut });
       } : undefined;
       if (stopUpload) releasePreparation = (generation, requestId) => stopUpload(generation, requestId, true);
+      const checking = operation === 'abs_validate' || operation === 'abs_recovery'
+        && ['candidate_capture', 'candidate_legacy_capture'].includes(cliParams?.action);
+      if (checking) releasePreparation = (generation, requestId) => {
+        if (rendererGeneration === generation && isCurrentRendererGenerationReady())
+          mainWindow.webContents.send('cli-bridge:abs-check-stop', { requestId, rendererGeneration: generation });
+      };
+      const coderWrite = operation === 'coder_source' && workspace?.action === 'commit';
       const onDispatch = operation === 'project_create' ? generation => retainDispatchedProjectCreate(payload, generation)
         : durableNavigation || navigationRequest ? dispatchNavigation
-        : route.originalPublication ? () => { rendererSendStarted = true; } : undefined;
-
+        : route.originalPublication || coderWrite ? () => {
+          if (coderWrite && commandSignal?.aborted)
+            return { ok: false, commandDispatched: false, code: 'RENDERER_REQUEST_CANCELLED', message: 'The queued Coder edit was cancelled.' };
+          rendererSendStarted = true;
+        } : undefined;
       const dispatch = () => requestMainWindow(
         'cli-bridge:blockly-live-operation',
         'cli-bridge:blockly-live-operation:response',
@@ -1968,23 +2018,25 @@ async function handleCliBridgeCommand(action, payload, commandSignal) {
           operation,
           params: operation === 'project_upload' && cliParams?.uploadRequest
             ? Object.fromEntries(Object.entries(cliParams).filter(([name]) => name !== 'uploadRequest')) : cliParams,
+          ...(workspace ? { workspace } : {}),
+          ...(checkProgress ? { reportCheckProgress: true } : {}),
           ...(nativeSaveWriter ? { nativeSaveWriter } : {}),
           ...(originalAdmissionAttachment ? { originalAdmissionAttachment } : {}),
           ...(payload.lifecycle !== undefined || saveLifecycle ? { lifecycle: payload.lifecycle ?? saveLifecycle } : {}),
         },
-        liveOperationTimeoutMs,
-        stopUpload ? commandSignal : undefined,
+        checkProgress ? 600000 : liveOperationTimeoutMs,
+        stopUpload || checking ? commandSignal : undefined,
         releasePreparation,
         onDispatch,
         stopUpload,
+        checking ? checkProgress ?? (() => {}) : undefined,
       ).finally(() => { if (notifyNavigationStop) commandSignal?.removeEventListener('abort', notifyNavigationStop); });
 
       const result = operation === 'project_upload' && cliParams?.uploadRequest !== undefined
         ? await (projectUploadReceipts ??= createProjectUploadReceipts(process.env.AILY_APPDATA_PATH))
           .run(dir, cliParams.uploadRequest, cliParams, dispatch)
         : await dispatch();
-
-      if (route.originalPublication && !rendererSendStarted && result?.ok === false)
+      if ((route.originalPublication || coderWrite) && !rendererSendStarted && result?.ok === false)
         return { ...result, commandDispatched: false };
 
       if (durableNavigation && result?.navigationReceipt) {
@@ -2007,6 +2059,7 @@ async function handleCliBridgeCommand(action, payload, commandSignal) {
       }
 
       if (operation === 'app_info' && result?.lifecycle?.version === 1) {
+        if (cliParams?.connectionOnly === true) result.subappInstallRoot = resolveSubappRoot();
         const active = result.lifecycle.sourceProject;
 
         if (active === null || ownsProjectNavigation(active)) {
@@ -3166,7 +3219,7 @@ function loadEnv() {
   );
 
   const { runAuthCredentialIpc } = require('./auth-store');
-
+  readHostAccessToken = async () => (await authStore.read()).access_token;
   // loadEnv runs again when macOS recreates the main window.
   for (const operation of ['read', 'write', 'clear']) {
     ipcMain.removeHandler(`auth-credentials-${operation}`);
@@ -3762,6 +3815,7 @@ function createWindow() {
   registerTerminalHandlers(mainWindow);
 
   windowController = registerWindowHandlers(mainWindow, {
+    readAccessToken: readHostAccessToken,
     windowStateController,
     resolveRendererUrl: resolveAppRendererUrl,
     getRendererGeneration: () => rendererGeneration,

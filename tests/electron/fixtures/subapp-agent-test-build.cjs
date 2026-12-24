@@ -14,7 +14,7 @@ async function bundleAgentBridge(browser = false) {
         plugins: [{ name: 'angular-decorator-stub', setup(build) {
             build.onResolve({ filter: /^@angular\/core$/ }, () => ({ path: 'angular', namespace: 'stub' }));
             build.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ contents:
-                'export const Injectable = () => target => target; export const Inject = () => () => {}; export class InjectionToken {}', loader: 'js' }));
+                'export const Injectable = () => target => target; export const Inject = () => () => {}; export const Optional = Inject; export class InjectionToken {}', loader: 'js' }));
         } }],
     });
     return result.outputFiles[0].text;

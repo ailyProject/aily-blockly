@@ -30,9 +30,35 @@ const inputs = root => Object.fromEntries(inputNames.map(name => {
 }));
 const relevantPackage = environmentManifest;
 const localSourceRecoveryPackage = text => environmentManifest(text, { localSourceRecovery: true });
+// Manual imports store package -> source directory in localSources. Only an
+// admitted History restore uses per-file hashes and modes, including on replay.
+const hasHistoryLocalSources = request => request.operation === 'history-environment'
+  && request.programRef?.request?.operation === 'history_restore' && request.localSources !== undefined;
 const RETAINED_SETTLED_ARCHIVES = 5;
 function programSource(root, access = createProjectFileAccess(root, root)) {
   for (const directory of ['.aily', '.aily/abs-sync']) access.checkDirectory(path.join(root, directory));
+  const read = name => access.readRegular(path.join(root, name));
+  const head = read('.aily/abs-sync/native-project.json');
+  const operation = read('.aily/abs-sync/operation.json');
+  const pointer = parseProgramRecord(operation);
+  let native = head !== null;
+  if (!native && pointer?.version === 1 && /^[0-9a-f-]{36}$/.test(pointer.id || '')) {
+    const directory = path.join(root, '.aily/abs-sync/recoveries');
+    try {
+      access.checkDirectory(directory);
+      const bytes = access.readRegular(path.join(directory, `operation-${pointer.id}.json`));
+      native = !!bytes && digest(bytes) === pointer.hash && parseProgramRecord(bytes)?.nativeProjectVersion === 1;
+    } catch (error) { if (error?.code !== 'ENOENT') throw error; }
+  }
+  if (native) {
+    if (read('.aily/abs-sync/native-prepared.json') !== null) throw fail('The native save must settle before updating its environment.');
+    const abi = read('project.abi');
+    // The linked-environment wire field always names the selected source
+    // pointer. In native mode only the ABI and its native head participate.
+    return { 'project.abi': abi === null ? null : digest(abi), 'project.abs': null, 'project.abs.map.json': null,
+      '.aily/abs-sync/committed.json': head === null ? null : digest(head),
+      '.aily/abs-sync/operation.json': operation === null ? null : digest(operation) };
+  }
   return Object.fromEntries(['project.abi', 'project.abs', 'project.abs.map.json', '.aily/abs-sync/committed.json', '.aily/abs-sync/operation.json']
     .map(name => { const bytes = access.readRegular(path.join(root, name)); return [name, bytes === null ? null : digest(bytes)]; }));
 }
@@ -75,11 +101,21 @@ function readAcceptedProgram(root, access, read, committedHash) {
 
 /** The author ABS is an independent draft in project-v1. Verify the accepted
  * output selected by the locked project instead of using the draft as a mirror. */
-function matchesCurrentProgram(root, result, attachment) {
+function matchesCurrentProgram(root, result, attachment, requestId) {
   const access = createProjectFileAccess(root, root);
   const actual = programSource(root, access);
   const read = relative => access.readRegular(path.join(root, relative));
   const binding = result.evidence?.binding;
+  if (binding?.kind === 'native-project') {
+    const head = parseProgramRecord(read('.aily/abs-sync/native-project.json'));
+    return binding.version === 1 && result.publication?.native === true && result.publication.abiSaved === true
+      && same(attachment, access.attachment) && typeof binding.scope?.projectKey === 'string'
+      && path.isAbsolute(binding.scope.projectKey) && path.relative(root, binding.scope.projectKey) === ''
+      && head?.kind === 'native-project' && head.version === 1 && head.abiSaved === true
+      && typeof requestId === 'string' && head.requestId === requestId
+      && binding.generation === head.generation && result.publication.generation === head.generation
+      && binding.abiHash === head.abiHash && actual['project.abi'] === head.abiHash;
+  }
   if (!binding || binding.abiHash !== actual['project.abi'] || binding.mapHash !== actual['project.abs.map.json']) return false;
 
   const mode = programWorkspaceMode(read);
@@ -367,7 +403,7 @@ class LibraryEnvironmentJournal {
     if (fs.existsSync(path.join(folder, 'checkpoint.json'))) throw fail('An original dependency request must be observed, never executed again.');
     const record = JSON.parse(JSON.stringify({ version: 1, requestId, project: root, attachment: rootAttachment(root), executor: storageExecutor(),
       request, before: inputs(root), state: state ?? null, createdAt: Date.now(), ...(submission ? { submission } : {}),
-      ...(request.localSources ? { localSourceDirectoryMode: 0o777 & ~process.umask() } : {}),
+      ...(hasHistoryLocalSources(request) ? { localSourceDirectoryMode: 0o777 & ~process.umask() } : {}),
       ...(request.programRef ? { programSource: programSource(root), programPointer: programPointer(root) } : {}) }));
     if (request.programRef && (!same(request.programRef.attachment, record.attachment)
       || record.programPointer?.id !== request.programRef.operationId || record.programPointer?.state !== 'pending')) {
@@ -428,7 +464,7 @@ class LibraryEnvironmentJournal {
         if (!relation || (!path.isAbsolute(relation) && relation !== '..' && !relation.startsWith(`..${path.sep}`))) throw fail('A linked package overlaps its recovery archive.');
         const destination = path.join(base, key);
         if (fs.statSync(logical).isDirectory()) fs.mkdirSync(destination);
-        const allowLinks = !operation.record.request.localSources || !relative.startsWith('local-libraries/');
+        const allowLinks = !hasHistoryLocalSources(operation.record.request) || !relative.startsWith('local-libraries/');
         if (!allowLinks && stat.isSymbolicLink()) throw fail('A canonical History library archive became linked.');
         Object.assign(record, { source, linked: stat.isSymbolicLink(), ...tree(logical, destination, new Set(), allowLinks) });
         if (relative.startsWith('node_modules/.bin/') && stat.isSymbolicLink()) record.linkTarget = fs.readlinkSync(logical);
@@ -526,7 +562,7 @@ class LibraryEnvironmentJournal {
     })) : [];
   }
   historySourcePlans(root, operation, records, assertCurrent) {
-    if (!operation.record.request.localSources) return new Map();
+    if (!hasHistoryLocalSources(operation.record.request)) return new Map();
     const access = createProjectFileAccess(root, root), plans = new Map();
     const archiveRoot = path.join(operation.folder, 'trees');
     if (records.length) access.checkDirectory(archiveRoot);
@@ -557,7 +593,9 @@ class LibraryEnvironmentJournal {
       if (observeStorageExecutor(readRecord(path.join(operation.folder, name))).state !== 'exited') throw fail('An original dependency worker is still active or unknown.');
     }
     const current = inputs(root), before = operation.record.before;
-    const localSourceRecovery = operation.record.request.localSources !== undefined;
+    const { request } = operation.record;
+    const localSourceRecovery = hasHistoryLocalSources(request);
+    const localImport = request.operation === 'library-change' && request.localSources !== undefined;
     const packageInput = localSourceRecovery ? localSourceRecoveryPackage : relevantPackage;
     // Do not overwrite a competing manifest/lock. Build fingerprints may change
     // independently; restoring dependency metadata preserves their latest values.
@@ -575,10 +613,13 @@ class LibraryEnvironmentJournal {
     const packageIntent = desired?.['package.json']?.content ?? planned.find(value => value.name === 'package.json'
       && same(packageInput(value.content), actualPackage))?.content;
     const completed = fs.existsSync(path.join(operation.folder, 'result.json')) ? readRecord(path.join(operation.folder, 'result.json')) : undefined;
-    if (localSourceRecovery) {
+    if (localSourceRecovery || localImport) {
       const known = [before['package.json'], packageIntent, completed?.after?.['package.json'],
         ...planned.filter(value => value.name === 'package.json').map(value => value.content)];
-      if (!known.some(value => value !== undefined && same(packageInput(value), actualPackage))) throw recoveryConflict('package.json');
+      if (!known.some(value => value !== undefined && same(packageInput(value), actualPackage))) {
+        if (localSourceRecovery) throw recoveryConflict('package.json');
+        throw fail('Dependency inputs changed after the checkpoint; both versions were retained.');
+      }
     }
     const restoredPackage = restoreEnvironmentManifest(before['package.json'], packageIntent, current['package.json'], { localSourceRecovery });
     for (const name of inputNames.filter(name => name !== 'package.json' && name !== 'node_modules/.package-lock.json')) {
@@ -590,7 +631,7 @@ class LibraryEnvironmentJournal {
         || typeof actual === 'string' && value.content.startsWith(actual)));
       if (!same(actual, original) && (target === undefined || !same(actual, targetValue))
         && actual !== completed?.after?.[name] && !ownWrite) {
-        if (operation.record.request.localSources) throw recoveryConflict(name);
+        if (localSourceRecovery) throw recoveryConflict(name);
         throw fail('Dependency inputs changed after the checkpoint; both versions were retained.');
       }
     }
@@ -714,10 +755,10 @@ class LibraryEnvironmentJournal {
       || !fs.existsSync(path.join(folder, 'result.json'))) return false;
     const completed = this.observe(root, record.requestId, { forRollback: true });
     return completed.current === true && (completed.status === 'completed'
-      || (record.request.localSources !== undefined && completed.status === 'restored'));
+      || (hasHistoryLocalSources(record.request) && completed.status === 'restored'));
   }
   restoreLinked(root, operation, assertCurrent) {
-    if (operation.record.request.localSources !== undefined) {
+    if (hasHistoryLocalSources(operation.record.request)) {
       const existing = this.observe(root, operation.record.requestId, { forRollback: true });
       if (['completed', 'restored'].includes(existing.status) && !existing.current) {
         throw recoveryConflict('library environment');
@@ -738,11 +779,11 @@ class LibraryEnvironmentJournal {
     const ref = operation.record.request.programRef, observation = request.observation;
     if (observation?.state === 'completed' && same(observation.ref, ref) && observation.result?.publication?.status === 'COMMITTED') {
       if (observation.current !== true) programSource(root);
-      else if (!matchesCurrentProgram(root, observation.result, operation.record.attachment)) {
+      else if (!matchesCurrentProgram(root, observation.result, operation.record.attachment, ref.request.requestId)) {
         throw fail('The committed program/environment attachment is no longer current.');
       }
       if (!fs.existsSync(path.join(operation.folder, 'result.json'))) throw fail('Program commit did not complete the original environment.');
-      if (operation.record.request.localSources !== undefined && this.observe(root, request.requestId).status !== 'completed') {
+      if (hasHistoryLocalSources(operation.record.request) && this.observe(root, request.requestId).status !== 'completed') {
         throw fail('The published program has no completed local library environment.');
       }
       assertCurrent();
@@ -839,7 +880,7 @@ class LibraryEnvironmentJournal {
     const actual = inputs(root), expected = result.after ?? record.before;
     const coderInstall = record.request.operation === 'library-change' && record.request.historyTracking === 'coder-install';
     const exact = coderInstall || record.request.operation === 'coder-history';
-    const localSourceRecovery = record.request.localSources !== undefined && (forRollback || result.status === 'restored');
+    const localSourceRecovery = hasHistoryLocalSources(record.request) && (forRollback || result.status === 'restored');
     const packageInput = localSourceRecovery ? localSourceRecoveryPackage : relevantPackage;
     let current = Object.values(dependencyInputs).every(name => {
       if (exact || name !== 'package.json') return actual[name] === expected[name];

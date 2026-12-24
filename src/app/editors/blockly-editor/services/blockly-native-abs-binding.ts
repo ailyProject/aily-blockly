@@ -25,7 +25,7 @@ import { NativeFieldConfiguration } from './blockly-native-field-configuration';
 export function bindNativeAbs(source: string, execution: NativeCandidateWorkspace, declarations: Map<string, Record<string, any>>,
   identities?: NativeCandidateRequest['identities'], hydrate: <T>(value: T) => T = value => value,
   hostCalls: NonNullable<NativeCandidateRequest['hostCalls']> = [],
-  modelPreparation?: { generator: Blockly.Generator; requestId: string; retainedCalls?: number[]; retainedIds?: string[] }): () => NativeCandidateResult {
+  modelPreparation?: { generator: Blockly.Generator; requestId: string; retainedCalls?: number[]; retainedIds?: string[]; onStart?: () => void }): () => NativeCandidateResult {
   // Parse the complete document before executing any block callback.
   const raw = readAbsSyntax(source);
   const structural = captureStructuralMutators();
@@ -195,6 +195,7 @@ export function bindNativeAbs(source: string, execution: NativeCandidateWorkspac
     if (!pending.size) dependencies?.settle(false);
     return new Set([...pending.keys(), ...dependencies?.blocks ?? []]);
   };
+  modelPreparation?.onStart?.();
   const modelDeclarations = modelPreparation ? prepareNativeModels(execution, modelPreparation.generator, blocks,
     resolvePending, modelPreparation.requestId, { ...modelPreparation, inactiveNodes: inactiveAbsSyntax(syntax) }) : [];
   for (const [block, node] of pending) configureFields(block, node, true);

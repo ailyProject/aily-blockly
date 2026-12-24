@@ -717,3 +717,56 @@ for (const source of ['', '/active']) test(`stopping a create during linked envi
   assert.deepEqual([...locked], [nextProject]);
   assert.equal(f.domain.projectLifecycle.owners.size, 0);
 });
+
+test('connection discovery remains available when both optional installers are stuck', async () => {
+  const f = bridgeFixture('/project');
+  let requests = 0;
+  f.bridge.readAilyToolStatus = () => { requests++; return new Promise(() => {}); };
+  const info = await f.bridge.executeAppInfo(true);
+  assert.equal(info.ok, true);
+  assert.equal(info.lifecycle.sourceProject, '/project');
+  assert.equal(requests, 0);
+  assert.equal(info.tools, undefined);
+});
+
+test('long operations notice a lost window without treating dispatched writes as unstarted', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10000 });
+  for (const operation of ['project_upload', 'abs_apply', 'project_open', 'project_build', 'board_switch', 'subapp_agent_call']) {
+    const f = mainRequestFixture(7, true);
+    const result = f.requestMainWindow('cli-bridge:blockly-live-operation', 'response', { operation }, 620000);
+    f.webContents.isDestroyed = () => true;
+    t.mock.timers.tick(1000);
+    const response = await result;
+    assert.equal(response.errorCode, 'RENDERER_RESPONSE_TIMEOUT');
+    assert.equal(response.reason, 'renderer-disconnected');
+    assert.notEqual(response.commandDispatched, false);
+    assert.equal(f.sent.length, 1);
+    assert.equal(f.ipcMain.listenerCount('response'), 0);
+  }
+});
+
+test('only a matching renderer pulse keeps a long command alive, without resolving it or extending its deadline', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 5000 });
+  const f = mainRequestFixture(7, true);
+  const request = budget => f.requestMainWindow('cli-bridge:blockly-live-operation', 'response', { operation: 'abs_apply' }, budget);
+  const reply = body => f.ipcMain.emit('response', { sender: f.webContents, senderFrame: f.webContents.mainFrame },
+    { requestId: f.sent.at(-1).requestId, rendererGeneration: 7, ...body });
+  const stalled = request(600000);
+  t.mock.timers.tick(20000);
+  reply({ rendererPulse: true, rendererGeneration: 6 });
+  reply({ rendererPulse: true, requestId: randomUUID() });
+  t.mock.timers.tick(10000);
+  assert.equal((await stalled).reason, 'renderer-unresponsive');
+  const active = request(600000);
+  t.mock.timers.tick(20000);
+  reply({ rendererPulse: true });
+  t.mock.timers.tick(20000);
+  reply({ ok: true });
+  assert.equal((await active).ok, true);
+  const bounded = request(35000);
+  t.mock.timers.tick(20000);
+  reply({ rendererPulse: true });
+  t.mock.timers.tick(15000);
+  assert.equal((await bounded).errorCode, 'RENDERER_RESPONSE_TIMEOUT');
+  assert.equal(f.ipcMain.listenerCount('response'), 0);
+});

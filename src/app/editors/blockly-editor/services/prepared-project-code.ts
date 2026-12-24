@@ -12,6 +12,8 @@ export interface BlocklyCodeScope {
   readonly dataSession: unknown;
   readonly pageId: string;
   readonly revision: number;
+  /** Root moves invalidate generated output even if the traversal is unchanged. */
+  readonly generatorRevision?: number;
   readonly document: unknown;
   /** Reuse canonical bytes already validated by this exact capture. */
   readonly documentText?: string;
@@ -20,6 +22,7 @@ export interface BlocklyCodeScope {
 /** No live Generator, mutable map or caller-owned artifact survives the synchronous phase. */
 export interface PreparedBlocklyCode {
   readonly revision: number;
+  readonly generatorRevision?: number;
   readonly code: string | null;
   readonly artifacts: ReturnType<typeof captureArduinoGeneratedArtifacts>;
   readonly blockCodeMapText: string | null;
@@ -33,7 +36,8 @@ type CodeStamp = Omit<BlocklyCodeScope, 'document' | 'documentText'>;
 export class BlocklyCodePreparationInvalidatedError extends Error {}
 const sameContext = (a: CodeStamp, b: CodeStamp) => a.workspace === b.workspace && a.generator === b.generator
   && a.runtimeRevision === b.runtimeRevision && a.dataSession === b.dataSession && a.pageId === b.pageId;
-const sameRevision = (a: CodeStamp, b: CodeStamp) => sameContext(a, b) && a.revision === b.revision;
+const sameRevision = (a: CodeStamp, b: CodeStamp) => sameContext(a, b) && a.revision === b.revision
+  && a.generatorRevision === b.generatorRevision;
 
 /** Owned by one editor. Preparation may register models; it never writes project files. */
 export class BlocklyProjectCodePreparation {
@@ -68,6 +72,7 @@ export class BlocklyProjectCodePreparation {
       const { document, documentText, ...stamp } = capture();
       if (!sameContext(before, stamp)) throw new Error('Project runtime changed during code preparation.');
       return { stamp, result: Object.freeze({ ...result, revision: stamp.revision,
+        ...(stamp.generatorRevision !== undefined ? { generatorRevision: stamp.generatorRevision } : {}),
         ...(result.code !== null ? { sourceWorkspace: Object.freeze({ documentText: documentText ?? canonicalProjectJsonStringify(document),
           revision: stamp.revision, runtimeRevision: stamp.runtimeRevision, pageId: stamp.pageId }) } : {}) }) };
     }, before.document);

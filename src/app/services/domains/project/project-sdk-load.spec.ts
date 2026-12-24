@@ -127,6 +127,101 @@ describe('board configuration menu SDK readiness', () => {
     expect(await service.isCdcOnBootEnabledForProject(board, undefined, null, { optionalSdk: true })).toBeTrue();
   });
 
+  function cdcFixture() {
+    const { service, manifest } = fixture();
+    delete manifest.projectConfig.CDCOnBoot;
+    const board = { type: 'esp32:esp32:target', core: 'esp32:esp32', cdcSerialPort: [['USB', 'Serial']] };
+    service.currentBoardConfig = board;
+    service.currentBoardMenuConfig = [{ key: 'CDCOnBoot', children: [] }];
+    service.runtimeBoardModules = new WeakMap();
+    const applyCdc = jasmine.createSpy('apply CDC');
+    Object.defineProperty(service, 'application', { value: { applyCdcSerialPortOverrides: applyCdc } });
+    const sdk = (lines: string[]) => window['fs'].readFileSync.and.returnValue(['target.name=Test', ...lines].join('\n'));
+    sdk([
+      'target.build.cdc_on_boot=0',
+      'target.menu.CDCOnBoot.first=USB',
+      'target.menu.CDCOnBoot.first.build.cdc_on_boot=1',
+      'target.menu.CDCOnBoot.alternate=UART',
+      'target.menu.CDCOnBoot.alternate.build.cdc_on_boot=0',
+    ]);
+    return { service, manifest, board, applyCdc, sdk };
+  }
+
+  it('uses the first SDK menu flag for the runtime and upload without persisting the default', async () => {
+    const { service, board, manifest, applyCdc } = cdcFixture();
+    const menu = await service.getBoardConfigMenu({ persistDefaults: false });
+    expect(menu[0].children.find(child => child.check).data).toBe('first');
+    const runtime = await service.resolveBoardConfigForRuntime(board, null);
+    expect(applyCdc).toHaveBeenCalledOnceWith(runtime, true);
+    expect(await service.isCdcOnBootEnabledForProject(board)).toBeTrue();
+    expect(manifest.projectConfig).toEqual({});
+    expect(service.setPackageJson).not.toHaveBeenCalled();
+    expect(service.syncBoardPinConfig).not.toHaveBeenCalled();
+  });
+
+  it('respects a disabled first option, a saved override and an explicit selection in that order', async () => {
+    const { service, board, manifest, sdk } = cdcFixture();
+    sdk([
+      'target.build.cdc_on_boot=1',
+      'target.menu.CDCOnBoot.cdc=Disabled',
+      'target.menu.CDCOnBoot.cdc.build.cdc_on_boot=0',
+      'target.menu.CDCOnBoot.default=Enabled',
+      'target.menu.CDCOnBoot.default.build.cdc_on_boot=1',
+    ]);
+    expect(await service.isCdcOnBootEnabledForProject(board)).toBeFalse();
+    manifest.projectConfig.CDCOnBoot = 'default';
+    expect(await service.isCdcOnBootEnabledForProject(board)).toBeTrue();
+    expect(await service.isCdcOnBootEnabledForProject(board, 'cdc')).toBeFalse();
+    expect(await service.isCdcOnBootEnabledForProject(board, 'unknown')).toBeFalse();
+    expect(manifest.projectConfig).toEqual({ CDCOnBoot: 'default' });
+  });
+
+  it('inherits the SDK base flag for a valid option without an override, never for an invalid selection', async () => {
+    const { service, board, sdk } = cdcFixture();
+    sdk(['target.build.cdc_on_boot=1', 'target.menu.CDCOnBoot.auto=Automatic']);
+    expect(await service.isCdcOnBootEnabledForProject(board)).toBeTrue();
+    expect(await service.isCdcOnBootEnabledForProject(board, 'auto')).toBeTrue();
+    expect(await service.isCdcOnBootEnabledForProject(board, 'missing')).toBeFalse();
+  });
+
+  it('resolves local CDC before menu loading and keeps the original ports while the SDK is unavailable', async () => {
+    const { service, board, manifest, applyCdc, sdk } = cdcFixture();
+    service.currentBoardMenuConfig = [];
+    delete manifest.projectConfig;
+    existingPaths.clear();
+    await service.resolveBoardConfigForRuntime(board, null);
+    expect(applyCdc).not.toHaveBeenCalled();
+    existingPaths.add(sdkPath);
+    existingPaths.add(boardsPath);
+    expect(await service.isCdcOnBootEnabledForProject(board)).toBeTrue();
+    sdk(['target.build.cdc_on_boot=1']);
+    expect(await service.isCdcOnBootEnabledForProject(board)).toBeTrue();
+    sdk(['target.build.cdc_on_boot=0']);
+    expect(await service.isCdcOnBootEnabledForProject(board)).toBeFalse();
+    expect(manifest.projectConfig).toBeUndefined();
+    expect(service.setPackageJson).not.toHaveBeenCalled();
+  });
+
+  it('restores the local CDC projection when dependencies resynchronize the active Blockly board', async () => {
+    const { service, board, manifest, applyCdc } = cdcFixture();
+    const previous = window['boardConfig'];
+    try {
+      service.getBoardJson = async () => board;
+      service.boardConfigUpdatedSubject = { next: jasmine.createSpy('published board') };
+      expect(await service.syncCurrentBoardConfig()).toBeTrue();
+      expect(applyCdc).toHaveBeenCalledOnceWith(service.currentBoardConfig, true);
+      expect(service.currentBoardConfig).not.toBe(board);
+      expect(window['boardConfig']).toBe(service.currentBoardConfig);
+      expect(service.boardConfigUpdatedSubject.next).toHaveBeenCalledOnceWith(service.currentBoardConfig);
+      manifest.projectConfig.CDCOnBoot = 'alternate';
+      expect(await service.syncCurrentBoardConfig()).toBeTrue();
+      expect(applyCdc).toHaveBeenCalledWith(service.currentBoardConfig, false);
+      expect(service.setPackageJson).not.toHaveBeenCalled();
+    } finally {
+      window['boardConfig'] = previous;
+    }
+  });
+
   it('does not persist menu defaults when the SDK directory exists but boards.txt is missing', async () => {
     const { service, manifest } = fixture();
 

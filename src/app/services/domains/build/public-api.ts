@@ -9,7 +9,7 @@ export * from './probe-rs.service';
 
 export type { BuildCheckpoint } from './build-result-snapshot';
 export { persistBuildResult } from './build-result-snapshot';
-export { capturedBuildInput, isSharedBuildExecution, readPreparedBuildInput, requirePreparedBuildExecution, type BuildInput,
+export { capturedBuildInput, isSharedBuildExecution, readPreparedBuildInput, requirePreparedBuildExecution, resolveCurrentBuildExecution, runUploadVerification, type BuildInput,
   type ResolvedBuildExecution, type SharedBuildExecution } from './build-input';
 export type { BuildSnapshot } from './build-snapshot';
 export { buildCancelledResult, isBuildCancelled } from './build-cancellation';

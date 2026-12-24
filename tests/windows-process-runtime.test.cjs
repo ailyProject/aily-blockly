@@ -253,6 +253,7 @@ test('Windows packaged smoke checks descriptor removal and joins native cleanup 
     setTimeout: () => ({}), clearTimeout() {},
     require: name => name.includes('owned-process.js') ? {
       runtime: () => ({ binding: {
+        bootId: () => '00112233-4455-6677-8899-aabbccddeeff',
         removeDescriptor: (filename, field, identity) => {
           assert.equal(filename, path.join(directory, '1234.json'));
           removals.push(identity);
@@ -264,6 +265,9 @@ test('Windows packaged smoke checks descriptor removal and joins native cleanup 
       } }), spawn: () => child,
       stopOwnedProcess: async target => { assert.equal(target, child);stopped = true;return true; },
       getOwnedProcessInfo: () => ({ active: 0 }),
+    } : name === path.join(resources, 'child/scripts/system-boot-id.js') ? {
+      isSystemBootId: require('../child/scripts/system-boot-id').isSystemBootId,
+      getSystemBootId: () => 'win32:00112233-4455-6677-8899-aabbccddeeff',
     } : require(name),
   });
   assert.deepEqual(removals, ['b'.repeat(32), 'a'.repeat(32)]);

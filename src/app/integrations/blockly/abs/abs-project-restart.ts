@@ -1,4 +1,5 @@
 import { absMapJson } from './abs-map-json';
+import { isNativeProjectEvidence, readNativeProject, readNativeProjectCommit } from './native-project-store';
 import { AbsBaselineStore, type AbsJournalRecovery, type AbsSyncStoragePort } from './abs-baseline-store';
 import { AbsOperationJournal, type LocationOperation } from './abs-operation-journal';
 import { AbsApplicationJournal } from './abs-application-journal';
@@ -52,6 +53,7 @@ async function inspectCopiedTransaction(port: AbsSyncStoragePort, project: strin
     return { phase: 'committed' as const, original, expected: Object.fromEntries(observed) };
   }
   const native = publication?.record?.evidence;
+  if (isNativeProjectEvidence(native)) throw unprovenCopy();
   const scope = { projectKey: source.project, pageId };
   const recovery = await new AbsBaselineStore(inspection, scope).inspectBoundJournalRecovery({
     disk: source.disk, committed: source.committed, candidate: source.candidate?.source, native,
@@ -100,6 +102,7 @@ export async function settleAbsProjectTransaction(port: AbsSyncStoragePort, proj
       if (!moved && operation?.nativeSave && operation.committed && locked.attachment
         && absJson(operation.attachment) === absJson(locked.attachment)) {
         const native = (await originalNativePublication(locked, operation))?.record?.evidence;
+        if (isNativeProjectEvidence(native)) throw unprovenCopy();
         const scope = native?.binding.scope;
         const local = scope?.projectKey === project && await new AbsBaselineStore(locked, scope).inspectBoundJournalRecovery({
           disk: operation.disk, committed: operation.committed, native,
@@ -150,6 +153,8 @@ export async function settleAbsProjectTransaction(port: AbsSyncStoragePort, proj
 /** Opening a saved source with no pending transaction does not need its writer. */
 export async function settleAbsProjectOpen(port: AbsSyncStoragePort, project: string, assertCurrent: () => void) {
   assertCurrent();
+  if (port.nativeProjectVersion === 1 && await port.read('native-prepared.json') !== null)
+    await readNativeProject(port, assertCurrent);
   await port.retireMalformedPointers?.();
   assertCurrent();
   const hasPending = async (scope: AbsSyncStoragePort) => await scope.read('prepared.json') !== null
@@ -175,6 +180,27 @@ export async function recoverAbsProjectOperation(port: AbsSyncStoragePort, proje
   if (operation?.nativeSave && !moved) {
     const original = await new AbsOperationJournal(port, operation.project).findDocumentSave(operation.nativeSave, assertCurrent);
     if (!original) throw new AbsSyncError('ABS_NATIVE_SAVE_OBSERVATION_INVALID', 'The retained native operation has no original admission.');
+  }
+  if (operation?.nativeProjectVersion === 1) {
+    if (moved) throw unprovenCopy();
+    const current = await readNativeProject(port, assertCurrent);
+    const requestId = operation.nativeSave?.requestId ?? operation.application?.requestId ?? operation.id;
+    const committed = await port.read('native-project.json');
+    const proof = await readNativeProjectCommit(port, requestId, assertCurrent);
+    if (proof && current.requestId === requestId && current.abiHash === proof.abiHash
+      && current.generation === proof.generation && await digest(operation.committed) === proof.previousHeadHash) {
+      const application = new AbsApplicationJournal(port, project);
+      const ref = operation.nativeSave ? await journal.findDocumentSave(operation.nativeSave, assertCurrent) : undefined;
+      if (ref && !await application.sealNativeSave(ref, assertCurrent)
+        || operation.application && !await application.seal(operation.id, assertCurrent))
+        throw new AbsSyncError('ABS_OPERATION_SOURCE_CHANGED', 'Native project recovery could not verify the original request.');
+      await journal.finish(operation.id, assertCurrent);
+      return null;
+    }
+    if (proof || current.abi !== operation.disk.abi || committed !== operation.committed)
+      throw new AbsSyncError('ABS_OPERATION_SOURCE_CHANGED', 'The retained view and a newer native project were both preserved.');
+    assertCurrent();
+    return { operationId: operation.id, document: operation.document, committed, candidateApplied: false as const, native: true as const };
   }
   if (retained && moved) {
     const store = new AbsBaselineStore(port, { projectKey: project, pageId: '' });

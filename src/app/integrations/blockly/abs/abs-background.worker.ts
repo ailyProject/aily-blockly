@@ -2,7 +2,10 @@
 import { encodeAbsProjection, decodeAbsProjection } from './abs-map-json';
 import { AbsBaselineStore, type AbsSyncStorageAccess, type AbsSyncStoragePort } from './abs-baseline-store';
 import { recoverAbsLocationMetadata } from './abs-baseline-recovery';
-import { absJson, createAbsProjection, type AbsProjectionContext } from './abs-identity-map';
+import { mergeAbsStrictDocument } from './abs-strict-document-merge';
+import { serializeAbsFailure } from './abs-diagnostics';
+import { stringifyProjectJson } from '@domain/project/project-document-json';
+import { absJson, createAbsProjection, validateAbsProjection, type AbsProjectionContext } from './abs-identity-map';
 
 // This realm has no filesystem capability. Every read and mutation goes through
 // the host's original attachment, lock and current-project guard.
@@ -11,7 +14,8 @@ const pending = new Map<number, { resolve(value: any): void; reject(error: Error
 const io = (method: string, args: unknown[] = []): Promise<any> => new Promise((resolve, reject) => {
   const id = ++sequence; pending.set(id, { resolve, reject }); postMessage({ type: 'io', id, method, args });
 });
-const failure = (error: any) => ({ message: error?.message ?? String(error), code: error?.code, stack: error?.stack });
+const failure = (error: any) => ({ message: error?.message ?? String(error), code: error?.code, stack: error?.stack,
+  name: error?.name, diagnostic: error?.diagnostic, blockIds: error?.blockIds, range: error?.range });
 addEventListener('message', async ({ data }: MessageEvent) => {
   if (data.type === 'io-result') {
     const task = pending.get(data.id); pending.delete(data.id);
@@ -38,13 +42,19 @@ addEventListener('message', async ({ data }: MessageEvent) => {
       scope = args[0]; store = new AbsBaselineStore(port, scope, true);
     } else if (data.method === 'recoverLocation') value = await recoverAbsLocationMetadata(port, scope, () => {}, store);
     else if (data.method === 'projection') value = await createAbsProjection(args[0], args[1]);
+    else if (data.method === 'validate') await validateAbsProjection(decodeAbsProjection(args[0])!);
+    else if (data.method === 'merge') value = mergeAbsStrictDocument(args[0], args[1], args[2], args[3]);
     else if (data.method === 'commit') value = await store.commit(args[0], () => {},
       (text, hash, access) => io('commitAbi', [text, hash, (access as any).lock]));
     else value = await (store as any)[data.method](...args);
     if (['projection', 'loadCommitted'].includes(data.method)) value = encodeAbsProjection(value);
     else if (data.method === 'inspectCommitted' && value) value = { ...value, projection: encodeAbsProjection(value.projection) };
-    postMessage({ type: 'result', id: data.id, json: value === undefined ? undefined : absJson(value) });
-  } catch (error) { postMessage({ type: 'result', id: data.id, error: failure(error) }); }
+    postMessage({ type: 'result', id: data.id, json: value === undefined ? undefined : data.method === 'merge' ? stringifyProjectJson(value) : absJson(value) });
+  } catch (error) {
+    const detail = failure(error);
+    if (data.method === 'merge') detail.diagnostic = serializeAbsFailure(error).diagnostic;
+    postMessage({ type: 'result', id: data.id, error: detail });
+  }
 });
 
 addEventListener('messageerror', () => postMessage({ type: 'fatal', error: 'Background save input could not be read.' }));

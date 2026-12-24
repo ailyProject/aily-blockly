@@ -52,6 +52,20 @@ describe('BuilderService isolated derived outputs', () => {
       }));
     });
   }
+  it('reads completed metadata in the worker and never copies a delayed result into another active build', async () => {
+    const config = execution();
+    service.activeExecutionConfig = config;
+    const current = service.projectService.currentPackageData;
+    window['builder'].inspectBuildExecution = jasmine.createSpy('sync').and.throwError('synchronous traversal');
+    window['builder'].inspectBuildExecutionInWorker = jasmine.createSpy('worker').and.resolveTo(inspect('completed')());
+    const pending = service.saveBuildInfo('D:/logical', 'success', '1', 'a'.repeat(64), true, { config });
+    service.activeExecutionConfig = execution();
+    await pending;
+    expect(window['builder'].inspectBuildExecutionInWorker).toHaveBeenCalledOnceWith('D:/logical', 'request-id');
+    expect(window['builder'].inspectBuildExecution).not.toHaveBeenCalled();
+    expect(service.projectService.currentPackageData).toBe(current);
+  });
+
   it('never substitutes a newer execution for a delayed metadata callback', async () => {
     const config = execution(); service.activeExecutionConfig = execution();
     window['builder'].inspectBuildExecution = inspect('completed');
@@ -757,6 +771,32 @@ describe('BuilderService non-interrupting code capture', () => {
     });
   });
   const capture = () => service.runWithInteractiveProjectCode(workspace, consume, false, () => cancelled);
+
+  it('NativeOwnership refuses to compile a failed load even with an empty but usable toolbox', async () => {
+    service.configService = { getCompileBackend: () => 'local' };
+    service.projectService.getBlocklyProjectLoadStatus = () => ({ error: 'cannot load project.abi', ready: false });
+    service.workflowService = { startBuild: jasmine.createSpy('startBuild') };
+    await expectAsync(service.build()).toBeRejectedWith(jasmine.objectContaining({
+      code: 'PROJECT_LOAD_FAILED', buildOutcome: 'not-started', text: jasmine.stringMatching('project.abi'),
+    }));
+    expect(service.workflowService.startBuild).not.toHaveBeenCalled();
+    expect(service.blocklyService.runWithBackgroundProjectCode).not.toHaveBeenCalled();
+  });
+
+  it('NativeOwnership rechecks a queued capture if loading fails and allows a later successful reload', fakeAsync(() => {
+    workspace.currentGesture_ = {};
+    let failed = false;
+    service.projectService.getBlocklyProjectLoadStatus = () => failed ? { error: 'broken canvas' } : { ready: true };
+    let failure: any, code: string;
+    capture().catch(error => { failure = error; }); tick(100);
+    failed = true; workspace.currentGesture_ = null; tick(100);
+    expect(failure?.code).toBe('PROJECT_LOAD_FAILED');
+    expect(consume).not.toHaveBeenCalled();
+    failed = false;
+    capture().then(value => { code = value; }); tick(100);
+    expect(code!).toBe('code');
+    expect(consume).toHaveBeenCalledTimes(1);
+  }));
 
   it('waits outside the project queue for a drag and retries invalidated preparation without an edit fence', fakeAsync(() => {
     workspace.currentGesture_ = {};

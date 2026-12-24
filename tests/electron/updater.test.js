@@ -10,7 +10,7 @@ const { AppUpdater } = electronRequire('electron-updater/out/AppUpdater');
 const { CancellationToken } = electronRequire('builder-util-runtime');
 const { createBuildPlan, createBuilderConfig } = require('../../scripts/build-electron');
 
-function fixture({ platform = 'win32', flavor = 'global', product = 'coder', region = flavor === 'cn' ? 'cn' : 'eu', userConfig } = {}) {
+function fixture({ packaged = true, platform = 'win32', flavor = 'global', product = 'coder', region = flavor === 'cn' ? 'cn' : 'eu', userConfig } = {}) {
   const config = structuredClone(require('../../electron/config/config.json'));
   config.lang = 'en';
   const userConfigPath = path.resolve(__dirname, 'fixtures/updater-user/config.json');
@@ -65,13 +65,13 @@ function fixture({ platform = 'win32', flavor = 'global', product = 'coder', reg
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../../electron/updater.js'), 'utf8'), {
     module,
     __dirname: path.resolve(__dirname, '../../electron'),
-    process: { platform, arch: platform === 'darwin' ? 'arm64' : 'x64', env },
+    process: { platform, execPath: `G:\\Program Files\\aily ${product}\\aily ${product}.exe`, arch: platform === 'darwin' ? 'arm64' : 'x64', env },
     Intl: { DateTimeFormat: () => ({ resolvedOptions: () => ({ timeZone: 'Asia/Shanghai' }) }) },
     console: { log() {}, warn() {}, error() {} },
     setTimeout, clearTimeout,
     require(id) {
       if (id === 'electron') return {
-        app: { getLocale: () => config.lang },
+        app: { isPackaged: packaged, getLocale: () => config.lang },
         ipcMain: { handle: (name, handler) => handlers.set(name, handler), on() {} },
       };
       if (id === 'electron-updater') return { autoUpdater: updater, CancellationToken };
@@ -96,6 +96,14 @@ function fixture({ platform = 'win32', flavor = 'global', product = 'coder', reg
     failDownload: host => failingDownloadHosts.add(host),
   };
 }
+
+test('Windows updater identifies the running installation for both products only when packaged', () => {
+  for (const product of ['coder', 'blockly']) {
+    assert.equal(fixture({ product }).updater.installDirectory, `G:\\Program Files\\aily ${product}`);
+    assert.equal(fixture({ product, packaged: false }).updater.installDirectory, undefined);
+    assert.equal(fixture({ product, platform: 'darwin' }).updater.installDirectory, undefined);
+  }
+});
 
 for (const platform of ['win32', 'darwin']) {
   for (const flavor of ['cn', 'global']) {

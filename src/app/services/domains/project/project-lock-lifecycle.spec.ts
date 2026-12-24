@@ -1,4 +1,4 @@
-import { fakeAsync, flushMicrotasks } from '@angular/core/testing';
+import { fakeAsync, flushMicrotasks, tick } from '@angular/core/testing';
 import { BehaviorSubject } from 'rxjs';
 import { ProjectService } from './project.service';
 import { ProjectLifecycleGate } from './project-lifecycle-gate';
@@ -259,6 +259,43 @@ describe('Project command lifecycle during close', () => {
     expect(closed).toBeTrue();
     expect(service.currentProjectPath).toBe('');
   }));
+
+  it('continues the original open while the canvas advances and still requires final readiness', fakeAsync(() => {
+    service.beginBlocklyProjectLoad('/active');
+    const ready = spyOn(service, 'getBlocklyProjectLoadStatus').and.returnValue({ ready: false });
+    let opened = false;
+    service.waitForProjectOpenCompletion('/active').then(() => { opened = true; });
+    tick(110_000);
+    service.markBlocklyLoadProgress('/active');
+    tick(20_000);
+    expect(service.stateSubject.value).toBe('loading');
+    expect(opened).toBeFalse();
+    ready.and.returnValue({ ready: true });
+    service.markBlocklyProjectLoaded('/active');
+    flushMicrotasks();
+    expect(opened).toBeTrue();
+    tick(300_000);
+    expect(service.stateSubject.value).toBe('loaded');
+  }));
+
+  for (const mode of ['other project', 'stalled', 'busy']) {
+    it('bounds project opening with ' + mode + ' progress', fakeAsync(() => {
+      service.beginBlocklyProjectLoad('/active');
+      let error: any;
+      service.waitForProjectOpenCompletion('/active').catch((failure: Error) => { error = failure; });
+      tick(100_000);
+      service.markBlocklyLoadProgress(mode === 'other project' ? '/other' : '/active');
+      if (mode === 'busy') {
+        tick(100_000);
+        service.markBlocklyLoadProgress('/active');
+      }
+      tick(mode === 'other project' ? 19_999 : mode === 'busy' ? 99_999 : 119_999);
+      expect(error).toBeUndefined();
+      tick(1);
+      expect(error?.message).toContain('项目加载超时');
+      expect(service.stateSubject.value).toBe('error');
+    }));
+  }
 
   it('carries a displayed dependency failure to the original open request while leaving unreported failures eligible for fallback', async () => {
     for (const reported of [true, false]) {

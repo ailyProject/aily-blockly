@@ -4,6 +4,7 @@ import {
   captureBlocklyIdentityRecoveryDocument, assertBlocklyDocumentIdentities, BlocklyProjectModelError, type BlocklyProjectDocument,
 } from '../../../editors/blockly-editor/services/blockly-project-model';
 import { planBlocklyIdentityRecovery } from '../../../editors/blockly-editor/services/blockly-identity-recovery';
+import { BlocklyProjectRevision } from '../../../editors/blockly-editor/services/blockly-project-revision';
 import { BlocklyService } from '../../../editors/blockly-editor/services/blockly.service';
 import { BlocklyWorkspaceEditGate } from '../../../editors/blockly-editor/services/blockly-workspace-edit-lease';
 import { serializeAbsFailure } from './abs-diagnostics';
@@ -29,6 +30,49 @@ describe('live Blockly identity recovery', () => {
     workspace.dispose();
     delete Blockly.Blocks['identity_repair_owner'];
     delete Blockly.Blocks['identity_repair_value'];
+  });
+
+  function buildEditor(project = source()): BlocklyService {
+    return Object.assign(Object.create(BlocklyService.prototype), {
+      _workspace: workspace, workspaceEditGate: new BlocklyWorkspaceEditGate(), buildRevision: new BlocklyProjectRevision(),
+      readStoredProjectDocument: () => project,
+    });
+  }
+
+  for (const disabled of [false, true]) it('keeps build checks stable without editing a covered default, disabled=' + disabled, () => {
+    const editor = buildEditor();
+    const owner = workspace.newBlock('identity_repair_owner', 'build-shadow-1');
+    owner.setDisabledReason(disabled, 'MANUALLY_DISABLED');
+    const connection = owner.getInput('VALUE')!.connection!;
+    const child = workspace.newBlock('identity_repair_value', 'visible');
+    connection.connect(child.outputConnection!);
+    connection.setShadowState({ type: 'identity_repair_value', id: 'original', fields: { NUM: 31 } });
+    const original = read(), before = editor.captureBuildSnapshot();
+    expect(editor.captureBuildSnapshot()).toEqual(before);
+    expect(read()).toEqual(original);
+    expect(() => editor.captureProjectSnapshot()).toThrowError(BlocklyProjectModelError);
+    const saved = JSON.parse(before.documentText);
+    assertBlocklyDocumentIdentities(saved);
+    const slot = saved.pages[0].content.blocks.blocks[0].inputs.VALUE;
+    expect(slot.block.id).toBe('visible');
+    expect(slot.shadow.fields.NUM).toBe(31);
+    expect(saved.pages[1].content.blocks.blocks[0].id).toBe('original');
+    child.setFieldValue(8, 'NUM');
+    expect(editor.captureBuildSnapshot().revision).not.toBe(before.revision);
+    expect(connection.getShadowState()!.id).toBe('original');
+  });
+
+  it('fails closed on visible or ambiguous conflicts even under a disabled root', () => {
+    const owner = workspace.newBlock('identity_repair_owner', 'owner');
+    owner.setDisabledReason(true, 'MANUALLY_DISABLED');
+    const connection = owner.getInput('VALUE')!.connection!;
+    connection.connect(workspace.newBlock('identity_repair_value', 'original').outputConnection!);
+    expect(() => buildEditor().captureBuildSnapshot()).toThrowError(BlocklyProjectModelError);
+    connection.targetBlock()!.dispose(false);
+    connection.connect(workspace.newBlock('identity_repair_value', 'visible').outputConnection!);
+    connection.setShadowState({ type: 'identity_repair_value', id: 'original' });
+    const project = { ...source(), opaque: { reference: 'original' } };
+    expect(() => buildEditor(project).captureBuildSnapshot()).toThrowError(BlocklyProjectModelError);
   });
 
   it('changes only the proven hidden default and its native XML cache', () => {

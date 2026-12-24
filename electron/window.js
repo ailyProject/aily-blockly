@@ -47,6 +47,7 @@ const {
 const { normalizeProcessMessage } = require('./child-process-message-port');
 
 const {
+    prepareIdleChatRestart,
     stopChildToolSessionProcess: stopChildToolSessionProcessWithDependencies,
 } = require('./child-tool-session-process');
 
@@ -114,6 +115,32 @@ const browserProcessBroker = new SubappBrowserProcessBroker({ host: browserExecu
         return null;
     },
 });
+
+const chatIsolationSessions = new WeakSet();
+
+// Electron normally puts loopback frames on different ports in one renderer.
+// Ask Chromium to isolate only the registered Chat origin, so Blockly layout
+// and native import cannot monopolize the Chat frame's event loop.
+function installChatFrameIsolation(browserSession) {
+    if (chatIsolationSessions.has(browserSession)) return;
+    const filter = { urls: ['http://127.0.0.1/*', 'http://localhost/*'], types: ['subFrame'] };
+    browserSession.webRequest.onHeadersReceived(filter, (details, done) => {
+        const chat = childToolSessions.get('aily-chat');
+        if (!chat?.hostInfo?.url || chat.exit || !childToolHasOwnerId(chat, details.webContentsId)) return done({});
+        try {
+            if (new URL(details.url).origin !== new URL(chat.hostInfo.url).origin) return done({});
+        } catch {
+            return done({});
+        }
+        const responseHeaders = { ...details.responseHeaders };
+        for (const name of Object.keys(responseHeaders)) {
+            if (name.toLowerCase() === 'origin-agent-cluster') delete responseHeaders[name];
+        }
+        responseHeaders['Origin-Agent-Cluster'] = ['?1'];
+        done({ responseHeaders });
+    });
+    chatIsolationSessions.add(browserSession);
+}
 
 const { SubappOwnerSupervisor, registerSubappOwnerSupervisor } = require('./subapp-owner-supervisor');
 
@@ -724,10 +751,37 @@ async function restartChildToolSession(toolIdOrPayload, ownerId) {
     if (!session) {
         return { success: false, reason: 'not-found' };
     }
-
+    const onlyIfIdle = payload.onlyIfIdle === true;
+    if (onlyIfIdle && (normalizedToolId !== 'aily-chat' || !payload.streamId || payload.restartShared === true)) {
+        return { success: false, reason: 'chat-not-idle' };
+    }
     const authorization = authorizeChildToolRestart(session, ownerId, payload);
 
     if (!authorization.success) return authorization;
+    if (onlyIfIdle) {
+        const processId = () => getActiveCmdProcesses().find(item => item.streamId === payload.streamId)?.pid;
+        const pid = processId();
+        const { leaseRevision } = session;
+        const url = session.hostInfo?.url;
+        // Allow an incoming lease or explicit restart to take precedence
+        // while either HTTP request is pending.
+        const isCurrent = () => !applicationIsQuitting && !session.exit && !session.stopping
+            && !session.restartPromise && childToolSessions.get(normalizedToolId) === session
+            && session.leaseRevision === leaseRevision && session.hostInfo?.url === url
+            && authorizeChildToolRestart(session, ownerId, payload).success
+            && pid > 0 && processId() === pid;
+        if (session.idleRestartPending
+            || (payload.expectedVersion && session.hostInfo?.runtimeConfig?.version !== payload.expectedVersion)
+            || !isCurrent()) return { success: false, reason: 'chat-not-idle' };
+        session.idleRestartPending = true;
+        try {
+            if (!await prepareIdleChatRestart(url, isCurrent) || !isCurrent()) {
+                return { success: false, reason: 'chat-not-idle' };
+            }
+        } finally {
+            session.idleRestartPending = false;
+        }
+    }
     if (session.restartPromise) return session.restartPromise;
 
     const task = (async () => {
@@ -1241,6 +1295,7 @@ function terminateAilyProcess() {
 }
 
 function registerWindowHandlers(mainWindow, options = {}) {
+    installChatFrameIsolation(mainWindow.webContents.session);
     const stateController = options.windowStateController || createWindowStateController({ screen });
 
     registerSubappOwnerSupervisor(ipcMain, subappOwnerSupervisor);
@@ -1250,6 +1305,7 @@ function registerWindowHandlers(mainWindow, options = {}) {
     });
 
     const authRelay = new AilyHostAuthRelay({
+        readAccessToken: options.readAccessToken,
         sendToRenderer: payload => mainWindow.webContents.send('child-tool-host-auth-request', payload),
         sendToProcess: sendCmdProcessMessage,
     });
@@ -1261,8 +1317,7 @@ function registerWindowHandlers(mainWindow, options = {}) {
         : null;
 
     const onAuthResponse = (event, payload = {}) => {
-        if (event.sender !== mainWindow.webContents) return;
-
+        if (event.sender !== mainWindow.webContents || event.senderFrame !== event.sender.mainFrame) return;
         const relayId = typeof payload.relayId === 'string' ? payload.relayId.trim() : '';
 
         if (!relayId) return;
@@ -1275,7 +1330,11 @@ function registerWindowHandlers(mainWindow, options = {}) {
             && payload.generation > 0
             && payload.generation === options.getRendererGeneration?.()) authRelay.rendererReady();
     };
-
+    const onAuthState = (event, data) => {
+        if (event.sender !== mainWindow.webContents || event.senderFrame !== event.sender.mainFrame) return;
+        authRelay.setAccount(data?.authenticated === true ? data.user?.id : undefined);
+    };
+    ipcMain.on('host-auth-state-changed', onAuthState);
     ipcMain.on('child-tool-host-auth-response', onAuthResponse);
     ipcMain.on('renderer-ready', onAuthReady);
 
@@ -1286,6 +1345,7 @@ function registerWindowHandlers(mainWindow, options = {}) {
     mainWindow.webContents.on('render-process-gone', () => authRelay.rendererUnavailable());
 
     mainWindow.once('closed', () => {
+        ipcMain.removeListener('host-auth-state-changed', onAuthState);
         ipcMain.removeListener('child-tool-host-auth-response', onAuthResponse);
         ipcMain.removeListener('renderer-ready', onAuthReady);
         authRelay.close();
@@ -1803,6 +1863,13 @@ function registerWindowHandlers(mainWindow, options = {}) {
         return { success: true, state: readSubWindowState(normalizedWindowUrl) };
     };
 
+    ipcMain.on('child-app-host-ready', (event, toolId) => {
+        const win = BrowserWindow.fromWebContents(event.sender);
+        if (!win || win === mainWindow || win.isDestroyed() || typeof toolId !== 'string') return;
+        win.__childAppHostToolId = toolId;
+        win.emit('child-app-host-ready', toolId);
+    });
+
     const requestChildAppHostCommand = (windowUrl, command, timeoutMs = 120000) => {
         const normalizedWindowUrl = normalizeSubWindowUrl(windowUrl);
         const targetWindow = normalizedWindowUrl ? openWindows.get(normalizedWindowUrl) : null;
@@ -1817,14 +1884,16 @@ function registerWindowHandlers(mainWindow, options = {}) {
 
             const finish = result => {
                 clearTimeout(timer);
+                clearTimeout(readyTimer);
                 ipcMain.removeListener(responseChannel, listener);
                 targetWindow.removeListener('closed', onClosed);
+                targetWindow.removeListener('child-app-host-ready', sendWhenReady);
                 resolve(result);
             };
 
             // A confirmed close can destroy the renderer before its IPC reply arrives.
             const onClosed = () => finish({ ok: command?.action === 'close' || command?.action === 'closeAll' });
-
+            let readyTimer;
             const timer = setTimeout(() => {
                 finish({ ok: false, message: `子应用宿主命令超时: ${command?.action || 'unknown'}` });
             }, timeoutMs);
@@ -1839,9 +1908,28 @@ function registerWindowHandlers(mainWindow, options = {}) {
                     : { ok: false, message: '子应用宿主返回了无效结果' });
             };
 
-            ipcMain.on(responseChannel, listener);
+            // A pooled BrowserWindow can exist before Angular has registered
+            // the controller. Deliver once, to this window and tool only.
+            const sendWhenReady = toolId => {
+                if (toolId !== command?.toolId) return;
+                targetWindow.removeListener('child-app-host-ready', sendWhenReady);
+                clearTimeout(readyTimer);
+                ipcMain.on(responseChannel, listener);
+                try {
+                    targetWindow.webContents.send('child-app-host-command', { requestId, command });
+                } catch (error) {
+                    finish({ ok: false, message: error.message, commandDispatched: false });
+                }
+            };
             targetWindow.once('closed', onClosed);
-            targetWindow.webContents.send('child-app-host-command', { requestId, command });
+            if (command?.toolId && targetWindow.__childAppHostToolId !== command.toolId) {
+                targetWindow.on('child-app-host-ready', sendWhenReady);
+                readyTimer = setTimeout(() => {
+                    finish({ ok: false, message: `子应用宿主尚未就绪: ${command.toolId}`, commandDispatched: false });
+                }, 8000);
+            } else {
+                sendWhenReady(command?.toolId);
+            }
         });
     };
 
@@ -1859,6 +1947,9 @@ function registerWindowHandlers(mainWindow, options = {}) {
      * @param {string} windowUrl
      */
     const attachSubWindowLifecycleListeners = (subWindow, windowUrl) => {
+        subWindow.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
+            if (isMainFrame && !isInPlace) delete subWindow.__childAppHostToolId;
+        });
         subWindow.on('focus', () => moveFocusedWindowToTop(subWindow));
 
         attachMacWindowCloseBridge(
@@ -1868,7 +1959,10 @@ function registerWindowHandlers(mainWindow, options = {}) {
                     subWindow.webContents.send('window-close-request');
                 }
             },
-            { isQuitting: () => applicationIsQuitting },
+            {
+                isQuitting: () => applicationIsQuitting,
+                waitForChildHost: normalizeSubWindowRoutePath(windowUrl).startsWith('child-tool/'),
+            },
         );
 
         subWindow.on('enter-full-screen', () => {
@@ -2385,7 +2479,18 @@ function registerWindowHandlers(mainWindow, options = {}) {
 
         revealFallbackTimer = setTimeout(revealAfterRendererPaint, 3000);
 
-        subWindow.loadURL(resolveSubWindowRouteUrl(data.path));
+        // Electron can reject loadURL with ERR_FAILED before a closing window
+        // reports isDestroyed(). Do not issue a second close for that navigation.
+        let closingDuringLoad = false;
+        const onNavigationClose = event => { closingDuringLoad = !event.defaultPrevented; };
+        subWindow.on('close', onNavigationClose);
+        subWindow.loadURL(resolveSubWindowRouteUrl(data.path)).catch(error => {
+            if (closingDuringLoad || subWindow.isDestroyed() || error.code === 'ERR_ABORTED') return;
+            console.error('[SubWindow] Renderer load failed', error.code || error.message);
+            if (!subWindow.__childAppHostToolId && normalizeSubWindowRoutePath(windowUrl).startsWith('child-tool/')) {
+                subWindow.close();
+            }
+        }).finally(() => subWindow.removeListener('close', onNavigationClose));
     });
 
     ipcMain.handle("window-focus-by-url", (_event, windowUrl) => {
@@ -3009,6 +3114,7 @@ function registerWindowHandlers(mainWindow, options = {}) {
 
 module.exports = {
     beginWindowShutdown,
+    restartChildToolSession,
     registerWindowHandlers,
     stopAllChildToolSessions,
     forceStopChildToolByCatalogId,

@@ -2,6 +2,8 @@
 const test = require('node:test'), assert = require('node:assert/strict');
 const { loadAgentBridge } = require('./fixtures/subapp-agent-test-build.cjs');
 const { registerBuildDebugPreview } = require('../../electron/build-debug-preview');
+const { EventEmitter } = require('node:events');
+const { SubappOwnerSupervisor } = require('../../electron/subapp-owner-supervisor');
 const moduleReady = loadAgentBridge();
 const deferred = () => { let resolve; return { promise: new Promise(r => { resolve = r; }), resolve: (...args) => resolve(...args) }; };
 
@@ -12,8 +14,20 @@ async function fixture(t, options = {}) {
             { name: 'describe', rpc: { method: 'runtime.capabilities' } },
             { name: 'evidence', rpc: { method: 'simdebug.evidence.read' } }] } }]);
     const original = global.window, calls = [], activity = [];
+    const sender = Object.assign(new EventEmitter(), { id: 9, getOSProcessId: () => 109, isDestroyed: () => false });
+    const supervisor = new SubappOwnerSupervisor({ resolveRuntime: () => ({ streamId: 'native-test',
+        nativeOwnerControl: true, hostInfo: { wsUrl: 'ws://127.0.0.1:4310/ws' } }) });
     global.window = { electronAPI: { childToolSession: {
-        superviseOwner: async input => { await options.connect?.(input); return { ok: true, generation: 'native-generation' }; },
+        superviseOwner: async input => {
+            switch (input.action) {
+                case 'connect': return supervisor.connect(sender);
+                case 'agent-acquire': return supervisor.acquireAgentOwner(sender, input);
+                case 'agent-inspect': return supervisor.inspectAgentOwner(sender, input);
+                case 'agent-retire': return supervisor.retireAgentOwner(sender, input);
+                case 'release': return supervisor.release(sender, input);
+                default: throw Error('Unexpected owner operation ' + input.action);
+            }
+        },
         invokeNativeAgent: async input => { calls.push(input); return options.invoke ? options.invoke(input) : { ok: true, result: { outcome: 'passed' } }; },
     } } };
     const forbidden = () => assert.fail('Must not acquire a UI Runtime or open a public socket');
@@ -22,6 +36,13 @@ async function fixture(t, options = {}) {
     });
     t.after(async () => { await service.ownerGuard.close(); service.ngOnDestroy(); global.window = original; });
     const lease = await service.manageOwnerLease({ action: 'acquire', sessionId: 'chat-a' });
+    assert.equal(lease.ok, true);
+    // Connecting the renderer now precedes lease acquisition. Delay the per-call
+    // native owner resolution to reproduce a close while a launch is pending.
+    if (options.beforeLaunch) {
+        const resolve = service.ownerGuard.nativeOwner.bind(service.ownerGuard);
+        service.ownerGuard.nativeOwner = async id => { await options.beforeLaunch(); return resolve(id); };
+    }
     const run = (context = lease, signal, tool = 'run') => service.execute({ toolId: 'simulator-debugger', tool,
         params: { manifestPath: 'C:/selected-other-project/aily-artifact-manifest.json', scenario: {}, owner: 'forged', runtimeManifestPath: 'forged', presentUi: true } }, signal,
         { ...context, toolCallId: 'tool-call-a', workspaceRoot: 'C:/current-project' });
@@ -31,7 +52,7 @@ async function fixture(t, options = {}) {
 test('native batch keeps host-issued owner, ignores workspace selection and never starts a UI Runtime', async t => {
     const f = await fixture(t); assert.equal((await f.run()).ok, true);
     assert.equal(f.calls.length, 1);
-    assert.deepEqual(f.calls[0].owner, { generation: 'native-generation', ownerSessionId: f.lease.ownerLeaseId });
+    assert.deepEqual(f.calls[0].owner, { generation: f.lease.ownerControl.generation, ownerSessionId: f.lease.ownerLeaseId });
     assert.equal(f.calls[0].params.manifestPath, 'C:/selected-other-project/aily-artifact-manifest.json');
     assert.equal(f.calls[0].params.presentUi, undefined);
 });
@@ -63,7 +84,7 @@ for (const mode of ['cancel', 'close', 'expire']) test(`${mode} waits for native
 
 test('closing during native owner connection prevents a delayed launch', async t => {
     const entered = deferred(), resume = deferred();
-    const f = await fixture(t, { connect: async input => { if (input.action === 'connect') { entered.resolve(); await resume.promise; } } });
+    const f = await fixture(t, { beforeLaunch: async () => { entered.resolve(); await resume.promise; } });
     const running = f.run(); await entered.promise; const closed = f.release(); resume.resolve();
     await closed; assert.equal((await running).errorCode, 'SUBAPP_RPC_CANCELLED'); assert.equal(f.calls.length, 0);
 });

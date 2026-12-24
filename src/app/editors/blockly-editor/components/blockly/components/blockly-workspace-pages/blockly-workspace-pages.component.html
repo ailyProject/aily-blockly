@@ -45,7 +45,14 @@
             (mouseenter)="updateHoverScroll(triggerLabel, triggerText)" (focus)="updateHoverScroll(triggerLabel, triggerText)"
             (keydown)="$event.stopPropagation()">
       <i class="fa-light fa-layer-group" aria-hidden="true"></i>
-      <span class="function-view__label" #triggerLabel><span class="function-view__text" #triggerText>{{ (selectedFunction?.label || 'BLOCKLY_FUNCTION_VIEW.ALL') | translate }} · {{ selectedFunction?.count ?? functionView.totalCount }} {{ 'BLOCKLY_FUNCTION_VIEW.BLOCKS' | translate }}</span></span>
+      <span class="function-view__label" #triggerLabel>
+        <span class="function-view__text" #triggerText>
+          {{ (selectedFunction?.label || 'BLOCKLY_FUNCTION_VIEW.ALL') | translate }}
+          @if (!functionViewDisabled || functionView.totalCount) {
+            · {{ selectedFunction?.count ?? functionView.totalCount }} {{ 'BLOCKLY_FUNCTION_VIEW.BLOCKS' | translate }}
+          }
+        </span>
+      </span>
       @if (functionView.scopeId) {
         <span class="function-view__count">{{ functionView.visibleCount }} / {{ functionView.totalCount }} {{ 'BLOCKLY_FUNCTION_VIEW.BLOCKS' | translate }}</span>
       }

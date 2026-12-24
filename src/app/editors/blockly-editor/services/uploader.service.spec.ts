@@ -72,6 +72,35 @@ describe('Uploader command lifecycle during project close', () => {
     });
   }
 
+  it('NativeOwnership denies cached and prepared firmware after a failed open before touching the device', async () => {
+    service.projectService.getBlocklyProjectLoadStatus = () => ({ error: 'invalid saved canvas', ready: false });
+    const start = spyOn(service.workflowService, 'startUpload');
+    const backend = spyOn(service.projectService, 'beginBuildBackendOperation');
+    for (const request of [undefined, { projectPath: '/project', port: 'COM1', preparedFirmware: {} }]) {
+      await expectAsync(service.upload(request)).toBeRejectedWith(jasmine.objectContaining({
+        code: 'PROJECT_LOAD_FAILED', uploadStarted: false, uploadOutcome: 'not-started',
+      }));
+    }
+    expect(start).not.toHaveBeenCalled();
+    expect(backend).not.toHaveBeenCalled();
+    expect(service.cmdService.spawn).not.toHaveBeenCalled();
+    expect(service.cmdService.run).not.toHaveBeenCalled();
+    expect(service.uploadInProgress).toBeFalsy();
+  });
+
+  it('NativeOwnership cancels a pending upload when project loading fails during firmware verification', async () => {
+    let failed = false;
+    service.projectService.getBlocklyProjectLoadStatus = () => failed ? { error: 'incomplete canvas' } : { ready: true };
+    service._builderService.canReuseBuildForUpload = async () => { failed = true; return true; };
+    const start = spyOn(service.workflowService, 'startUpload');
+    await expectAsync(service.upload({ projectPath: '/project', port: 'COM1', preparedFirmware: {} }))
+      .toBeRejectedWith(jasmine.objectContaining({ code: 'PROJECT_LOAD_FAILED', uploadStarted: false, uploadOutcome: 'not-started' }));
+    expect(start).not.toHaveBeenCalled();
+    expect(service.cmdService.spawn).not.toHaveBeenCalled();
+    expect(service.uploadInProgress).toBeFalse();
+    expect(service.activeUpload).toBeUndefined();
+  });
+
   function startProgressUpload() {
     const outcome = { result: null as any, rejected: false };
     service.upload().then(value => { outcome.result = value; }, error => {
@@ -86,6 +115,15 @@ describe('Uploader command lifecycle during project close', () => {
         .map(args => args[0].progress).filter(value => value !== undefined).pop(),
     };
   }
+
+  it('reports a boot identity failure before the managed upload starts', fakeAsync(() => {
+    const f = startProgressUpload();
+    output.error(Object.assign(new Error('native boot diagnostic'), { code: 'BUILD_BOOT_ID_UNAVAILABLE' }));
+    flushMicrotasks();
+    expect(f.outcome.result).toEqual(jasmine.objectContaining({ code: 'BUILD_BOOT_ID_UNAVAILABLE',
+      text: 'BLOCKLY_EDITOR.BUILD.BOOT_ID_UNAVAILABLE', uploadStarted: false, uploadOutcome: 'not-started' }));
+    expect(service.noticeService.update.calls.mostRecent().args[0].detail).toContain('native boot diagnostic');
+  }));
 
   it('reports an occupied physical serial port instead of the uploader exit code', fakeAsync(() => {
     const f = startProgressUpload();
@@ -377,6 +415,11 @@ describe('Uploader command lifecycle during project close', () => {
         expect(checked[0]).toBe(lastBuild);
         expect(builder.build).toHaveBeenCalledTimes(valid ? 0 : 1);
         const useLocalFirmware = (valid ? lastBuild : selected) === 'local';
+        if (editor === 'Coder' && useLocalFirmware) {
+          const config = JSON.parse(writeConfig.calls.mostRecent().args[1] as string);
+          expect(config.verifyCoderBuild).toBeTrue();
+          expect(outcome.result.selectedPort).toEqual({ type: 'serial', name: config.serialPort });
+        } else expect(outcome.result.selectedPort).toBeUndefined();
         expect(service.cmdService.spawn).toHaveBeenCalledTimes(useLocalFirmware ? 1 : 0);
         expect(service.uploadCloudResult).toHaveBeenCalledTimes(useLocalFirmware ? 0 : 1);
         if (useLocalFirmware) {

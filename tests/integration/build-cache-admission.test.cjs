@@ -214,6 +214,7 @@ function fixture(t) {
     crypto: webcrypto,
     ProcessState,
     resolveLinuxBoardProjectRoute,
+    ...load('src/app/editors/blockly-editor/services/blockly-build-source.ts'),
     yieldForNoticePaint: async () => {},
     isUnsupportedCloudBuild: cloudProgress.isUnsupportedCloudBuild,
     createCloudBuildLocalRetry,

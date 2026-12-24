@@ -28,6 +28,8 @@ import { assertAbsDeletionIntent } from './abs-deletion-intent';
 import { applyAbsVariableRenames, planAbsVariableRenames, refreshRenamedAbsVariableReferences } from './abs-variable-renames';
 
 export interface AbsReconcileOptions extends AbsSyntaxOptions {
+  /** Only between detached traversals. Never await inside a library callback. */
+  checkpoint?: () => Promise<void>;
   /** Share declaration integrity checks only inside a pure synchronous traversal. */
   withSynchronousRead?: <T>(read: () => T) => T;
   /** Exact text-edit provenance, replayed against the immutable generation. */
@@ -103,8 +105,8 @@ export function createAbsReconciler(baseline: AbsProjection, source: string) {
 
 /** Service-owned, pure cross-candidate reuse. Runtime callbacks and all mutable
  * drafts remain transaction-owned, regardless of a baseline-analysis cache hit. */
-export function createAbsReconcilerFactory() {
-  const analyze = createAbsReconcileAnalysisFactory();
+export function createAbsReconcilerFactory(validate?: (projection: AbsProjection) => Promise<void>) {
+  const analyze = createAbsReconcileAnalysisFactory(validate);
   return (baseline: AbsProjection, source: string, scope: string) => reconciler(analyze(baseline, source, scope), source);
 }
 
@@ -126,6 +128,7 @@ async function reconcileDraft(
   const sourceEditOrigin = options.sourceEditOrigin ? structuredClone(options.sourceEditOrigin) : undefined;
   if (nativeBinding && nativeBinding.source !== editedAbs) throw new AbsSyncError('ABS_NATIVE_BINDING_STALE', 'Native binding belongs to different ABS bytes.');
   await analysis.validate();
+  if (options.checkpoint) await options.checkpoint();
   const readDefinitions = options.withSynchronousRead ?? (<T>(read: () => T) => read());
   const candidate: AbsAbiWorkspace = JSON.parse(absJson(baseline.workspace));
   const retiredModels = editedAbs !== baseline.abs ? retireEmptyProjectModels(baseline, candidate, editedAbs) : [];
@@ -154,12 +157,23 @@ async function reconcileDraft(
     || nativeInstances.size + hostCalls.size !== newEntries.length
     || newEntries.some(({ node }) => {
       const hosted = hostCalls.get(node.start), native = nativeInstances.get(node.start);
-      return hosted ? !!native || hosted.type !== node.type || !hosted.preserveInactive && (!options.prepareBlock || !options.hostPrepared?.(node.type))
+      return hosted ? !!native || hosted.type !== node.type || !hosted.preserveInactive && !hosted.retainedId && (!options.prepareBlock || !options.hostPrepared?.(node.type))
         : !native || native.type !== node.type;
     }))) throw new AbsSyncError('ABS_NATIVE_BINDING_INVALID', 'Each call requires native evidence or a captured host preparation adapter.');
   const abiBlocks = indexAbsAbi(baseline.workspace);
-  const { matches, originalIds, identity } = await analysis.match(edited, sourceEdits, sourceEditOrigin);
+  if (options.checkpoint) await options.checkpoint();
+  const { matches, originalIds, identity } = await analysis.match(edited, sourceEdits, sourceEditOrigin, options.checkpoint);
+  if (options.checkpoint) await options.checkpoint();
   const inactive = inactiveAbsSyntax(edited), beforeActivity = indexAbsBlockActivity(baseline.workspace);
+  for (const { node } of newEntries) {
+    const id = hostCalls.get(node.start)?.retainedId;
+    if (!id) continue;
+    const previous = matches.get(node);
+    if (!previous || originalIds.get(previous) !== id || inactive.has(node) || beforeActivity.get(id) !== true ||
+        !samePreservedAbsCall(previous, node, baseline.contracts.fields[id])) {
+      throw new AbsSyncError('ABS_NATIVE_BINDING_INVALID', 'Retained root binding no longer matches the original call.', node);
+    }
+  }
   for (const { node } of newEntries) if (hostCalls.get(node.start)?.preserveInactive) {
     const previous = matches.get(node), id = previous && originalIds.get(previous);
     if (!previous || !id || beforeActivity.get(id) !== false || !inactive.has(node) || !samePreservedAbsCall(previous, node)) {
@@ -325,7 +339,9 @@ async function reconcileDraft(
     }
     return first!;
   };
+  if (options.checkpoint) await options.checkpoint();
   candidate.blocks.blocks = readDefinitions(() => edited.map(node => build(node, true)));
+  if (options.checkpoint) await options.checkpoint();
   const afterIds = indexAbsAbi(candidate);
   refreshRenamedAbsVariableReferences(afterIds.values(), contracts, renames);
   assertAbsProtectedBlocks(baseline.workspace, candidate);

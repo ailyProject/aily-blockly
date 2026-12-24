@@ -2,8 +2,32 @@
 ; Keep the stock installer responsible for stopping the app and replacing files.
 !ifndef BUILD_UNINSTALLER
   Var ailyUpgradeInPlace
-  Var ailyLegacyDesktopHandle
-  Var ailyShortcutSchema
+  Var ailySilentInstallDir
+
+  ; NSIS reads the entire final /D= argument, including spaces. The builder
+  ; template has no InstallDir default, so this is empty without a native /D.
+  !macro preInit
+    StrCpy $ailySilentInstallDir $INSTDIR
+  !macroend
+
+  ; initMultiUser parses /D again via StdUtils, stopping at the first space.
+  ; Keep its registered/default path for upgrades without an explicit target.
+  !macro customInit
+    ${If} $ailySilentInstallDir != ""
+      ; Legacy scripts sometimes put switches after /D. NSIS turns e.g.
+      ; "Plain /allusers" into "Plain allusers". Only restore a directory
+      ; present verbatim in the arguments, keeping the builder value when
+      ; the next token after it is a long switch such as --updated.
+      ${StdUtils.GetAllParameters} $R0 0
+      ${StrContains} $R1 "/D=$ailySilentInstallDir" "$R0"
+      ${StrContains} $R2 "/D=$INSTDIR --" "$R0"
+      ${If} $R1 != ""
+      ${AndIf} $R2 == ""
+        StrCpy $INSTDIR $ailySilentInstallDir
+      ${EndIf}
+    ${EndIf}
+    !insertmacro ailyResolveInstallLocation
+  !macroend
 
   ; A manually launched installer is also an upgrade when the selected target
   ; is the registered installation. Upstream disables preservation without
@@ -18,40 +42,25 @@
   !macroend
 !endif
 
+!include "installer-location.nsh"
+!include "installer-desktop.nsh"
+
 !macro customHeader
   !define MUI_FINISHPAGE_RUN_TEXT "启动 ${PRODUCT_NAME}"
 
   !ifndef BUILD_UNINSTALLER
 
-    ; Runs after directory selection, before the stock install section.
-    ; Opening or cancelling the wizard never removes installed files.
+    !include "installer-links.nsh"
+    !insertmacro ailyDirectoryCallbacks
+
+    ; Only after directory confirmation may we lock or change existing links.
     Section "-Preserve upgrade shortcuts"
       StrCpy $ailyUpgradeInPlace "false"
-      StrCpy $ailyLegacyDesktopHandle 0
-      ReadRegDWORD $ailyShortcutSchema SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" AilyShortcutSchema
-      ReadRegStr $R0 SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" InstallLocation
-      ${If} $R0 == $INSTDIR
+      ${If} $ailyOldDir == $INSTDIR
       ${AndIf} ${FileExists} "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
         StrCpy $ailyUpgradeInPlace "true"
-
-        ; Legacy uninstallers ignore --keep-shortcuts in their custom hook and
-        ; Delete the desktop link. Deny delete sharing until they have exited.
-        ; The file/attributes stay intact; Windows releases the handle on exit,
-        ; including failed, cancelled and terminated installations.
-        ${If} ${FileExists} "$DESKTOP\${SHORTCUT_NAME}.lnk"
-          ; A query-only handle (access=0) does NOT participate in Windows
-          ; deletion sharing checks. Request GENERIC_READ and omit SHARE_DELETE.
-          System::Call 'kernel32::CreateFileW(w "$DESKTOP\${SHORTCUT_NAME}.lnk", i 0x80000000, i 3, p 0, i 3, i 0, p 0) p .r0'
-          StrCpy $ailyLegacyDesktopHandle $0
-          IntCmp $ailyLegacyDesktopHandle -1 ailyShortcutLockFailed
-          IntCmp $ailyLegacyDesktopHandle 0 ailyShortcutLockFailed
-        ${EndIf}
       ${EndIf}
-      Goto ailyShortcutLockReady
-      ailyShortcutLockFailed:
-        Abort "Unable to preserve the existing desktop shortcut. Close applications using the shortcut and retry."
-      ailyShortcutLockReady:
-      ClearErrors
+      !insertmacro ailyPrepareDesktop
     SectionEnd
   !endif
 !macroend
@@ -114,38 +123,22 @@
 !endif
 
 !macro customInstall
-  ${If} $ailyLegacyDesktopHandle != 0
-    System::Call 'kernel32::CloseHandle(p $ailyLegacyDesktopHandle)'
-    StrCpy $ailyLegacyDesktopHandle 0
-  ${EndIf}
-
-  ; Repair missing links without overwriting retained links.
+  ; Keep a launch entry even when the desktop shortcut was removed.
   ${IfNot} ${FileExists} "$newStartMenuLink"
     !insertmacro createMenuDirectory
     CreateShortcut "$newStartMenuLink" "$appExe" "" "$appExe" 0 "" "" "${APP_DESCRIPTION}"
     WinShell::SetLnkAUMI "$newStartMenuLink" "${APP_ID}"
   ${EndIf}
-  ${IfNot} ${FileExists} "$newDesktopLink"
-    CreateShortcut "$newDesktopLink" "$appExe" "" "$appExe" 0 "" "" "${APP_DESCRIPTION}"
-    WinShell::SetLnkAUMI "$newDesktopLink" "${APP_ID}"
-  ${ElseIf} $ailyShortcutSchema != 1
-    ; Set the AppUserModelID once for legacy hand-created links.
-    WinShell::SetLnkAUMI "$newDesktopLink" "${APP_ID}"
-  ${EndIf}
   ${IfNot} ${FileExists} "$newStartMenuLink"
-  ${OrIfNot} ${FileExists} "$newDesktopLink"
-    Abort "Unable to create application shortcuts. Check Start Menu and desktop folder permissions, then retry."
+    Abort "Unable to create application shortcut. Check Start Menu permissions and retry."
   ${EndIf}
-  WriteRegDWORD SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" AilyShortcutSchema 1
-
   !ifdef AILY_UPDATE_SHORTCUT_DESCRIPTION
     ${If} $ailyUpgradeInPlace == "true"
       Push "$newStartMenuLink"
       Call ailyUpdateShortcutDescription
-      Push "$newDesktopLink"
-      Call ailyUpdateShortcutDescription
     ${EndIf}
   !endif
+  !insertmacro ailyInstallDesktop
 
   ; Retained legacy links use the external icon; continue distributing it.
   System::Call 'shell32::SHChangeNotify(i 0x8000000, i 0, p 0, p 0)'

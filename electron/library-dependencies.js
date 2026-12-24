@@ -8,7 +8,7 @@ const { readProjectMode } = require('./project-companion');
 const { openProjectSyncStorage } = require('./project-sync-storage');
 const { mergeDependencies, LibraryDependencyConflicts, archiveDependencyResolution, digest, fault } = require('./library-dependency-conflicts');
 const { manifestInput, retainDerivedManifest } = require('./library-manifest-input');
-const { historyEnvironmentDigest, prepareHistoryLocalSources,
+const { historyEnvironmentDigest, historyRuntimeLibraries, prepareHistoryLocalSources,
   materializeHistoryLocalSources, verifyHistoryLocalSources } = require('./library-history-local-sources');
 
 const fields = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'];
@@ -256,8 +256,10 @@ class LibraryDependencies {
       const blocklyLibraryCheck = verified ? { fingerprint: blocklyLibraryFailureFingerprint(manifest), verified } : undefined;
       this.states.set(root, { base: prior?.base || disk, manifest, options: request.options || prior?.options, metadata: prior?.metadata || {},
         ...(blocklyLibraryCheck ? { blocklyLibraryCheck } : {}) });
-      // Even an unchanged pin needs to publish its lock when reify recovered a missing package.
-      if (!Object.keys(verified || {}).length && fields.every(field => same(manifest[field] || {}, disk[field] || {}))
+      // A local reimport can replace the version behind the same file: spec.
+      // Publish npm's lock for it and for missing packages recovered by reify.
+      if (!request.localSources && !Object.keys(verified || {}).length
+        && fields.every(field => same(manifest[field] || {}, disk[field] || {}))
         && same(manifest.ailyLocalLibrarySources, disk.ailyLocalLibrarySources) && !Object.keys(prior?.metadata || {}).length) this.states.delete(root);
       return this.status(root);
     }));
@@ -381,6 +383,17 @@ class LibraryDependencies {
   prepare(project) {
     return this.queue(project, root => this.locked(root, async assertCurrent => {
       const existing = this.environment.owned.has(root);
+      // A saved board + core-only Blockly manifest has no compilable source
+      // roots (child/scripts/library-packages.js). Do this under the normal
+      // session and file locks; never infer readiness from a cached manifest.
+      if (!existing && !this.states.has(root) && fs.existsSync(path.join(root, 'project.abi'))) {
+        const manifest = this.read(root);
+        if (manifest.type !== 'coder' && Object.keys(deps(manifest)).every(name =>
+          /^@aily-project\/(?:board-|lib-core-)/.test(name))) {
+          assertCurrent();
+          return this.status(root);
+        }
+      }
       try { await this.prepareSources(root, assertCurrent); }
       catch (error) {
         const operation = !existing && this.environment.owned.get(root);
@@ -682,7 +695,10 @@ class LibraryDependencies {
         || saved.operation !== (request.operation || 'environment-configure')) {
         throw fault('LIBRARY_ENVIRONMENT_INVALID', 'The original environment request arguments changed.');
       }
-      return { ...this.status(root), environment: this.environment.observe(root, request.requestId), candidateApplied: false };
+      const required = saved.operation === 'history-environment'
+        ? historyRuntimeLibraries(root, saved, deps(JSON.parse(original.record.before['package.json'])),
+          deps(JSON.parse(saved.files['package.json'].content))) : {};
+      return { ...this.status(root), ...required, environment: this.environment.observe(root, request.requestId), candidateApplied: false };
     };
     return this.queue(project, root => (historySources && existing(root)) || this.locked(root, async assertCurrent => {
       const coderHistory = request?.operation === 'coder-history';
@@ -724,9 +740,14 @@ class LibraryDependencies {
         localSources = await prepareHistoryLocalSources(root, request.localSources, deps(manifest), assertCurrent);
         this.environment.assertHistorySourceAdmission(root, request.programRef, historyEnvironmentDigest(request), assertCurrent);
       }
+      const required = request.operation === 'history-environment'
+        ? historyRuntimeLibraries(root, request, deps(this.read(root)), deps(manifest), true) : {};
       if (!coderHistory)
         files['package.json'].content = retainDerivedManifest(files['package.json'].content, fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
       const restoreOnFailure = request.operation === 'environment-reconcile' && !request.programRef && !this.environment.owned.has(root);
+      const fresh = restoreOnFailure && !this.states.has(root) && Object.keys(files).length === 1
+        && files['package.json'].content === fs.readFileSync(path.join(root, 'package.json'), 'utf8')
+        && canInstallFreshBlocklyProject(root, manifest, request.options);
       const preparation = this.environment.begin(root, { operation: request.operation || 'environment-configure', requestId: request.requestId,
         files: originalFiles, effectiveFiles: files, ...(request.programRef ? { programRef: request.programRef } : {}),
         ...(localSources ? { localSources: request.localSources } : {}) }, this.states.get(root), assertCurrent);
@@ -747,12 +768,14 @@ class LibraryDependencies {
             assertCurrent(); fs.renameSync(temporary, file);
           }
         }
-        await this.run(root, { add: [], remove: [], options: { ...request.options, installLinks: false }, reconcileOnly: true });
+        const installation = await this.run(root, { add: [], remove: [], options: { ...request.options, installLinks: false },
+          reconcileOnly: true, ...(fresh ? { freshInstall: manifest } : {}) });
+        const preparedLock = fresh && installation?.preparedLock;
         assertCurrent();
         if (!coderHistory && !['package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock'].some(name => Object.hasOwn(files, name))) {
           // A normal board/config change asks npm to produce its own matching
           // lock. History supplied an exact lock and must retain those bytes.
-          await this.run(root, { add: [], remove: [], options: { ...request.options, installLinks: false }, save: true });
+          if (!preparedLock) await this.run(root, { add: [], remove: [], options: { ...request.options, installLinks: false }, save: true });
           assertCurrent();
           if (!sameLibraryInput(files['package.json'].content, fs.readFileSync(path.join(root, 'package.json'), 'utf8'))) throw conflict();
           const temporary = path.join(root, `.package.json.${require('node:crypto').randomUUID()}.tmp`);
@@ -761,7 +784,10 @@ class LibraryDependencies {
             assertCurrent(); fs.renameSync(temporary, path.join(root, 'package.json'));
           } finally { fs.rmSync(temporary, { force: true }); }
         }
-        await this.prepareSources(root, assertCurrent, undefined, localSources?.canonicalSources);
+        if (preparedLock) {
+          const installed = fs.readFileSync(path.join(root, 'package-lock.json'));
+          if (digest(installed) !== 'sha256:' + preparedLock) throw conflict();
+        } else await this.prepareSources(root, assertCurrent, undefined, localSources?.canonicalSources);
         if (localSources) verifyHistoryLocalSources(localSources);
         for (const [name, value] of Object.entries(files)) {
           const actual = fs.existsSync(path.join(root, name)) ? fs.readFileSync(path.join(root, name), 'utf8') : null;
@@ -786,7 +812,9 @@ class LibraryDependencies {
       this.states.delete(root);
       completed ??= this.environment.complete(root, assertCurrent);
       if (request.operation === 'environment-reconcile') this.blocklyLibraryFailures.delete(root);
-      return { ...this.status(root), environment: this.environment.observe(root, completed.requestId), candidateApplied: false };
+      const environment = this.environment.observe(root, completed.requestId);
+      return { ...this.status(root), ...required, environment, candidateApplied: false,
+        ...(restoreOnFailure && environment.current && environment.status === 'completed' ? { sourcesPrepared: true } : {}) };
     }));
   }
 
@@ -930,6 +958,20 @@ class LibraryDependencies {
   }
 }
 
+// Only a first registry install can use one reify for both the dependency
+// tree and the lock. Existing trees/locks, file specs, workspaces and history
+// retain their independent reconciliation and publication checks.
+function canInstallFreshBlocklyProject(root, manifest, options) {
+  if (manifest.type === 'coder' || !fs.existsSync(path.join(root, 'project.abi'))
+      || manifest.workspaces || manifest.overrides || manifest.bundleDependencies || manifest.bundledDependencies
+      || fields.slice(1).some(field => Object.keys(manifest[field] || {}).length)
+      || Object.keys(options || {}).some(key => !/^(?:@[^:]+:)?registry$/.test(key))) return false;
+  const specs = Object.values(manifest.dependencies || {});
+  if (!specs.length || !specs.every(spec => typeof spec === 'string' && /^[~^]?[0-9]+\.[0-9]+\.[0-9]+$/.test(spec))) return false;
+  return !['node_modules', 'package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock', '.npmrc']
+    .some(name => fs.lstatSync(path.join(root, name), { throwIfNoEntry: false }));
+}
+
 function isCoderProject(root) {
   try { return readProjectMode(root) === 'coder'; }
   catch { return false; }
@@ -965,7 +1007,7 @@ async function runDependencyWorker(root, request, hooks) {
   const node = path.join(childRoot, 'node', process.platform === 'win32' ? 'node.exe' : 'bin/node');
   const npmRoot = path.join(childRoot, 'node', process.platform === 'win32' ? 'node_modules/npm' : 'lib/node_modules/npm');
   const source = fs.readFileSync(path.join(__dirname, 'library-dependency-worker.js'), 'utf8');
-  if (request.materializeSources) {
+  if (request.materializeSources || request.freshInstall) {
     request = { ...request, preprocessPath, extractor: process.env.AILY_7ZA_PATH
       || path.join(path.dirname(path.dirname(preprocessPath)), process.platform === 'win32' ? '7za.exe' : '7zz') };
   }
@@ -976,16 +1018,22 @@ async function runDependencyWorker(root, request, hooks) {
     child.environmentRoot = root;
     child.environmentRequestId = request.environmentRequestId;
     child.environmentProcessIdentity = getOwnedProcessInfo(child) ? undefined : captureRegisteredProcessIdentity(child);
-    let response, workerError, detail = '';
+    let response, workerError, workerIdentity, detail = '';
     child.on('message', value => {
       if (value?.type === 'environment-before-reify') {
         Promise.resolve().then(() => {
           if (typeof hooks?.beforeReify !== 'function') throw new Error('Environment checkpoint owner is unavailable');
           const { storageExecutor } = require('./project-file-lock-owner');
           const { processIdentity } = require(childScriptPath('build-process-identity.js'));
-          const owner = storageExecutor();
-          return hooks.beforeReify(value.locations, { version: 1, hostPid: owner.hostPid, storagePid: child.pid,
-            instanceId: `library-worker-${child.pid}`, processIdentity: processIdentity(child.pid), bootId: owner.bootId }, value.writes);
+          // The IPC channel belongs to this single live child. In particular
+          // on Windows, resolving the same start time launches PowerShell.
+          // Reuse it only inside this child's checkpoint stream, never by PID.
+          if (!workerIdentity) {
+            const owner = storageExecutor();
+            workerIdentity = { version: 1, hostPid: owner.hostPid, storagePid: child.pid,
+              instanceId: `library-worker-${child.pid}`, processIdentity: processIdentity(child.pid), bootId: owner.bootId };
+          }
+          return hooks.beforeReify(value.locations, workerIdentity, value.writes);
         }).then(() => hooks?.assertActive?.()).then(() => { if (child.connected) child.send({ type: 'environment-checkpoint-ack', token: value.token, ok: true }); },
           error => { if (child.connected) child.send({ type: 'environment-checkpoint-ack', token: value.token, ok: false, error: error.message }); });
       } else response = value;

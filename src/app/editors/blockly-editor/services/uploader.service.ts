@@ -2,6 +2,7 @@ import { Injectable, inject } from "@angular/core";
 import { Observable } from 'rxjs';
 import { TranslateService } from '@ngx-translate/core';
 import { ProjectService } from "@domain/project/public-api";
+import { assertBlocklyBuildSource } from './blockly-build-source';
 
 import {
   SerialService,
@@ -21,7 +22,7 @@ import {
 
 import { NzMessageService } from "ng-zorro-antd/message";
 import { _BuilderService } from "./builder.service";
-import { BuilderService as HostBuilderService, isSharedBuildExecution, requirePreparedBuildExecution, type ResolvedBuildExecution, type SharedBuildExecution } from "@domain/build/public-api";
+import { BuilderService as HostBuilderService, isSharedBuildExecution, requirePreparedBuildExecution, resolveCurrentBuildExecution, type ResolvedBuildExecution, type SharedBuildExecution } from "@domain/build/public-api";
 import { NoticeService, ActionState, ActionService, WorkflowService, ProcessState } from '@core/app-shell/public-api';
 import { NzModalService } from "ng-zorro-antd/modal";
 import { isCmdTerminalOutput, CmdOutput, CmdService, LogService } from '@core/platform/public-api';
@@ -57,6 +58,7 @@ interface UploadActionState extends ActionState {
   resourceRecovery?: UploadRecoveryPolicy;
   firmwareBackend?: 'local' | 'cloud';
   firmwareBuildRequestId?: string;
+  selectedPort?: { type: 'serial'; name: string };
 }
 
 type FirmwareUploadRequest = FirmwareUploadOptions & {
@@ -112,6 +114,7 @@ export class _UploaderService {
   private activeUpload?: {
     controller: AbortController;
     started: boolean;
+    assertFirmwareCurrent?: () => Promise<void>;
     deadline?: ReturnType<typeof setTimeout>;
     stopping?: Promise<unknown>;
     cleanupUnconfirmed?: boolean;
@@ -358,11 +361,42 @@ export class _UploaderService {
     this._builderService.isUploading = false;
   }
 
+  private async verifyFirmware<T>(verify: () => Promise<T>): Promise<T> {
+    const started = performance.now();
+    const active = this.activeUpload;
+    // Avoid flashing a notice for a quick cache miss. Never dismiss a newer
+    // notice or let an old stop button cancel the next upload.
+    const notice = {
+      projectPath: this.projectService.currentProjectPath,
+      title: this.uploadT('UPLOADING_TITLE'), text: this.uploadT('CHECKING_FIRMWARE'),
+      state: 'doing' as const, showProgress: false, setTimeout: 0,
+      stop: () => { if (this.activeUpload === active) this.cancel(); },
+    };
+    const timer = setTimeout(() => this.safeUpdateNotice(notice), 100);
+    try {
+      active?.controller.signal.throwIfAborted();
+      const result = await verify();
+      active?.controller.signal.throwIfAborted();
+      return result;
+    } finally {
+      clearTimeout(timer);
+      if (this.noticeService.data === notice) this.noticeService.clear();
+      console.info('[upload] verifyFirmware', { durationMs: Math.round(performance.now() - started) });
+    }
+  }
+
+  private uploadErrorText(error: any): string {
+    if (error?.code === 'BUILD_BOOT_ID_UNAVAILABLE') return this.translate.instant('BLOCKLY_EDITOR.BUILD.BOOT_ID_UNAVAILABLE');
+    if (error?.code === 'BUILD_SOURCE_STALE') return this.translate.instant(`BLOCKLY_EDITOR.BUILD.SOURCE_STALE.${error.sourceReason || 'unknown'}`);
+    return error?.message || this.uploadT('FAILED_TITLE');
+  }
+
   async upload(prepared?: FirmwareUploadRequest, signal?: AbortSignal): Promise<UploadActionState> {
     throwIfUploadCancelled(signal);
     if (this.activeUpload || this.uploadInProgress || this.cloudUploadInProgress) {
       throw { state: 'warn', text: this.uploadT('BUSY_UPLOADING') };
     }
+    assertBlocklyBuildSource(this.projectService, 'upload');
 
     this.isErrored = false;
     this.cancelled = false;
@@ -379,7 +413,7 @@ export class _UploaderService {
     let backendOperation: ReturnType<ProjectService['beginBuildBackendOperation']> | undefined;
     let cloudLocalUpload: any;
     let disposeCloudInvalidation: (() => void) | undefined;
-    let selectedFirmware: Pick<UploadActionState, 'firmwareBackend' | 'firmwareBuildRequestId'> | undefined;
+    let selectedFirmware: Pick<UploadActionState, 'firmwareBackend' | 'firmwareBuildRequestId' | 'selectedPort'> | undefined;
 
     return new Promise<UploadActionState>(async (resolve, reject) => {
       try {
@@ -400,6 +434,7 @@ export class _UploaderService {
           if (this.cancelled || !activationCurrent() || this.projectService.currentProjectPath !== projectPath
               || (initialCloud && !backendOperation.local) !== this.projectService.isCloudBuild()) throw new Error('Upload project, settings or activation changed or was cancelled.');
 
+          if (!active.started) assertBlocklyBuildSource(this.projectService, 'upload');
           if (initialCloud || cloud) this.projectService.assertProjectDependencySession(dependencySession);
 
           if (prepared && (prepared.projectPath !== projectPath || prepared.port !== this.serialService.currentPort
@@ -474,6 +509,7 @@ export class _UploaderService {
         let assertFirmwareSourceCurrent: (() => void | Promise<void>) | undefined;
 
         const captureExecution = window['builder']?.sharedBuildExecutionVersion === 1
+          || (window['builder']?.isolatedBuildExecutionVersion === 1 && window['builder'].resolveBuildExecutionInWorker)
           ? (execution: ResolvedBuildExecution) => { verifiedExecution = execution; } : undefined;
 
         // A local build retires the prior cloud result. The receipt selects a
@@ -493,10 +529,13 @@ export class _UploaderService {
           // not hide a verified local result for the current source.
           if (candidateBackend === 'cloud' && !reuseCloud && await verify('local')) return 'local';
         };
-
-        const verifyBlocklyFirmware = (backend: 'cloud' | 'local') => this._builderService.canReuseBuildForUpload(
-          () => this.cancelled, captureExecution, backend, assertFresh => { assertFirmwareSourceCurrent = assertFresh; });
-
+        const verifyBlocklyFirmware = (backend: 'cloud' | 'local') => this.verifyFirmware(() =>
+          this._builderService.canReuseBuildForUpload(() => this.cancelled, captureExecution, backend,
+            assertFresh => { assertFirmwareSourceCurrent = assertFresh; }, active.controller.signal));
+        active.assertFirmwareCurrent = async () => {
+          await assertFirmwareSourceCurrent?.();
+          assertContext();
+        };
         const selectReusableFirmware = (backend: 'cloud' | 'local') => {
           cloud = backend === 'cloud';
 
@@ -597,14 +636,14 @@ export class _UploaderService {
         assertContext();
 
         if (verifiedBuild) {
-          const execution = window['builder']?.resolveBuildExecution?.(projectPath);
+          const execution = await this.verifyFirmware(() => resolveCurrentBuildExecution(projectPath, active.controller.signal));
+          await active.assertFirmwareCurrent();
 
           buildPath = execution?.buildPath ?? window['path'].join(projectPath, '.build');
-
           if (isSharedBuildExecution(execution)) sharedExecution = execution;
         } else if (firmware) {
-          const execution = requirePreparedBuildExecution(projectPath, firmware);
-
+          const execution = await this.verifyFirmware(() => requirePreparedBuildExecution(projectPath, firmware, active.controller.signal));
+          await active.assertFirmwareCurrent();
           buildPath = execution.buildPath;
 
           if (captureExecution && (verifiedExecution?.buildRequestId !== execution.buildRequestId
@@ -759,11 +798,12 @@ export class _UploaderService {
 
                   return;
                 }
-
-                const message = this.uploadT('BUILD_FAILED_CHECK_CODE');
-
+                const inputFailure = error?.code === 'BUILD_BOOT_ID_UNAVAILABLE' || error?.code === 'BUILD_SOURCE_STALE'
+                  || error?.code === 'PROJECT_LOAD_FAILED';
+                const message = inputFailure ? this.uploadErrorText(error) : this.uploadT('BUILD_FAILED_CHECK_CODE');
                 this.handleUploadError(message, this.uploadT('BUILD_FAILED_TITLE'), buildErrorDetails);
-                reject({ state: 'error', text: message });
+                reject({ state: 'error', text: message,
+                  ...(inputFailure ? { code: error.code, uploadStarted: false, uploadOutcome: 'not-started' } : {}) });
 
                 return;
               }
@@ -789,7 +829,7 @@ export class _UploaderService {
 
             if (isSharedBuildExecution(verifiedExecution)) sharedExecution = verifiedExecution;
           } else {
-            buildPath = cloud ? '' : await this._builderService.getCurrentBuildPath();
+            buildPath = cloud ? '' : await this._builderService.getCurrentBuildPath(active.controller.signal);
           }
 
           assertContext();
@@ -840,6 +880,8 @@ export class _UploaderService {
         selectedFirmware ??= {
           firmwareBackend: cloud ? 'cloud' : 'local',
           ...(verifiedExecution?.buildRequestId ? { firmwareBuildRequestId: verifiedExecution.buildRequestId } : {}),
+          ...(verifyLocalCoderBuild && !cloud && (capturedPortInfo?.type || 'serial') === 'serial'
+            ? { selectedPort: { type: 'serial', name: capturedSerialPort } } : {}),
         };
 
         // 检查是否在编译期间被取消
@@ -911,7 +953,7 @@ export class _UploaderService {
 
             resolve(result);
           } catch (error) {
-            if (sharedExecution && error instanceof Error) throw error;
+            if (error instanceof Error) throw error;
 
             reject(error);
           }
@@ -926,7 +968,7 @@ export class _UploaderService {
 
             resolve(result);
           } catch (error) {
-            if (sharedExecution && error instanceof Error) throw error;
+            if (error instanceof Error) throw error;
 
             reject(error);
           }
@@ -982,10 +1024,10 @@ export class _UploaderService {
         if (!cloudLocalUpload) {
           const isolated = !this.projectService.isAilyCodeProject(currentProjectPath)
             && window['builder']?.isolatedBuildExecutionVersion === 1;
-
-          const execution = sharedExecution ?? (firmware ? requirePreparedBuildExecution(currentProjectPath, firmware)
-            : verifiedExecution ?? (isolated ? window['builder'].resolveBuildExecution(currentProjectPath) : null));
-
+          const execution = sharedExecution ?? (firmware
+            ? await this.verifyFirmware(() => requirePreparedBuildExecution(currentProjectPath, firmware, active.controller.signal))
+            : verifiedExecution ?? (isolated ? await resolveCurrentBuildExecution(currentProjectPath, active.controller.signal) : null));
+          if (!sharedExecution && (firmware || (isolated && !verifiedExecution))) await active.assertFirmwareCurrent();
           if (isolated && !execution) throw new Error('BUILD_ARTIFACT_STALE: No verified current build execution; build again.');
 
           const uploadProjectPath = execution?.currentProjectPath ?? currentProjectPath;
@@ -1481,14 +1523,14 @@ export class _UploaderService {
 
             const fullErrorMessage = (error?.error || error?.stack || error?.message || String(error)).toString();
             const conflict = reportSerialOpenFailure([fullErrorText, bufferData, fullErrorMessage].filter(Boolean).join('\n'));
-            this.handleUploadError(conflict?.text || error.message || this.uploadT('PROCESS_ERROR'), this.uploadT('FAILED_TITLE'),
-              conflict?.detail || fullErrorMessage);
-            this.workflowService.finishUpload(false, error.message || 'Upload error');
-
+            const message = conflict?.text || this.uploadErrorText(error);
+            this.handleUploadError(message, this.uploadT('FAILED_TITLE'), conflict?.detail || fullErrorMessage);
+            this.workflowService.finishUpload(false, message);
 
             reject(conflict ?? {
-              state: 'error',
-              text: error.message || this.uploadT('FAILED_TITLE'),
+              state: 'error', text: message,
+              ...(error?.code === 'BUILD_BOOT_ID_UNAVAILABLE'
+                ? { code: error.code, uploadStarted: false, uploadOutcome: 'not-started' } : {}),
               ...(resourceRecovery ? { resourceRecovery } : {}),
             });
           },
@@ -1643,14 +1685,16 @@ export class _UploaderService {
 
         const fullErrorMessage = (error?.error || error?.stack || error?.message || String(error)).toString();
 
-        this.handleUploadError(error.message || this.uploadT('FAILED_TITLE'), this.uploadT('FAILED_TITLE'), fullErrorMessage);
-        this.workflowService.finishUpload(false, error.message || 'Upload failed');
-
+        const message = this.uploadErrorText(error);
+        this.handleUploadError(message, this.uploadT('FAILED_TITLE'), fullErrorMessage);
+        this.workflowService.finishUpload(false, message);
 
         reject({
-          state: 'error',
-          text: error.message || this.uploadT('FAILED_TITLE'),
+          state: 'error', text: message,
           ...(prepared && typeof error?.code === 'string' ? { code: error.code } : {}),
+          ...(error?.code === 'BUILD_BOOT_ID_UNAVAILABLE' || error?.code === 'BUILD_SOURCE_STALE'
+            || error?.code === 'PROJECT_LOAD_FAILED' && !active.started
+            ? { code: error.code, uploadStarted: false, uploadOutcome: 'not-started' } : {}),
           ...(resourceRecovery ? { resourceRecovery } : {}),
         });
       }
@@ -1690,6 +1734,7 @@ export class _UploaderService {
   }
 
   private startNativeUpload(active: NonNullable<_UploaderService['activeUpload']>, deadline = 300000): void {
+    assertBlocklyBuildSource(this.projectService, 'upload');
     active.started = true;
     active.deadline = setTimeout(() => {
       if (this.activeUpload === active) this.cancel(UPLOAD_TIMEOUT);
@@ -1899,7 +1944,8 @@ export class _UploaderService {
       throw { state: 'error', text: message };
     }
 
-    const firmwarePath = this.resolveOtaFirmwareFile(buildPath, 'network-ota');
+    const firmwarePath = await this.resolveOtaFirmwareFile(buildPath, 'network-ota', sharedExecution);
+    await this.activeUpload?.assertFirmwareCurrent?.();
 
     if (!firmwarePath) {
       const message = this.networkT('NO_FIRMWARE');
@@ -2222,7 +2268,7 @@ export class _UploaderService {
         this._builderService.isUploading = false;
 
         this.workflowService.finishUpload(false, error.message);
-        reject({ state: 'error', text: error.message });
+        reject(error?.code === 'PROJECT_LOAD_FAILED' ? error : { state: 'error', text: error.message });
       }
     }).finally(() => {
       if (sharedRequestPath) {
@@ -2231,19 +2277,21 @@ export class _UploaderService {
     });
   }
 
-  private resolveOtaFirmwareFile(buildPath: string, mode: 'ble' | 'network-ota'): string {
+  private async resolveOtaFirmwareFile(buildPath: string, mode: 'ble' | 'network-ota',
+    sharedExecution?: SharedBuildExecution): Promise<string> {
     try {
       if (this.cloudUploadFirmwarePath) return this.cloudUploadFirmwarePath;
 
       if (window['builder']?.isolatedBuildExecutionVersion === 1
           && !this.projectService.isAilyCodeProject(this.projectService.currentProjectPath)) {
-        const execution = window['builder'].resolveBuildExecution(this.projectService.currentProjectPath);
-
+        const execution = sharedExecution ?? await this.verifyFirmware(() =>
+          resolveCurrentBuildExecution(this.projectService.currentProjectPath, this.activeUpload?.controller.signal));
         if (!execution || execution.buildPath !== buildPath) throw new Error('BUILD_ARTIFACT_STALE: OTA output does not belong to the current completed execution.');
       }
 
       return this.uploaderBleService.findFirmwareFile(buildPath);
     } catch (error) {
+      throwIfUploadCancelled(this.activeUpload?.controller.signal);
       const message = error?.message || String(error);
 
       this.uploadInProgress = false;
@@ -2257,7 +2305,7 @@ export class _UploaderService {
   }
 
   private async uploadByBle(buildPath: string, portInfo: any, boardName = '', sharedExecution?: SharedBuildExecution): Promise<ActionState> {
-    const firmwarePath = this.resolveOtaFirmwareFile(buildPath, 'ble');
+    const firmwarePath = await this.resolveOtaFirmwareFile(buildPath, 'ble', sharedExecution);
 
     if (!firmwarePath) {
       const message = this.t('NO_FIRMWARE');
@@ -2275,9 +2323,9 @@ export class _UploaderService {
     }
 
     const firmware = sharedExecution
-      ? window['builder'].readSharedBuildFirmware(sharedExecution, firmwarePath)
+      ? await this.verifyFirmware<Uint8Array>(() => window['builder'].readSharedBuildFirmware(sharedExecution, firmwarePath))
       : this.uploaderBleService.readFirmwareFile(firmwarePath);
-
+    await this.activeUpload?.assertFirmwareCurrent?.();
     const firmwareName = window['path'].basename(firmwarePath);
     let lastProgress = -1;
     let lastLoggedProgress = -1;
@@ -2350,6 +2398,7 @@ export class _UploaderService {
       });
     };
 
+    assertBlocklyBuildSource(this.projectService, 'upload');
     try {
       const result = await this.uploaderBleService.uploadFirmware(firmware, {
         updateType: 'flash',

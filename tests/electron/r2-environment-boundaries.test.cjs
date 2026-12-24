@@ -20,6 +20,12 @@ const methods = names.map(name => {
 const compiled = transformSync(`class Subject { ${methods.join('\n')} }; module.exports = Subject;`,
   { loader: 'ts', format: 'cjs', target: 'es2022' }).code;
 
+// The menu snapshot captures the current language and the canonical saved selection.
+const settings = { exports: {} };
+vm.runInNewContext(transformSync(fs.readFileSync('src/app/utils/cloud-build-settings.utils.ts', 'utf8'),
+  { loader: 'ts', format: 'cjs', target: 'es2022' }).code, { module: settings, exports: settings.exports });
+const { canonicalCloudJson } = settings.exports;
+
 function fixture(t) {
   const parent = path.resolve('tests/test-results/r2-environment-boundaries');
   fs.mkdirSync(parent, { recursive: true });
@@ -29,12 +35,12 @@ function fixture(t) {
   const before = JSON.stringify({ name: 'r2-board-menu', dependencies: { '@aily-project/board-probe': '1.0.0' } }, null, 2);
   fs.writeFileSync(manifestFile, before);
   const writes = [], pins = [], module = { exports: {} };
-  vm.runInNewContext(compiled, { module, exports: module.exports, console, window: { fs: {
+  vm.runInNewContext(compiled, { module, exports: module.exports, console, canonicalCloudJson, window: { fs: {
     writeFileSync: (file, text) => { writes.push(file); fs.writeFileSync(file, text); },
   } } });
   const subject = Object.assign(new module.exports(), {
     currentProjectPath: root, isCoderProjectContext: false, currentBoardConfig: {}, currentBoardPinConfig: {},
-    libraryChanges: new Map(), isAilyCodeProject: () => false,
+    translate: { currentLang: 'zh_cn' }, libraryChanges: new Map(), isAilyCodeProject: () => false,
     captureCurrentProjectGuard: () => () => true, getCompileBackendKey: () => 'local', isCloudBuild: () => false,
     cloneCurrentBoardMenuConfig: () => [{ key: 'BoardVariant', extra: { selectFirstByDefault: true },
       children: [{ name: 'Original board', data: 'probe', extra: { syncPinConfig: true } }] }],

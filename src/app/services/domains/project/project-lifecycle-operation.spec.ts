@@ -159,6 +159,46 @@ describe('project lifecycle admission across sessions', () => {
     return service;
   }
 
+  it('reports a Coder lifecycle refusal as unsent only before invoking the editor', async () => {
+    const service = coderCloseFixture();
+    const original = window['fs'];
+    const attachment = { version: 1, root: '/a', identity: { dev: '1', ino: '2', birthtimeNs: '3' } };
+    window['fs'] = { captureProjectAttachment: () => attachment };
+    service.viewRevision = 3;
+    const workspace = jasmine.createSpy('workspace');
+    const bridge = Object.assign(Object.create(BlocklyLiveOperationBridgeService.prototype), {
+      projectService: service, coderRuntime: { getSession: () => ({ editorReady: true }) },
+      electronService: { currentRendererGeneration: 2 }, coderEditor: { workspace },
+      ngZone: { run: (task: () => unknown) => task() },
+    });
+    const commit = async () => {
+      const send = jasmine.createSpy('send');
+      await bridge.handleIpcPayload({ send }, {
+        requestId: crypto.randomUUID(), operation: 'coder_source', path: '/a', rendererGeneration: 2,
+        lifecycle: { version: 1, sourceProject: '/a', rendererGeneration: 2 },
+        workspace: { resource: 'coder.file', action: 'commit', operationId: crypto.randomUUID() },
+        params: { viewRevision: 3, file: 'sketch/src/a.cpp', attachment },
+      });
+      return send.calls.mostRecent().args[1];
+    };
+    try {
+      const lease = service.acquireProjectLifecycle(['/a']);
+      const busy = await commit();
+      lease.release();
+      expect(busy).toEqual(jasmine.objectContaining({ ok: false, code: 'PROJECT_OPERATION_BUSY', commandDispatched: false }));
+      expect(workspace).not.toHaveBeenCalled();
+
+      workspace.and.rejectWith(Object.assign(new Error('late error'), { code: 'PROJECT_OPERATION_BUSY' }));
+      expect((await commit()).commandDispatched).not.toBeFalse();
+      expect(workspace).toHaveBeenCalledTimes(1);
+      service.viewRevision++;
+      expect(await commit()).toEqual(jasmine.objectContaining({ code: 'CODER_SOURCE_TARGET_UNCONFIRMED', commandDispatched: false }));
+      expect(workspace).toHaveBeenCalledTimes(1);
+    } finally {
+      window['fs'] = original;
+    }
+  });
+
   it('allows manual open, reload and close while a session remains active', async () => {
     const { service, registry } = fixture();
 

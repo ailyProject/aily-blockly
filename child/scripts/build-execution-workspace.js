@@ -345,13 +345,24 @@ function snapshot(config, target, copy, { compilerInputsOnly = false, retainedAb
 const canonical = value => Array.isArray(value) ? value.map(canonical) : value && typeof value === 'object'
     ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
 
-function buildDocumentHash(bytes) {
-    // Match the renderer's build document; preserve block fields, layout and
-    // project data while disregarding persistence formatting and page viewports.
+function buildDocumentHash(bytes, version) {
+    // Match projectBuildDocument in the renderer. Old receipts retain their
+    // original coordinate-sensitive comparison, including view-only saves.
     const { pages, $ailyProjectData, ...document } = JSON.parse(bytes.toString('utf8'));
 
     if (!Array.isArray(pages)) return null;
-
+    if (version === 2) {
+        const stripLayout = roots => {
+            if (!Array.isArray(roots)) return;
+            for (const root of roots) {
+                if (!root || typeof root !== 'object' || Array.isArray(root)) continue;
+                if (Number.isFinite(root.x)) delete root.x;
+                if (Number.isFinite(root.y)) delete root.y;
+            }
+        };
+        stripLayout(document.sharedModel?.procedureBlocks);
+        for (const page of pages) stripLayout(page?.content?.blocks?.blocks);
+    } else if (version !== undefined) return null;
     return hash(JSON.stringify(canonical({ ...document, pages: pages.map(({ viewState, ...page }) => page) })));
 }
 
@@ -361,15 +372,13 @@ function resolveCurrentAbiHash(content, retained) {
     if (digest === retained.digest) return digest;
 
     try {
-        const documentHash = buildDocumentHash(content);
-
+        const documentHash = buildDocumentHash(content, retained.version);
         if (!documentHash) return digest;
         if (documentHash === retained.compiledDocumentHash || documentHash === retained.savedDocumentHash) return retained.digest;
 
         if (retained.filename) {
             const original = fs.readFileSync(retained.filename);
-
-            if (hash(original) === retained.digest && buildDocumentHash(original) === documentHash) return retained.digest;
+            if (hash(original) === retained.digest && buildDocumentHash(original, retained.version) === documentHash) return retained.digest;
         }
     } catch { /* Unrecognized or unavailable documents require a new build. */ }
 
@@ -436,7 +445,7 @@ function prepareBuildExecution(config, workspace, operation = 'compile', { share
     let savedDocumentHash;
 
     if (shared && savedAbi) {
-        try { savedDocumentHash = buildDocumentHash(savedAbi); } catch { /* Nonstandard ABI uses exact bytes. */ }
+        try { savedDocumentHash = buildDocumentHash(savedAbi, 2); } catch { /* Nonstandard ABI uses exact bytes. */ }
     }
 
     const compilerInputDigest = shared ? snapshot(config, '', false, { compilerInputsOnly: true }) : undefined;
@@ -485,7 +494,7 @@ function prepareBuildExecution(config, workspace, operation = 'compile', { share
         delete prepared.sceneGpioMetadata;
     }
 
-    const record = { ...execution, ...(config.simulationOverrides ? { simulationOverrides: config.simulationOverrides } : {}), status: 'prepared', sourceCapture: prepared.sourceCapture,
+    const record = { ...execution, ...(config.simulationOverrides ? { simulationOverrides: config.simulationOverrides } : {}), status: 'prepared', sourceCapture: prepared.sourceCapture, buildDocumentVersion: 2,
         ...(shared && config.isolatedBlocklyLibraryFailures?.length
             ? { isolatedBlocklyLibraryFailures: config.isolatedBlocklyLibraryFailures } : {}),
         ...(shared ? { boardModule: config.boardModule, generator, generatedHeaders: config.generatedArtifacts !== undefined, compilerInputDigest, configDigest: hash(JSON.stringify(prepared)),
@@ -1170,7 +1179,7 @@ function resolveBuildExecution(projectPath, liveConfig) {
         // saving the actual compiled canvas, can stand in for the same ABI entry.
         const retainedAbi = /^sha256:[a-f0-9]{64}$/.test(record.abiHash ?? '') ? {
             filename: record.layout === SHARED ? undefined : path.join(root, 'project.abi'),
-            savedDocumentHash: record.savedDocumentHash, digest: record.abiHash.slice(7),
+            version: record.buildDocumentVersion, savedDocumentHash: record.savedDocumentHash, digest: record.abiHash.slice(7),
             compiledDocumentHash: record.sourceCapture?.workspace?.documentSha256,
         } : undefined;
 

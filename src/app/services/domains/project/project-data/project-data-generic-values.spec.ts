@@ -4,9 +4,40 @@ import { AilyDataRef, createAilyProjectDataValue } from './project-data.types';
 import { canonicalJsonStringify } from './project-data-codec.registry';
 import * as Blockly from 'blockly';
 import { ProjectDataStore } from './project-data-store';
-import { cloneProjectDataJson } from './project-data-payloads';
+import { cloneProjectDataJson, collectProjectBlockLocations, collectProjectBlocks, collectProjectDataPayloads } from './project-data-payloads';
 
 describe('generic Project Data payload boundaries', () => {
+  it('keeps block order, escaped paths and shadow ownership independent of payload collection', () => {
+    const shadow = { id: 'fallback', next: { block: { id: 'nested' } } };
+    const root = { id: 'root', fields: { 'a/~': 1 }, inputs: { 'A~/': { shadow, block: { id: 'real' } } },
+      next: { block: { id: 'next' } } };
+    const document = { pages: [{ content: { blocks: { blocks: [root] } } }],
+      sharedModel: { procedureBlocks: [{ id: 'shared' }] } };
+    const path = '/pages/0/content/blocks/blocks/0', slot = path + '/inputs/A~0~1';
+    const locations = collectProjectBlockLocations(document);
+    expect(locations.map(({ state, jsonPointer, hiddenOwner }) => [state['id'], jsonPointer, hiddenOwner])).toEqual([
+      ['root', path, undefined], ['real', slot + '/block', undefined], ['fallback', slot + '/shadow', slot],
+      ['nested', slot + '/shadow/next/block', slot], ['next', path + '/next/block', undefined],
+      ['shared', '/sharedModel/procedureBlocks/0', undefined],
+    ]);
+    expect(collectProjectBlocks(document)).toEqual(locations.map(({ state, jsonPointer }) => ({ state, jsonPointer })));
+    expect(collectProjectDataPayloads(document).map(item => item.jsonPointer)).toEqual([path + '/fields/a~1~0']);
+    root.next.block = { id: 'edited' };
+    expect(collectProjectBlocks(document)[4].state['id']).toBe('edited');
+  });
+
+  it('checks cycles and shared field maps, connections and variable models on every traversal', () => {
+    const shared = {};
+    const cyclic: any = { type: 'statement' };
+    cyclic.next = { block: cyclic };
+    for (const collect of [collectProjectBlocks, collectProjectBlockLocations, collectProjectDataPayloads]) {
+      for (const document of [cyclic, { blocks: { blocks: [{ fields: shared }, { fields: shared }] } },
+        { type: 'statement', inputs: { A: shared, B: shared } }, { variables: [shared, shared] }]) {
+        expect(() => collect(document)).toThrowError(/cycle or shared object/);
+      }
+    }
+  });
+
   it('copies project payloads through long statement chains without changing JSON semantics', () => {
     let block: any = { type: 'text', fields: { TEXT: '界' }, data: [undefined, Infinity] };
     for (let index = 0; index < 3000; index++) block = { type: 'text', next: { block } };
@@ -101,6 +132,28 @@ describe('generic Project Data payload boundaries', () => {
     expect(prepared.externalized.length).toBe(1);
     expect(prepared.externalized[0].fieldName).toBe('B');
     expect(prepared.externalized[0].canonicalLength).toBe(33000);
+  });
+
+  it('keeps simple records independent, validates reserved keys and still resolves nested resources in order', async () => {
+    const first = await put({ codec: 'utf8-v1', value: 'A' }), last = await put({ codec: 'utf8-v1', value: 'B' });
+    const fields = { A: createAilyProjectDataValue(first), VAR: { id: 'a' }, TEXT: 'inline', NUM: 42,
+      ARRAY: [null, 0, 'inline'], B: { nested: [createAilyProjectDataValue(last)] } };
+    const seen: string[] = [];
+    const result: any = await materializeGenericProjectDataValues(workspace({ fields }), {
+      resolve: async <T>(ref: AilyDataRef) => { seen.push(ref.$ailyData.id); return read(ref) as T; },
+    });
+    const loaded = result.blocks.blocks[0].fields;
+    expect(seen).toEqual([first.$ailyData.id, last.$ailyData.id]);
+    expect(loaded).toEqual({ ...fields, A: 'A', B: { nested: ['B'] } });
+    expect(loaded.VAR).not.toBe(fields.VAR);
+    expect(loaded.ARRAY).not.toBe(fields.ARRAY);
+    for (const invalid of [{ $ailyData: false }, { $ailyProjectDataValue: 'broken' }]) {
+      const document = workspace({ fields: { X: invalid } });
+      await expectAsync(materializeGenericProjectDataValues(document, reader))
+        .toBeRejectedWith(jasmine.objectContaining({ code: 'invalid-ref' }));
+      await expectAsync(externalizeGenericProjectDataValues(document, { put }))
+        .toBeRejectedWith(jasmine.objectContaining({ code: 'invalid-ref' }));
+    }
   });
 
   it('externalizes opaque workspace serializers even with no blocks, not duck-typed fields within them', async () => {

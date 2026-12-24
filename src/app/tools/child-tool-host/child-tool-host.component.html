@@ -77,7 +77,7 @@
 <ng-template #headerTpl>
   <div class="child-host-header-actions">
     @if (!isNativeObserver && !isBrowserExecution) {
-    <button class="child-host-header-btn ccenter" type="button" [disabled]="hostStatus === 'starting'"
+    <button class="child-host-header-btn ccenter" type="button" [disabled]="hostStatus === 'starting' || switchingChatVersion"
       (click)="restartFromSurface()" nz-tooltip nzTooltipPlacement="bottom" [nzTooltipTitle]="'COMMON.RESTART' | translate" [attr.aria-label]="'COMMON.RESTART' | translate">
       <i class="fa-light fa-rotate-right"></i>
     </button>
@@ -100,7 +100,7 @@
           (ready)="onBrowserSurfaceReady($event)" (failed)="onBrowserSurfaceFailed($event)" />
       }
       @if (iframeSrc) {
-      <iframe [src]="iframeSrc" (load)="onFrameLoad($event)"></iframe>
+      <iframe [inert]="switchingChatVersion" [src]="iframeSrc" (load)="onFrameLoad($event)"></iframe>
       }
 
       @if (isLoading) {

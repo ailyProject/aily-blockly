@@ -32,6 +32,28 @@ describe('ABS live protocol admission', () => {
     return service;
   }
 
+  it('restricts isolated probes to inline validation with no replacement or application authority', async () => {
+    const { validation, ...input } = request();
+    const probe = { ...input, candidate: validation.candidate, probeOnly: true };
+    expect(rejectAbsLiveRequest('abs_validate', probe)).toBeNull();
+    for (const extra of [{ probeOnly: 'true' }, { absPath: 'other.abs' }, { replacement: { version: 1, workingVersion: hash } },
+      { abs: undefined, absPath: 'source.abs' }, { createVariables: [] }, { validation }]) {
+      expect(rejectAbsLiveRequest('abs_validate', { ...probe, ...extra })?.code).toBe('ABS_REQUEST_INVALID');
+    }
+    expect(rejectAbsLiveRequest('abs_apply', { ...request(), probeOnly: true })?.code).toBe('ABS_REQUEST_INVALID');
+    expect(rejectAbsLiveRequest('abs_apply', { ...input, validation: { ...validation, probeOnly: true } })?.code).toBe('ABS_REQUEST_INVALID');
+    const service = bridge();
+    service.projectService.captureCurrentProjectGuard = () => () => true;
+    service.absGenerationTools.execute.and.callFake(async (...args: any[]) => {
+      await args[6].archive.prepareRuntime();
+      return { ok: true, candidateApplied: false, probe: { ok: true, scope: 'isolated-candidate' } };
+    });
+    const result = await service.executeAbsCandidateValidation(probe);
+    expect(result.probe.libraryRuntimeFingerprint).toBe(fingerprint);
+    expect(result.receipt).toBeUndefined();
+    expect(result.applicationWriterReserved).toBeUndefined();
+  });
+
   for (const scenario of [
     { name: 'old protocol', input: () => ({}), code: 'ABS_PROTOCOL_REQUIRED' },
     { name: 'invalid request id', input: () => ({ ...request(), requestId: '' }), code: 'ABS_REQUEST_INVALID' },

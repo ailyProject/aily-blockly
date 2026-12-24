@@ -40,7 +40,10 @@ function fixture(t) {
 test('Coder upload reuses verified firmware across saves and checks in the native worker', async t => {
     const f = fixture(t);
     assert.equal(canReuseCoderUpload(f.config), false);
+    f.config.buildRequestId = 'coder-build-1';
     publishCoderUploadState(f.config, captureCoderUploadInputs(f.config));
+    const receipt = JSON.parse(fs.readFileSync(path.join(f.project, '.build/aily-coder-upload-state.json'), 'utf8'));
+    assert.equal(receipt.buildRequestId, f.config.buildRequestId);
     f.put('package.json', JSON.stringify({ ...f.manifest, codeHash: 'new', buildInfo: { lastBuildStatus: 'success' } }));
     f.put('sketch/preprocess.json', JSON.stringify({ ...f.recipe, preprocessTime: new Date().toISOString() }));
     f.put('sketch/upload-config.json', '{"serialPort":"next port"}');
@@ -83,4 +86,20 @@ test('Coder rejects stale compiler inputs and refuses a replaced firmware before
     assert.equal(fs.existsSync(path.join(f.project, '.build/aily-workspace.lock')), false);
     invalidateCoderUploadState(f.project);
     assert.equal(canReuseCoderUpload(f.config), false);
+});
+
+test('native Coder host verifies sibling sketchbook libraries and rebinds the new build', t => {
+    const f = fixture(t);
+    t.mock.method(os, 'homedir', () => path.dirname(f.project));
+    f.put('package.json', JSON.stringify({ ...f.manifest, arduinoSketch: true, entry: 'Counter.ino' }));
+    f.put('Counter.ino', '#include <Counter.h>');
+    f.put('../libraries/Counter/src/Counter.h', '#define STEP 1');
+    publishCoderUploadState({ ...f.config, buildRequestId: 'old' }, captureCoderUploadInputs(f.config));
+    assert.equal(canReuseCoderUpload(f.config), true);
+    f.put('../libraries/Counter/src/Counter.h', '#define STEP 2');
+    assert.equal(canReuseCoderUpload(f.config), false);
+    publishCoderUploadState({ ...f.config, buildRequestId: 'new' }, captureCoderUploadInputs(f.config));
+    const receipt = JSON.parse(fs.readFileSync(path.join(f.project, '.build/aily-coder-upload-state.json'), 'utf8'));
+    assert.equal(receipt.buildRequestId, 'new');
+    assert.equal(canReuseCoderUpload(f.config), true);
 });

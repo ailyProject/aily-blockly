@@ -454,6 +454,80 @@ describe('NpmService Coder dependency sources', () => {
     expect(window['libraryDependencies'].prepare).toHaveBeenCalledOnceWith('/tmp/blockly-template');
   });
 
+  for (const fail of [false, true]) {
+    it(`overlaps board discovery with verified local source preparation and drains both jobs (failure: ${fail})`, fakeAsync(() => {
+      const service = createService(false, true);
+      service.isCloudBuild = () => false;
+      const prepare = window['libraryDependencies'].prepare;
+      let finish!: () => void, wake!: () => void;
+      prepare.and.returnValue(new Promise<void>((resolve, reject) => {
+        finish = fail ? () => reject(new Error('invalid archive')) : resolve;
+      }));
+      const readInstalledBoard = jasmine.createSpy('board').and.callFake(() => new Promise<void>(resolve => { wake = resolve; }));
+      const onProjectInstallFailure = jasmine.createSpy('report');
+      let ready: boolean | undefined;
+      service.ensureProjectDependenciesInstalled('/tmp/blockly-template', { readInstalledBoard, onProjectInstallFailure })
+        .then(result => ready = result);
+      flushMicrotasks();
+      expect(prepare).toHaveBeenCalledTimes(1);
+      expect(readInstalledBoard).toHaveBeenCalledTimes(1);
+      finish();
+      flushMicrotasks();
+      expect(ready).toBeUndefined();
+      wake();
+      flushMicrotasks();
+      expect(ready).toBe(!fail);
+      if (fail) expect(onProjectInstallFailure).toHaveBeenCalledOnceWith('invalid archive', 'sources');
+    }));
+  }
+
+  it('reuses prepared sources only for the just-verified local installation', async () => {
+    const service = createService(false);
+    service.isCloudBuild = () => false;
+    const host = window['libraryDependencies'];
+    host.reconcile.and.resolveTo({ sourcesPrepared: true });
+    const path = '/tmp/blockly-template';
+    expect(await service.ensureProjectDependenciesInstalled(path)).toBeTrue();
+    expect(service.installedOk).toHaveBeenCalledTimes(2);
+    expect(host.prepare).not.toHaveBeenCalled();
+    service.installedOk.and.resolveTo(true);
+    expect(await service.ensureProjectDependenciesInstalled(path)).toBeTrue();
+    expect(host.prepare).toHaveBeenCalledOnceWith(path);
+    expect(host.reconcile).toHaveBeenCalledTimes(1);
+  });
+  it('does not accept a prepared source receipt after a failed version check', async () => {
+    const service = createService(false);
+    service.isCloudBuild = () => false;
+    service.installedOk.and.resolveTo(false);
+    window['libraryDependencies'].reconcile.and.resolveTo({ sourcesPrepared: true });
+    const onProjectInstallFailure = jasmine.createSpy('failure');
+    expect(await service.ensureProjectDependenciesInstalled('/tmp/blockly-template', { onProjectInstallFailure })).toBeFalse();
+    expect(onProjectInstallFailure).toHaveBeenCalledOnceWith(jasmine.any(String), 'install');
+    expect(service.application.updateNotice.calls.allArgs().some(([notice]: any[]) => notice.state === 'done')).toBeFalse();
+  });
+  for (const stale of [false, true]) {
+    it(`does not trust leftover matching versions after a ${stale ? 'stale' : 'rejected'} publication`, async () => {
+      const service = createService(false);
+      const host = window['libraryDependencies'];
+      if (stale) host.reconcile.and.resolveTo({ sourcesPrepared: true, environment: { status: 'completed', current: false } });
+      else host.reconcile.and.rejectWith(new Error('lock changed'));
+      const onProjectInstallFailure = jasmine.createSpy('failure');
+      expect(await service.ensureProjectDependenciesInstalled('/tmp/blockly-template', { onProjectInstallFailure })).toBeFalse();
+      expect(service.installedOk).toHaveBeenCalledTimes(2);
+      expect(onProjectInstallFailure).toHaveBeenCalledOnceWith(stale ? jasmine.stringMatching(/发生变化/) : 'lock changed', 'install');
+      expect(host.prepare).not.toHaveBeenCalled();
+      expect(service.application.updateNotice.calls.allArgs().map(([notice]: any[]) => notice.state)).toEqual(['doing']);
+    });
+  }
+  it('still prepares the cloud inventory after a local source receipt', async () => {
+    const service = createService(false);
+    service.isCloudBuild = () => true;
+    service.ensureCoderDependencyLibrarySources = jasmine.createSpy('inventory').and.resolveTo(true);
+    window['libraryDependencies'].reconcile.and.resolveTo({ sourcesPrepared: true });
+    expect(await service.ensureProjectDependenciesInstalled('/tmp/blockly-template')).toBeTrue();
+    expect(service.ensureCoderDependencyLibrarySources).toHaveBeenCalledTimes(1);
+  });
+
   it('prepares existing Blockly sources without npm and reports extraction failure as retryable', async () => {
     const service = createService(false, true);
     window['libraryDependencies'].prepare.and.rejectWith(new Error('invalid Blockly archive'));

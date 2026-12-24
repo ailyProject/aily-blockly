@@ -35,6 +35,53 @@ describe('isolated native graphical candidate', () => {
   const run = (value: NativeCandidateRequest) => evaluateNativeCandidate(value, { assertCurrent() {} });
   afterEach(() => expect(document.querySelectorAll('[data-blockly-native-candidate]').length).toBe(0));
 
+  it('uses identical SVG semantics for large declarative and scripted projects', async () => {
+    const definition: any = { type: 'core_probe', message0: '%1', args0: [{ type: 'field_number', name: 'NUM' }] };
+    const candidate: NativeCandidateRequest = { blocks: [], steps: [{ kind: 'context', mode: 'arduino' },
+      { kind: 'definitions', definitions: [definition] }], abs: '# ABS Schema: 2\n' + 'core_probe(3)\n'.repeat(1000) };
+    const original = await run(candidate);
+    candidate.steps.push({ kind: 'script', label: 'third-party-layout', source: `
+      const svg = Blockly.getMainWorkspace();
+      if (!(svg instanceof Blockly.WorkspaceSvg) || !svg.rendered) throw Error('missing SVG workspace');
+      const init = Blockly.BlockSvg.prototype.initSvg;
+      Blockly.BlockSvg.prototype.initSvg = function() {
+        init.call(this);
+        if (this.type === 'core_probe' && !this.getField('NUM').getSvgRoot()) throw Error('missing field view');
+      };
+    ` });
+    const graphical = await run(candidate);
+    expect(original.state).toEqual(graphical.state);
+    expect(original.binding).toEqual(graphical.binding);
+  });
+
+  it('disables native tracking before assembling a chain without walking every completed suffix', async () => {
+    const count = 128;
+    const result = await run({
+      steps: [{ kind: 'script', label: 'chain-tracking-probe', source: `
+        const track = Blockly.BlockSvg.prototype.setConnectionTracking;
+        const visited = new WeakSet();
+        Blockly.BlockSvg.prototype.setConnectionTracking = function(enabled) {
+          if (!enabled) {
+            if (visited.has(this)) throw Error('recursive tracking repeated on a descendant');
+            visited.add(this);
+          }
+          return track.call(this, enabled);
+        };
+        Blockly.Blocks.graphical_chain_root = { init() { this.appendStatementInput('DO'); } };
+        Blockly.Blocks.graphical_chain_item = { init() {
+          this.setPreviousStatement(true); this.setNextStatement(true);
+          const init = this.initSvg;
+          this.initSvg = function() {
+            if (!visited.has(this)) throw Error('missing tracking setup');
+            return init.call(this);
+          };
+        } };
+      ` }],
+      blocks: [], abs: '# ABS Schema: 2\ngraphical_chain_root()\n' + '    graphical_chain_item()\n'.repeat(count),
+    });
+    expect(result.binding!.instances.length).toBe(count + 1);
+  });
+
   it('uses real SVG creation/render/connect, preserving the native default shadow under an explicit value', async () => {
     const result = await run(request());
     const root = result.state['blocks'].blocks[0];
@@ -49,6 +96,21 @@ describe('isolated native graphical candidate', () => {
     expect(root.inputs.VALUE.shadow.fields.NUM).toBe(8);
     const empty = (await run(request('graphical_owner(OFF)'))).state['blocks'].blocks[0];
     expect(empty.inputs?.VALUE).toBeUndefined();
+  });
+
+  it('does not invoke a library-owned shadow initializer again during the binding view pass', async () => {
+    const value = request('graphical_owner(ON)');
+    value.steps.push({ kind: 'script', label: 'shadow-view', source: `
+      const seen = new WeakSet();
+      const init = Blockly.BlockSvg.prototype.initSvg;
+      Blockly.BlockSvg.prototype.initSvg = function() {
+        if (seen.has(this)) throw Error('duplicate SVG initialization');
+        seen.add(this);
+        return init.call(this);
+      };
+    ` });
+    const root = (await run(value)).state['blocks'].blocks[0];
+    expect(root.inputs.VALUE.shadow.fields.NUM).toBe(8);
   });
 
   it('replays final ABI with protection, coordinates and saved shadow identities', async () => {

@@ -15,6 +15,15 @@ interface AilyIconState {
 
 export const AILY_ICON_TYPE = new (Blockly.icons.IconType as any)('aily-icon');
 
+const visibleIcons = new WeakSet<BlockSvg>();
+
+/** A mount callback already runs inside viewport.deferView. Nested callbacks
+ * would otherwise miss first paint, export and virtualization shutdown. */
+export function withVisibleAilyIcon(block: BlockSvg, draw: () => void) {
+  visibleIcons.add(block);
+  try { draw(); } finally { visibleIcons.delete(block); }
+}
+
 export class AilyIcon extends Blockly.icons.Icon {
   static readonly TYPE = AILY_ICON_TYPE;
 
@@ -77,7 +86,7 @@ export class AilyIcon extends Blockly.icons.Icon {
     this.svgRoot!.style.pointerEvents = 'none';
 
     const viewport = this.sourceBlock.workspace.getViewportRenderer();
-    if (viewport) {
+    if (viewport && !visibleIcons.has(this.sourceBlock)) {
       // Decorative contents have an explicit size. Offscreen font/image DOM
       // can wait until first visibility without changing fields or geometry.
       this.cancelDeferredView = viewport.deferView(this.sourceBlock, () => {

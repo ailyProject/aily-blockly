@@ -391,7 +391,7 @@ export class UploaderService {
         const error: any = new Error(uploadResult?.text || uploadFeedbackError || '上传失败');
         error.state = uploadResult?.state || 'error';
         error.text = uploadResult?.text || uploadFeedbackError || '上传失败';
-        if ((firmware || signal?.aborted) && uploadResult?.code) error.code = uploadResult.code;
+        if ((firmware || signal?.aborted || uploadResult?.code === 'BUILD_BOOT_ID_UNAVAILABLE') && uploadResult?.code) error.code = uploadResult.code;
         if (typeof uploadResult?.uploadStarted === 'boolean') error.uploadStarted = uploadResult.uploadStarted;
         if (uploadResult?.uploadOutcome) error.uploadOutcome = uploadResult.uploadOutcome;
         if (uploadResult?.cleanupConfirmed === false) error.cleanupConfirmed = false;

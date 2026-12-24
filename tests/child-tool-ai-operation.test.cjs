@@ -42,6 +42,7 @@ const { NotificationComponent } = compile('src/app/components/notification/notif
 const copy = value => JSON.parse(JSON.stringify(value));
 const turn = () => new Promise(resolve => setImmediate(resolve));
 const run = (sessionId = 'A', turnId = 'turn-A', extra = {}) => ({ sessionId, turnId, active: true, running: true, phase: 'running', ...extra });
+const pending = (extra = {}) => run('A', 'turn-A', { active: false, phase: 'settling', noticeOnly: true, ...extra });
 const snapshot = (revision, runs = [run()], extra = {}) => ({ version: 2, scope: 'scope', bridgeInstanceId: 'bridge',
   revision, visibleSessionId: 'A', runs, ...extra });
 
@@ -89,6 +90,103 @@ test('a manual workspace lock stays silent when an unrelated AI turn ends', t =>
   assert.equal(f.notification.data.text, undefined);
   f.native({ aiOperationWriting: false });
   assert.equal(f.host.blocklyService.aiWriting, true);
+  assert.equal(f.notification.data, null);
+});
+
+test('a Chat import keeps one AI presentation through validation, write and continuation without reserving the editor', async t => {
+  const f = fixture(t), events = [];
+  const subscription = f.notices.stateSubject.subscribe(notice => events.push(notice?.title ?? null));
+  t.after(() => subscription.unsubscribe());
+  f.report(snapshot(1));
+  const stop = f.notification.data.stop;
+  assert.equal(f.registry.size, 1);
+  f.native({ aiWaitWriting: true });
+  assert.equal(f.report(snapshot(2, [pending()])).applied, true);
+  const waiting = f.notices.data;
+  assert.equal(waiting.title, 'AI正在操作');
+  assert.equal(waiting.stop, undefined);
+  assert.equal(f.registry.size, 0);
+  assert.equal(f.host.aiOperationRegistry.readActive().length, 0, 'Save As is not held by a waiting notice');
+  assert.equal(f.host.blocklyService.aiWaitWriting, false);
+  assert.equal(f.host.blocklyService.aiOperationWriting, false);
+  stop();
+  assert.equal(f.calls.length, 0, 'a stale button cannot cancel a non-cancellable commit');
+  f.native({ aiOperationWriting: true });
+  f.report(snapshot(3, [pending()]));
+  f.native({ aiOperationWriting: false });
+  assert.equal(f.notices.data, waiting, 'native progress must not republish the notice');
+  assert.equal(f.registry.size, 0);
+  f.report(snapshot(4));
+  assert.equal(f.registry.size, 1);
+  assert.deepEqual(events, ['AI正在操作', 'AI正在操作', 'AI正在操作'], 'only the availability of Stop changes');
+  f.notification.stop(); await turn();
+  assert.equal(f.notification.data.title, '正在停止 AI');
+  assert.deepEqual(f.calls, [{ version: 2, bridgeInstanceId: 'bridge', sessionId: 'A', turnId: 'turn-A', scope: 'scope' }]);
+  f.report(snapshot(5, []));
+  assert.equal(f.notification.data, null);
+  assert.equal(f.registry.size, 0);
+});
+
+test('a final Chat report preceding native cleanup keeps its title only through the current write', t => {
+  const f = fixture(t);
+  f.report(snapshot(1, [pending()]));
+  const notice = f.notices.data;
+  f.native({ aiOperationWriting: true });
+  f.report(snapshot(2, []));
+  assert.equal(f.notices.data, notice);
+  assert.equal(f.host.aiOperationRegistry.hasActive('/project/A'), false);
+  f.native({ aiOperationWriting: false });
+  assert.equal(f.notification.data, null);
+  f.native({ aiOperationWriting: true });
+  assert.equal(f.notification.data.title, '正在应用画布更改', 'an unrelated native operation gets its original presentation');
+  f.native({ aiOperationWriting: false, recoveryRequired: true });
+  assert.equal(f.notification.data.title, '工作区需要恢复');
+});
+
+test('an executing turn takes priority over a notice-only visible session; disconnect drops the pending presentation', t => {
+  const f = fixture(t);
+  f.host.closeNativeWebviewSurface = async () => ({ ok: true });
+  f.report(snapshot(1, [pending(), run('B', 'turn-B', { active: false })]));
+  assert.equal(f.host.aiOperationRegistry.readActive()[0].sessionId, 'B');
+  f.notification.stop();
+  assert.equal(f.calls[0].sessionId, 'B');
+  f.report(snapshot(2, [pending()]));
+  assert.equal(f.notification.data.title, 'AI正在操作');
+  assert.equal(f.notification.data.stop, undefined);
+  f.host.destroyPenpalConnection();
+  assert.equal(f.notification.data, null);
+  assert.equal(f.host.aiOperationRegistry.readActive().length, 0);
+  assert.equal(f.report(snapshot(3, [pending()])).code, 'AI_OPERATION_SCOPE_CHANGED');
+  assert.equal(f.notification.data, null);
+});
+
+test('switching between a turn and pending import while covered by a compiler restores the current Stop action', t => {
+  const f = fixture(t);
+  f.report(snapshot(1));
+  f.notices.update({ title: 'Compiling', state: 'doing' });
+  f.report(snapshot(2, [pending()]));
+  f.report(snapshot(3));
+  assert.equal(f.notification.data.title, 'Compiling');
+  f.notices.clear();
+  assert.equal(f.notification.data.title, 'AI正在操作');
+  assert.equal(typeof f.notification.data.stop, 'function');
+  f.report(snapshot(4, [pending()]));
+  f.notices.update({ title: 'Other task', state: 'doing' });
+  f.report(snapshot(5, []));
+  f.notices.clear();
+  assert.equal(f.notification.data, null);
+});
+
+test('pending reports cannot gain a lock or change cancellation authority at the same revision', t => {
+  const f = fixture(t);
+  for (const invalid of [pending({ active: true }), pending({ noticeOnly: 'yes' })])
+    assert.equal(f.report(snapshot(1, [invalid])).code, 'AI_OPERATION_STATE_INVALID');
+  assert.equal(f.registry.size, 0);
+  assert.equal(f.report(snapshot(1, [pending()])).ok, true);
+  assert.equal(f.report(snapshot(1, [run('A', 'turn-A', { active: false, phase: 'settling' })])).code, 'AI_OPERATION_REVISION_CONFLICT');
+  assert.equal(f.notification.data.stop, undefined);
+  f.report(snapshot(2, []));
+  assert.equal(f.report(snapshot(1, [pending()])).applied, false);
   assert.equal(f.notification.data, null);
 });
 

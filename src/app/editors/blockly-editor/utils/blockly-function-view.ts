@@ -21,10 +21,15 @@ function procedureLabel(name: string | null | undefined): string {
   return name ? `${name}()` : 'BLOCKLY_FUNCTION_VIEW.UNNAMED';
 }
 
+function entryBlockLabel(type: string): string | undefined {
+  const entry: Record<string, string> = { arduino_global: 'BLOCKLY_FUNCTION_VIEW.GLOBAL', arduino_setup: 'setup()', arduino_loop: 'loop()' };
+  return Object.hasOwn(entry, type) ? entry[type] : undefined;
+}
+
 function functionLabel(block: Blockly.BlockSvg | null): string | undefined {
   if (!block) return undefined;
-  const entry: Record<string, string> = { arduino_global: 'BLOCKLY_FUNCTION_VIEW.GLOBAL', arduino_setup: 'setup()', arduino_loop: 'loop()' };
-  if (entry[block.type]) return entry[block.type];
+  const label = entryBlockLabel(block.type);
+  if (label) return label;
   const procedure = block as Blockly.BlockSvg & { getProcedureDef?(): [string, string[], boolean]; isProcedureDef?(): boolean };
   if (block.type === 'custom_function_def') return procedureLabel(block.getFieldValue('FUNC_NAME'));
   if (typeof procedure.getProcedureDef === 'function') return procedureLabel(procedure.getProcedureDef()[0]);

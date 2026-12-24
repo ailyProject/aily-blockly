@@ -79,6 +79,23 @@ describe('declaration-backed prepared ABS shapes', () => {
     expect(stringify.calls.allArgs().filter(args => sources.has(args[0])).length).toBeLessThan(2400);
   });
 
+  it('reuses only proven static declarations in detached preparation while guarding the registration', () => {
+    const catalog = new BlocklyDeclarativeBlockCatalog(), source = definition();
+    const registry = { abs_decl: { init() {} } };
+    catalog.record(source, registry.abs_decl);
+    const snapshot = catalog.capture(registry), get = spyOn(snapshot, 'get').and.callThrough();
+    const shapes = captureAbsDeclarativeContracts(snapshot, { reuseStaticShapes: true });
+    snapshot.withSynchronousRead!(() => {
+      for (let i = 0; i < 1000; i++) shapes.get('abs_decl');
+      expect(shapes.get('abs_decl', { opaque: true })).toBeUndefined();
+    });
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(() => snapshot.withSynchronousRead!(() => {
+      source.message0 = 'changed';
+      shapes.get('abs_decl');
+    })).toThrowError(/definitions changed/);
+  });
+
   it('rejects declarations changed by a preparation callback before the reconciled tree escapes', async () => {
     const catalog = new BlocklyDeclarativeBlockCatalog(), source = definition();
     const entry = { init() {} }, registry = { abs_decl: entry };

@@ -1,3 +1,4 @@
+import { AbsCheckRun, type AbsCheckExecution } from './abs-check-run';
 import { AbsPrecheckFailure } from './abs-precheck';
 import { AbsComposeFailure } from './abs-compose';
 import { Injectable } from '@angular/core';
@@ -7,6 +8,7 @@ import { AbsSyncError } from './abs-state';
 import { absJson } from './abs-identity-map';
 import { serializeAbsFailure } from './abs-diagnostics';
 import { AbsApplicationFailure } from './abs-application-failure';
+import { assertAbsChangeBinding, captureAbsChanges } from './abs-change-evidence';
 import { AbsCandidateJournal, assertCandidateArchiveRequest } from './abs-candidate-journal';
 import { openAbsHostStorage } from './abs-host-storage';
 import { rejectAbsLiveRequest } from './abs-live-protocol';
@@ -109,11 +111,14 @@ export class AbsGenerationToolsService {
 
   async execute(operation: string, input: Record<string, any>, source?: string, onProgress?: (blocks: number, batches: number) => void,
     activateRecovery?: (path: string, assertCurrent: () => void) => Promise<{ project: string; activated: boolean }>, requestedProject?: string,
-    execution?: { archive?: { assertCurrent: () => void; prepareRuntime?: () => Promise<void> }; markApplyWriter?: () => void }) {
+    execution?: AbsCheckExecution & { archive?: { assertCurrent: () => void; prepareRuntime?: () => Promise<void> }; markApplyWriter?: () => void;
+      changeEvidence?: unknown }) {
     if (operation === 'abs_recovery' && input['action'] === 'observe_state') return this.observeBlockState(requestedProject, input);
     const rejected = rejectAbsLiveRequest(operation, input);
     if (rejected) return rejected;
     let applyStarted = false;
+    const check = operation === 'abs_validate' || operation === 'abs_recovery'
+      && ['candidate_capture', 'candidate_legacy_capture'].includes(input['action']) ? new AbsCheckRun(execution) : undefined;
     try {
       const { abs, absPath, ...wire } = input;
       let params: Record<string, any> = JSON.parse(absJson(wire));
@@ -121,17 +126,19 @@ export class AbsGenerationToolsService {
       if (operation === 'abs_recovery') {
         const reply = { operation, receipt: { version: 2, requestId: params.requestId, action: params['action'] } };
         const historySourceEncoding = 'abs-tail-v1';
+        if (check) await check.stage('queue');
         if (params['action'] === 'candidate_capture') return { ...reply, ok: true, candidateApplied: false, historySourceEncoding,
           capture: await this.sync.captureWorkingCandidate(readMergedAuthorSources(params['mergedAuthorSources']), params['view'] === 'canvas',
-            params['replacementVersion'] === true) };
+            params['reviewVersion'] === true ? 'review' : params['replacementVersion'] === true, check) };
         if (params['action'] === 'candidate_legacy_capture') return { ...reply, ok: true, candidateApplied: false, historySourceEncoding,
-          capture: await this.sync.captureLegacyCandidate(params['legacy']) };
+          capture: await this.sync.captureLegacyCandidate(params['legacy'], check) };
         if (params['originalTargetPid'] !== undefined
           && (!Number.isSafeInteger(params['originalTargetPid']) || params['originalTargetPid'] < 1)) {
           throw new AbsSyncError('ABS_REQUEST_INVALID', 'Original executor PID must identify a positive process.');
         }
         if (params['action'] === 'history_inspect') {
-          return { ...reply, ...await this.sync.inspectHistoryProgram(params['checkWorking'] === true) };
+          return { ...reply, ...await this.sync.inspectHistoryProgram(params['checkWorking'] === true,
+            params['verifyNativeCanvas'] === true, params['nativeProjectVersion'] === 1) };
         }
         if (params['action'] === 'restore_program_map') return { ...reply, ...await this.sync.restoreProgramMap(params['observation']) };
         if (params['action'] === 'reconcile_program') {
@@ -222,30 +229,49 @@ export class AbsGenerationToolsService {
         throw new AbsSyncError('ABS_REQUEST_INVALID', 'Inspect or read the exact retained record. Recovery uses the current automatic project recovery path.');
       }
       if (typeof source !== 'string' || !source.trim()) throw new AbsSyncError('ABS_REQUEST_INVALID', 'Candidate source is empty.');
-      if (operation === 'abs_validate') {
+      check?.assertActive();
+      const changes = execution && Object.hasOwn(execution, 'changeEvidence')
+        ? await captureAbsChanges(execution.changeEvidence) : undefined;
+      if (check) {
+        await check.stage('binding');
         assertGenerationCandidate(params);
-        if (params['workingCandidate']) params = await this.sync.bindWorkingCandidate(source, params as any);
+        const { probeOnly, ...candidate } = params;
+        const request = candidate.workingCandidate ? await this.sync.bindWorkingCandidate(source, candidate, changes) : candidate;
         if (execution?.archive) {
+          await check.stage('runtime', execution.archive.assertCurrent);
           await execution.archive.prepareRuntime?.();
           execution.archive.assertCurrent();
         }
-        const { syntaxAdvice, ...prepared } = await this.sync.validateGeneration(source, params as any);
+        await check.stage('queue', execution?.archive?.assertCurrent);
+        if (probeOnly === true) {
+          await this.sync.probeGeneration(source, request, changes, check);
+          check.assertActive();
+          return { ok: true, operation, project: request.base.scope.projectKey, candidateApplied: false,
+            probe: { version: 1, requestId: request.requestId, workingCandidate: request.workingCandidate,
+              ...(changes ? { changeEvidenceHash: changes.hash } : {}),
+              candidate: request.candidate, scope: 'isolated-candidate', ok: true } };
+        }
+        const { syntaxAdvice, ...prepared } = await this.sync.validateGeneration(source, request, true, changes, check);
+        check.assertActive();
         return { ok: true, operation, project: prepared.base.scope.projectKey, syntaxAdvice,
           receipt: { ...prepared, validation: { ok: true, scope: 'prepared-generation' } } };
       }
       if (operation !== 'abs_apply') throw new AbsSyncError('ABS_REQUEST_INVALID', 'Unknown ABS generation operation.');
       const validation = readGenerationApplyValidation(params);
+      assertAbsChangeBinding(validation.changeEvidenceHash, changes);
       const result = await this.sync.applyGeneration(source, validation.base.generation, { chunk: params['chunk'] === true, onProgress }, validation,
-        () => { execution?.markApplyWriter?.(); applyStarted = true; });
+        () => { execution?.markApplyWriter?.(); applyStarted = true; }, changes);
       const ok = result.publication.status === 'COMMITTED' && !result.requiresReload && result.appliedRevision !== undefined && !!result.evidence;
       return { ...result, ok, operation, project: validation.base.scope.projectKey,
         ...(ok ? { receipt: { ...validation, output: result.evidence,
           ...(result.historyBase ? { historyBase: { hash: result.historyBase.hash, inputAbsHash: result.historyBase.inputAbsHash } } : {}),
           appliedRevision: result.appliedRevision, validation: { ok: true, scope: 'complete-generation' } } } : {}) };
     } catch (error) {
+      if (check?.signal?.aborted) return { ok: false, operation, candidateApplied: false, code: 'ABS_CHECK_CANCELLED',
+        message: 'The original candidate check was cancelled before application.' };
       if (typeof (error as any)?.code === 'string' && /^LIBRARY_/.test((error as any).code)) throw error;
       const failure = serializeAbsFailure(error);
-      const nativeFailure = ['abs_validate', 'abs_apply'].includes(operation) && /^ABS_(NATIVE_|RUNTIME_|GENERATION_FAILED$)/.test(failure.code)
+      const nativeFailure = !input['probeOnly'] && ['abs_validate', 'abs_apply'].includes(operation) && /^ABS_(NATIVE_|RUNTIME_|GENERATION_FAILED$)/.test(failure.code)
         ? await this.sync.describeNativeCandidateFailure(source) : undefined;
       return { ok: false, operation, ...failure,
         ...(nativeFailure ? { nativeCandidateFailure: nativeFailure } : {}),

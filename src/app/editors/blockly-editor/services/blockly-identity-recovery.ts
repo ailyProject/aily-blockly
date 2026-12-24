@@ -103,12 +103,12 @@ function matchNativeShadow(
 /** May rekey detached pages and a verified dormant cache. Live blocks, their
  * connections and the history stacks never reload or run library callbacks. */
 export function planBlocklyIdentityRecovery(
-  document: BlocklyProjectDocument, workspace: Blockly.Workspace,
+  document: BlocklyProjectDocument, workspace: Blockly.Workspace, generate?: () => string,
 ): BlocklyIdentityRecoveryPlan {
   const issues = describeBlocklyIdentityIssues(document, collectProjectBlockLocations(document));
   if (!issues.length) return { issues };
   let result: ReturnType<typeof migrateLegacyShadowIdentities<BlocklyProjectDocument>>;
-  try { result = migrateLegacyShadowIdentities(document); }
+  try { result = migrateLegacyShadowIdentities(document, generate); }
   catch (error) {
     if (error instanceof ProjectBlockIdentityError) return { issues, reason: error.code };
     throw error;

@@ -2,7 +2,7 @@ const { isCompilableLibraryPackage, collectLibraryPackages, projectBlocklyLibrar
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { spawn, exec, execFileSync } = require('child_process');
+const { spawn, exec, execFile, execFileSync } = require('child_process');
 const os = require('os');
 const ailyCodeProject = require('./aily-code-project');
 const targetCompileContext = require('./target-compile-context');
@@ -1091,6 +1091,22 @@ function prepareSharedLibraryArchive(za7Path, sourceZipPath, librariesPath, cach
 }
 
 function extractLibrarySourceArchive(za7Path, sourceZipPath, sourcePath) {
+    const job = prepareLibraryExtraction(sourceZipPath, sourcePath);
+    try {
+        execFileSync(za7Path, job.args);
+        job.publish();
+    } finally { job.cleanup(); }
+}
+
+async function extractLibrarySourceArchiveAsync(za7Path, sourceZipPath, sourcePath) {
+    const job = prepareLibraryExtraction(sourceZipPath, sourcePath);
+    try {
+        await require('node:util').promisify(execFile)(za7Path, job.args, { windowsHide: true });
+        job.publish();
+    } finally { job.cleanup(); }
+}
+
+function prepareLibraryExtraction(sourceZipPath, sourcePath) {
     // Windows can read a linked package while mkdir below its junction fails.
     // Keep the logical inputs bound, but create and publish within the same
     // canonical package directory instead of traversing the alias for writes.
@@ -1120,9 +1136,7 @@ function extractLibrarySourceArchive(za7Path, sourceZipPath, sourcePath) {
     const extractPath = fs.mkdtempSync(path.join(physicalPackagePath, '.src-extract-'));
     const extractIdentity = fs.lstatSync(extractPath, { bigint: true });
 
-    try {
-        assertInputsUnchanged();
-        execFileSync(za7Path, ['x', physicalArchivePath, `-o${extractPath}`, '-y']);
+    const publish = () => {
         assertInputsUnchanged();
 
         // A concurrent producer owns a newly appeared src; never remove it.
@@ -1131,11 +1145,16 @@ function extractLibrarySourceArchive(za7Path, sourceZipPath, sourcePath) {
         }
 
         normalizeExtractedSourceDirectory(extractPath, physicalSourcePath);
-    } finally {
+    };
+    const cleanup = () => {
         // Cleanup only this extraction directory, not a rebound alias/entry.
         if (fs.existsSync(extractPath)
             && sameFile(extractIdentity, fs.lstatSync(extractPath, { bigint: true }))) rm(extractPath);
-    }
+    };
+    try {
+        assertInputsUnchanged();
+        return { args: ['x', physicalArchivePath, `-o${extractPath}`, '-y'], publish, cleanup };
+    } catch (error) { cleanup(); throw error; }
 }
 
 function normalizeExtractedSourceDirectory(extractPath, sourcePath) {
@@ -1358,6 +1377,7 @@ module.exports = {
     collectLibraryPackages,
     createLibrarySourceFingerprint,
     extractLibrarySourceArchive,
+    extractLibrarySourceArchiveAsync,
     isCompilableLibraryPackage,
     normalizeExtractedSourceDirectory,
     processComponentLibraries,

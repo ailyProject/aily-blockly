@@ -1,4 +1,5 @@
 import { BehaviorSubject, Subject } from 'rxjs';
+import { fakeAsync, flushMicrotasks, tick } from '@angular/core/testing';
 import * as Blockly from 'blockly';
 import { BlocklyEditorComponent } from './blockly-editor.component';
 import { ProjectService, projectDataRuntime } from '@domain/project/public-api';
@@ -174,7 +175,7 @@ describe('failed Blockly open recovery', () => {
           jasmine.stringMatching(settingsChanged ? /Compile settings changed/ : /extraState/), undefined, true);
         expect(component.noticeService.update).toHaveBeenCalledOnceWith(jasmine.objectContaining({ state: 'error' }));
         expect(component.message.error).not.toHaveBeenCalled();
-        expect(component.uiService.updateFooterState).toHaveBeenCalledWith({ owner: 'blockly-project-load', text: '' });
+        expect(component.uiService.updateFooterState).not.toHaveBeenCalled();
         if (toolboxReady) {
           expect(component.abortFailedProjectLoad).not.toHaveBeenCalled();
           expect(component.toolboxOnlyProjectPath).toBe('/failed');
@@ -198,7 +199,7 @@ describe('failed Blockly open recovery', () => {
     component.reportProjectLoadFailure('/active', error);
     expect(component.noticeService.update).not.toHaveBeenCalled();
     expect(component.message.error).not.toHaveBeenCalled();
-    expect(component.uiService.updateFooterState).toHaveBeenCalledOnceWith({ owner: 'blockly-project-load', text: '' });
+    expect(component.uiService.updateFooterState).not.toHaveBeenCalled();
     expect(component.projectService.markBlocklyProjectLoadFailed).toHaveBeenCalledOnceWith('/active',
       jasmine.stringMatching(/missing definitions/), undefined, true);
   });
@@ -271,6 +272,48 @@ describe('project load normalization context', () => {
     if (storageReplace) expect(storageReplace).not.toHaveBeenCalled();
     window['fs'] = previousFs;
   });
+  it('prefetches without publishing before normalization and discards the read on abort', fakeAsync(() => {
+    const session = new AbortController();
+    files.set('project.abi', '{"blocks":{"blocks":[{"type":"arduino_setup"}]}}');
+    component.startOpeningRead('D:/project', session, guard);
+    flushMicrotasks();
+    expect(component.openingRead.saved.abi.blocks.blocks.length).toBe(1);
+    expect(component.projectService.ensureProjectDataSchemaForLoad).not.toHaveBeenCalled();
+    expect(component.blocklyService.normalizeProjectAbiForLoad).not.toHaveBeenCalled();
+    session.abort();
+    expect(component.openingRead).toBeUndefined();
+  }));
+  it('never lets a superseded read replace the next project', fakeAsync(() => {
+    let finish!: (text: string) => void;
+    const old = new AbortController(), next = new AbortController();
+    const text = '{"blocks":{"blocks":[{"type":"arduino_loop"}]}}';
+    component.electronService.readFileAsync.and.returnValues(new Promise<string>(resolve => finish = resolve), Promise.resolve(text));
+    component.startOpeningRead('D:/old', old, guard);
+    component.startOpeningRead('D:/next', next, guard);
+    tick(320);
+    old.abort();
+    finish('{}');
+    flushMicrotasks();
+    expect(component.openingRead.saved.text).toBe(text);
+    expect(component.parseProjectAbiContent).toHaveBeenCalledTimes(1);
+    next.abort();
+  }));
+  for (const changed of [false, true]) {
+    it(`uses the authoritative disk read when prefetched bytes ${changed ? 'have changed' : 'match'}`, async () => {
+      const session = new AbortController();
+      files.set('project.abi', '{"blocks":{"blocks":[{"type":"arduino_setup","id":"a"}]}}');
+      component.startOpeningRead('D:/project', session, guard);
+      try {
+        await new Promise(resolve => setTimeout(resolve, 0));
+        expect(component.openingRead.saved.text).toBe(files.get('project.abi'));
+        if (changed) files.set('project.abi', '{"blocks":{"blocks":[{"type":"arduino_loop","id":"b"}]}}');
+        const opened = await component.loadProjectAbiDocument('D:/project', guard, session.signal);
+        expect(opened.diskText).toBe(files.get('project.abi'));
+        expect(opened.document).toEqual(JSON.parse(files.get('project.abi')!));
+        expect(component.parseProjectAbiContent).toHaveBeenCalledTimes(changed ? 2 : 1);
+      } finally { session.abort(); }
+    });
+  }
   it('does not begin migration after navigation during the file read', async () => {
     component.electronService.readFileAsync.and.callFake(async () => { current = false; return '{}'; });
     await expectAsync(component.loadProjectAbiDocument('D:/old', guard)).toBeRejectedWithError('stale load');
@@ -736,6 +779,75 @@ describe('Blockly project load with isolated registry dependencies', () => {
     });
     return { component, session, callbacks, host, workspace, packageJson,
       changeLibraries: (action: 'install' | 'remove', spec: string) => changeLibraries(action, spec) };
+  }
+
+  it('stops between library registrations when a scheduled navigation replaces the project', async () => {
+    const { component, session, host, workspace } = fixture();
+    const previousHost = window['libraryDependencies'], previousBoard = window['boardConfig'];
+    let current = true, elapsed = 0;
+    spyOn(performance, 'now').and.callFake(() => elapsed);
+    window['libraryDependencies'] = host;
+    component.npmService.getAllInstalledLibraries = async () => [{ name: working }, { name: '@aily-project/lib-next' }];
+    workspace.loadLibrary.and.callFake(async () => {
+      elapsed += 60;
+      setTimeout(() => { current = false; }, 0);
+    });
+    const ready = spyOn(component.generatorRuntime, 'markReady');
+    try {
+      await expectAsync(component.prepareProject(project, session, () => {
+        if (!current) throw new Error('replaced project');
+      })).toBeRejectedWithError('replaced project');
+      expect(workspace.loadLibrary.calls.allArgs()).toEqual([[working, project]]);
+      expect(workspace.loadProjectDocumentForOpen).not.toHaveBeenCalled();
+      expect(ready).not.toHaveBeenCalled();
+    } finally {
+      window['libraryDependencies'] = previousHost;
+      window['boardConfig'] = previousBoard;
+    }
+  });
+
+  for (const used of [false, true]) {
+    it(`discards the prefetch before isolating a failed library (used: ${used})`, fakeAsync(() => {
+      const missingDefinitions = used ? ['missing_block'] : [];
+      const { component, session, callbacks, host, workspace } = fixture(missingDefinitions);
+      const previousHost = window['libraryDependencies'], previousBoard = window['boardConfig'];
+      window['libraryDependencies'] = host;
+      component.electronService.readFileAsync = async () => '{"blocks":{"blocks":[{"type":"controls_if"}]}}';
+      component.parseProjectAbiContent = async (text: string) => JSON.parse(text);
+      const install = component.npmService.ensureProjectDependenciesInstalled;
+      component.npmService.ensureProjectDependenciesInstalled = async (...args: unknown[]) => {
+        await new Promise(resolve => setTimeout(resolve, 500));
+        return install(...args);
+      };
+      workspace.loadLibrary.and.callFake(async name => {
+        if (name === missing[0]) missingDefinitions.length = 0;
+      });
+      try {
+        let failure: Error | undefined;
+        component.prepareProject(project, session, () => {}).catch((error: Error) => { failure = error; });
+        tick(350);
+        expect(component.openingRead.saved.abi.blocks.blocks.length).toBe(1);
+        expect(workspace.loadProjectDocumentForOpen).not.toHaveBeenCalled();
+        tick(150);
+        expect(component.openingRead).toBeUndefined();
+        expect(component.projectService.getBlocklyProjectLoadStatus().ready).toBe(!used);
+        if (used) expect(failure?.message).toContain('missing_block');
+        else expect(failure).toBeUndefined();
+        expect(workspace.showMissingLibraryProjectPreview).toHaveBeenCalledTimes(used ? 1 : 0);
+        expect(workspace.loadProjectDocumentForOpen).toHaveBeenCalledTimes(used ? 0 : 1);
+        expect([...callbacks.keys()]).toEqual(missing);
+        callbacks.get(missing[0])!().then(restored => expect(restored).toBeTrue());
+        flushMicrotasks();
+        expect(workspace.loadProjectDocumentForOpen).toHaveBeenCalledTimes(1);
+        expect(component.projectService.getBlocklyProjectLoadStatus().ready).toBeTrue();
+        expect([...callbacks.keys()]).toEqual([missing[1]]);
+        expect(component.projectService.projectOpen).not.toHaveBeenCalled();
+      } finally {
+        component.openingRead?.close();
+        window['libraryDependencies'] = previousHost;
+        window['boardConfig'] = previousBoard;
+      }
+    }));
   }
 
   it('opens with two unused missing libraries and retries just the selected package in place', async () => {
