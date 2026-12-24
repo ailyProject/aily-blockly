@@ -8,6 +8,7 @@ import {
   replaceChildToolConfigs,
 } from '../../../configs/tool.config';
 import { ConfigService } from '@core/preferences/public-api';
+import { runningSubappVersions, type SubappRuntimeSession } from './models/subapp-runtime-version';
 
 export type SubappUpdateState =
   | 'current'
@@ -98,6 +99,7 @@ export class SubappManagerService implements OnDestroy {
   private initialCatalogRefresh: Promise<void> | null = null;
   private initialized = false;
   private removeChangedListener: (() => void) | null = null;
+  private removeRuntimeListener: (() => void) | null = null;
   private removeProgressListener: (() => void) | null = null;
   private languageSubscription?: Subscription;
   private configSubscription?: Subscription;
@@ -248,6 +250,8 @@ export class SubappManagerService implements OnDestroy {
 
   ngOnDestroy(): void {
     this.removeChangedListener?.();
+    this.removeRuntimeListener?.();
+    this.removeRuntimeListener = null;
     this.removeProgressListener?.();
     this.languageSubscription?.unsubscribe();
     this.configSubscription?.unsubscribe();
@@ -433,6 +437,24 @@ export class SubappManagerService implements OnDestroy {
 
   private registerDesktopListeners(): void {
     const api = (window as any).electronAPI?.subapps;
+    const sessions = (window as any).electronAPI?.childToolSession || window['childToolSession'];
+    if (!this.removeRuntimeListener && sessions?.onStateChanged) {
+      // Match the host's live config while running and its installed selection
+      // after exit. Lease-only changes do not require another catalog read.
+      let pending = Promise.resolve();
+      let latest: ReadonlyMap<string, string>;
+      this.removeRuntimeListener = sessions.onStateChanged((rows: SubappRuntimeSession[]) => {
+        const versions = runningSubappVersions(rows);
+        latest = versions;
+        pending = pending.then(async () => {
+          await this.initializePromise;
+          if (!this.removeRuntimeListener || latest !== versions) return;
+          const stale = this.state.apps.some(item => item.installed && item.config
+            && (item.config.version || '') !== (versions.get(item.toolId) || item.installedVersion || ''));
+          if (stale) await this.load('cache-only', this.currentLocale(), false);
+        });
+      });
+    }
     if (!this.removeChangedListener && api?.onChanged) {
       this.removeChangedListener = api.onChanged(() => void this.refresh(false));
     }

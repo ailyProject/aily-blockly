@@ -20,6 +20,8 @@ import {
   type SubappCatalogItem,
   type SubappInstallProgress,
   SubappManagerService,
+  subappMeetsTarget,
+  subappNeedsRestart,
   ChildAppHostRegistryService,
   resolveChildCloseDecision,
   type ChildAppLifecycleOptions,
@@ -347,8 +349,8 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
   get showSubappVersionAction(): boolean {
     const item = this.currentSubappCatalogItem;
     const updateState = item?.updateStatus.state;
-    const alreadyRunning = this.isAilyChatTool() && this.hostStatus === 'ready'
-      && !!item?.updateStatus.targetVersion && item.updateStatus.targetVersion === this.childVersion;
+    const alreadyRunning = this.hostStatus === 'ready'
+      && subappMeetsTarget(this.childVersion, item?.updateStatus.targetVersion, this.config);
     return !!item
       && (this.switchingChatVersion
         || this.subappUpdateInProgress
@@ -415,17 +417,9 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
   }
 
   get isSubappRestartRequired(): boolean {
-    const item = this.currentSubappCatalogItem;
-    const installedVersion = String(item?.installedVersion || '').trim();
-    const runningVersion = String(this.childVersion || '').trim();
-    const preparedVersion = item?.updateStatus.ready === true || item?.updateStatus.state === 'ready'
-      ? String(item.availableVersion || '').trim()
-      : '';
-    const targetVersion = preparedVersion || installedVersion;
     const processRunning = this.hostStatus === 'ready' || this.hostStatus === 'starting';
     return this.subappRestartRequired
-      || (processRunning && !!runningVersion && !!targetVersion && targetVersion !== runningVersion
-        && !isNewerVerifiedBlocklyChat(this.config, runningVersion, targetVersion));
+      || (processRunning && subappNeedsRestart(this.currentSubappCatalogItem, this.childVersion, this.config));
   }
 
   ngOnInit(): void {
@@ -908,16 +902,9 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
 
   private syncSubappRestartRequirement(): void {
     const item = this.currentSubappCatalogItem;
-    const installedVersion = String(item?.installedVersion || '').trim();
-    const runningVersion = String(this.childVersion || '').trim();
-    const preparedVersion = item?.updateStatus.ready === true || item?.updateStatus.state === 'ready'
-      ? String(item.availableVersion || '').trim()
-      : '';
-    const targetVersion = preparedVersion || installedVersion;
     const processRunning = this.hostStatus === 'ready' || this.hostStatus === 'starting';
-    if (!item?.installed || !runningVersion || !processRunning) return;
-    this.subappRestartRequired = !!targetVersion && targetVersion !== runningVersion
-      && !isNewerVerifiedBlocklyChat(this.config, runningVersion, targetVersion);
+    if (!item?.installed || !this.childVersion || !processRunning) return;
+    this.subappRestartRequired = subappNeedsRestart(item, this.childVersion, this.config);
   }
 
   private applySubappUpdateProgress(progress: SubappInstallProgress | null): void {

@@ -10,6 +10,7 @@ export * from './models/child-tool-runtime-entry';
 export * from './models/subapp-agent-presentation';
 export * from './models/subapp-dock-controls';
 export * from './models/subapp-runtime-presentation-lease';
+export { subappMeetsTarget, subappNeedsRestart } from './models/subapp-runtime-version';
 export * from './operations/child-tool-close-lifecycle';
 export * from './ports/subapp-automation.port';
 export * from './required-subapp.service';

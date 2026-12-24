@@ -34,6 +34,7 @@ import {
   ChildToolProcessService,
   ChildAppHostRegistryService,
   CoderEditorUpdateService,
+  subappNeedsRestart,
 } from '@integration/subapps/public-api';
 import { MainUiAutomationService } from '@integration/automation/public-api';
 import { resolveSubappMoreMenuPosition } from './subapp-more-menu-layout';
@@ -324,18 +325,10 @@ export class AppStoreComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   isSubappRestartRequired(app: AppItem): boolean {
-    const installedVersion = String(app.subapp?.installedVersion || '').trim();
-    const activeVersion = this.getSubappActiveVersion(app);
     const hasOpenUi = this.isSubappActive(app) || this.activeSubappVersions.has(app.id);
-    const preparedVersion = app.subapp?.updateStatus.ready === true
-      || app.subapp?.updateStatus.state === 'ready'
-      ? String(app.subapp?.availableVersion || '').trim()
-      : '';
-    const targetVersion = preparedVersion || installedVersion;
-    return hasOpenUi
-      && !!activeVersion
-      && !!targetVersion && activeVersion !== targetVersion
-      && !this.isRunningNewerVerifiedBlocklyChat(app, activeVersion, targetVersion);
+    if (!hasOpenUi) return false;
+    const config = this.childToolProcess.getRuntimeSnapshot(app.id).hostInfo?.runtimeConfig ?? getChildToolConfig(app.id);
+    return subappNeedsRestart(app.subapp, this.getSubappActiveVersion(app), config);
   }
 
   toggleSubappMore(app: AppItem, event: Event): void {
@@ -949,6 +942,8 @@ export class AppStoreComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   private getSubappActiveVersion(app: AppItem): string {
+    const runningVersion = this.runningVersions?.get(app.id);
+    if (runningVersion) return runningVersion;
     const runtime = this.childToolProcess.getRuntimeSnapshot(app.id);
     if (app.extension && runtime.running && runtime.version) {
       return runtime.version;

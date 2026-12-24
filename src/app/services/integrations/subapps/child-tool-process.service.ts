@@ -5,6 +5,7 @@ import { ProjectService } from '@domain/project/public-api';
 import { appendProjectLog, type ProjectLogLevel } from '../../../utils/project-log.utils';
 import { BehaviorSubject, distinctUntilChanged, map, Observable } from 'rxjs';
 import { classifyRecordedChildToolRuntimeEntry } from './models/child-tool-runtime-entry';
+import { runningSubappVersions } from './models/subapp-runtime-version';
 
 export interface ChildToolHostInfo {
   url: string;
@@ -434,14 +435,7 @@ export class ChildToolProcessService implements OnDestroy {
     return new Observable(subscriber => {
       const api = window['childToolSession'];
       if (!api?.onStateChanged || !api.list) return;
-      const publish = (sessions: SharedChildToolRuntime[]) => {
-        const versions = new Map<string, string>();
-        for (const session of sessions) {
-          const version = session.hostInfo?.runtimeConfig?.version?.trim();
-          if (session.running && session.toolId && version) versions.set(session.toolId, version);
-        }
-        subscriber.next(versions);
-      };
+      const publish = (sessions: SharedChildToolRuntime[]) => subscriber.next(runningSubappVersions(sessions));
 
       let receivedUpdate = false;
       const unsubscribe = api.onStateChanged((sessions: SharedChildToolRuntime[]) => {

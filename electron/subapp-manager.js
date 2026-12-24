@@ -2678,11 +2678,17 @@ function createSubappManager(options = {}) {
     });
     for (const item of state.apps) {
       const runningConfig = options.getRunningSubappConfig?.(item.id);
-      if (!runningConfig) continue;
+      if (!runningConfig
+        || (runningConfig.catalogId && runningConfig.catalogId !== item.id)
+        || (runningConfig.id && runningConfig.id !== item.toolId)
+        || (runningConfig.packageName && runningConfig.packageName !== item.packageName)) continue;
       item.config = runningConfig;
-      if (item.id === CHAT_ID && options.requireBlocklyChatCompatibility
-        && runningConfig.blocklyChatFingerprint && !runningConfig.blocklyChatFingerprint.development
-        && semver.valid(runningConfig.version) && semver.valid(item.availableVersion)
+      // Keep the disk selection for installation and recovery. A live release
+      // can already satisfy the catalog even when that selection is older.
+      if (runningConfig.env?.AILY_SUBAPP_SOURCE === 'development'
+        || (item.id === CHAT_ID && options.requireBlocklyChatCompatibility
+          && (!runningConfig.blocklyChatFingerprint || runningConfig.blocklyChatFingerprint.development))) continue;
+      if (semver.valid(runningConfig.version) && semver.valid(item.availableVersion)
         && semver.gte(runningConfig.version, item.availableVersion)) {
         item.updateAvailable = false;
         item.updateStatus = { state: 'current', targetVersion: item.availableVersion };
@@ -3130,7 +3136,7 @@ function createSubappManager(options = {}) {
           if (prepared) {
             versions.activate(rootDir, entry, prepared);
             installed = readInstalledState(rootDir, entry);
-            if (entry.id === CHAT_ID) notifyChanged('activate', CHAT_ID);
+            notifyChanged('activate', entry.id);
           }
         } catch (error) {
           // A failed background update must never prevent launching the last working version.
@@ -3506,11 +3512,12 @@ function sendSubappChanged(mainWindow, BrowserWindow, { action, id }) {
     }
   };
   send(mainWindow);
-  if (id !== CHAT_ID) return;
+  if (id !== CHAT_ID && action !== 'activate') return;
+  const toolId = TOOL_ID_ALIASES[id] || id;
   // window.js marks each detached host on child-app-host-ready and clears the
   // marker on navigation. Do not wake unrelated tools or pooled windows.
   for (const win of BrowserWindow.getAllWindows()) {
-    if (win !== mainWindow && win.__childAppHostToolId === CHAT_ID) send(win);
+    if (win !== mainWindow && win.__childAppHostToolId === toolId) send(win);
   }
 }
 
