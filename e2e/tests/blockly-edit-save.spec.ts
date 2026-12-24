@@ -1,50 +1,31 @@
 import os from 'node:os';
 import { mkdtemp, realpath, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { expect, getMainWindow, launchAilyElectron, openBlocklyProject, readAilyHostOperation, test } from '../fixtures/electron-app';
-import { createServoProject, repeat, voice } from '../fixtures/servo-workspace';
+import { expect, getMainWindow, launchAilyElectron, openBlocklyProject, test } from '../fixtures/electron-app';
+import { createEditProject, repeat, voice } from '../fixtures/servo-workspace';
 import { compileEditedProject } from '../fixtures/blockly-edit-compile';
-import { dragBlock, editCheckpoints, sha256 } from '../fixtures/blockly-edit-save';
+import { dragBlock, editCheckpoints, observeEditor, sha256 } from '../fixtures/blockly-edit-save';
 
 for (const mode of ['manual', 'automatic', 'compile']) test('Blockly edit and save - ' + mode, async ({}, info) => {
   const seed = process.env['AILY_E2E_PLATFORM_SEED'], board = process.env['AILY_E2E_BOARD'];
   test.skip(!seed || !board, 'Set AILY_E2E_PLATFORM_SEED and AILY_E2E_BOARD (CI1302 board directory).');
   const automatic = mode === 'automatic';
   const project = await realpath(await mkdtemp(path.join(os.tmpdir(), 'aily-edit-save-')));
-  await createServoProject(project, board!);
+  await createEditProject(project, board!);
   const launch = await launchAilyElectron({
     environment: { AILY_E2E_TOOLCHAIN_SEED: seed!, AILY_E2E_TOOLCHAIN_PROJECT: project },
     config: { selectedLanguage: 'zh_cn', blocklyOnboardingCompleted: true, blockly: { autoSave: automatic, minimap: false }, compile: { backend: 'local' } },
   });
   const win = await getMainWindow(launch.app);
   const errors: string[] = [];
-  win.on('pageerror', e => errors.push(e.message));
   const { check, snapshot, disk } = editCheckpoints(win, info, project, automatic);
-  // A board can request login twice during a reload. Close each prompt once,
-  // without waiting for a disappearing button to become stationary.
-  const dismissLogin = () => {
-    const closed = new WeakSet<HTMLButtonElement>();
-    const dismiss = () => document.querySelectorAll<HTMLButtonElement>('app-login .login-close').forEach(button => {
-      if (!closed.has(button)) { closed.add(button); button.click(); }
-    });
-    new MutationObserver(dismiss).observe(document, { childList: true, subtree: true });
-    dismiss();
-  };
-  await win.addInitScript(dismissLogin);
-  await win.evaluate(dismissLogin);
-  win.on('console', message => {
-    if (message.text().includes('Code generation error:')) errors.push(message.text());
-  });
-  const ready = async () => {
-    await win.locator('app-blockly-editor').waitFor();
-    await expect.poll(async () => (await readAilyHostOperation(launch.app, 'project_load_status', project))['ready']).toBe(true);
-    await expect(win.locator('.blockly-spin')).toHaveCount(0);
-  };
+  const ready = await observeEditor(win, launch.app, project, errors);
   const reopen = async (label: string) => {
     const before = await snapshot();
     await win.reload({ waitUntil: 'domcontentloaded' });
     await ready();
     expect(await snapshot()).toEqual(before);
+    await check(label + '-reopen', { readOnly: true });
     await win.screenshot({ path: info.outputPath(label + '-reopened.png') });
   };
   const menu = (id: string, action: string) => win.evaluate(({ id, action }) => {
