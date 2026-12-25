@@ -564,6 +564,45 @@ describe('v2 actual workspace generation coordinator', () => {
       expect([...disk]).toEqual(before);
     });
 
+    it('previews a native rebuild without writing, binds its impact and replaces only the reviewed page', async () => {
+      const { working, document, abs, map, contracts, attachment, published, scope: pages } =
+        await service.captureWorkingCandidate([], true, true);
+      const source = splitAbsState(abs).program.replace('before', 'rebuilt');
+      const base = { document, abs, map, contracts, attachment, published, scope: pages };
+      const changeEvidence = { version: 2, base, steps: [{ kind: 'replace', source }] };
+      const requestId = crypto.randomUUID(), tools = new AbsGenerationToolsService(service);
+      const candidate = { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength };
+      const replacement = { version: 1, workingVersion: working.replacementVersion, rebuild: true };
+      const request = { version: 2, requestId, abs: source, candidate, replacement,
+        workingCandidate: { version: 1, id: crypto.randomUUID(), revisionHash: 'e'.repeat(64) } };
+      const previous = editor.captureProjectSnapshot().document, before = [...disk];
+      const check = (input: any, evidence: any) => tools.execute('abs_validate', input, source,
+        undefined, undefined, scope.projectKey, { changeEvidence: evidence });
+      for (const refused of [
+        await check({ ...request, replacement: { ...replacement, rebuild: 1 } }, changeEvidence),
+        await check(request, { ...changeEvidence, version: 1 }),
+        await check(request, { ...changeEvidence, steps: [{ kind: 'splices', edits: [{ start: 0, end: abs.length, text: source }] }] }),
+      ]) expect(refused).toEqual(jasmine.objectContaining({ ok: false, code: 'ABS_REQUEST_INVALID' }));
+      const prepared: any = await check(request, changeEvidence);
+      expect(prepared.ok).withContext(JSON.stringify(prepared).slice(0, 600)).toBeTrue();
+      expect(prepared.receipt.rebuildVariableCount).toBe(0);
+      expect(prepared.receipt.replacement).toEqual(replacement);
+      expect(editor.captureProjectSnapshot().document).toEqual(previous);
+      expect([...disk]).toEqual(before);
+      const validation = { ...prepared.receipt, libraryRuntimeFingerprint: 'a'.repeat(64) };
+      const apply = (intent: object) => tools.execute('abs_apply', { version: 2, requestId, abs: source, validation,
+        replacement: intent }, source, undefined, undefined, scope.projectKey, { changeEvidence });
+      expect(await apply({ version: 1, workingVersion: working.replacementVersion }))
+        .toEqual(jasmine.objectContaining({ ok: false, code: 'ABS_REQUEST_INVALID' }));
+      await new OriginalRequestAdmissions(port, scope.projectKey).reserveApplication(requestId, candidate.hash, () => {}, validation);
+      const result = await apply(replacement);
+      expect(result.ok).withContext(JSON.stringify(result).slice(0, 600)).toBeTrue();
+      expect(roots().getFieldValue('TEXT')).toBe('rebuilt');
+      expect(roots().isDeletable()).toBeFalse();
+      expect(editor.workspace.getBlockById('child')).toBeNull();
+      expect(editor.captureProjectSnapshot().document.pages[1]).toEqual(previous.pages[1]);
+    });
+
     const change = async (version: 1 | 2) => {
       const { document, abs, map, contracts, attachment, published, scope: pages } =
         await service.captureWorkingCandidate([], version === 2);

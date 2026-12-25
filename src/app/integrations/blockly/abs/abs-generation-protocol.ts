@@ -17,7 +17,7 @@ export interface AbsGenerationBinding {
 export interface AbsGenerationEvidence { binding: AbsGenerationBinding; absBytes: number }
 export interface AbsGenerationRequest { version: 2; requestId: string }
 export const ABS_FULL_REPLACEMENT_VERSION = 1;
-export interface AbsFullReplacementIntent { version: typeof ABS_FULL_REPLACEMENT_VERSION; workingVersion: string }
+export interface AbsFullReplacementIntent { version: typeof ABS_FULL_REPLACEMENT_VERSION; workingVersion: string; rebuild?: true }
 export interface AbsGenerationCandidateRequest extends AbsGenerationRequest {
   workingCandidate?: WorkingCandidateRef;
   /** Host-computed digest of the workspace change evidence, absent on legacy requests. */
@@ -37,13 +37,16 @@ export interface AbsGenerationValidation extends AbsGenerationCandidateRequest {
   preparedModels?: AbsNativeModelDeclaration[];
   /** Exact baseline IDs retired by host policy before preparing new models. */
   retiredModels?: string[];
+  /** Includes ordinary declarations, which do not appear in preparedModels. */
+  rebuildVariableCount?: number;
 }
 
 const hash = (value: unknown) => typeof value === 'string' && /^sha256:[a-f0-9]{64}$/.test(value);
 export function assertFullReplacementIntent(value: unknown): asserts value is AbsFullReplacementIntent {
   const intent = value as AbsFullReplacementIntent | undefined;
   if (typeof intent !== 'object' || Array.isArray(intent) || intent?.version !== ABS_FULL_REPLACEMENT_VERSION || !hash(intent.workingVersion)
-    || Object.keys(intent).some(key => key !== 'version' && key !== 'workingVersion')) {
+    || Object.hasOwn(intent, 'rebuild') && intent.rebuild !== true
+    || Object.keys(intent).some(key => key !== 'version' && key !== 'workingVersion' && key !== 'rebuild')) {
     throw new AbsSyncError('ABS_REQUEST_INVALID', 'Full replacement requires the exact current canvas version from export.');
   }
 }
@@ -121,6 +124,9 @@ export function assertGenerationValidation(value: any): asserts value is AbsGene
   assertGenerationCandidate(value);
   if (!value.base) throw new AbsSyncError('ABS_REQUEST_INVALID', 'The host preparation projection is missing.');
   assertAbsNativeModelDeclarations(value['preparedModels']);
+  const count = value['rebuildVariableCount'];
+  if (value.replacement?.rebuild ? !Number.isSafeInteger(count) || count < 0 : count !== undefined)
+    throw new AbsSyncError('ABS_REQUEST_INVALID', 'Invalid rebuild preview.');
   const retired = value['retiredModels'];
   if (retired !== undefined && (!Array.isArray(retired) || !retired.length
     || retired.some(id => typeof id !== 'string' || !id.length) || new Set(retired).size !== retired.length)) {
