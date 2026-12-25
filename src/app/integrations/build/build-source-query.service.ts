@@ -168,16 +168,20 @@ export class BuildSourceQueryService {
     if (facts.length === 3) {
       const inspection = await this.injector.get(AbsWorkspaceSyncService).inspectGeneration();
       const diagnostics = inspection.diagnostics;
-
-      // Project mode uses the saved Blockly workspace. The ABS draft inspector
-      // only reports a workspace comparison in the ABS-controlled mode.
+      // Native projects compile from the ABI. Legacy ABS files still belong to
+      // the saved-file receipt, but the native inspector does not own their hashes.
+      const nativeProject = 'nativeProjectVersion' in diagnostics && diagnostics.nativeProjectVersion === 1;
       const projectMode = 'workspaceMode' in diagnostics && diagnostics.workspaceMode === 'project-v1';
+
       const workspaceMatches = 'workspace' in diagnostics && diagnostics.workspace?.changedFromBaseline === false
         && diagnostics.workspace.savedChangedFromBaseline === false;
 
-      if (inspection.pending || diagnostics.status !== 'ready'
-        || (!projectMode && !workspaceMatches)
-        || !facts.every(file => diagnostics.hashes[file.path === 'project.abi' ? 'abi' : file.path === 'project.abs' ? 'abs' : 'map'] === `sha256:${file.sha256}`)) {
+      const sourceMatches = nativeProject
+        ? diagnostics.hashes.abi === `sha256:${facts[0].sha256}`
+        : (projectMode || workspaceMatches) && facts.every(file =>
+          diagnostics.hashes[file.path === 'project.abi' ? 'abi' : file.path === 'project.abs' ? 'abs' : 'map'] === `sha256:${file.sha256}`);
+
+      if (inspection.pending || diagnostics.status !== 'ready' || !sourceMatches) {
         throw new Error('Reconcile the ABS draft and saved Blockly project before compiling its portable source boundary.');
       }
     }
