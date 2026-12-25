@@ -587,6 +587,10 @@ class SubappBrowserExecutionHost {
             await this.bounded(win.loadURL(new URL(state.source.surfaces[input.surface], state.resourceBaseUrl).href),
                 'Browser View load', this.viewLoadTimeoutMs);
 
+            if (state.source.packageName === '@aily-project/aily-simulator' && input.surface === 'full') {
+                this.enableDeviceWindows(win.webContents, state);
+            }
+
             if (this.theme) win.webContents.send('subapp-browser-theme', this.theme);
             if (customTitleBar || movable) await win.webContents.insertCSS(SIMULATOR_TITLE_BAR_CSS);
             if (projectName && presentation === 'window') this.bindProjectWindowTitle(win, parent, projectName, customTitleBar && !movable);
@@ -624,6 +628,31 @@ class SubappBrowserExecutionHost {
 
             return presentation === 'embedded' ? { ...connected, presentation } : connected;
         } catch (error) { if (!win.isDestroyed()) await this.bounded(Promise.resolve(win.destroy()), 'Browser View close'); throw error; }
+    }
+
+    enableDeviceWindows(contents, state) {
+        const entry = new URL(state.source.surfaces.full, state.resourceBaseUrl).href;
+
+        contents.setWindowOpenHandler(({ url, frameName }) => {
+            if (state.closing || contents.getURL() !== entry || url !== 'about:blank'
+                || !/^aily-device-io-[a-f0-9-]{36}$/.test(frameName)) return { action: 'deny' };
+
+            return {
+                action: 'allow',
+                overrideBrowserWindowOptions: {
+                    useContentSize: true,
+                    autoHideMenuBar: true,
+                    fullscreenable: false,
+                    webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true },
+                },
+            };
+        });
+
+        contents.on('did-create-window', child => {
+            child.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+            child.webContents.on('will-navigate', event => event.preventDefault());
+            child.webContents.on('will-redirect', event => event.preventDefault());
+        });
     }
 
     bindProjectWindowTitle(win, parent, projectName, customTitleBar) {
