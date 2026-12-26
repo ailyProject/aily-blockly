@@ -347,7 +347,7 @@ describe('CloudSpace project packaging and sync mode isolation', () => {
     files.set(`${root}/assets/project-data/resource`, 'asset');
     expect(await component.packageProject(root)).toBe(`${root}/project.7z`);
     expect(flush).toHaveBeenCalledTimes(1);
-    expect(validate).toHaveBeenCalledOnceWith([{ blocks: {} }, { resource: 1 }]);
+    expect(validate).toHaveBeenCalledOnceWith([{ blocks: {} }]);
     expect(new Set(packedEntries)).toEqual(new Set([
       'assets/project-data/resource', 'sketch/libraries/Local/Local.h', 'sketch/src/main.cpp',
     ]));
@@ -393,14 +393,20 @@ describe('CloudSpace project packaging and sync mode isolation', () => {
     expect(archiveCommand).not.toHaveBeenCalled();
   });
 
-  it('still refuses malformed Blockly ABI and ABS documents', async () => {
+  it('refuses malformed saved Blockly ABI before packaging', async () => {
     useBlockly();
     files.set(`${root}/project.abi`, 'invalid JSON');
     expect(await component.packageProject(root)).toBeUndefined();
-    files.set(`${root}/project.abi`, '{}');
-    files.set(`${root}/project.abs`, 'field: "@json:unterminated');
-    expect(await component.packageProject(root)).toBeUndefined();
     expect(archiveCommand).not.toHaveBeenCalled();
+  });
+
+  it('excludes a malformed local ABS draft without invalidating a valid saved ABI', async () => {
+    useBlockly();
+    files.set(`${root}/project.abs`, 'field: "@json:unterminated');
+    expect(await component.packageProject(root)).toBe(`${root}/project.7z`);
+    expect(validate).toHaveBeenCalledOnceWith([{ blocks: {} }]);
+    expect(packedEntries).not.toContain('project.abs');
+    expect(files.get(`${root}/project.abs`)).toBe('field: "@json:unterminated');
   });
 
   it('strips local library paths only from the archived manifest', async () => {

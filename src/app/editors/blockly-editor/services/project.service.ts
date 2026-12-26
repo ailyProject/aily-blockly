@@ -374,9 +374,9 @@ export class _ProjectService {
           disk: { abi: sourceFiles.files['project.abi'], abs: sourceFiles.files['project.abs'] ?? null, map: sourceFiles.files['project.abs.map.json'] ?? null } }, assertCurrent);
         operation = { journal, id };
         fs.writeFileSync(recoveryPath, documentText, { encoding: 'utf8', flag: 'wx' });
-        recovery = { project: options.projectPath, path: recoveryPath, documentText, sourceFiles, scope,
-          options: { ...options, libraryNames: [...new Set([...options.libraryNames,
-            ...Array.from(this.blocklyService.loadedLibraryInfos.values(), item => item.packageName)])] },
+        const loadedBefore = Array.from(this.blocklyService.loadedLibraryInfos.values(), item => item.packageName);
+        recovery = { project: options.projectPath, path: recoveryPath, documentText, sourceFiles, scope, loadedBefore,
+          options: { ...options, libraryNames: [...new Set([...options.libraryNames, ...loadedBefore])] },
           restoreCheckpoint: this.cleanState.captureCheckpoint(), operation: { id } };
         admit(lease);
         runtimeChanged = true;
@@ -448,9 +448,20 @@ export class _ProjectService {
 
   /** UI and Agent callers use the same original runtime capability. Waiting
    * observes an existing attempt; it never creates another rebuild. */
-  async recoverRuntimeInPlace(signal?: AbortSignal): Promise<{ ready: boolean; cancelled?: boolean; code?: string; message?: string }> {
+  async recoverRuntimeInPlace(signal?: AbortSignal, restoration?: 'dependencies-restored'): Promise<{ ready: boolean; cancelled?: boolean; code?: string; message?: string }> {
     const cancelled = () => ({ ready: false, cancelled: true, code: 'PROJECT_RECOVERY_CANCELLED' });
     if (signal?.aborted) return cancelled();
+    if (restoration === 'dependencies-restored') {
+      const record = this.runtimeRecovery;
+      if (!record?.loadedBefore || !this.hasLibraryRuntimeRecovery() || record.description?.status === 'running' || record.describing) {
+        return { ready: false, code: 'BLOCKLY_RUNTIME_RECOVERY_STALE' };
+      }
+      this.assertRuntimeRecovery(record);
+      // Only the exact history restore may remove the failed candidate from
+      // recovery. The restored manifest and every previously live library are
+      // still required, as are the original grant and full native readback.
+      record.options = { ...record.options, libraryNames: [...record.loadedBefore] };
+    }
     const description = await this.inspectLibraryRuntimeRecovery();
     if (signal?.aborted) return cancelled();
     if (!description) return { ready: !this.hasLibraryRuntimeRecovery() };

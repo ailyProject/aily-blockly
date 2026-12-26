@@ -220,11 +220,52 @@ function retireProjectFileLock(access, guard, { attachment, marker: expected } =
   } finally { native.close(); }
 }
 
+// Copy admission never archives or reaps a marker. Both legacy and v2 writers
+// remain excluded by the marker and the native guard for the entire read scope.
+function retainCopyOwner(access, marker, stat, executor, assertScope, native) {
+  const unverified = () => fault('PROJECT_RECOVERY_SOURCE_UNVERIFIED', 'The source writer record could not be verified.');
+  if (!plainMarker(stat) || stat.nlink !== 1n) throw unverified();
+  const { owner, bytes } = readRetainedMarker(access.files, marker, stat);
+  const exactKeys = (value, keys) => value && typeof value === 'object' && !Array.isArray(value)
+    && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+  const uuid = value => typeof value === 'string' && markerToken.test(value.toLowerCase());
+  const { isSystemBootId } = require(childScriptPath('system-boot-id.js'));
+  const legacy = exactKeys(owner, ['pid', 'token']);
+  const versioned = exactKeys(owner, ['version', 'pid', 'token', 'publication', 'processIdentity', 'bootId', 'instanceId', 'attachment'])
+    && owner.version === 2 && owner.publication === stagingProtocol && uuid(owner.instanceId)
+    && (owner.processIdentity === null || typeof owner.processIdentity === 'string' && /^(?:linux|win32):\d+$/.test(owner.processIdentity))
+    && (owner.bootId === null || isSystemBootId(owner.bootId))
+    && exactKeys(owner.attachment, ['version', 'root', 'identity'])
+    && exactKeys(owner.attachment.identity, ['dev', 'ino', 'birthtimeNs'])
+    && access.attachment && same(owner.attachment, access.attachment);
+  if ((!legacy && !versioned) || !positivePid(owner.pid) || !uuid(owner.token)) throw unverified();
+  if (!ownerIsDead(owner, executor)) throw busyMarker();
+  let released = false;
+  const assertOwned = () => {
+    try {
+      assertScope(false);
+      const current = assertMarkerBytes(access.files, marker, stat, 1n, bytes);
+      if (current.mtimeNs !== stat.mtimeNs || current.ctimeNs !== stat.ctimeNs || !ownerIsDead(owner, executor)) throw changedMarker();
+    } catch {
+      throw fault('PROJECT_RECOVERY_SOURCE_CHANGED', 'The retained source writer or project changed during the copy.');
+    }
+  };
+  assertOwned();
+  return { retained: true, assertOwned, release() {
+    if (!released) { released = true; native.close(); }
+    return [];
+  } };
+}
+
+function acquireCopySourceLock(access, guard) {
+  return acquirePublicationLock(access, guard, 0, undefined, true);
+}
+
 /** The permanent native anchor serializes recovery, while the canonical marker
  * remains the common exclusion point for old and new writers. No timeout/PID
  * alone authorizes deleting the marker; an exact dead owner is checked while
  * the native anchor and physical project identity are held. */
-async function acquirePublicationLock(access, guard, timeoutMs, copiedRecovery) {
+async function acquirePublicationLock(access, guard, timeoutMs, copiedRecovery, copyOnly = false) {
   const { root, files, checkRoot, checkDirectory } = access;
   const directory = path.join(root, '.aily'), marker = path.join(directory, 'project-files.write.lock');
   guard(); checkRoot();
@@ -283,6 +324,7 @@ async function acquirePublicationLock(access, guard, timeoutMs, copiedRecovery) 
       assertScope();
       const stat = markerStatAt(files, marker);
       if (!stat) publish();
+      else if (copyOnly) return retainCopyOwner(access, marker, stat, executor, assertScope, native);
       else {
         if (!plainMarker(stat) || (stat.nlink !== 1n && stat.nlink !== 2n)) throw changedMarker();
         if (stat.size === 0n && stat.nlink === 1n) {
@@ -342,5 +384,5 @@ async function acquirePublicationLock(access, guard, timeoutMs, copiedRecovery) 
   }
 }
 
-module.exports = { rootAttachment, storageExecutor, acquirePublicationLock, ownerIsDead, observeStorageExecutor,
+module.exports = { rootAttachment, storageExecutor, acquirePublicationLock, acquireCopySourceLock, ownerIsDead, observeStorageExecutor,
   retireEmptyProjectFileLock, retireProjectFileLock };

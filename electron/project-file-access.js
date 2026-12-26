@@ -1,7 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
-const { rootAttachment, acquirePublicationLock } = require('./project-file-lock-owner');
+const { rootAttachment, acquirePublicationLock, acquireCopySourceLock } = require('./project-file-lock-owner');
 const MAX_PROJECT_FILE_BYTES = 128 * 1024 * 1024;
 const projectFileHash = value => value === null ? null : `sha256:${createHash('sha256').update(value).digest('hex')}`;
 const projectFileFault = (code, message) => Object.assign(new Error(message), { code });
@@ -100,4 +100,4 @@ async function acquireProjectFileLock(access, guard, timeoutMs = 5000, copiedRec
 }
 
 module.exports = { MAX_PROJECT_FILE_BYTES, projectFileHash, projectFileFault, projectFileGuard,
-  createProjectFileAccess, acquireProjectFileLock, assertNoPendingAbsGeneration };
+  createProjectFileAccess, acquireProjectFileLock, acquireCopySourceLock, assertNoPendingAbsGeneration };

@@ -6,7 +6,7 @@ import http, { type ServerResponse } from 'node:http';
 import { randomUUID, createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { seedPlatform } from './platform-seed';
-import { closeAilyElectronApp } from './electron-app';
+import { closeAilyElectronApp, readAilyHostOperation } from './electron-app';
 
 export const ROOT = path.resolve(__dirname, '../..');
 export const writeJson = (file: string, value: unknown) => {
@@ -235,14 +235,24 @@ export class SaveAsApp {
     await this.app.evaluate((_, directory) => { (globalThis as any).__saveAsDialog.openQueue.push(directory); }, directory);
     await this.menu('fa-folder-open');
   }
+  private async waitForBlockly(directory: string, before?: string) {
+    await expect.poll(async () => {
+      const status = await readAilyHostOperation(this.app, 'project_load_status', directory);
+      return status['project'] === directory && status['ready'] && !status['dependenciesPreparing'] && this.active() === directory;
+    }, { timeout: 120_000 }).toBe(true);
+    await this.page.waitForFunction(previousId => {
+      const workspace = (globalThis as any).blocklyWorkspace;
+      return workspace && workspace.id !== previousId && workspace.getAllBlocks(false).length > 0;
+    }, before, { timeout: 120_000 });
+    await this.page.locator('blockly-main .blocklySvg').first().waitFor({ timeout: 120_000 });
+    await this.page.locator('.blockly-spin').waitFor({ state: 'hidden', timeout: 120_000 });
+  }
   async open(directory: string) {
     const before = this.mode === 'blockly' ? await this.page.evaluate(() => (globalThis as any).blocklyWorkspace?.id as string | undefined) : undefined;
     await this.chooseOpen(directory);
     await expect.poll(() => this.active(), { timeout: 120_000 }).toBe(directory);
     if (this.mode === 'blockly') {
-      await this.page.waitForFunction(before => { const workspace = (globalThis as any).blocklyWorkspace; return workspace && workspace.id !== before && workspace.getAllBlocks(false).length > 0; }, before, { timeout: 120_000 });
-      await this.page.locator('blockly-main .blocklySvg').first().waitFor({ timeout: 120_000 });
-      await this.page.locator('app-footer .footer-status-area .state:has(i.fa-circle-check)').waitFor({ timeout: 120_000 });
+      await this.waitForBlockly(directory, before);
     } else await this.coder();
   }
   async coder(): Promise<Frame> {
@@ -277,9 +287,7 @@ export class SaveAsApp {
     }, `激活另存为副本 ${target}`, 120_000);
     await expect(this.page.locator('app-header .project-title')).toHaveText(path.basename(target));
     if (this.mode === 'blockly') {
-      await this.page.waitForFunction(before => { const workspace = (globalThis as any).blocklyWorkspace; return workspace && workspace.id !== before && workspace.getAllBlocks(false).length > 0; }, this.workspaceBefore, { timeout: 120_000 });
-      await this.page.locator('.blockly-spin').waitFor({ state: 'hidden', timeout: 120_000 });
-      await this.page.locator('app-footer .footer-status-area .state:has(i.fa-circle-check)').waitFor({ timeout: 120_000 });
+      await this.waitForBlockly(target, this.workspaceBefore);
     } else await this.coder();
     const manifest = JSON.parse(fs.readFileSync(path.join(target, 'package.json'), 'utf8'));
     expect(manifest.cloudId).toBeUndefined(); expect(manifest.nickname).toBe(path.basename(target));
@@ -324,7 +332,7 @@ export class SaveAsApp {
     await expect(this.page.locator('app-header .project-box')).toHaveAttribute('data-unsaved', 'true');
   }
   snapshot(directory = this.source) {
-    const files = this.mode === 'blockly' ? ['package.json', 'project.abi', 'project.abs', 'project.abs.map.json'] : ['package.json', 'sketch/src/main.cpp', 'sketch/src/中文.h'];
+    const files = this.mode === 'blockly' ? ['package.json', 'project.abi', 'project.abs', 'project.abs.map.json', '.aily/abs-sync/native-project.json'] : ['package.json', 'sketch/src/main.cpp', 'sketch/src/中文.h'];
     return Object.fromEntries([...files, 'assets/中文 资源.txt'].filter(name => fs.existsSync(path.join(directory, name))).map(name => [name, fs.readFileSync(path.join(directory, name)).toString('base64')]));
   }
   assertSnapshot(expected: ReturnType<SaveAsApp['snapshot']>, directory = this.source) { expect(this.snapshot(directory)).toEqual(expected); }
@@ -332,8 +340,16 @@ export class SaveAsApp {
     const file = this.mode === 'blockly' ? 'project.abi' : 'sketch/src/main.cpp';
     expect(fs.readFileSync(path.join(target, file), 'utf8')).toContain(String(marker));
     if (this.mode === 'blockly') {
-      expect(fs.readFileSync(path.join(target, 'project.abs'), 'utf8')).toContain(String(marker));
-      expect(JSON.parse(fs.readFileSync(path.join(target, 'project.abs.map.json'), 'utf8')).scope.projectKey).toBe(target);
+      const headPath = path.join(target, '.aily/abs-sync/native-project.json');
+      if (fs.existsSync(headPath)) {
+        const abi = fs.readFileSync(path.join(target, 'project.abi'));
+        expect(JSON.parse(fs.readFileSync(headPath, 'utf8'))).toMatchObject({
+          kind: 'native-project', abiSaved: true, abiHash: 'sha256:' + createHash('sha256').update(abi).digest('hex'),
+        });
+      } else {
+        expect(fs.readFileSync(path.join(target, 'project.abs'), 'utf8')).toContain(String(marker));
+        expect(JSON.parse(fs.readFileSync(path.join(target, 'project.abs.map.json'), 'utf8')).scope.projectKey).toBe(target);
+      }
     }
   }
   async warning(pattern: RegExp) { await this.page.locator('.ant-message-notice-content').filter({ hasText: pattern }).last().waitFor(); }
@@ -352,13 +368,16 @@ export class SaveAsApp {
     await ready.locator('.aily-chat-composer-input[role="textbox"]').waitFor({ timeout: 60_000 });
     return ready;
   }
-  async chat() {
-    const frame = await this.chatFrame();
+  inspector(frame: Frame) {
     const url = new URL(frame.url());
-    const inspect = async (method: string, values = {}) => {
+    return async (method: string, values = {}) => {
       const response = await fetch(`${url.origin}/api/agent/e2e`, { method: 'POST', headers: { authorization: `Bearer ${url.searchParams.get('token')}`, 'content-type': 'application/json' }, body: JSON.stringify({ protocol: 'aily-agent-e2e', version: 4, method, ...values }) });
       const result = await response.json(); assert.ok(response.ok && result.ok, JSON.stringify(result.error)); return result.result;
     };
+  }
+  async chat() {
+    const frame = await this.chatFrame();
+    const inspect = this.inspector(frame);
     await frame.locator('button[title="新建会话"],button[title="New chat"]').click();
     const sessionId = await until(async () => {
       const { sessions } = await inspect('session.list'); const match = sessions.filter((session: any) => path.resolve(session.cwd) === this.source);

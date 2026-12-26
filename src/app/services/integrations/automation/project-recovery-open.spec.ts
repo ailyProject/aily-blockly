@@ -167,7 +167,7 @@ describe('independent recovery view handoff', () => {
     expect(f.service.projectOpen).toHaveBeenCalledOnceWith(target, { saveBeforeReload: false });
     expect(window['fs'].projectRepairEnvironment.admission).toHaveBeenCalledTimes(2);
   });
-  it('records only actual typed Project Data CAS transitions during initial repair loading, including a later missing-library failure', async () => {
+  it('defers marker-only repair normalization without publishing a new ABI on failed loading', async () => {
     const f = domain(), before = '{"blocks":{"blocks":[]}}';
     const archive = f.outcome.recoveryArchive, archiveText = '{"retained":"source proof"}';
     const disk = new Map([[`${target}/project.abi`, before], [`${source}/project.abi`, before], [archive, archiveText]]);
@@ -185,14 +185,11 @@ describe('independent recovery view handoff', () => {
       return false;
     });
     const result = await f.service.openIndependentRepairTarget();
-    expect(result.normalizationTransitions.length).toBe(1);
-    expect(result.normalizationTransitions[0]).toEqual(jasmine.objectContaining({ kind: 'project-data-normalization',
-      beforeAbiHash: `sha256:${await sha256Hex(before)}`, changes: jasmine.objectContaining({ schemaMarker: 1 }),
-      publication: jasmine.objectContaining({ status: 'COMMITTED', backupHash: `sha256:${await sha256Hex(before)}` }) }));
+    expect(result.normalizationTransitions).toEqual([]);
     expect(result.loadStatus.error).toBe('Missing library');
     expect(f.service.independentRepairNormalization).toBeUndefined();
-    expect(window['fs'].replaceProjectText).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(disk.get(`${target}/project.abi`)!).$ailyProjectData).toBeDefined();
+    expect(window['fs'].replaceProjectText).not.toHaveBeenCalled();
+    expect(disk.get(`${target}/project.abi`)).toBe(before);
     expect(disk.get(`${source}/project.abi`)).toBe(before); expect(disk.get(archive)).toBe(archiveText);
   });
   it('does not invent a repair normalization transition when filesystem inspection cannot prove ABI-only context', async () => {
@@ -216,7 +213,7 @@ describe('independent recovery view handoff', () => {
     expect(result.loadStatus.error).toBe('Missing library');
     expect(f.service.independentRepairNormalization).toBeUndefined();
   });
-  it('keeps managed dependency admission after actual markerless normalization then failed loading, and inspect does not offer another fork', async () => {
+  it('keeps managed dependency admission after deferred markerless normalization then failed loading, and inspect does not offer another fork', async () => {
     const f = domain(), before = '{"blocks":{"blocks":[]}}', archive = f.outcome.recoveryArchive;
     f.service.recoveryTargets = undefined;
     Object.assign(f.outcome, { recoverySource: { version: 1, kind: 'saved-document', complete: true, loadFailed: true, partialCanvas: 'unavailable' } });
@@ -240,7 +237,8 @@ describe('independent recovery view handoff', () => {
       return false;
     });
     const boot = await f.service.openIndependentRepairTarget();
-    expect(boot.normalizationTransitions.length).toBe(1); expect(boot.loadStatus.error).toBe('Missing library');
+    expect(boot.normalizationTransitions).toEqual([]); expect(boot.loadStatus.error).toBe('Missing library');
+    expect(disk.get(`${target}/project.abi`)).toBe(before);
     const facts = await f.service.inspectSavedRecoveryTarget(target);
     expect(facts.abiHash).toBe(`sha256:${await sha256Hex(disk.get(`${target}/project.abi`)!)}`);
     expect(facts.sourceProject).toBe(source); expect(facts.recoveryArchive).toBe(archive);

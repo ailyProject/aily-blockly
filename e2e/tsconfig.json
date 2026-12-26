@@ -1,12 +1,12 @@
 {
   "extends": "../tsconfig.json",
   "compilerOptions": {
-    "module": "CommonJS",
-    "moduleResolution": "node",
+    "allowJs": false,
     "outDir": "./out-tsc",
-    "types": ["node"],
+    "types": ["node", "electron"],
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["**/*.ts"]
+  "include": ["**/*.ts"],
+  "exclude": ["test-results", ".artifacts", "playwright-report", "out-tsc", "node_modules"]
 }

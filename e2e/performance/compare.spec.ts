@@ -6,15 +6,15 @@ import {getMainWindow, launchAilyElectron, openBlocklyProject, ROOT} from '../fi
 const {serve} = require('./scripts/serve-blockly-performance.cjs');
 const artifacts = path.join(ROOT, 'e2e/.artifacts/blockly-performance-2026-09-28');
 
-const variants = (process.env.BLOCKLY_PERF_VARIANTS || 'official,aily,aily-ui,host').split(',');
-const topologies = (process.env.BLOCKLY_PERF_TOPOLOGIES || 'spread,stack').split(',');
-const rounds = Number(process.env.BLOCKLY_PERF_ROUNDS || 1);
+const variants = (process.env['BLOCKLY_PERF_VARIANTS'] || 'official,aily,aily-ui,host').split(',');
+const topologies = (process.env['BLOCKLY_PERF_TOPOLOGIES'] || 'spread,stack').split(',');
+const rounds = Number(process.env['BLOCKLY_PERF_ROUNDS'] || 1);
 
 for (let round = 1; round <= rounds; round++) for (const topology of topologies) for (const variant of variants) {
   test(`${variant} ${topology} round ${round}: 8285 blocks`, async ({}, info) => {
     const server: any = await serve();
     const temporary = await mkdtemp(path.join(os.tmpdir(), 'aily-perf13-'));
-    const report: any = {variant, topology, round, label: process.env.BLOCKLY_PERF_LABEL || 'baseline'};
+    const report: any = {variant, topology, round, label: process.env['BLOCKLY_PERF_LABEL'] || 'baseline'};
     const errors: string[] = [];
     let close: (() => Promise<void>) | undefined;
     let win: Page | undefined;
@@ -110,11 +110,11 @@ for (let round = 1; round <= rounds; round++) for (const topology of topologies)
       report.target = target;
       const session = await win.context().newCDPSession(win);
       const trace: unknown[] = [];
-      if (process.env.BLOCKLY_PERF_TRACE === '1') {
+      if (process.env['BLOCKLY_PERF_TRACE'] === '1') {
         session.on('Tracing.dataCollected', ({value}) => trace.push(...value));
         await session.send('Tracing.start', {categories: 'devtools.timeline,blink', transferMode: 'ReportEvents'});
       }
-      if (process.env.BLOCKLY_PERF_PROFILE === '1') {await session.send('Profiler.enable'); await session.send('Profiler.start');}
+      if (process.env['BLOCKLY_PERF_PROFILE'] === '1') {await session.send('Profiler.enable'); await session.send('Profiler.start');}
       const dragStart = Date.now();
       await win.mouse.move(pointer.x, pointer.y); await win.mouse.down();
       await win.mouse.move(pointer.x + 96, pointer.y + 48, {steps: 12}); await win.mouse.up();
@@ -123,11 +123,11 @@ for (let round = 1; round <= rounds; round++) for (const topology of topologies)
         const w = window as any; w.perfSample.running = false;
         return {...w.blocklyWorkspace.getBlockById(id).getRelativeToSurfaceXY(), sample: w.perfSample};
       }, target.id);
-      if (process.env.BLOCKLY_PERF_PROFILE === '1') {
+      if (process.env['BLOCKLY_PERF_PROFILE'] === '1') {
         const {profile} = await session.send('Profiler.stop');
         await writeFile(path.join(artifacts, `${report.label}-${variant}-${topology}-${round}.cpuprofile`), JSON.stringify(profile));
       }
-      if (process.env.BLOCKLY_PERF_TRACE === '1') {
+      if (process.env['BLOCKLY_PERF_TRACE'] === '1') {
         const complete = new Promise<void>(resolve => session.once('Tracing.tracingComplete', () => resolve()));
         await session.send('Tracing.end'); await complete;
         await writeFile(path.join(artifacts, `${report.label}-${variant}-${topology}-${round}.trace.json`), JSON.stringify({traceEvents: trace}));

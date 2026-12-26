@@ -107,10 +107,11 @@ test('large project initialization preserves roots through input races, editing 
       await win.evaluate(race => {
         const w = window as any;
         w.startupDrags = [];
-        const sample = w.loadResponsiveness = { tasks: [] as number[], frames: [] as number[], views: [] as any[], previous: performance.now(), active: true };
-        sample.observer = new PerformanceObserver(list => {
-          for (const entry of list.getEntries()) sample.tasks.push(entry.duration);
+        const tasks: number[] = [];
+        const observer = new PerformanceObserver(list => {
+          for (const entry of list.getEntries()) tasks.push(entry.duration);
         });
+        const sample = w.loadResponsiveness = { tasks, observer, frames: [] as number[], views: [] as any[], previous: performance.now(), active: true };
         sample.observer.observe({ entryTypes: ['longtask'] });
         const frame = (now: number) => {
           sample.frames.push(now - sample.previous); sample.previous = now;

@@ -1,6 +1,7 @@
 import { NoticeService } from '@core/app-shell/public-api';
 import { BehaviorSubject } from 'rxjs';
 import { ProjectService } from './project.service';
+import { boardPublicationRequest } from './project-board-publication-request';
 import { ProjectLifecycleGate } from './project-lifecycle-gate';
 import { AiOperationRegistryService, BlocklyLiveOperationBridgeService } from '@integration/automation/public-api';
 
@@ -98,6 +99,7 @@ describe('project lifecycle admission across sessions', () => {
   function fixture() {
     const service: any = Object.create(ProjectService.prototype);
     const registry = new AiOperationRegistryService();
+    service.projectNavigationIntentRevision = 0;
     service.projectLifecycle = new ProjectLifecycleGate();
     service.currentProjectPathSubject = new BehaviorSubject('/a');
     service.coderProjectsSubject = new BehaviorSubject([]);
@@ -362,7 +364,7 @@ describe('project lifecycle admission across sessions', () => {
       expect(await service.close()).toBeFalse();
       throw new Error('write failed');
     };
-    await expectAsync(bridge.execute({ operation: 'project_save', path: '/a' })).toBeRejectedWithError('write failed');
+    await expectAsync(bridge.executeAdmittedOperation({ operation: 'project_save', path: '/a' }, { version: 2, requestId: 'pub2-00000000-0000-4000-8000-000000000001', operation: 'project_save' })).toBeRejectedWithError('write failed');
     expect(registry.hasBlocking('/a')).toBeFalse();
   });
 
@@ -372,7 +374,7 @@ describe('project lifecycle admission across sessions', () => {
     const bridge: any = Object.create(BlocklyLiveOperationBridgeService.prototype);
     bridge.projectService = service; bridge.aiOperations = registry;
     bridge.executeOperation = jasmine.createSpy('operation');
-    const result = await bridge.execute({ operation: 'project_save', path: '/a' });
+    const result = await bridge.executeAdmittedOperation({ operation: 'project_save', path: '/a' }, { version: 2, requestId: 'pub2-00000000-0000-4000-8000-000000000001', operation: 'project_save' });
     expect(result.reason).toBe('project_lifecycle_busy');
     expect(bridge.executeOperation).not.toHaveBeenCalled();
     board.release();
@@ -439,7 +441,8 @@ describe('project lifecycle admission across sessions', () => {
         return { ready: true };
       };
       registry.setActive('chat', true, { projectPath: '/a' });
-      expect((await bridge.executeBoardSwitch({ boardName: target })).ok).toBeTrue();
+      expect((await bridge.executeBoardSwitch({ boardName: target,
+        saveRequest: boardPublicationRequest({ kind: 'board-switch', boardName: target }) })).ok).toBeTrue();
       expect(bridge.blocklyEditor.setAiWritingActive).not.toHaveBeenCalled();
       expect(registry.hasActive('/a')).toBeTrue();
       expect(registry.hasBlocking('/a')).toBeFalse();

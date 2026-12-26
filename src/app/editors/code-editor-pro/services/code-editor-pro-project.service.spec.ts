@@ -69,7 +69,7 @@ describe('CodeEditorProProjectService host paths', () => {
 
   it('rejects dirty Coder History buffers before reserving a new project', async () => {
     const previousPath = window['path'];
-    window['path'] = { relative: (from: string, to: string) => to.slice(from.length + 1) };
+    window['path'] = { relative: (from: string, to: string) => to.slice(from.length + 1), isAbsolute: value => value.startsWith('/') };
     bridge.captureCopy = jasmine.createSpy('capture');
     bridge.checkCopy = jasmine.createSpy('check').and.resolveTo();
     try {

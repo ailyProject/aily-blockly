@@ -178,8 +178,8 @@ class LibraryDependencies {
   beginEnvironmentAttempt(project, request, control) {
     return this.queue(project, root => this.locked(root, assertCurrent => {
       control?.assertActive();
-      if (request?.historyTracking === 'coder-install' && !isCoderProject(root))
-        throw fault('CODER_PROJECT_REQUIRED', 'A Coder project is required to record library install history.');
+      if (require('./library-environment-journal').isCoderHistoryRequest(request) && !isCoderProject(root))
+        throw fault('CODER_PROJECT_REQUIRED', 'A Coder project is required to record library dependency history.');
       this.environment.begin(root, request ? { ...request, operation: 'library-change' } : { operation: 'library-edit-session' },
         this.states.get(root), assertCurrent, control?.submission);
       return this.environment.beginAttempt(root, this.states.get(root), assertCurrent);

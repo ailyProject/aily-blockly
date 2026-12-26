@@ -242,7 +242,9 @@ test('Blockly local import persists the source mapping across undo, redo, replac
   await install(select('2.0.0')); // Same source path with updated package metadata.
   const replacement = select('3.0.0', '本地库 B');
   await install(replacement);
-  await sessions.run('mutate', root, { action: 'remove', packages: [name] });
+  const removal = await sessions.run('mutate', root, { action: 'remove', packages: [name] });
+  const { environment } = await sessions.run('observeEnvironment', root, { requestId: removal.environment.requestId });
+  assert.deepEqual(environment.removedModules, [`node_modules/${name}`]);
   assert.equal(api.read(root).ailyLocalLibrarySources?.[name], undefined);
   assert.equal(fs.existsSync(installed), false);
   await install(replacement);
@@ -527,6 +529,20 @@ test('Coder install receipt binds exact historic inputs and restores the npm tre
   const { environment: redone } = await sessions.run('configure', f.root, configureRequest(after));
   assert.equal(redone.current, true);
   assert.deepEqual(readInputs(), after);
+  assert.ok(f.installed().includes('test-c'));
+
+  const removeId = 'env1-' + randomUUID();
+  const remove = await sessions.run('begin', f.root, { requireClean: true,
+    originalRequest: { requestId: removeId, historyTracking: 'coder-remove' } });
+  await sessions.run('mutate', f.root, { action: 'remove', packages: ['test-c'] }, remove.transaction);
+  const { dependencyEnvironment: removed } = await sessions.run('end', f.root, undefined, remove.transaction);
+  assert.equal(removed.requestId, removeId);
+  assert.equal(removed.status, 'completed');
+  assert.equal(removed.current, true);
+  assert.deepEqual(removed.beforeHashes, inputHashes(after));
+  assert.deepEqual(removed.hashes, inputHashes(readInputs()));
+  assert.equal(f.installed().includes('test-c'), false);
+  await sessions.run('configure', f.root, configureRequest(after));
   assert.ok(f.installed().includes('test-c'));
 
   f.write(manifestName, { ...JSON.parse(after[manifestName]), type: 'blockly' });

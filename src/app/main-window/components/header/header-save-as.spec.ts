@@ -12,6 +12,7 @@ describe('Header project save as', () => {
     };
     window['ipcRenderer'] = { invoke: jasmine.createSpy('dialog').and.resolveTo('/aily Projects/Copy') };
     header = Object.create(HeaderComponent.prototype);
+    header.configService = { isCoderProduct: () => header.projectService.getProjectMode() === 'coder' };
     header.projectService = {
       currentProjectPath: '/aily Projects/My Project',
       currentPackageData: { name: 'my_project', path: '/legacy/default' },

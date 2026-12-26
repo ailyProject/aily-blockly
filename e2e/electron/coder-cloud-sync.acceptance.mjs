@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import http from 'node:http';
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { _electron } from 'playwright';
 import ts from 'typescript';
@@ -22,18 +22,21 @@ const stage = path.join(suite, 'app'), appdata = path.join(suite, 'appdata');
 const sevenZip = process.env.AILY_CLOUD_SAVE_7Z || path.join(root, 'child', process.platform === 'win32' ? 'windows/7za.exe' : 'macos/7zz');
 const devUrl = process.env.AILY_E2E_DEV_URL || 'http://localhost:4200';
 const evidence = { suite, mode: 'coder', scenarios: [], uploads: [], lists: [], downloads: [],
-  transport: 'actual Coder editor, save, 7z, import and HTTP client; cloud service responses intercepted' };
+  remoteWrites: 0, transport: 'actual Coder editor, save, 7z, import and HTTP client with an isolated loopback service' };
 const projects = new Map();
 let app, page, frame, catalog, failuresRemaining = 0, serial = 0;
 const log = (...values) => console.log(new Date().toISOString(), ...values);
 const json = async (file, value) => { await fs.mkdir(path.dirname(file), { recursive: true }); await fs.writeFile(file, JSON.stringify(value, null, 2)); };
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 
-async function routeCloud(route) {
-  const request = route.request(), url = new URL(request.url());
-  const reply = value => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(value) });
-  if (url.pathname.endsWith('/cloud/sync') && request.method() === 'POST') {
-    const form = await new Request(url, { method: 'POST', headers: await request.allHeaders(), body: request.postDataBuffer() }).formData();
+async function serveCloud(request, response) {
+  const url = new URL(request.url, 'http://127.0.0.1');
+  const reply = (value, status = 200) => {
+    response.writeHead(status, { 'content-type': 'application/json' });
+    response.end(JSON.stringify(value));
+  };
+  if (url.pathname.endsWith('/cloud/sync') && request.method === 'POST') {
+    const form = await new Request(url, { method: 'POST', headers: request.headers, body: request, duplex: 'half' }).formData();
     assert.equal(form.get('category'), 'coder');
     const metadata = JSON.parse(form.get('projectData')), pid = form.get('pid');
     assert.equal(metadata.type, 'coder');
@@ -49,33 +52,39 @@ async function routeCloud(route) {
     assert.ok(!entries.some(name => name.startsWith('.aily/') || name.startsWith('.build/')));
     const archivedSource = execFileSync(sevenZip, ['x', '-so', archivePath, 'sketch/src/main.cpp'], { encoding: 'utf8' });
     const item = { attempt: evidence.uploads.length + 1, pid, category: form.get('category'), metadata, archivePath, entries,
-      sourceHash: hash(archivedSource), sourceMarkers: [...archivedSource.matchAll(/CODER_[A-Z_]+/g)].map(match => match[0]), intercepted: true };
+      sourceHash: hash(archivedSource), sourceMarkers: [...archivedSource.matchAll(/CODER_[A-Z_]+/g)].map(match => match[0]), transport: 'loopback' };
     evidence.uploads.push(item);
-    if (failuresRemaining > 0) { failuresRemaining--; item.failed = true; return route.fulfill({ status: 503, contentType: 'application/json', body: '{"status":503,"messages":"controlled upload failure"}' }); }
+    if (failuresRemaining > 0) { failuresRemaining--; item.failed = true; return reply({ status: 503, messages: 'controlled upload failure' }, 503); }
     const id = pid || `coder-cloud-${++serial}`;
     if (pid) assert.ok(projects.has(pid), 'An update must retain an existing cloud ID');
-    projects.set(id, { metadata: { id, name: metadata.name, nickname: metadata.nickname, description: metadata.description || '',
+    projects.set(id, { metadata: { id, uuid: projects.get(id)?.metadata.uuid || randomUUID(),
+      owner_id: 'isolated-coder-user', archive_sha256: hash(archive), name: metadata.name, nickname: metadata.nickname, description: metadata.description || '',
       doc_url: '', tags: '[]', image_url: null, category: 'coder', updated_at: '2026-10-29T08:30:00Z', is_published: false }, archive });
     item.id = id;
     return reply({ status: 200, data: { id } });
   }
-  if (url.pathname.endsWith('/cloud/projects') && request.method() === 'GET') {
+  if (url.pathname.endsWith('/cloud/projects') && request.method === 'GET') {
     assert.equal(url.searchParams.get('category'), 'coder');
     evidence.lists.push(Object.fromEntries(url.searchParams));
     return reply({ status: 200, data: { list: [...projects.values()].map(value => value.metadata), total: projects.size } });
   }
-  const download = url.pathname.match(/\/cloud\/projects\/([^/]+)\/download$/);
+  const download = url.pathname.match(/\/cloud\/projects\/([^/]+)\/(archive|download)$/);
   if (download) {
-    const project = projects.get(download[1]); assert.ok(project);
-    evidence.downloads.push({ id: download[1], bytes: project.archive.length });
-    return route.fulfill({ status: 200, contentType: 'application/x-7z-compressed', body: project.archive });
+    const project = download[2] === 'archive'
+      ? [...projects.values()].find(p => p.metadata.uuid === download[1])
+      : projects.get(download[1]);
+    assert.ok(project);
+    const digest = hash(project.archive);
+    if (download[2] === 'archive') assert.equal(url.searchParams.get('expectedArchiveSha256'), digest);
+    evidence.downloads.push({ id: project.metadata.id, bytes: project.archive.length, sha256: digest, route: download[2] });
+    response.writeHead(200, { 'Content-Type': 'application/x-7z-compressed',
+      'X-Archive-Sha256': digest, 'X-Archive-Size': String(project.archive.length),
+      'Access-Control-Expose-Headers': 'X-Archive-Sha256, X-Archive-Size' });
+    return response.end(project.archive);
   }
   const detail = url.pathname.match(/\/cloud\/projects\/([^/]+)$/);
   if (detail) return reply({ status: 200, data: projects.get(detail[1])?.metadata });
-  if (['127.0.0.1', 'localhost'].includes(url.hostname)) return route.continue();
-  if (url.hostname === 'api.yiyu.pro' || url.hostname === 'api.aily.pro') return reply({ status: 200, data: { id: 'isolated-coder-user', nickname: 'Coder 云同步验证', groups: [] } });
-  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method())) return route.abort();
-  return route.continue();
+  return reply({ status: 404 }, 404);
 }
 
 async function selectProject(project) {
@@ -164,22 +173,38 @@ async function main() {
   await json(path.join(appRoot, 'package.json'), { name: 'isolated-coder-cloud', private: true, dependencies: { [editorManifest.name]: editorManifest.version } });
   await json(path.join(appRoot, 'subapp-index.json'), index);
   catalog = http.createServer((request, response) => {
-    response.setHeader('content-type', 'application/json'); response.setHeader('access-control-allow-origin', '*');
+    response.setHeader('access-control-allow-origin', new URL(devUrl).origin);
+    response.setHeader('access-control-allow-headers', request.headers['access-control-request-headers'] || 'Authorization, Content-Type');
+    if (request.method === 'OPTIONS') { response.writeHead(204); return response.end(); }
+    if (request.url.startsWith('/api/v1/cloud/')) {
+      return serveCloud(request, response).catch(error => {
+        evidence.protocolError = error.stack;
+        log('cloud fixture', error.message);
+        response.writeHead(500); response.end();
+      });
+    }
+    response.setHeader('content-type', 'application/json');
     response.end(JSON.stringify(request.url === '/subapp-index.json' ? index : { status: 200, data: { id: 'isolated-coder-user', nickname: 'Coder 验证', groups: [] } }));
   });
   await new Promise(resolve => catalog.listen(0, '127.0.0.1', resolve));
   const catalogUrl = `http://127.0.0.1:${catalog.address().port}`;
   const config = JSON.parse(await fs.readFile(path.join(stage, 'electron/config/config.json'), 'utf8'));
+  for (const region of Object.values(config.regions)) region.api_server = catalogUrl;
   Object.assign(config, { installed: 'true', onboardingCompleted: true, blocklyOnboardingCompleted: true, metricsEnabled: false,
     project_path: path.join(suite, 'projects'), theme: 'dark' });
   await json(path.join(stage, 'electron/config/config.json'), config);
   const profile = path.join(suite, 'profile'); await json(path.join(profile, 'config.json'), config);
+  await json(path.join(appdata, 'config.json'), config);
   await json(path.join(appdata, 'auth/coder.json'), { access_token: 'isolated-coder-cloud-test' });
   const { ELECTRON_RUN_AS_NODE, ...env } = process.env;
   app = await _electron.launch({ cwd: stage, args: [stage, '--serve', '--coder', '--user-data-dir=' + profile], timeout: 45000,
     env: { ...env, AILY_E2E: '1', AILY_APPDATA_PATH: appdata, AILY_DEV_RENDERER_URL: devUrl, AILY_BUILD_PRODUCT: 'coder',
       AILY_PRODUCT_ACCEPTANCE_ROOT: suite, AILY_SUBAPP_INSTALL_ROOT: appRoot, AILY_SUBAPP_INDEX_URL: catalogUrl + '/subapp-index.json' } });
-  await app.context().route('**/*', routeCloud); await app.firstWindow();
+  await app.context().route('**/*', route => {
+    const url = new URL(route.request().url());
+    return ['127.0.0.1', 'localhost'].includes(url.hostname) ? route.continue() : route.abort();
+  });
+  await app.firstWindow();
   for (let attempt = 0; attempt < 100 && !page; attempt++) {
     page = app.windows().find(candidate => candidate.url().startsWith(devUrl) && !candidate.url().includes('#/settings'));
     if (!page) await new Promise(resolve => setTimeout(resolve, 100));
@@ -201,12 +226,23 @@ async function main() {
   // extraction, copy, metadata update and project-open implementation run intact.
   await page.evaluate(seed => {
     const component = window.ng.getComponent(document.querySelector('app-cloud-space'));
-    const original = component.crossPlatformCmdService.copyItem.bind(component.crossPlatformCmdService);
-    component.crossPlatformCmdService.copyItem = async (...args) => {
-      const result = await original(...args), target = args[1];
-      window.fs.copySync(window.path.join(seed, 'node_modules'), window.path.join(target, 'node_modules'));
-      window.fs.copySync(window.path.join(seed, 'package-lock.json'), window.path.join(target, 'package-lock.json'));
-      return result;
+    const projects = component.projectService;
+    const open = component.cloudProjectOpen.open.bind(component.cloudProjectOpen);
+    component.cloudProjectOpen.open = async (...args) => {
+      try { return await open(...args); }
+      catch (error) {
+        window.__coderCloudOpenError = [error?.failure?.stage, error?.failure?.error?.message || error.message].join(' ');
+        throw error;
+      }
+    };
+    const original = projects.importProjectDirectory.bind(projects);
+    projects.importProjectDirectory = (...args) => {
+      const imported = original(...args);
+      if (args[2] === true) {
+        window.fs.copySync(window.path.join(seed, 'node_modules'), window.path.join(imported, 'node_modules'));
+        window.fs.copySync(window.path.join(seed, 'package-lock.json'), window.path.join(imported, 'package-lock.json'));
+      }
+      return imported;
     };
   }, seed);
   log('first cloud sync'); await edit('CODER_CREATE');
@@ -217,11 +253,17 @@ async function main() {
   assert.equal(projects.size, 1); evidence.scenarios.push({ name: 'update', id: cloudId });
   await page.locator('.ant-message').waitFor({ state: 'hidden', timeout: 10000 });
   log('download/open cloud copy');
+  const savedSource = await fs.readFile(path.join(source, 'sketch/src/main.cpp'));
   const card = page.locator('app-cloud-space .item').filter({ hasText: 'Coder 云同步回归' });
   await card.hover(); await card.locator('.btns button:has(i.fa-folder-open)').click({ timeout: 5000 });
-  await page.waitForFunction(source => window.ng.getComponent(document.querySelector('app-main-window')).projectService.currentProjectPath !== source, source, { timeout: 45000 });
+  await page.waitForFunction(source => {
+    if (window.__coderCloudOpenError) throw new Error(window.__coderCloudOpenError);
+    return window.ng.getComponent(document.querySelector('app-main-window')).projectService.currentProjectPath !== source;
+  }, source, { timeout: 45000 });
   const downloaded = await page.evaluate(() => window.ng.getComponent(document.querySelector('app-main-window')).projectService.currentProjectPath);
   await ready(downloaded);
+  assert.notEqual(downloaded, source);
+  assert.ok(downloaded.startsWith(suite + path.sep), 'Downloaded project must use the test profile');
   assert.equal(JSON.parse(await fs.readFile(path.join(downloaded, 'package.json'), 'utf8')).cloudId, cloudId);
   assert.ok((await fs.readFile(path.join(downloaded, 'sketch/src/main.cpp'), 'utf8')).includes('CODER_UPDATE'));
   assert.equal(await fs.readFile(path.join(downloaded, 'assets/中文资源.txt'), 'utf8'), 'Coder 资源\n');
@@ -242,14 +284,22 @@ async function main() {
   const legacyArchive = path.join(suite, 'legacy-coder.7z');
   await fs.writeFile(legacyArchive, projects.get(cloudId).archive);
   execFileSync(sevenZip, ['a', legacyArchive, 'project.abi', 'project.abs.map.json'], { cwd: source });
-  projects.set('legacy-coder', { metadata: { ...projects.get(cloudId).metadata, id: 'legacy-coder', name: 'legacy-coder', nickname: 'Coder 旧云包' },
-    archive: await fs.readFile(legacyArchive) });
+  const legacyBytes = await fs.readFile(legacyArchive);
+  projects.set('legacy-coder', { metadata: { ...projects.get(cloudId).metadata, id: 'legacy-coder', uuid: randomUUID(),
+    archive_sha256: hash(legacyBytes), name: 'legacy-coder', nickname: 'Coder 旧云包' }, archive: legacyBytes });
   await page.evaluate(async () => window.ng.getComponent(document.querySelector('app-cloud-space')).getCloudProjects());
   const legacyCard = page.locator('app-cloud-space .item').filter({ hasText: 'Coder 旧云包' });
   await legacyCard.hover(); await legacyCard.locator('.btns button:has(i.fa-folder-open)').click({ timeout: 5000 });
-  await page.waitForFunction(previous => window.ng.getComponent(document.querySelector('app-main-window')).projectService.currentProjectPath !== previous, downloaded, { timeout: 45000 });
+  await page.waitForFunction(previous => {
+    if (window.__coderCloudOpenError) throw new Error(window.__coderCloudOpenError);
+    return window.ng.getComponent(document.querySelector('app-main-window')).projectService.currentProjectPath !== previous;
+  }, downloaded, { timeout: 45000 });
   const legacy = await page.evaluate(() => window.ng.getComponent(document.querySelector('app-main-window')).projectService.currentProjectPath);
   await ready(legacy);
+  assert.notEqual(legacy, downloaded);
+  assert.notEqual(legacy, source);
+  assert.ok(legacy.startsWith(suite + path.sep));
+  assert.deepEqual(await fs.readFile(path.join(source, 'sketch/src/main.cpp')), savedSource);
   await assert.rejects(fs.stat(path.join(legacy, '.cloud-import-backup')), { code: 'ENOENT' });
   await edit('CODER_LEGACY'); await sync(legacy, 'legacy-coder', 'CODER_LEGACY');
   assert.deepEqual(await fs.readFile(path.join(legacy, 'project.abs.map.json')), localMirrors[2]);
@@ -257,6 +307,7 @@ async function main() {
   assert.deepEqual(await Promise.all(['project.abi', 'project.abs', 'project.abs.map.json'].map(file => fs.readFile(path.join(source, file)))), localMirrors);
   assert.ok(evidence.lists.length >= 1); assert.equal(evidence.downloads.length, 2);
   await page.screenshot({ path: path.join(output, 'coder-cloud-complete.png') });
+  assert.equal(evidence.protocolError, undefined);
   evidence.ok = true; log('PASS', output);
 }
 

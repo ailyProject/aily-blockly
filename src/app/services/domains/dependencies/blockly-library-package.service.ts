@@ -1,5 +1,6 @@
 import { Injectable } from '@angular/core';
 import { parse as parseJavaScript } from 'acorn';
+import { valid } from 'semver';
 import { ElectronService } from '@core/platform/public-api';
 import { AILY_LOCAL_LIBRARY_SOURCES_KEY } from './local-library-sync.service';
 import {
@@ -177,14 +178,16 @@ export class BlocklyLibraryPackageService {
     };
   }
 
-  async scanInstalledLibraries(projectPath: string): Promise<BlocklyInstalledLibraryPackage[]> {
+  async scanInstalledLibraries(projectPath: string, pending = false): Promise<BlocklyInstalledLibraryPackage[]> {
     const nodeModulesPath = this.electronService.pathJoin(projectPath, 'node_modules');
     if (!this.pathExists(nodeModulesPath)) {
       return [];
     }
 
     const libraries = new Map<string, BlocklyInstalledLibraryPackage>();
-    for (const packageName of this.getDeclaredLibraryPackageNames(projectPath)) {
+    const declared = this.getDeclaredLibraryPackageNames(projectPath);
+    const locked = pending ? undefined : this.currentInstalledPackages(projectPath);
+    for (const packageName of declared) {
       const packageInfo = this.scanSingleLibraryPackage(
         this.getPackagePath(projectPath, packageName),
         packageName,
@@ -204,6 +207,9 @@ export class BlocklyLibraryPackageService {
           }
 
           const packageName = `${scope}/${dirName}`;
+          // A settled npm lock includes hoisted/transitive entries. A directory
+          // outside that graph is not sufficient to re-register a removed library.
+          if (locked && !locked.has(packageName) && !isAilyCoreLibraryPackageName(packageName)) continue;
           if (libraries.has(packageName)) {
             continue;
           }
@@ -245,7 +251,7 @@ export class BlocklyLibraryPackageService {
     };
   }
 
-  validateLibraryPackage(snapshot: BlocklyLibraryPackageSnapshot, expectedPackageName?: string): BlocklyLibraryDiagnostics {
+  validateLibraryPackage(snapshot: BlocklyLibraryPackageSnapshot, expectedPackageName?: string, registrations?: Set<string>): BlocklyLibraryDiagnostics {
     const errors = [...snapshot.readErrors];
     const warnings: string[] = [];
 
@@ -266,7 +272,7 @@ export class BlocklyLibraryPackageService {
       this.validateToolboxJson(snapshot.toolboxJson, snapshot.paths.toolboxJson, errors, warnings);
     }
 
-    this.checkRequiredGeneratorFile(snapshot.paths.generatorJs, errors);
+    this.checkRequiredGeneratorFile(snapshot.paths.generatorJs, errors, registrations);
 
     return {
       valid: errors.length === 0,
@@ -329,6 +335,37 @@ export class BlocklyLibraryPackageService {
       return `${filePath}:${Number(stat?.mtimeMs) || 0}:${Number(stat?.size) || 0}`;
     } catch (error) {
       return `${filePath}:stat-error:${this.formatError(error)}`;
+    }
+  }
+
+  private currentInstalledPackages(projectPath: string): Set<string> | undefined {
+    const lockPath = this.electronService.pathJoin(projectPath, 'package-lock.json');
+    if (!this.pathExists(lockPath)) return;
+    try {
+      const manifest = this.readJsonFile(this.electronService.pathJoin(projectPath, 'package.json'), 'package.json');
+      const lock = this.readJsonFile(lockPath, 'package-lock.json');
+      const root = lock?.packages?.[''];
+      if (![2, 3].includes(lock?.lockfileVersion) || !this.isPlainObject(root) || !this.isPlainObject(manifest)) return;
+      const declared = new Set<string>();
+      for (const field of [...PACKAGE_SCAN_DEPENDENCY_FIELDS, 'peerDependencies']) {
+        const expected = manifest[field] ?? {}, actual = root[field] ?? {};
+        if (!this.isPlainObject(expected) || !this.isPlainObject(actual) ||
+          Object.keys(expected).length !== Object.keys(actual).length) return;
+        for (const [name, spec] of Object.entries(expected)) {
+          if (typeof spec !== 'string' || actual[name] !== spec) return;
+          declared.add(name);
+        }
+      }
+      // Old hand-assembled projects and incomplete/stale locks keep directory discovery.
+      if (!declared.size || Object.keys(root['dependencies'] ?? {}).some(name => !lock.packages['node_modules/' + name])) return;
+      for (const [file, record] of Object.entries<any>(lock.packages)) {
+        if (file.startsWith('node_modules/') && this.isPlainObject(record) && !record['extraneous'])
+          declared.add(file.slice('node_modules/'.length));
+      }
+      for (const name of Object.keys(manifest[AILY_LOCAL_LIBRARY_SOURCES_KEY] ?? {})) declared.add(name);
+      return declared;
+    } catch {
+      return undefined;
     }
   }
 
@@ -409,7 +446,9 @@ export class BlocklyLibraryPackageService {
     }
 
     try {
-      return this.readJsonFile(filePath, fileName);
+      const document = this.readJsonFile(filePath, fileName);
+      if (document === null) errors.push(`${fileName} 不合规: 内容不能为 null (${filePath})`);
+      return document;
     } catch (error) {
       errors.push(`${fileName} 不合规: ${this.formatError(error)}`);
       return null;
@@ -997,7 +1036,21 @@ export class BlocklyLibraryPackageService {
     }
   }
 
-  private checkRequiredGeneratorFile(filePath: string, errors: string[]) {
+  validateLocalImport(folder: string, expectedName?: string): { name: string; types: Set<string> } {
+    const snapshot = this.readLibraryPackageByRef({ path: folder, name: expectedName ?? '' });
+    const types = new Set<string>();
+    const { errors } = this.validateLibraryPackage(snapshot, expectedName, types);
+    const name = snapshot.packageJson?.name;
+    if (typeof name !== 'string' || !AILY_PACKAGE_SCOPES.some(scope => name.startsWith(scope + '/')
+      && /^lib-[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name.slice(scope.length + 1))))
+      errors.push('package.json 的库名不符合规范。');
+    if (!valid(snapshot.packageJson?.version)) errors.push('package.json 需要有效的版本号。');
+    if (errors.length) throw Object.assign(new Error(errors.join('\n')), { code: 'BLOCKLY_LIBRARY_IMPORT_INVALID' });
+    for (const block of snapshot.blockJson) types.add(block.type);
+    return { name, types };
+  }
+
+  private checkRequiredGeneratorFile(filePath: string, errors: string[], registrations?: Set<string>) {
     if (!this.electronService.exists(filePath)) {
       errors.push(`generator.js 不合规: 文件不存在 (${filePath})`);
       return;
@@ -1005,7 +1058,7 @@ export class BlocklyLibraryPackageService {
 
     try {
       const generatorSource = this.electronService.readFile(filePath);
-      const syntaxError = this.getJavaScriptSyntaxError(generatorSource);
+      const syntaxError = this.getJavaScriptSyntaxError(generatorSource, registrations);
       if (syntaxError) {
         errors.push(`generator.js 不合规: JS 语法错误 (${filePath})，${syntaxError}`);
       }
@@ -1014,13 +1067,30 @@ export class BlocklyLibraryPackageService {
     }
   }
 
-  private getJavaScriptSyntaxError(source: string): string | null {
+  private getJavaScriptSyntaxError(source: string, registrations?: Set<string>): string | null {
     try {
-      parseJavaScript(source, {
+      const program = parseJavaScript(source, {
         ecmaVersion: 'latest',
         sourceType: 'script',
         allowHashBang: true,
       });
+      if (registrations) {
+        // Only inspect static writes. Reading a foreign type (e.g. a shadow or
+        // a generator delegation) is not a new registration. Never run the file.
+        const key = (node: any) => node?.type !== 'MemberExpression' ? undefined
+          : node.computed ? node.property?.value : node.property?.name;
+        const visit = (node: any) => {
+          if (!node || typeof node !== 'object') return;
+          const left = node.type === 'AssignmentExpression' ? node.left : undefined;
+          if (['forBlock', 'Blocks'].includes(key(left?.object)) && typeof key(left) === 'string')
+            registrations.add(key(left));
+          for (const value of Object.values(node)) {
+            if (Array.isArray(value)) value.forEach(visit);
+            else if (value && typeof value === 'object') visit(value);
+          }
+        };
+        visit(program);
+      }
       return null;
     } catch (error) {
       return this.formatError(error);

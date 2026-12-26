@@ -109,6 +109,9 @@ for (const mode of ['blockly', 'coder'] as const) {
       const app = new SaveAsApp(mode, info);
       try {
         await app.start(true); const baseline = app.snapshot(); const chat = await app.chat();
+        const viewLock = path.join(app.source, '.aily', 'project-open.lock');
+        const previousOwner = mode === 'coder' ? fs.readFileSync(viewLock, 'utf8') : undefined;
+        const previousPid = app.app.process().pid;
         const marker = 'HOLD_GENERATION_2 请保持生成以验证选择目录期间启动 AI';
         const target = info.outputPath('workspace', 'AI 完成后副本');
         const assertSourceChat = async () => {
@@ -119,8 +122,14 @@ for (const mode of ['blockly', 'coder'] as const) {
         const assertEmptyCopyChat = async () => {
           const frame = await app.chatFrame();
           await expect(frame.locator('.chat-pane-header')).not.toHaveAttribute('data-session-id', /.+/);
-          await expect(frame.locator('.session-list-empty:visible').first()).toBeVisible();
-          await expect(frame.locator('.session-list-item:visible')).toHaveCount(0);
+          // Empty projects show the welcome screen. The session list is mounted
+          // only when there is history, so check persisted sessions as well.
+          expect(app.active()).toBe(target);
+          await expect.poll(async () => {
+            const { sessions } = await app.inspector(frame)('session.list');
+            return sessions.filter((session: any) => path.resolve(session.cwd) === target);
+          }).toEqual([]);
+          await expect(frame.locator('.session-list-item')).toHaveCount(0);
           await expect(frame.getByText(marker, { exact: true })).toHaveCount(0);
         };
         const busy = async () => {
@@ -166,7 +175,7 @@ for (const mode of ['blockly', 'coder'] as const) {
           await app.open(target); await assertEmptyCopyChat();
         });
         await test.step('重启后副本会话列表为空，原项目读回原会话', async () => {
-          const lock = path.join(app.source, '.aily', 'project-open.lock');
+          const lock = viewLock;
           const staleOwner = '{incomplete';
           await app.restart(mode === 'coder' ? () => {
             expect(fs.existsSync(lock)).toBe(false);
@@ -176,38 +185,31 @@ for (const mode of ['blockly', 'coder'] as const) {
           if (app.active() !== target) await app.open(target);
           await assertEmptyCopyChat();
           if (mode === 'coder') {
-            await test.step('旧锁提示可复制或解锁，解锁后打开原路径及原会话', async () => {
-              const modal = app.page.locator('.project-lock-conflict-modal');
-              const recover = modal.getByRole('button', { name: '解锁并打开原项目', exact: true });
-              const copy = modal.getByRole('button', { name: '作为副本打开', exact: true });
+            await test.step('未知锁阻止打开，原件、当前副本和锁标记保持不变', async () => {
               await app.chooseOpen(app.source);
-              await expect(modal).toBeVisible();
-              await expect(recover).toBeVisible();
-              const [recoverBox, copyBox] = await Promise.all([recover.boundingBox(), copy.boundingBox()]);
-              expect(recoverBox!.x + recoverBox!.width).toBeLessThan(copyBox!.x);
-              await app.page.screenshot({ path: info.outputPath('project-lock-choice.png') });
-              await modal.getByRole('button', { name: '取消', exact: true }).click();
-              await expect(modal).toBeHidden();
+              await expect(app.page.locator('.ant-message').getByText('无法确认旧项目锁的归属。', { exact: true })).toBeVisible();
+              await expect(app.page.locator('.project-lock-conflict-modal')).toHaveCount(0);
+              await expect(app.page.getByRole('button', { name: '解锁并打开原项目' })).toHaveCount(0);
               expect(app.active()).toBe(target);
               expect(fs.readFileSync(lock, 'utf8')).toBe(staleOwner);
-
-              await app.chooseOpen(app.source);
-              await copy.click();
-              const imported = await until(() => {
-                const active = app.active();
-                return active && path.basename(active).startsWith(`${path.basename(app.source)}_`) && active;
-              }, '打开旧锁项目副本', 120_000);
-              await app.coder();
-              expect(fs.readFileSync(lock, 'utf8')).toBe(staleOwner);
-              await assertEmptyCopyChat();
-
-              await app.chooseOpen(app.source);
-              await recover.click();
-              await expect.poll(() => app.active(), { timeout: 120_000 }).toBe(app.source);
-              await app.coder();
-              expect(JSON.parse(fs.readFileSync(lock, 'utf8'))).toMatchObject({ pid: app.app.process().pid });
               app.assertSnapshot(baseline);
-              app.evidence['lockRecovery'] = { imported, original: app.source, originalOwnerReopened: true };
+              await app.page.screenshot({ path: info.outputPath('project-lock-denied.png') });
+              await assertEmptyCopyChat();
+            });
+            await test.step('上一个应用已经退出，重新获取原生锁并恢复原件会话', async () => {
+              // Replace only our synthetic malformed fixture with bytes issued
+              // by the first real Electron process, whose native guard is gone.
+              expect(fs.readFileSync(lock, 'utf8')).toBe(staleOwner);
+              const retired = JSON.parse(previousOwner!);
+              expect(retired).toMatchObject({ pid: previousPid, viewToken: expect.any(String) });
+              expect(previousPid).not.toBe(app.app.process().pid);
+              fs.writeFileSync(lock, previousOwner!);
+              await app.open(app.source);
+              const acquired = JSON.parse(fs.readFileSync(lock, 'utf8'));
+              expect(acquired).toMatchObject({ pid: app.app.process().pid, viewToken: expect.any(String) });
+              expect(acquired.viewToken).not.toBe(retired.viewToken);
+              app.assertSnapshot(baseline);
+              app.evidence['lockRecovery'] = { unknownDenied: true, sourceRetained: true, retiredNativeOwnerReopened: true };
             });
           } else await app.open(app.source);
           await assertSourceChat();

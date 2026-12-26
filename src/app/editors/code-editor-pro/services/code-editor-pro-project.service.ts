@@ -200,7 +200,19 @@ export class CodeEditorProProjectService {
     const bridge = this.persistenceBridges.get(this.key(path))?.bridge;
     if (!bridge?.captureCopy || !bridge.checkCopy) throw new Error('另存为需要更新后的 Coder 编辑器，请更新编辑器后重试。');
     const captured = await bridge.captureCopy();
-    const dirtyHistory = captured.files.find(file => {
+    const paths = window['path'];
+    const inside = (value: string) => !!value && !paths.isAbsolute(value) && value !== '..' && !/^\.\.[/\\]/.test(value);
+    let coderManifestText: string | undefined;
+    const files = captured.files.filter(file => {
+      const relative = paths.relative(path, file.path);
+      if (!inside(relative)) throw new Error(`未保存文件不在当前项目内，请先处理该文件：${file.path}`);
+      if (relative.toLowerCase() !== 'package.json') return true;
+      if (coderManifestText !== undefined) throw new Error('存在多个未保存的项目清单，请先处理 package.json。');
+      try { coderManifestText = new TextDecoder('utf-8', { fatal: true }).decode(file.bytes); }
+      catch { throw new Error('请将项目 package.json 转换为 UTF-8 后再另存为。'); }
+      return false;
+    });
+    const dirtyHistory = files.find(file => {
       const relative = window['path'].relative(path, file.path).replaceAll('\\', '/').toLowerCase();
       return relative === '.workspace-history' || relative.startsWith('.workspace-history/')
         || relative === '.aily/workspace-mode.json'
@@ -213,15 +225,13 @@ export class CodeEditorProProjectService {
     };
     await assertCurrent();
     return {
-      assertCurrent, release: () => undefined,
+      coderManifestText, assertCurrent, release: () => undefined,
       complete: async () => { await bridge.completeCopy?.(captured.token); },
       write: async target => {
-        const paths = window['path'], fs = window['fs'];
+        const fs = window['fs'];
         const root = await fs.realpathAsync(target);
-        for (const file of captured.files) {
+        for (const file of files) {
           const relative = paths.relative(path, file.path);
-          const inside = (value: string) => !!value && !paths.isAbsolute(value) && value !== '..' && !/^\.\.[/\\]/.test(value);
-          if (!inside(relative)) throw new Error(`未保存文件不在当前项目内，请先处理该文件：${file.path}`);
           const destination = paths.join(target, relative);
           // cp preserves symlinks. Never follow one back into A while applying dirty buffers.
           const physical = fs.existsSync(destination) ? await fs.realpathAsync(destination)

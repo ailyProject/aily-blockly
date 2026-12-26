@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url';
 
 const [agentRoot, project, operation, inputJson] = process.argv.slice(2);
 const input = JSON.parse(inputJson);
-const dist = path.join(agentRoot, 'packages/aily-agent/dist');
+const dist = path.join(agentRoot, path.basename(agentRoot) === 'aily-agent' ? 'dist' : 'packages/aily-agent/dist');
 const load = modulePath => import(pathToFileURL(path.join(dist, `${modulePath}.js`)).href);
 const [
   { WorkspaceHistoryRuntime },
@@ -26,16 +26,17 @@ try {
   if (operation === 'publish') {
     await history.begin(undefined);
     assert.equal(history.executionMode, 'project-v1');
-    const install = await history.withCoderDependencyInstall(() => subappAgentCall({
+    assert.ok(['install', 'remove'].includes(input.action));
+    const change = await history.withCoderDependencyChange(() => subappAgentCall({
       toolId: 'aily-coder-editor',
-      tool: 'coder_library_install',
+      tool: `coder_library_${input.action}`,
       params: { libraryRef: input.libraryRef, version: '1.0.0' },
       sessionId: 'coder-save-e2e',
       requestId: randomUUID(),
       context: { workspaceRoot: project, developmentMode: 'coder' },
     }));
-    assert.equal(install.ok, true, JSON.stringify(install));
-    assert.notEqual(install.result?.dependencyHistory?.status, 'unavailable', 'Host did not provide the Coder dependency receipt');
+    assert.equal(change.ok, true, JSON.stringify(change));
+    assert.notEqual(change.result?.dependencyHistory?.status, 'unavailable', 'Host did not provide the Coder dependency receipt');
     const files = createWorkspaceFileOperations(project, history, { allowsApprovedExternalPath: () => false });
     await files.write.writeFile(input.source, input.code);
     result = await history.finalize();

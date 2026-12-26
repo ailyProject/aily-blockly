@@ -2146,6 +2146,20 @@ export class BlocklyService {
     this.loadFailedLibraryToolbox(snapshot, snapshot.ref.name, libraryPath, !!localPath);
   }
 
+  validateLocalLibraryImport(folder: string, expectedName?: string): string {
+    const { name, types } = this.blocklyLibraryPackageService.validateLocalImport(folder, expectedName);
+    const generators = getActiveProjectGenerator()?.forBlock;
+    for (const type of types) {
+      const owner = this.blockTypeToLibMap.get(type)?.name;
+      if (owner === name) continue;
+      if (owner || Object.hasOwn(Blockly.Blocks, type) || (generators && Object.hasOwn(generators, type))) {
+        throw Object.assign(new Error(`积木类型 ${type} 已由 ${owner || 'Blockly'} 注册，无法导入 ${name}。`),
+          { code: 'BLOCKLY_LIBRARY_TYPE_CONFLICT' });
+      }
+    }
+    return name;
+  }
+
   private checkLibraryIntegrity(
     snapshot: BlocklyLibraryPackageSnapshot,
     expectedPackageName?: string,

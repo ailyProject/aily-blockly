@@ -19,6 +19,26 @@ let app, page;
 const log = (...values) => console.log(new Date().toISOString(), ...values);
 const digest = value => createHash('sha256').update(value).digest('hex');
 
+async function savedProgramState(project) {
+  const state = {};
+  for (const name of ['project.abi', 'project.abs', 'project.abs.map.json', '.aily/abs-sync/native-project.json']) {
+    try { state[name] = await fs.readFile(path.join(project, name)); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; state[name] = null; }
+  }
+  const native = state['.aily/abs-sync/native-project.json'];
+  if (native) {
+    const head = JSON.parse(native);
+    assert.equal(head.kind, 'native-project');
+    assert.equal(head.abiSaved, true);
+    assert.equal(head.abiHash, 'sha256:' + digest(state['project.abi']));
+    assert.ok(head.generation && head.requestId);
+  } else {
+    assert.ok(state['project.abs'] && state['project.abs.map.json'], 'Saved program metadata is missing');
+    assert.equal(JSON.parse(state['project.abs.map.json']).scope.projectKey, project);
+  }
+  return state;
+}
+
 async function selectProject(project) {
   await page.evaluate(target => {
     const service = window.ng.getComponent(document.querySelector('app-main-window')).projectService;
@@ -97,11 +117,17 @@ async function editSyncReopen(project, value, name) {
   await page.evaluate(value => {
     window.Blockly.getMainWorkspace().getBlocksByType('math_number', false)[0].setFieldValue(String(value), 'NUM');
   }, value);
+  const before = evidence.remoteWrites.length;
   await page.locator('.sync-btn').click({ timeout: 5000 });
-  await page.waitForFunction(() => !window.ng.getComponent(document.querySelector('app-cloud-space')).isSyncing
-    && document.body.innerText.includes('同步成功'), undefined, { timeout: 30000 });
+  await page.waitForFunction(({ project, id }) => {
+    const component = window.ng.getComponent(document.querySelector('app-cloud-space'));
+    const error = document.querySelector('.ant-message-error')?.textContent;
+    if (error) throw new Error(error);
+    return !component.isSyncing && JSON.parse(window.fs.readFileSync(window.path.join(project, 'package.json'), 'utf8')).cloudId === id;
+  }, { project, id: 'isolated-cloud-' + (before + 1) }, { timeout: 30000 });
+  assert.equal(evidence.remoteWrites.length, before + 1);
   await inspectDocument(project, value);
-  assert.ok(await fs.stat(path.join(project, 'project.abs.map.json')));
+  await savedProgramState(project);
   await page.screenshot({ path: path.join(output, `${name}-saved.png`) });
   const away = path.join(suite, `away-${name}`);
   await fs.mkdir(away);
@@ -149,8 +175,16 @@ async function main() {
   await page.route('**/*', async route => {
     const request = route.request(), url = request.url();
     if (request.method() === 'POST' && url.includes('/cloud/sync')) {
-      evidence.remoteWrites.push({ intercepted: true, method: request.method(), url });
-      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: 200, data: { id: 'isolated-cloud-id' } }) });
+      const form = await new Request(url, { method: 'POST', headers: await request.allHeaders(), body: request.postDataBuffer() }).formData();
+      assert.equal(form.get('category'), 'blockly');
+      const contents = Buffer.from(await form.get('archive').arrayBuffer());
+      const archivePath = path.join(suite, `upload-${evidence.remoteWrites.length + 1}.7z`);
+      await fs.writeFile(archivePath, contents);
+      const abi = execFileSync(sevenZip, ['x', '-so', archivePath, 'project.abi']);
+      assert.deepEqual(abi, await fs.readFile(path.join(await page.evaluate(() =>
+        window.ng.getComponent(document.querySelector('app-main-window')).projectService.currentProjectPath), 'project.abi')));
+      evidence.remoteWrites.push({ intercepted: true, method: request.method(), path: new URL(url).pathname, abiSha256: digest(abi) });
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: 200, data: { id: 'isolated-cloud-' + evidence.remoteWrites.length } }) });
     } else if (request.method() === 'GET' && /\/cloud\/projects\?/.test(url)) {
       await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: 200, data: { list: [], total: 0 } }) });
     } else if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method()) && !url.startsWith(devUrl)) {
@@ -173,26 +207,44 @@ async function main() {
     main.uiService.openToolList.push('cloud-space'); main.showRbox = true; main.cd.detectChanges();
   });
   await page.locator('app-cloud-space').waitFor();
-  const mirrorsBefore = await Promise.all(['project.abs', 'project.abs.map.json'].map(file => fs.readFile(path.join(source, file))));
+  // The isolated profile has no real user. Exercise the real scoped sync branch
+  // with the same local identity for both uploads and intercept all cloud writes.
+  await page.evaluate(() => {
+    const component = window.ng.getComponent(document.querySelector('app-cloud-space'));
+    component.authService.setCurrentUserInfo({ id: 'isolated-blockly-user', nickname: 'Blockly 验证', groups: [] });
+  });
+  const mirrorsBefore = await savedProgramState(source);
+  await inspectDocument(source);
   const archive = await packageProject(source); assert.ok(archive);
   const entries = archivePaths(archive);
   assert.ok(entries.includes('project.abi')); assert.ok(entries.some(name => name.startsWith('assets/project-data/')));
   assert.ok(entries.includes('local-libraries/cloud-test-driver/driver.h'));
   assert.ok(!entries.includes('project.abs') && !entries.includes('project.abs.map.json'));
   assert.ok(!entries.some(name => name.startsWith('.aily/')));
-  const mirrorsAfter = await Promise.all(['project.abs', 'project.abs.map.json'].map(file => fs.readFile(path.join(source, file))));
-  assert.deepEqual(mirrorsAfter, mirrorsBefore, 'Packaging must leave local ABS and map intact');
+  const mirrorsAfter = await savedProgramState(source);
+  assert.deepEqual(mirrorsAfter, mirrorsBefore, 'Packaging must not rewrite the saved ABI, its native head or local drafts');
+  await inspectDocument(source);
   evidence.archiveEntries = entries;
   const downloaded = path.join(suite, 'new-download');
   await importDownload(await extract(archive), downloaded);
   log('new package edit/save/reopen'); await editSyncReopen(downloaded, 1200, 'new-cloud-package');
   const legacyArchive = path.join(suite, 'legacy.7z');
-  execFileSync(sevenZip, ['a', '-t7z', legacyArchive, 'package.json', 'project.abi', 'project.abs.map.json', 'assets', 'local-libraries'], { cwd: source });
+  // Reproduce the orphaned source map carried by older cloud archives. Do
+  // not create a legacy sidecar in or otherwise modify the native project.
+  const legacyMap = process.env.AILY_CLOUD_SAVE_LEGACY_MAP || path.join(seed, 'project.abs.map.json');
+  const originalMap = await fs.readFile(legacyMap);
+  assert.ok(JSON.parse(originalMap).scope?.projectKey, 'Supply a saved legacy Blockly project map');
+  const legacyRoot = path.join(suite, 'legacy-source');
+  await fs.mkdir(legacyRoot);
+  for (const name of ['package.json', 'project.abi', 'assets', 'local-libraries'])
+    await fs.cp(path.join(source, name), path.join(legacyRoot, name), { recursive: true });
+  await fs.writeFile(path.join(legacyRoot, 'project.abs.map.json'), originalMap);
+  execFileSync(sevenZip, ['a', '-t7z', legacyArchive, 'package.json', 'project.abi', 'project.abs.map.json', 'assets', 'local-libraries'], { cwd: legacyRoot });
   const extracted = await extract(legacyArchive);
   const old = path.join(suite, 'legacy-download'); await importDownload(extracted, old);
   const backups = await fs.readdir(path.join(old, '.cloud-import-backup'));
   assert.equal(backups.length, 1);
-  assert.deepEqual(await fs.readFile(path.join(old, '.cloud-import-backup', backups[0])), mirrorsBefore[1]);
+  assert.deepEqual(await fs.readFile(path.join(old, '.cloud-import-backup', backups[0])), originalMap);
   await assert.rejects(fs.stat(path.join(old, 'project.abs.map.json')), { code: 'ENOENT' });
   log('legacy package edit/save/reopen'); await editSyncReopen(old, 1400, 'legacy-cloud-package');
   const coder = path.join(suite, 'coder'); await fs.mkdir(path.join(coder, 'sketch'), { recursive: true });

@@ -83,6 +83,43 @@ describe('board cloud support and local fallback', () => {
     expect(window['cloudBuild'].boardSupport.calls.mostRecent().args[0].boardVersion).toBe('3.2.2');
   });
 
+  it('shares the preflight response only within one build on the same installed board', async () => {
+    const session = project.getProjectDependencySession('/project');
+    const unsupported = jasmine.objectContaining({ code: 'CLOUD_BOARD_UNSUPPORTED' });
+    const first = project.beginBuildBackendOperation('/project');
+    try {
+      await expectAsync(project.resolveCompileBackend(session)).toBeRejectedWith(unsupported);
+      await expectAsync(project.resolveCompileBackend(session, true)).toBeRejectedWith(unsupported);
+      expect(window['cloudBuild'].boardSupport).toHaveBeenCalledTimes(1);
+      files.set(`/project/node_modules/${boardModule}/package.json`, JSON.stringify({ name: boardModule, version: '3.2.2' }));
+      await expectAsync(project.resolveCompileBackend(session, true)).toBeRejectedWith(unsupported);
+      expect(window['cloudBuild'].boardSupport).toHaveBeenCalledTimes(2);
+    } finally { first.release(); }
+
+    support.supported = true;
+    const next = project.beginBuildBackendOperation('/project');
+    try {
+      const lookups = [project.resolveCompileBackend(session, true), project.resolveCompileBackend(session, true)];
+      expect(await Promise.all(lookups)).toEqual(['cloud', 'cloud']);
+      expect(window['cloudBuild'].boardSupport).toHaveBeenCalledTimes(3);
+    } finally { next.release(); }
+  });
+
+  it('retries failed transport and offline observations without caching either for the build', async () => {
+    const session = project.getProjectDependencySession('/project');
+    const operation = project.beginBuildBackendOperation('/project');
+    try {
+      const lookup = window['cloudBuild'].boardSupport;
+      lookup.and.rejectWith(Object.assign(new Error('gateway failed'), { code: 'GATEWAY_TIMEOUT' }));
+      await expectAsync(project.resolveCompileBackend(session, true)).toBeRejectedWith(jasmine.objectContaining({ code: 'GATEWAY_TIMEOUT' }));
+      lookup.and.resolveTo({ ...support, reason: 'offline' });
+      await expectAsync(project.resolveCompileBackend(session, true)).toBeRejectedWith(jasmine.objectContaining({ code: 'CLOUD_BOARD_OFFLINE' }));
+      lookup.and.resolveTo({ ...support, supported: true });
+      expect(await project.resolveCompileBackend(session, true)).toBe('cloud');
+      expect(lookup).toHaveBeenCalledTimes(3);
+    } finally { operation.release(); }
+  });
+
   it('does not apply a late support response after a project switch', async () => {
     window['cloudBuild'].boardSupport.and.callFake(async () => {
       project.currentProjectPathSubject.value = '/other';

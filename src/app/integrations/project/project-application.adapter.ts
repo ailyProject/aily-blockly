@@ -376,11 +376,11 @@ export class ProjectApplicationAdapter implements ProjectApplicationPort {
       && this.blocklyEditorProjectService.hasLibraryRuntimeRecovery();
   }
 
-  recoverBlocklyRuntimeInPlace(path: string, signal?: AbortSignal) {
+  recoverBlocklyRuntimeInPlace(path: string, signal?: AbortSignal, restoration?: 'dependencies-restored') {
     if (!this.isSameProjectPath(path, this.blocklyEditorProjectService.currentProjectPath)) {
       return Promise.resolve({ ready: false, code: 'PROJECT_RECOVERY_CONTEXT_STALE', message: 'The selected project changed.' });
     }
-    return this.blocklyEditorProjectService.recoverRuntimeInPlace(signal);
+    return this.blocklyEditorProjectService.recoverRuntimeInPlace(signal, restoration);
   }
 
   async acknowledgeBlocklyRecoveryDiscard(path: string): Promise<void> {
