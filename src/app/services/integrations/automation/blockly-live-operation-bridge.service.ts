@@ -2744,6 +2744,20 @@ export class BlocklyLiveOperationBridgeService {
       ...(failure.projectSaved ? { recovery: 'The project source is saved; the reported generated-output or dependency stage remains incomplete. Continue recovery in this same project and observe the original save/build request when its result is uncertain. Keep the candidate and ownership records; do not create or ask the user to open another project.' } : {}) };
   }
 
+  private async getCoderOpenStatus(project: string, opened: boolean): Promise<{
+    project: string; state: string; ready: boolean; error?: string;
+  }> {
+    // A retained tab keeps its save state. Only the active tab's editor can confirm an open.
+    const inactive = { project, state: 'default', ready: false };
+    const registered = opened ? this.registeredCoderProjectPath(project) : undefined;
+    const active = this.projectService.currentProjectPath;
+    if (!registered || this.registeredCoderProjectPath(active) !== registered) return inactive;
+
+    const ready = await this.waitForCoderEditor(active);
+    if (this.projectService.currentProjectPath !== active) return inactive;
+    return { project, state: ready ? 'loaded' : 'loading', ready };
+  }
+
   private async executeProjectOpen(projectPath: string, lifecycleOwner?: symbol,
     onViewActivated?: (project: string | null, revision: number) => void | Promise<void>,
     navigation?: { requestId: string; transition: ProjectNavigationTransition }): Promise<Record<string, any>> {
@@ -2800,10 +2814,13 @@ export class BlocklyLiveOperationBridgeService {
         ...(onViewActivated ? { onViewActivated } : {}),
         ...(navigation ? { navigation } : {}),
       });
-      const loadStatus = this.projectService.getBlocklyProjectLoadStatus(requestedProject);
-      const editorReady = this.electronService.exists(
+      const loadStatus = projectType === 'coder'
+        ? await this.getCoderOpenStatus(requestedProject, opened)
+        : this.projectService.getBlocklyProjectLoadStatus(requestedProject);
+      const requiresReady = projectType === 'coder' || this.electronService.exists(
         this.electronService.pathJoin(requestedProject, 'project.abi'),
-      ) ? loadStatus.ready : loadStatus.state === 'loaded';
+      );
+      const editorReady = requiresReady ? loadStatus.ready : loadStatus.state === 'loaded';
       if (!opened || !editorReady) {
         return {
           ok: false,
@@ -2828,7 +2845,9 @@ export class BlocklyLiveOperationBridgeService {
     } catch (error) {
       const viewFailure = projectViewRecoveryFailure(error, requestedProject);
       if (viewFailure) return viewFailure;
-      const loadStatus = this.projectService.getBlocklyProjectLoadStatus(requestedProject);
+      const loadStatus = projectType === 'coder'
+        ? { project: requestedProject, state: 'error', ready: false }
+        : this.projectService.getBlocklyProjectLoadStatus(requestedProject);
       return {
         ok: false,
         operation: 'project_open',

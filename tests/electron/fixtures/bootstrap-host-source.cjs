@@ -50,11 +50,14 @@ function sourceClass(relative, name, globals = {}, selected) {
     globals,
   ).Subject;
 }
-function sourceFunctions(names, globals) {
+function sourceFunctions(names, globals, constants = []) {
   const tree = sourceTree('electron/main.js');
   return evaluate(
     tree.statements
-      .filter((item) => ts.isFunctionDeclaration(item) && names.includes(item.name.text))
+      .filter((item) => (ts.isFunctionDeclaration(item) && names.includes(item.name.text))
+        || (ts.isVariableStatement(item) && item.declarationList.declarations.some(
+          (declaration) => constants.includes(declaration.name.getText(tree)),
+        )))
       .map((item) => item.getText(tree))
       .join('\n') +
       '\nmodule.exports={' +
@@ -210,7 +213,7 @@ function mainRouteFixture(sourceProject = '/source', transport = async () => ({ 
       ...require('../../../electron/live-operation-project-routing'),
       ...require('../../../electron/workspace-operation'),
     };
-  return { ...sourceFunctions(['handleCliBridgeCommand'], globals), calls };
+  return { ...sourceFunctions(['handleCliBridgeCommand'], globals, ['projectOpenTimeoutMs']), calls };
 }
 function mainRequestFixture(generation = 7, manual = false) {
   const sent = [],

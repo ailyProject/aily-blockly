@@ -64,9 +64,9 @@ test('Coder build, save and load status use the registered view for an equivalen
   assert.deepEqual(calls, [['build', registered], ['save', registered], ['build', registered]]);
 });
 
-function navigationFixture() {
+function navigationFixture(ports = {}) {
   const source = path.resolve('fixtures/navigation-source'), target = path.resolve('fixtures/navigation-target');
-  const f = bridgeFixture(source), { domain, bridge, window } = f;
+  const f = bridgeFixture(source, 7, ports), { domain, bridge, window } = f;
   let current = source, revision = 0;
   Object.defineProperties(domain, {
     currentProjectPath: { get: () => current, set: project => { current = project; revision++; } },
@@ -92,6 +92,106 @@ function navigationFixture() {
     rendererGeneration: f.generation, params: { navigationRequest: original } });
   return { ...f, source, target, identities, request, send, observe };
 }
+
+function coderOpenFixture(ports) {
+  const f = navigationFixture({ projectViewRecoveryFailure: () => undefined, ...ports });
+  const { bridge, domain, source, target } = f;
+  bridge.configService.getPreferredChatAgentRuntimeMode = () => 'coder';
+  bridge.electronService.exists = file => path.basename(file) !== 'project.abi';
+  domain.getProjectMode = () => 'coder';
+  domain.coderProjects = [{ path: source }, { path: target }];
+  domain.projectOpen = async project => { domain.currentProjectPath = project; return true; };
+  domain.getBlocklyProjectLoadStatus = project => ({ project, state: 'saved', ready: false });
+  bridge.coderRuntime = { getSession: () => ({ editorReady: true }) };
+  return f;
+}
+
+test('Coder open confirms the saved tab by its own editor and keeps the workspace receipt', async () => {
+  const { bridge, domain, source, target } = coderOpenFixture();
+  domain.coderWorkspace = { projects: domain.coderProjects };
+  for (const project of [target, source, source]) {
+    bridge.coderRuntime.getSession = registered => {
+      assert.equal(registered, project);
+      return { editorReady: true };
+    };
+    const result = await bridge.executeProjectOpen(project);
+    assert.equal(result.ok, true);
+    assert.equal(result.loadStatus.project, project);
+    assert.equal(result.loadStatus.ready, true);
+    assert.equal(result.loadStatus.state, 'loaded');
+    assert.equal(result.coderWorkspace, domain.coderWorkspace);
+  }
+});
+
+test('Coder open waits for the registered target editor even when the generic state is loaded', async () => {
+  let ready = false;
+  const { bridge, domain, target } = coderOpenFixture({ setTimeout: resolve => { ready = true; resolve(); } });
+  domain.getBlocklyProjectLoadStatus = () => ({ state: 'loaded', ready: false });
+  bridge.coderRuntime.getSession = project => {
+    assert.equal(project, target);
+    return { editorReady: ready };
+  };
+  for (const requested of [target, target + path.sep]) {
+    ready = false;
+    const result = await bridge.executeProjectOpen(requested);
+    assert.equal(ready, true);
+    assert.equal(result.ok, true);
+    assert.equal(result.loadStatus.ready, true);
+  }
+});
+
+test('Coder open rejects refused, unregistered, superseded and timed out activations', async () => {
+  let now = 0, onWait = () => {};
+  const { bridge, domain, source, target } = coderOpenFixture({
+    Date: { now: () => now }, setTimeout: resolve => { now += 31000; onWait(); resolve(); },
+  });
+  domain.getBlocklyProjectLoadStatus = () => ({ state: 'loaded', ready: false });
+  const rejected = async (state = 'default') => {
+    const result = await bridge.executeProjectOpen(target);
+    assert.equal(result.loadStatus.state, state);
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, 'project_open_rejected');
+    assert.equal(result.loadStatus.ready, false);
+    assert.equal(result.nextAction.tool, 'app_info');
+  };
+  domain.currentProjectPath = target;
+  domain.projectOpen = async () => false;
+  await rejected();
+  domain.projectOpen = async () => true;
+  domain.coderProjects = [{ path: source }];
+  await rejected();
+  domain.coderProjects.push({ path: target });
+  domain.currentProjectPath = source;
+  await rejected();
+  domain.currentProjectPath = target;
+  bridge.coderRuntime.getSession = project => ({ editorReady: project === source });
+  await rejected('loading');
+  onWait = () => { domain.currentProjectPath = source; };
+  await rejected();
+  assert.equal(domain.currentProjectPath, source);
+});
+
+test('Coder open reports a host exception without reusing the canvas state', async () => {
+  const { bridge, domain, target } = coderOpenFixture();
+  domain.projectOpen = async () => { throw new Error('open failed'); };
+  const result = await bridge.executeProjectOpen(target);
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, 'project_load_failed');
+  assert.equal(result.message, 'open failed');
+  assert.equal(result.loadStatus.state, 'error');
+  assert.equal(result.loadStatus.ready, false);
+  assert.equal(result.nextAction.tool, 'app_info');
+});
+
+test('Blockly open still requires a ready canvas and keeps failed-load guidance', async () => {
+  const { bridge, domain, target } = navigationFixture();
+  domain.projectOpen = async () => true;
+  domain.getBlocklyProjectLoadStatus = () => ({ project: target, state: 'error', ready: false, error: 'load failed' });
+  const result = await bridge.executeProjectOpen(target);
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, 'project_load_failed');
+  assert.equal(result.nextAction.tool, 'project_recover');
+});
 
 test('a fresh open from the blank view accepts only the exact recovered source proof', async () => {
   const f = navigationFixture(), sessionId = randomUUID();
