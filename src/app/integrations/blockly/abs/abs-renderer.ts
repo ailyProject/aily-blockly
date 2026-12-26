@@ -90,7 +90,8 @@ export function renderAbs(workspace: AbsAbiWorkspace, contracts: AbsProjectionCo
         children.push({ line: `${indent}    @${identifier(name)}: ${call(child, absInputPath(path, name))}` });
         continue;
       }
-      const implicit = !branch && child && statements?.length === 1 && statements[0].name === name;
+      const implicit = !branch && child && statements?.length === 1 && statements[0].name === name
+        && !contracts.explicitStatementInputs?.[block.id];
       if (!implicit) children.push({ line: `${indent}    @${identifier(name)}:` });
       if (child) children.push({ block: child, path: absInputPath(path, name), depth: depth + (implicit ? 1 : 2), chain: statements?.some(arg => arg.name === name) });
     }

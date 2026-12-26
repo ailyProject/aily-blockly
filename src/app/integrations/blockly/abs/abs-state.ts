@@ -85,6 +85,8 @@ export interface AbsProjectionContracts {
   fields: Record<string, Record<string, AbsFieldDefinition>>;
   /** Proven argument order per existing ID; absent/ambiguous types stay named-only. */
   syntax?: Record<string, readonly AbsArgumentDefinition[]>;
+  /** A locally observed chain proves a statement, but cannot prove the absence of other slots. */
+  explicitStatementInputs?: Record<string, true>;
   /** Proven dropdown selectors for instance-specific syntax, not instructions to execute. */
   selectors?: Record<string, readonly string[]>;
   /** Additional host-owned model tables; Blockly variables use /variables by default. */
