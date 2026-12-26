@@ -46,7 +46,7 @@ const nextKey = (parent: string, index: number, item: { field: string; reason: s
 export async function mergeWithReview<T>(
   changes: AbsChangeCapture,
   request: AbsGenerationCandidateRequest,
-  program: () => { pageId: string; text: string; retained: [number, string][]; removed: string[]; retired: string[] },
+  program: () => { pageId: string; text: string; rebuild?: true; retained: [number, string][]; removed: string[]; retired: string[] },
   readVersion: () => Promise<string>,
   merge: (choices?: AbsMergeChoice[]) => Promise<T> | T,
 ): Promise<T> {

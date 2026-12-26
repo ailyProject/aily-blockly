@@ -19,6 +19,30 @@ describe('batch ABS text-edit identity', () => {
   const apply = (source: string, edits: AbsSourceEdits) => edits.reduce((value, batch) => [...batch].reverse()
     .reduce((value, e) => value.slice(0, e.start) + e.text + value.slice(e.end), value), source);
 
+  it('recovery of native owners keeps unique names through body changes but never guesses for twins', async () => {
+    const handler = (id: string, event: string, value: string) => ({ type: 'handler', id,
+      fields: { EVENT: event }, icons: { comment: { text: id } },
+      inputs: { BODY: { block: { type: 'call', id: id + '-body', fields: { ARG: value } } } } });
+    for (const twin of [false, true]) {
+      const base = await project({ blocks: { blocks: [
+        handler('first', 'begin', 'one'), handler('second', twin ? 'begin' : 'end', 'two'),
+      ] } });
+      const source = base.abs.replace('"one"', '"changed first"').replace('"two"', '"changed second"');
+      const result = reconcileAbs(base, source, { recoverOwners: true, requireDeletionEvidence: true });
+      if (twin) {
+        await expectAsync(result).toBeRejectedWith(jasmine.objectContaining({ code: 'ABS_IDENTITY_AMBIGUOUS' }));
+        continue;
+      }
+      const merged = await result;
+      expect(merged.added).toEqual([]); expect(merged.removed).toEqual([]);
+      for (const id of ['first', 'second']) {
+        const nodes = indexAbsAbi(merged.workspace);
+        expect(nodes.get(id)!['icons']).toEqual({ comment: { text: id } });
+        expect(nodes.get(id + '-body')!.fields!['ARG']).toBe('changed ' + id);
+      }
+    }
+  });
+
   it('updates repeated calls in one reconciliation without leaking IDs into ABS', async () => {
     const base = await setup();
     const sourceEdits = [[edit(base.abs, '"one"', '"first changed 😀"'), edit(base.abs, '"two"', '"second changed"')]];

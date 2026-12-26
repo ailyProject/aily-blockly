@@ -20,6 +20,7 @@ import { adoptAbsNativeDefaults } from './abs-native-defaults';
 import { adoptAbsNativeModels } from './abs-native-model-declarations';
 import type { AbsSourceEditOrigin, AbsSourceEdits } from './abs-edit-provenance';
 import { createAbsReconcileAnalysis, createAbsReconcileAnalysisFactory } from './abs-reconcile-analysis';
+import { applyDuplicateRetirement } from './abs-duplicate-models';
 import { retireEmptyProjectModels } from './abs-empty-project-models';
 import { copyAbsBlockForRebuild } from './abs-reconciled-block';
 import { indexAbsBlockActivity } from './abs-block-activity';
@@ -38,6 +39,12 @@ export interface AbsReconcileOptions extends AbsSyntaxOptions {
   sourceEditOrigin?: AbsSourceEditOrigin;
   /** Host-only admission for an external bound candidate; not a wire option. */
   requireDeletionEvidence?: boolean;
+  /** Host-only proof from both captured model tables, never accepted on the wire. */
+  unusedDuplicates?: readonly string[];
+  /** A detached skeleton is not evidence that the original project was empty. */
+  keepRebuildModels?: boolean;
+  /** Verified native edits can recover unique owners within their original stack. */
+  recoverOwners?: boolean;
   /** Exact verified host source, supplied only by the fixed-candidate reader.
    * Its unchanged state is read-only provenance; Working still owns all state. */
   readonlyStateOrigin?: string;
@@ -122,6 +129,8 @@ async function reconcileDraft(
   const baseline = analysis.snapshot();
   assertAbsStateUnchanged(editedAbs, options.readonlyStateOrigin ?? baseline.abs);
   options = { ...options };
+  const retiredModels = [...(options.unusedDuplicates ?? [])];
+  applyDuplicateRetirement(baseline, retiredModels);
   const variableCreation = options.variableCreation ? JSON.parse(absJson(options.variableCreation)) : undefined;
   const nativeBinding = options.nativeBinding ? cloneBlocklyJson(options.nativeBinding) : undefined;
   const sourceEdits = options.sourceEdits ? structuredClone(options.sourceEdits) : undefined;
@@ -131,10 +140,12 @@ async function reconcileDraft(
   if (options.checkpoint) await options.checkpoint();
   const readDefinitions = options.withSynchronousRead ?? (<T>(read: () => T) => read());
   const candidate: AbsAbiWorkspace = JSON.parse(absJson(baseline.workspace));
-  const retiredModels = editedAbs !== baseline.abs ? retireEmptyProjectModels(baseline, candidate, editedAbs) : [];
+  if (!options.keepRebuildModels && editedAbs !== baseline.abs)
+    retiredModels.push(...retireEmptyProjectModels(baseline, candidate, editedAbs));
   prepareAbsVariableCreations(candidate, variableCreation);
   if (editedAbs === baseline.abs && !sourceEdits && !sourceEditOrigin) {
     return { workspace: candidate, literals: [], identities: [], contracts: baseline.contracts,
+      ...(retiredModels.length ? { retiredModels } : {}),
       added: [], removed: [], retained: [...indexAbsAbi(baseline.workspace).keys()] };
   }
   const syntax = absSyntaxOptions(baseline.workspace, baseline.contracts, {
@@ -162,7 +173,7 @@ async function reconcileDraft(
     }))) throw new AbsSyncError('ABS_NATIVE_BINDING_INVALID', 'Each call requires native evidence or a captured host preparation adapter.');
   const abiBlocks = indexAbsAbi(baseline.workspace);
   if (options.checkpoint) await options.checkpoint();
-  const { matches, originalIds, identity } = await analysis.match(edited, sourceEdits, sourceEditOrigin, options.checkpoint);
+  const { matches, originalIds, identity } = await analysis.match(edited, sourceEdits, sourceEditOrigin, options.checkpoint, options.recoverOwners);
   if (options.checkpoint) await options.checkpoint();
   const inactive = inactiveAbsSyntax(edited), beforeActivity = indexAbsBlockActivity(baseline.workspace);
   for (const { node } of newEntries) {

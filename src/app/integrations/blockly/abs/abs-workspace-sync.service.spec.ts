@@ -565,6 +565,9 @@ describe('v2 actual workspace generation coordinator', () => {
     });
 
     it('previews a native rebuild without writing, binds its impact and replaces only the reviewed page', async () => {
+      editor.workspace.getBlockById('child').setCommentText('manual note');
+      editor.workspace.getBlockById('child').setFieldValue(17, 'NUM');
+      editor.workspace.getVariableMap().createVariable('user spare', '', 'standalone');
       const { working, document, abs, map, contracts, attachment, published, scope: pages } =
         await service.captureWorkingCandidate([], true, true);
       const source = splitAbsState(abs).program.replace('before', 'rebuilt');
@@ -585,7 +588,7 @@ describe('v2 actual workspace generation coordinator', () => {
       ]) expect(refused).toEqual(jasmine.objectContaining({ ok: false, code: 'ABS_REQUEST_INVALID' }));
       const prepared: any = await check(request, changeEvidence);
       expect(prepared.ok).withContext(JSON.stringify(prepared).slice(0, 600)).toBeTrue();
-      expect(prepared.receipt.rebuildVariableCount).toBe(0);
+      expect(prepared.receipt.rebuildVariableCount).toBe(1);
       expect(prepared.receipt.replacement).toEqual(replacement);
       expect(editor.captureProjectSnapshot().document).toEqual(previous);
       expect([...disk]).toEqual(before);
@@ -598,10 +601,77 @@ describe('v2 actual workspace generation coordinator', () => {
       const result = await apply(replacement);
       expect(result.ok).withContext(JSON.stringify(result).slice(0, 600)).toBeTrue();
       expect(roots().getFieldValue('TEXT')).toBe('rebuilt');
+      const rebuilt = roots().getInputTargetBlock('VALUE');
+      expect(rebuilt.getCommentText()).toBe('manual note');
+      expect(rebuilt.getFieldValue('NUM')).toBe(17);
+      expect(editor.workspace.getVariableMap().getVariableById('standalone')?.getName()).toBe('user spare');
+      expect(disk.get('project.abi')).toContain('manual note');
       expect(roots().isDeletable()).toBeFalse();
-      expect(editor.workspace.getBlockById('child')).toBeNull();
+      expect(rebuilt.id).toBe('child');
+      expect(nativeState().blocks.blocks[0].inputs['VALUE'].shadow.fields['NUM']).toBe(2);
       expect(editor.captureProjectSnapshot().document.pages[1]).toEqual(previous.pages[1]);
     });
+
+    for (const mode of ['disjoint', 'current', 'target', 'stale', 'late'] as const)
+      it('three-way native rebuild preserves manual edits and checks review scope — ' + mode, async () => {
+        const { document, abs, map, contracts, attachment, published, scope: pages } =
+          await service.captureWorkingCandidate([], true, true);
+        const base = { document, abs, map, contracts, attachment, published, scope: pages };
+        let source = splitAbsState(abs).program.replace('before', 'rebuilt');
+        if (mode !== 'disjoint') {
+          source = source.replace(/math_number\((?:NUM=)?1\)/, value => value.replace('1', '9'));
+          expect(source).toContain('9');
+        }
+        const child = editor.workspace.getBlockById('child');
+        child.setFieldValue(8, 'NUM');
+        child.setCommentText('moved since export');
+        const { working } = await service.captureWorkingCandidate([], true, true);
+        const replacement = { version: 1, workingVersion: working.replacementVersion, rebuild: true };
+        const candidate = { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength };
+        const tools = new AbsGenerationToolsService(service);
+        const request = { version: 2, requestId: crypto.randomUUID(), abs: source, candidate, replacement,
+          workingCandidate: { version: 1, id: crypto.randomUUID(), revisionHash: 'f'.repeat(64) } };
+        const changeEvidence: any = { version: 2, base, steps: [{ kind: 'replace', source }] };
+        const validate = (): Promise<any> => tools.execute('abs_validate', request, source,
+          undefined, undefined, scope.projectKey, { changeEvidence });
+        const saved = disk.get('project.abi');
+        if (mode !== 'disjoint') {
+          const conflict = await validate();
+          expect(conflict.code).withContext(JSON.stringify(conflict).slice(0, 512)).toBe('ABS_DOCUMENT_MERGE_CONFLICT');
+          const { workingVersion, field, reason, resolutionKey, conflictValues } = conflict.diagnostic;
+          expect(field).toBe('/nodes/child/value/fields/NUM');
+          expect([conflictValues.base.value, conflictValues.current.value, conflictValues.target.value]).toEqual([1, 8, 9]);
+          changeEvidence.review = { workingVersion, choices: [
+            { field, reason, resolutionKey, choice: mode === 'current' ? 'current' : 'target' },
+          ] };
+          request.requestId = crypto.randomUUID();
+          if (mode === 'stale') child.setFieldValue(11, 'NUM');
+        }
+        const prepared = await validate();
+        if (mode === 'stale') {
+          expect(prepared.code).toBe('ABS_REPLACEMENT_STALE');
+          expect(disk.get('project.abi')).toBe(saved);
+          return;
+        }
+        expect(prepared.ok).withContext(JSON.stringify(prepared).slice(0, 700)).toBeTrue();
+        expect(disk.get('project.abi')).toBe(saved);
+        const validation = { ...prepared.receipt, libraryRuntimeFingerprint: 'a'.repeat(64) };
+        await new OriginalRequestAdmissions(port, scope.projectKey).reserveApplication(request.requestId, candidate.hash, () => {}, validation);
+        if (mode === 'late') child.setFieldValue(12, 'NUM');
+        const applied: any = await tools.execute('abs_apply', { version: 2, requestId: request.requestId, abs: source,
+          validation, replacement }, source, undefined, undefined, scope.projectKey, { changeEvidence });
+        if (mode === 'late') {
+          expect(applied.code).toBe('ABS_REPLACEMENT_STALE');
+          expect(child.getFieldValue('NUM')).toBe(12);
+          expect(disk.get('project.abi')).toBe(saved);
+          return;
+        }
+        expect(applied.ok).withContext(JSON.stringify(applied).slice(0, 700)).toBeTrue();
+        expect(roots().getFieldValue('TEXT')).toBe('rebuilt');
+        expect(editor.workspace.getBlockById('child').getFieldValue('NUM')).toBe(mode === 'target' ? 9 : 8);
+        expect(editor.workspace.getBlockById('child').getCommentText()).toBe('moved since export');
+        expect(disk.get('project.abi')).toContain('moved since export');
+      });
 
     const change = async (version: 1 | 2) => {
       const { document, abs, map, contracts, attachment, published, scope: pages } =

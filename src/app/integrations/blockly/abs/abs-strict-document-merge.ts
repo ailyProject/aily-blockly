@@ -34,6 +34,7 @@ type Role =
   | 'blocks'
   | 'node'
   | 'payload'
+  | 'icons'
   | 'fields'
   | 'field'
   | 'inputs'
@@ -181,6 +182,11 @@ function mergeChoices(
       pending.delete(path);
       return selected.choice;
     },
+    opaque(path: string): never {
+      if (pending.size) staleResolution();
+      refuseUnresolved();
+      return conflict(path, 'different-value-or-delete-edit');
+    },
     done() {
       if (pending.size) staleResolution();
       refuseUnresolved();
@@ -196,6 +202,62 @@ const define = (target: RecordValue, name: string, value: any) => {
       configurable: true,
     });
 };
+/** Only a native comment's text is an editable alternative. Preserve unrelated
+ * icon data as one opaque value, without putting it in conflict diagnostics. */
+function mergeCommentIcons(
+  old: any,
+  now: any,
+  next: any,
+  path: string,
+  choices: ReturnType<typeof mergeChoices>,
+) {
+  const reject = () => choices.opaque(path);
+  const pick = (a: any, b: any, c: any, overlap: () => any = reject) => {
+    if (equal(a, c)) return b;
+    if (equal(a, b) || equal(b, c)) return c;
+    return overlap();
+  };
+  const icons = [old, now, next].map(value => {
+    if (value !== undefined && !object(value)) return reject();
+    const { comment, ...other } = value ?? {};
+    return { comment, other };
+  });
+  const result = pick(icons[0].other, icons[1].other, icons[2].other);
+  const [base, current, target] = icons.map(item => item.comment);
+  const comment = pick(base, current, target, () => {
+    const metadata = ['x', 'y', 'width', 'height', 'pinned'];
+    for (const state of [base, current, target]) {
+      if (state === undefined) continue;
+      if (!object(state) || typeof state.text !== 'string' || !state.text) return reject();
+      for (const name of Object.keys(state)) {
+        if (name === 'text') continue;
+        if (!metadata.includes(name) ||
+          (name === 'pinned' ? typeof state[name] !== 'boolean' : !Number.isFinite(state[name]))) return reject();
+      }
+    }
+    const bubble: RecordValue = {};
+    if (!current || !target) {
+      // A deletion overlapping only a move/resize is not a text decision.
+      const kept = current ?? target;
+      if (kept.text === base.text) return reject();
+      for (const name of metadata) define(bubble, name, kept[name]);
+    } else {
+      for (const name of metadata)
+        define(bubble, name, pick(base?.[name], current[name], target[name]));
+    }
+    const text = pick(base?.text, current?.text, target?.text, () => {
+      const side = choices.choose(
+        `${path}/comment/text`, 'different-value-or-delete-edit',
+        base?.text, current?.text, target?.text, true,
+      );
+      return side === 'current' ? current?.text : target?.text;
+    });
+    return text === undefined ? undefined : { ...bubble, text };
+  });
+  define(result, 'comment', comment);
+  return Object.keys(result).length ? result : undefined;
+}
+
 function identities(items: any, path: string): Map<string, any> {
   if (!Array.isArray(items)) return conflict(path, 'invalid-identity-table');
   const result = new Map<string, any>();
@@ -575,6 +637,7 @@ export function mergeAbsStrictDocument<T>(
           : 'atom';
     if (role === 'blocks') return property === 'blocks' ? 'order' : 'atom';
     if (role === 'node') return property === 'value' ? 'payload' : 'atom';
+    if (role === 'payload' && property === 'icons') return 'icons';
     if (role === 'payload')
       return property === 'fields'
         ? 'fields'
@@ -642,6 +705,7 @@ export function mergeAbsStrictDocument<T>(
     }
     if (equal(old, next)) return copy(now);
     if (equal(old, now) || equal(now, next)) return copy(next);
+    if (role === 'icons') return mergeCommentIcons(old, now, next, path, choices);
     // These two schema dictionaries may be omitted when empty. Their entries,
     // not the existence of the container, are independent editable locations.
     if (

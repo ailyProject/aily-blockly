@@ -57,12 +57,12 @@ function candidateAnalysis(baseline: ReturnType<typeof baselineAnalysis>, source
   let matched: { key: string; originals: ReadonlyMap<string, AbsSyntaxNode> } | undefined;
   return {
     snapshot: baseline.snapshot, validate: baseline.validate,
-    async match(edited: AbsSyntaxNode[], sourceEdits?: AbsSourceEdits, sourceEditOrigin?: AbsSourceEditOrigin, checkpoint?: () => Promise<void>) {
+    async match(edited: AbsSyntaxNode[], sourceEdits?: AbsSourceEdits, sourceEditOrigin?: AbsSourceEditOrigin, checkpoint?: () => Promise<void>, recoverOwners = false) {
       await baseline.validate();
       const { original, originalIds, identity } = baseline.original();
       if (checkpoint) await checkpoint();
       const entries = indexAbsSyntax(edited);
-      const key = absJson({ syntax: edited, sourceEdits: sourceEdits ?? null, sourceEditOrigin: sourceEditOrigin ?? null });
+      const key = absJson({ recoverOwners, syntax: edited, sourceEdits: sourceEdits ?? null, sourceEditOrigin: sourceEditOrigin ?? null });
       let matches: ReadonlyMap<AbsSyntaxNode, AbsSyntaxNode>;
       if (matched?.key === key) {
         matches = new Map(entries.flatMap(({ node, path }) => {
@@ -72,7 +72,7 @@ function candidateAnalysis(baseline: ReturnType<typeof baselineAnalysis>, source
       } else {
         if (checkpoint) await checkpoint();
         matches = await matchAbsIdentities(baseline.source, source, original, edited, sourceEdits,
-          identity.requiresIdentity, baseline.fingerprint, sourceEditOrigin, identity.fixedCallTarget);
+          identity.requiresIdentity, baseline.fingerprint, sourceEditOrigin, identity.fixedCallTarget, recoverOwners);
         matched = { key, originals: new Map(entries.flatMap(({ node, path }) => {
           const original = matches.get(node);
           return original ? [[path, original]] : [];

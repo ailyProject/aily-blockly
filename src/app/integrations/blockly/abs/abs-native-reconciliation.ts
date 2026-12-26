@@ -16,6 +16,7 @@ import { prepareAbsNativeModelInputs } from './abs-native-model-inputs';
 import { absDeclarationRequestId } from './abs-declaration-intents';
 import { walkAbsRawSyntax } from './abs-syntax-binding';
 import { absSyntaxOptions } from './abs-syntax-contracts';
+import { applyDuplicateRetirement } from './abs-duplicate-models';
 import { retireEmptyProjectModels } from './abs-empty-project-models';
 import { orderAbsSharedRoots } from './abs-program-state';
 import { retainedAbsNativeModelCalls } from './abs-retained-native-models';
@@ -58,6 +59,7 @@ async function prepareNativeDraft(reconciler: ReturnType<typeof createAbsReconci
   const source = reconciler.source;
   const syntax = readAbsSyntax(source); // Reject a malformed document before replaying any library.
   const baseline = reconciler.snapshot();
+  applyDuplicateRetirement(baseline, options.unusedDuplicates);
   if (options.checkpoint) await options.checkpoint();
   const parseOptions = absSyntaxOptions(baseline.workspace, baseline.contracts, options);
   const readDefinitions = options.withSynchronousRead ?? (<T>(read: () => T) => read());
@@ -85,7 +87,7 @@ async function prepareNativeDraft(reconciler: ReturnType<typeof createAbsReconci
   const retainedModelIds = (baseline.workspace['variables'] as Array<{ id: string }> | undefined)?.map(model => model.id) ?? [];
   const bootstrap = (renames: ReturnType<typeof planAbsVariableRenames> = []) => {
     const state = cloneBlocklyJson(baseline.workspace);
-    if (source !== baseline.abs) retireEmptyProjectModels(baseline, state, source);
+    if (!options.keepRebuildModels && source !== baseline.abs) retireEmptyProjectModels(baseline, state, source);
     prepareAbsVariableCreations(state, options.variableCreation);
     applyAbsVariableRenames(state, renames);
     if (options.declaration) readDefinitions(() => prepareAbsNativeModelInputs(syntax, state, options, modelRequestId));
