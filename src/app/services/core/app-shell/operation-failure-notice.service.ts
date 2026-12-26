@@ -39,6 +39,10 @@ interface OperationFailureRecord {
   notice?: NoticeOptions;
 }
 
+function failureOwner({ operation, projectPath, stage, target }: Pick<OperationFailure, 'operation' | 'projectPath' | 'stage' | 'target'>): string {
+  return JSON.stringify(['operation-failure', operation, projectPath, stage, target]);
+}
+
 const MAX_DETAIL = 12_000;
 const reportedOperationFailures = new WeakSet<object>();
 
@@ -106,7 +110,7 @@ export class OperationFailureNoticeService {
   report(failure: OperationFailure): void {
     const evidence = operationFailureEvidence(failure);
     const id = crypto.randomUUID();
-    const owner = JSON.stringify(['operation-failure', evidence.operation, evidence.projectPath, evidence.stage, evidence.target]);
+    const owner = failureOwner(evidence);
     const record: OperationFailureRecord = { id, evidence, retry: failure.retry };
     if (!this.failures.has(owner) && this.failures.size >= 20) {
       const oldest = this.failures.keys().next().value;
@@ -151,6 +155,19 @@ export class OperationFailureNoticeService {
     };
     this.notice.updateOwned(owner, record.notice);
     if (typeof failure.error === 'object' && failure.error !== null) reportedOperationFailures.add(failure.error);
+  }
+
+  /** A retry may settle only the exact project notice visible when it started. */
+  captureProjectResolution(operation: string, stage: string, projectPath: string): (() => void) | undefined {
+    if (!projectPath) return;
+    const owner = failureOwner({ operation, projectPath, stage });
+    const record = this.failures.get(owner);
+    if (!record) return;
+    return () => {
+      if (this.failures.get(owner) !== record) return;
+      this.failures.delete(owner);
+      if (record.notice) this.notice.tryDismissResolved(record.notice);
+    };
   }
 
   resolve(operation: string, stage: string, target: NonNullable<OperationFailure['target']>): void {

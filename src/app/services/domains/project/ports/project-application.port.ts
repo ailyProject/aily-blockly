@@ -53,7 +53,10 @@ export interface BlocklyLibraryRuntimeRebuildInput {
  * depending on application presentation or sibling domains.
  */
 export interface ProjectApplicationPort {
-  readonly operationFailures?: { report(failure: ProjectOperationFailure): void };
+  readonly operationFailures?: {
+    report(failure: ProjectOperationFailure): void;
+    captureProjectResolution?(operation: string, stage: string, projectPath: string): (() => void) | undefined;
+  };
   openCoderBoardSelector(projectPath: string): Promise<void>;
   updateFooterState(state: ProjectFooterState): void;
   closeTerminal(): void;

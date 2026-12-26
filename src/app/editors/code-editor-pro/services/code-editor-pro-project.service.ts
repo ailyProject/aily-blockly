@@ -110,6 +110,7 @@ export class CodeEditorProProjectService {
     const capabilities = entry.bridge.sourceCapabilities?.();
     const current = () => {
       assertCurrent();
+      this.projectService.assertActiveProjectDirectory(entry.path);
       if (this.persistenceBridges.get(key) !== entry || capabilities !== entry.bridge.sourceCapabilities?.())
         throw Object.assign(new Error('The Coder editor changed during the request.'), { code: 'CODER_SOURCE_TARGET_UNCONFIRMED' });
     };
@@ -131,6 +132,7 @@ export class CodeEditorProProjectService {
       return coderSourceFailure('CODER_SOURCE_EDITOR_UNAVAILABLE', 'The current Coder editor is not connected.');
     const current = () => {
       assertCurrent();
+      this.projectService.assertActiveProjectDirectory(entry.path);
       if (this.persistenceBridges.get(key) !== entry)
         throw Object.assign(new Error('The Coder editor changed during the source request.'), { code: 'CODER_SOURCE_TARGET_UNCONFIRMED' });
     };
@@ -148,15 +150,19 @@ export class CodeEditorProProjectService {
     let original: string | undefined;
     try { original = attachment(); } catch { /* An unavailable attachment cannot authorize continuation. */ }
     const assertEditor = () => {
+      this.projectService.assertActiveProjectDirectory(path);
       if (this.persistenceBridges.get(key) !== entry || original && attachment() !== original) {
         throw new Error('Coder 保存对应的编辑器或项目目录已切换。');
       }
     };
+    // The editor shortcut can save directly, bypassing ProjectService's menu action.
+    const resolveAttachment = this.operationFailures?.captureProjectResolution?.('project_save', 'project-attachment', path);
     let stage: CoderSaveStage = 'editor-connection', editorSaved = false;
     let result: Awaited<ReturnType<CodeEditorProPersistenceBridge['saveAll']>> | undefined;
     try {
       if (!entry) throw new Error(`aily Coder 保存通道尚未就绪: ${requestedPath}`);
       stage = 'editor-buffer';
+      assertEditor();
       result = await entry.bridge.saveAll();
       if (!result.ok || result.dirtyAfter !== undefined && result.dirtyAfter !== 0) {
         throw new Error(result.message || 'aily Coder 未能确认全部代码文件已保存');
@@ -168,13 +174,15 @@ export class CodeEditorProProjectService {
       stage = 'code-hash';
       assertEditor();
       if (path && this.projectService.isAilyCodeProject(path)) await this.coderBuildInfo.updateCodeHash(path);
+      resolveAttachment?.();
       return { ok: true };
     } catch (cause) {
       const reporter = this.operationFailures;
       const error = new CoderProjectSaveError(stage, editorSaved, !!reporter, cause);
       const title = editorSaved ? 'Coder 代码已保存，工程保存尚未完成' : 'Coder 工程保存失败';
-      reporter?.report({ operation: 'project_save', title, error, projectPath: path, stage,
-        target: { editorSaved, ...(typeof result?.dirtyBefore === 'number' ? { dirtyBefore: result.dirtyBefore } : {}),
+      const moved = !editorSaved && error.code === 'PROJECT_VIEW_ATTACHMENT_CHANGED';
+      reporter?.report({ operation: 'project_save', title, error, projectPath: path, stage: moved ? 'project-attachment' : stage,
+        target: moved ? undefined : { editorSaved, ...(typeof result?.dirtyBefore === 'number' ? { dirtyBefore: result.dirtyBefore } : {}),
           ...(typeof result?.dirtyAfter === 'number' ? { dirtyAfter: result.dirtyAfter } : {}) },
         ...(editorSaved && entry && original && current?.() ? { retry: async () => {
           if (!current()) throw new Error('原 Coder 工程视图已切换。');

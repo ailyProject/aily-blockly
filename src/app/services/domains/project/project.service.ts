@@ -243,6 +243,8 @@ export class ProjectService {
   readonly coderOperationsSubject = new BehaviorSubject<ReadonlyMap<string, CoderProjectOperation>>(new Map());
   readonly isCoderProjectContext = false;
   private readonly coderProjectContexts = new Map<string, ProjectService>();
+  // Shared by the host and the per-tab service contexts. Never persist an open directory's identity.
+  private coderDirectories = new Map<string, ProjectStorageAttachment>();
 
   private readonly libraryChanges = new Map<string, any>();
   readonly libraryChangesChanged = new Subject<void>();
@@ -711,6 +713,7 @@ export class ProjectService {
 
   async saveLibraryChanges(projectPath = this.currentProjectPath): Promise<void> {
     if (!projectPath || !window['libraryDependencies']) return;
+    this.assertActiveProjectDirectory(projectPath);
     this.acceptLibraryStatus(projectPath, await window['libraryDependencies'].save(projectPath));
     this.libraryChangesChanged?.next();
   }
@@ -796,6 +799,7 @@ export class ProjectService {
     const context: ProjectService = Object.assign(Object.create(ProjectService.prototype), this);
     Object.assign(context, {
       isCoderProjectContext: true,
+      activeProjectDirectory: this.coderDirectories?.get(key),
       boardMenuSnapshots: undefined,
       disposeLibraryChanges: undefined,
       currentProjectPathSubject: new BehaviorSubject(path),
@@ -894,9 +898,15 @@ export class ProjectService {
     return this.coderWorkspaceSubject.value;
   }
 
-  private registerCoderProject(path: string, explicitlyAdded = false): void {
+  private appendCoderTab(path: string, attachment?: ProjectStorageAttachment): void {
+    const original = attachment ?? window['fs']?.captureProjectAttachment?.(path);
+    if (original) (this.coderDirectories ??= new Map()).set(this.normalizeProjectPath(path), original);
+    this.coderProjectsSubject.next([...this.coderProjects, this.coderProjectTab(path)]);
+  }
+
+  private registerCoderProject(path: string, explicitlyAdded = false, attachment?: ProjectStorageAttachment): void {
     if (!this.coderProjects.some(folder => this.isSameProjectPath(folder.path, path))) {
-      this.coderProjectsSubject.next([...this.coderProjects, this.coderProjectTab(path)]);
+      this.appendCoderTab(path, attachment);
       this.publishCoderProjects();
     }
     if (!this.isCoderProjectContext) this.associateCoderProject(path, explicitlyAdded);
@@ -915,12 +925,14 @@ export class ProjectService {
       }
       return;
     }
+    let attachment: ProjectStorageAttachment | undefined;
     if (window['projectLock']) {
       const result = await window['projectLock'].tryAcquire(path, { auxiliary: true });
       if (!result.ok) throw new Error(`工程已被其他窗口占用: ${path}`);
-      if (result.attachment) this.backfillProjectCloudIgnore(path, result.attachment);
+      attachment = result.attachment;
+      if (attachment) this.backfillProjectCloudIgnore(path, attachment);
     }
-    this.registerCoderProject(path, true);
+    this.registerCoderProject(path, true, attachment);
     await this.restoreCoderWorkspaceTabs(path);
   }
 
@@ -1180,12 +1192,14 @@ export class ProjectService {
       if (this.isSameProjectPath(project.path, projectPath)) continue;
       if (this.coderProjects.some(open => this.isSameProjectPath(open.path, project.path))) continue;
       if (!window['fs'].isDirectory(project.path) || this.getProjectMode(project.path) !== 'coder') continue;
+      let attachment: ProjectStorageAttachment | undefined;
       if (window['projectLock']) {
         const lock = await window['projectLock'].tryAcquire(project.path, { auxiliary: true });
         if (!lock.ok) continue;
-        if (lock.attachment) this.backfillProjectCloudIgnore(project.path, lock.attachment);
+        attachment = lock.attachment;
+        if (attachment) this.backfillProjectCloudIgnore(project.path, attachment);
       }
-      this.coderProjectsSubject.next([...this.coderProjects, this.coderProjectTab(project.path)]);
+      this.appendCoderTab(project.path, attachment);
     }
     this.publishCoderProjects();
   }
@@ -1204,6 +1218,7 @@ export class ProjectService {
       await window['projectLock']?.release(folder.path);
       this.coderProjectsSubject.next(this.coderProjects.filter(item => item !== folder));
       this.coderProjectContexts.delete(this.normalizeProjectPath(path));
+      this.coderDirectories?.delete(this.normalizeProjectPath(path));
       this.publishCoderProjects();
       if (group) this.detachCoderProjectFromWorkspace(group, folder.path);
       else this.publishCoderWorkspaceContext();
@@ -1268,7 +1283,8 @@ export class ProjectService {
       this.boardSwitchNotice = undefined;
     }
     if (path && this.getProjectMode(path) === 'coder') {
-      this.registerCoderProject(path);
+      this.registerCoderProject(path, false, attachment);
+      this.activeProjectDirectory = this.coderDirectories?.get(this.normalizeProjectPath(path)) ?? attachment;
     }
     if (this.recoveredCreateSession && !this.isSameProjectPath(path, this.recoveredCreateSession.project)) {
       this.recoveredCreateSession = undefined;
@@ -1556,7 +1572,9 @@ export class ProjectService {
   }
 
   assertActiveProjectDirectory(path = this.currentProjectPath): void {
-    if (path === this.currentProjectPath) this.assertProjectDirectory(path, this.activeProjectDirectory);
+    const directory = this.coderDirectories?.get(this.normalizeProjectPath(path))
+      ?? (path === this.currentProjectPath ? this.activeProjectDirectory : undefined);
+    this.assertProjectDirectory(path, directory);
   }
 
   assertProjectDependencySession(session: ProjectDependencySession): void {
@@ -2813,6 +2831,7 @@ export class ProjectService {
       if (startup) return false;
       const reload = activationReason === 'reload' || activationReason === 'chat-tool-reload';
       const retained = this.coderProjects.some(project => this.isSameProjectPath(project.path, projectPath));
+      if (retained) this.assertActiveProjectDirectory(projectPath);
       if (reload && retained) {
         if (this.getCoderOperation(projectPath)) throw new Error('工程正在编译或上传，请等待完成后重新加载');
         if (activationReason !== 'chat-tool-reload' && options.saveBeforeReload !== false) {
@@ -2854,7 +2873,8 @@ export class ProjectService {
         options.assertCopyCurrent?.();
         const activeView = view ? await view.tryAcquire(projectPath) : undefined;
         if (activeView && !activeView.ok) throw projectViewOpenError(projectPath, activeView);
-        attachment = activeView?.attachment;
+        attachment = activeView?.attachment ?? pending?.attachment;
+        if (retained) this.assertActiveProjectDirectory(projectPath);
         selected = true;
         if (leavingBlockly) await this.releaseProjectViewLock(previousProjectPath, previousReservation);
       } finally {
@@ -2865,7 +2885,7 @@ export class ProjectService {
       }
       options.assertCopyCurrent?.();
       if (!retained) {
-        this.registerCoderProject(projectPath);
+        this.registerCoderProject(projectPath, false, attachment);
         await this.restoreCoderWorkspaceTabs(projectPath);
       }
       options.assertCopyCurrent?.();
@@ -2875,7 +2895,7 @@ export class ProjectService {
       if (session && (!retained || reload)) onPreparation?.(session);
       const context = this.getCoderProjectContext(projectPath);
       creation?.markActivated();
-      this.currentProjectPath = projectPath;
+      this.setActiveProjectPath(projectPath, attachment);
       this.publishCoderProjectContext(context);
       void window['ipcRenderer']?.invoke?.('logger-set-project-path', projectPath).catch(() => undefined);
       this.electronService.setTitle(`${this.configService.getApplicationName()} - ${context.currentPackageData.name}`);
@@ -3404,6 +3424,8 @@ export class ProjectService {
     let outcome: Partial<ProjectSaveOutcome> = {};
     let stage = 'prepare-save';
     let coderSave: ProjectSaveDispatchResult['coderSave'];
+    const resolveAttachment = this.getProjectMode(path) === 'coder'
+      ? this.operationFailures?.captureProjectResolution?.('project_save', 'project-attachment', path) : undefined;
     try {
       this.assertActiveProjectDirectory(path);
       if (await this.prepareResolvedLibraryChangesForSave(path) && this.getProjectMode(path) !== 'coder') await this.ensureBlocklyLibraryRuntimeReady(path);
@@ -3426,6 +3448,7 @@ export class ProjectService {
           if (!background) this.stateSubject.next('saved');
         }
       }
+      if (result.partial !== true) resolveAttachment?.();
       return { ...outcome, success: true, path };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -4283,6 +4306,7 @@ export class ProjectService {
     this.coderProjectsSubject.next([]);
     this.coderWorkspaceSubject.next(null);
     this.coderProjectContexts.clear();
+    this.coderDirectories?.clear();
     this.publishCoderProjects();
     this.closedRestartSession = closedRestartSession;
     this.currentProjectPath = '';
