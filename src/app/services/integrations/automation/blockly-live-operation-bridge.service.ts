@@ -2404,7 +2404,9 @@ export class BlocklyLiveOperationBridgeService {
         : await this.coderRuntime.build(path, { preprocessOnly: params['preprocess_only'] === true, clearCache: params['clear_cache'] === true,
           ...(params['backend'] === 'local' ? { backend: 'local' as const } : {}),
           requestId: params['buildLogRequestId'], ...(params[buildFallbackControl] ? { localFallback: params[buildFallbackControl] } : {}) });
-      return { ok: true, operation, project: path, message: result?.text || '', result, ...(result?.buildLog ? { buildLog: result.buildLog } : {}) };
+      return { ok: true, operation, project: path, message: result?.text || '', result,
+        ...(operation === 'project_build' && result?.buildProvenance ? { buildProvenance: result.buildProvenance } : {}),
+        ...(result?.buildLog ? { buildLog: result.buildLog } : {}) };
     } catch (error: any) {
       const dependencyFailure = error?.details?.dependencyFailure ?? error?.buildResult?.details?.dependencyFailure;
       return { ok: false, operation, project: path, buildOutcome: error?.buildOutcome, ...(error?.code ? { code: error.code } : {}),
@@ -2413,6 +2415,8 @@ export class BlocklyLiveOperationBridgeService {
         ...(typeof error?.uploadStarted === 'boolean' ? { uploadStarted: error.uploadStarted, uploadOutcome: error.uploadOutcome } : {}),
         message: error?.text || error?.message || String(error), result: error?.result || error?.buildResult,
         ...(dependencyFailure ? { details: { dependencyFailure } } : {}),
+        ...(operation === 'project_build' && error?.buildResult?.buildProvenance
+          ? { buildProvenance: error.buildResult.buildProvenance } : {}),
         ...(error?.buildLog || error?.buildResult?.buildLog ? { buildLog: error.buildLog || error.buildResult.buildLog } : {}) };
     }
   }
@@ -2454,6 +2458,7 @@ export class BlocklyLiveOperationBridgeService {
       code: toolResult.metadata?.['code'],
       ...(toolResult.metadata?.['sourceReason'] ? { sourceReason: toolResult.metadata['sourceReason'] } : {}),
       result: toolResult.metadata?.['buildResult'],
+      ...(toolResult.metadata?.['buildResult']?.['buildProvenance'] ? { buildProvenance: toolResult.metadata['buildResult']['buildProvenance'] } : {}),
       ...(toolResult.metadata?.['buildResult']?.['buildInput'] ? { buildInput: toolResult.metadata['buildResult']['buildInput'] } : {}),
       ...(toolResult.metadata?.['buildResult']?.['buildSource'] ? { buildSource: toolResult.metadata['buildResult']['buildSource'] } : {}),
       ...(toolResult.metadata?.['buildResult']?.['buildSnapshot'] ? { buildSnapshot: toolResult.metadata['buildResult']['buildSnapshot'] } : {}),

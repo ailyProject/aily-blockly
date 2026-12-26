@@ -166,6 +166,9 @@ export function readNativeBuildReceipt(project: string, requestId: string): Pers
     ...(isPreprocess ? { buildExecutionKind: 'preprocessing' } : {}),
     ...(value.status === 'completed' && value.result && value.buildInput ? { buildInput: value.buildInput } : {}),
     ...(value.buildSnapshot ? { buildSnapshot: value.buildSnapshot } : {}),
+    ...(value.buildHistory?.buildRequestId === requestId && value.buildHistory.operation === 'compile'
+      ? { buildProvenance: { version: 1, buildRequestId: requestId, backend: 'local',
+        ...(value.buildHistory.sourceSha256 ? { sourceSha256: value.buildHistory.sourceSha256 } : {}) } } : {}),
     ...(value.buildHistory ? { buildHistory: value.buildHistory } : {}),
     ...(value.buildLog ? { buildLog: value.buildLog } : {}),
     ...(value.status === 'not-started' ? { buildOutcome: 'not-started', code: value.code, message: value.message } : {}),

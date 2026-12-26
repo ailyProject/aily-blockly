@@ -1613,6 +1613,12 @@ describe('Blockly compile and upload handoff', () => {
       commands[1].next({ type: 'close', code: 0 }); commands[1].complete();
     }
     const completed = await result;
+    if (ending === 'local' || ending === 'cloud') {
+      expect(completed.buildProvenance).toEqual(jasmine.objectContaining({
+        version: 1, buildRequestId: completed.buildLog.requestId, backend: ending,
+        backendSwitch: { from: ending === 'local' ? 'cloud' : 'local', to: ending },
+      }));
+    }
     expect(completed.state).toBe(ending === 'cancel' ? 'warn' : ['unsupported', 'outage'].includes(ending) ? 'error' : 'done');
     expect(f.service.metrics.record.calls.allArgs()).toEqual(['cancel', 'unsupported', 'outage'].includes(ending)
       ? [['compile_attempted']] : [['compile_attempted'], ['build_succeeded']]);

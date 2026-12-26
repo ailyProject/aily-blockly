@@ -2,6 +2,21 @@ import { fakeAsync, flushMicrotasks, tick } from '@angular/core/testing';
 import { BlocklyLiveOperationBridgeService } from '@integration/automation/public-api';
 
 describe('live build receipt ownership', () => {
+  it('forwards the actual Coder backend and input at the receipt boundary on success and failure', async () => {
+    const service: any = Object.create(BlocklyLiveOperationBridgeService.prototype);
+    const buildProvenance = { version: 1, buildRequestId: 'started-in-cloud', backend: 'local', sourceSha256: 'b'.repeat(64) };
+    const build = jasmine.createSpy('build').and.resolveTo({ text: 'done', buildProvenance });
+    service.coderRuntime = { build, upload: async () => ({ buildProvenance }) };
+    const run = (operation: string) => service.executeCoderProjectOperation('/project', operation,
+      { buildLogRequestId: buildProvenance.buildRequestId });
+    expect((await run('project_build')).buildProvenance).toEqual(buildProvenance);
+    build.and.rejectWith(Object.assign(new Error('compiler failed'), { buildResult: { buildProvenance } }));
+    const failure = await run('project_build');
+    expect(failure.ok).toBeFalse();
+    expect(failure.buildProvenance).toEqual(buildProvenance);
+    expect((await run('project_upload')).buildProvenance).toBeUndefined();
+  });
+
   function fixture() {
     const service: any = Object.create(BlocklyLiveOperationBridgeService.prototype);
     const events: boolean[] = [];

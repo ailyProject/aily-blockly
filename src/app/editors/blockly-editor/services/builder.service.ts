@@ -20,7 +20,7 @@ import { BlocklyService } from './blockly.service';
 import { _ProjectService as BlocklyProjectService } from './project.service';
 
 import { canDeferGeneratedArtifactRecovery, isBuildWorkspaceBusyError, writePreparedArduinoGeneratedArtifacts } from './generated-code-artifacts';
-import { BuilderService, CompileValidationService, persistBuildResult, buildCancelledResult, createProjectBuildLog, capturedBuildInput, resolveCurrentBuildExecution, runUploadVerification, type ProjectBuildLog, type BuildCheckpoint, type BuildInput, type BlocklyBuildInput, type BuildSnapshot, type ResolvedBuildExecution } from '@domain/build/public-api';
+import { BuilderService, CompileValidationService, persistBuildResult, buildCancelledResult, createProjectBuildLog, capturedBuildInput, resolveCurrentBuildExecution, runUploadVerification, type ProjectBuildLog, type BuildCheckpoint, type BuildInput, type BuildProvenance, type BlocklyBuildInput, type BuildSnapshot, type ResolvedBuildExecution } from '@domain/build/public-api';
 import { NpmService } from '@domain/dependencies/public-api';
 import { firstValueFrom } from 'rxjs';
 import { debounceTime, filter } from 'rxjs/operators';
@@ -1588,6 +1588,14 @@ export class _BuilderService {
     const unavailableCloudSource = () => ({ version: 1, kind: 'cloud-build-source', status: 'unavailable',
       project: requestedProjectPath, buildRequestId: requestLog.requestId, reason: 'build-not-completed' });
     let cloudBuildSnapshot: BuildSnapshot | undefined;
+    let executedBackend: BuildProvenance['backend'] | undefined;
+    let previousBackend: BuildProvenance['backend'] | undefined;
+    const provenance = (snapshot?: BuildSnapshot): BuildProvenance | undefined => executedBackend
+      ? { version: 1, buildRequestId: requestLog.requestId, backend: executedBackend,
+        ...(previousBackend && previousBackend !== executedBackend
+          ? { backendSwitch: { from: previousBackend, to: executedBackend } } : {}),
+        ...(snapshot?.sourceSha256 ? { sourceSha256: snapshot.sourceSha256 } : {}) }
+      : undefined;
     try {
     const outcome = await requestLog.run(async () => {
     let capturedCode: string | undefined;
@@ -1835,11 +1843,15 @@ export class _BuilderService {
             if (cloudBuild) {
               let state: Awaited<ReturnType<_BuilderService['runCloudCompilation']>> | undefined;
               try {
+                executedBackend = 'cloud';
                 state = await this.runCloudCompilation(buildConfig, boardName, assertCurrent, cloudProfile!);
                 cloudBuildSnapshot = state.buildSnapshot;
               } catch (error) {
                 cloudBuildSnapshot = error?.buildSnapshot;
                 if (error?.code !== CLOUD_BUILD_LOCAL_REQUESTED) throw error;
+                previousBackend = executedBackend;
+                executedBackend = undefined;
+                cloudBuildSnapshot = undefined;
                 assertCurrent();
                 await switchToLocal();
                 await this.waitForAilyBuilderReady();
@@ -1926,6 +1938,7 @@ export class _BuilderService {
             this.hasReceivedRealProgress = false;
             this.currentProgress = 0;
             try {
+              executedBackend = 'local';
               const localResult = await new Promise<ActionState>((resolve, reject) => {
                 this.buildPromiseReject = reject;
                 const streamId = `blockly_build_${crypto.randomUUID()}`;
@@ -2302,6 +2315,8 @@ export class _BuilderService {
                 return;
               }
               assertCurrent();
+              previousBackend = executedBackend;
+              executedBackend = undefined;
               previousLocalExecutionId = executionConfig.execution?.id;
               this.activeExecutionConfig = undefined;
               this.buildPromiseReject = reject;
@@ -2391,12 +2406,18 @@ export class _BuilderService {
     });
     const buildInput = capturedBuildInput(this.activeExecutionConfig?.execution, requestId);
     const buildSnapshot = this.activeExecutionConfig?.execution?.buildSnapshot ?? cloudBuildSnapshot;
+    const buildProvenance = provenance(buildSnapshot);
     return { ...outcome, ...(buildInput ? { buildInput } : {}),
+      ...(buildProvenance ? { buildProvenance } : {}),
       ...(buildSnapshot ? { buildSnapshot } : {}),
       ...(cloudBuild && !(outcome as any).buildSource ? { buildSource: unavailableCloudSource() } : {}) };
     } catch (error) {
       const buildInput = capturedBuildInput(this.activeExecutionConfig?.execution, requestId);
       const buildSnapshot = this.activeExecutionConfig?.execution?.buildSnapshot ?? cloudBuildSnapshot;
+      const buildProvenance = provenance(buildSnapshot);
+      if (buildProvenance && error && typeof error === 'object' && error.buildOutcome !== 'not-started') {
+        Object.assign(error, { buildProvenance });
+      }
       if (buildInput && error && typeof error === 'object') Object.assign(error, { buildInput });
       if (buildSnapshot && error && typeof error === 'object') Object.assign(error, { buildSnapshot });
       if (cloudBuild && error && typeof error === 'object') Object.assign(error, { buildSource: unavailableCloudSource() });

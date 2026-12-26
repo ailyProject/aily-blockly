@@ -725,6 +725,12 @@ describe('Coder build metadata', () => {
       expect(result.result.buildLog.error).toContain('streaming');
       expect(files.get(result.result.buildLog.path)).toContain('compiling locally');
     }
+    if (ending === 'local' || ending === 'cloud') {
+      expect(result.result.buildProvenance).toEqual(jasmine.objectContaining({
+        version: 1, buildRequestId: 'owned-round-trip', backend: ending,
+        backendSwitch: { from: ending === 'local' ? 'cloud' : 'local', to: ending },
+      }));
+    }
     expect(result.result.state).toBe(ending === 'cancel' ? 'warn' : ['unsupported', 'outage'].includes(ending) ? 'error' : 'done');
     expect(compiler.metrics.record.calls.allArgs()).toEqual(['cancel', 'unsupported', 'outage'].includes(ending)
       ? [['compile_attempted']] : [['compile_attempted'], ['build_succeeded']]);

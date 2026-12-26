@@ -117,6 +117,27 @@ test('shared build uses project caches and captures the live canvas without chan
     assert.equal(fs.readFileSync(historicalSketch, 'utf8'), captured.code);
 });
 
+test('shared cache keeps the original sketch through the next compile and retires it with the execution', async t => {
+    const f = sharedFixture(t);
+    const first = f.prepare('first-source');
+    const sketch = await prepareCompileSource(first);
+    const original = captureBlocklyCompileSource(first, sketch);
+    api.retainSharedBuildSource(first, original);
+    const saved = path.join(path.dirname(first.configFilePath), 'sketch.ino');
+    assert.equal(fs.readFileSync(saved, 'utf8'), first.code);
+    assert.throws(() => api.retainSharedBuildSource(first, { ...original, sha256: '0'.repeat(64) }));
+    complete(first);
+    f.config.code = 'void setup() {}\nvoid loop() { delay(42); }\n';
+    const next = f.prepare('next-source');
+    await prepareCompileSource(next);
+    complete(next);
+    assert.equal(fs.readFileSync(sketch, 'utf8'), next.code);
+    assert.equal(fs.readFileSync(saved, 'utf8'), first.code);
+    assert.equal(api.clearSharedBuildCache(f.root).cleared, true);
+    assert.equal(fs.existsSync(saved), false);
+    assert.equal(api.inspectBuildExecution(f.root, 'first-source').status, 'completed');
+});
+
 test('a later shared preparation retires only its pending original without changing current firmware', t => {
     const f = sharedFixture(t);
     const completed = f.prepare('compiled');

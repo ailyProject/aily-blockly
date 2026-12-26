@@ -17,7 +17,7 @@ import { MetricsService } from '@core/metrics/public-api';
 import { CompileValidationService } from './compile-validation.service';
 import { CoderBuildInfoService } from './coder-build-info.service';
 import { persistBuildResult } from './build-result-snapshot';
-import { capturedBuildInput, type BuildInput } from './build-input';
+import { capturedBuildInput, type BuildInput, type BuildProvenance } from './build-input';
 import { createProjectBuildLog, type ProjectBuildLog, type ProjectBuildLogReference } from './project-build-log';
 import { buildCancelledResult } from './build-cancellation';
 import { writeBuildRequest, buildSourceStale, captureBuildRequestGuard } from '../../../utils/build-request.utils';
@@ -57,7 +57,7 @@ interface DiskCompileOptions {
 
 interface DiskCompileResult {
   success: boolean;
-  result: BuildActionState & { fullStdErr?: string; buildLog?: ProjectBuildLogReference; buildOutcome?: string; buildInput?: BuildInput; code?: string;
+  result: BuildActionState & { fullStdErr?: string; buildLog?: ProjectBuildLogReference; buildOutcome?: string; buildInput?: BuildInput; buildProvenance?: BuildProvenance; code?: string;
     details?: { dependencyFailure?: PlatformDependencyFailure } };
 }
 
@@ -78,6 +78,9 @@ interface OneShotCommandResult {
 /** 保存本次 Coder 构建的后端及固定配置身份；用户修改设置后拒绝发布旧结果。 */
 interface DiskCompileContext {
   cloud: boolean;
+  executedBackend?: BuildProvenance['backend'];
+  previousBackend?: BuildProvenance['backend'];
+  sourceSha256?: string;
   assertCloudFailureSource?: () => Promise<void>;
   retryLocally?: () => void;
   settingsKey?: string;
@@ -374,8 +377,16 @@ export class CompileService {
     }
     });
     const buildInput = capturedBuildInput(this.activeExecutionConfig?.execution, execution.buildLog.requestId);
+    const buildProvenance: BuildProvenance | undefined = context.executedBackend
+      && execution.result.buildOutcome !== 'not-started'
+      ? { version: 1, buildRequestId: execution.buildLog.requestId, backend: context.executedBackend,
+        ...(context.previousBackend && context.previousBackend !== context.executedBackend
+          ? { backendSwitch: { from: context.previousBackend, to: context.executedBackend } } : {}),
+        ...(context.sourceSha256 ? { sourceSha256: context.sourceSha256 } : {}) }
+      : undefined;
     return { ...execution, ...(buildInput ? { buildInput } : {}),
-      result: { ...execution.result, buildLog: execution.buildLog, ...(buildInput ? { buildInput } : {}) } };
+      result: { ...execution.result, buildLog: execution.buildLog, ...(buildInput ? { buildInput } : {}),
+        ...(buildProvenance ? { buildProvenance } : {}) } };
     } finally { if (this.activeBuildLog === capture) this.activeBuildLog = undefined; }
   }
 
@@ -544,6 +555,8 @@ export class CompileService {
 
       const buildConfig = this.createBuildConfig(root, boardModule, source.code, isAilyCodeProject, context, options);
       const sourceCapture = captureBuildSource(buildConfig);
+      const sourceHash = (sourceCapture as { sourceSha256?: unknown } | undefined)?.sourceSha256;
+      if (typeof sourceHash === 'string' && /^[a-f0-9]{64}$/.test(sourceHash)) context.sourceSha256 = sourceHash;
       assertManifest();
       assertCloudContext();
       if (this.cancelled) throw new Error('Build cancelled before launch.');
@@ -566,11 +579,14 @@ export class CompileService {
               await assertBufferCurrent();
               assertCloudContext(); assertManifest();
               if (this.cancelled) throw new Error('Build cancelled before launch.');
+              context.executedBackend = 'cloud';
               result = await this.runCloudCompile(root, { ...buildConfig, sourceCapture }, context.settings!,
                 cloudProfile!, action, boardName, context.settingsKey);
             } catch (error) {
               if (error?.code !== CLOUD_BUILD_LOCAL_REQUESTED) throw error;
               assertCloudContext(); assertManifest();
+              context.previousBackend = context.executedBackend;
+              context.executedBackend = undefined;
               await this.switchCloudCompileToLocal(root, context);
               assertCloudContext(); assertManifest();
               ailyBuilderPath = window['path'].getAilyBuilderPath();
@@ -679,6 +695,7 @@ export class CompileService {
             setTimeout: 0,
             stop: () => this.cancel(),
           });
+          context.executedBackend = 'local';
           const cmp = await this.runOneShotCommand({ scriptPath: compileScriptPath, configFilePath, ...projectScope,
             ...(options.recordProjectDelivery === true ? { buildDeliveryRequest: configFilePath } : {}) }, (line) => {
             if (this.consumeBuildProgressLine(line.line, boardName, progressState)) {
@@ -732,6 +749,8 @@ export class CompileService {
           assertCloudContext(); assertManifest();
           if (this.cancelled) throw new Error('Build cancelled.');
           context.backendOperation!.useCloud();
+          context.previousBackend = context.executedBackend;
+          context.executedBackend = undefined;
           context.cloud = true;
           context.cloud = await this.npmService.prepareCloudCompileBackend(root, () => this.cancelled);
           assertCloudContext(); assertManifest();

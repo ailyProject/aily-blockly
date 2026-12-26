@@ -49,11 +49,15 @@ describe('project build receipt store', () => {
     const buildSnapshot = { version: 1, buildRequestId: 'build-1', inputDigest: '1'.repeat(64), sourceSha256: '2'.repeat(64),
       savedAbiHash: `sha256:${'3'.repeat(64)}`, documentSha256: '4'.repeat(64), workspaceRevision: 2, savedMatch: 'different' };
     window['builder'] = { inspectBuildExecution: () => ({ version: 1, buildRequestId: 'build-1', status: 'completed', current: false,
+      buildHistory: { operation: 'compile', buildRequestId: 'build-1', sourceSha256: buildSnapshot.sourceSha256 },
       buildSnapshot, buildInput: { abiHash: buildSnapshot.savedAbiHash } }) };
     try {
       const store = new ProjectBuildReceipts(undefined, undefined, readNativeBuildReceipt);
       const historical = await store.status('/isolated', request());
       expect(historical.result?.['buildSnapshot']).toBe(buildSnapshot);
+      expect(historical.result?.['buildProvenance']).toEqual({
+        version: 1, buildRequestId: 'build-1', backend: 'local', sourceSha256: buildSnapshot.sourceSha256,
+      });
       expect(historical.result?.['buildInput']).toBeUndefined();
       expect((await store.status('/isolated', request('different-id'))).buildReceipt.state).toBe('unknown');
     } finally { window['builder'] = original; }

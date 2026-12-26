@@ -1,3 +1,13 @@
+/** Facts about the executed request. They do not authorize reusing a build. */
+export interface BuildProvenance {
+  version: 1;
+  buildRequestId: string;
+  backend: 'local' | 'cloud';
+  /** Last backend left by this same request, independent of the user's default. */
+  backendSwitch?: { from: 'local' | 'cloud'; to: 'local' | 'cloud' };
+  sourceSha256?: string;
+}
+
 /** The immutable private compiler input, independent of the current canvas. */
 export interface BuildInput {
   version: 1;
