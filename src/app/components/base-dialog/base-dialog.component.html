@@ -1,4 +1,5 @@
 <div class="prompt-box bborder" [class]="customClass" [class.loading]="loading">
+    @if (showHeader) {
     <div class="header">
         <div class="title">{{title}}</div>
         <div class="win-btns">
@@ -19,6 +20,7 @@
             }
         </div>
     </div>
+    }
     <div class="content">
         <!-- 内容插槽 -->
         <ng-content></ng-content>

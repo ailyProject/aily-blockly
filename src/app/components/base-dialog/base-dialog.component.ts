@@ -24,6 +24,8 @@ export class BaseDialogComponent {
   // Dialog 标题
   @Input() title: string = '';
   
+  @Input() showHeader: boolean = true;
+
   // 是否显示关闭按钮
   @Input() showCloseButton: boolean = true;
 
