@@ -455,6 +455,7 @@
             "BLOCKLY_MINIMAP": "Blockly Minimap",
             "BLOCKLY_SOUNDS": "Interaction sounds",
             "BETA_UPDATES": "Beta updates",
+            "BETA_ROLLBACK": "Return to stable",
       "BLOCKLY_AUTO_SAVE": "Auto save",
       "BLOCKLY_AUTO_SAVE_HINT": "Save the project 2 seconds after the last edit. Saved appears only after a successful write.",
       "BLOCKLY_SETTINGS_AUTO_SAVE": "Blockly settings save automatically",

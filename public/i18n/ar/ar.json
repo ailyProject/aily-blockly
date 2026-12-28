@@ -397,6 +397,7 @@
             "BLOCKLY_MINIMAP": "خريطة Blockly المصغرة",
             "BLOCKLY_SOUNDS": "أصوات التفاعل",
             "BETA_UPDATES": "تحديثات الإصدار التجريبي",
+            "BETA_ROLLBACK": "العودة إلى الإصدار المستقر",
       "BLOCKLY_AUTO_SAVE": "الحفظ التلقائي",
       "BLOCKLY_AUTO_SAVE_HINT": "يُحفظ المشروع بعد ثانيتين من آخر تعديل. تظهر رسالة الحفظ بعد نجاح العملية فقط.",
       "BLOCKLY_SETTINGS_AUTO_SAVE": "تُحفظ إعدادات Blockly تلقائيًا",

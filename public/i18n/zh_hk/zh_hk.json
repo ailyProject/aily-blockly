@@ -418,6 +418,7 @@
             "BLOCKLY_MINIMAP": "Blockly縮略圖",
             "BLOCKLY_SOUNDS": "操作音效",
             "BETA_UPDATES": "Beta 版更新",
+            "BETA_ROLLBACK": "回退至正式版",
       "BLOCKLY_AUTO_SAVE": "自動儲存",
       "BLOCKLY_AUTO_SAVE_HINT": "停止編輯 2 秒後儲存工程；僅在實際儲存成功後顯示已儲存。",
       "BLOCKLY_SETTINGS_AUTO_SAVE": "Blockly 設定會自動儲存",

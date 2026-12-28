@@ -397,6 +397,7 @@
             "BLOCKLY_MINIMAP": "Blocklyミニマップ",
             "BLOCKLY_SOUNDS": "操作音",
             "BETA_UPDATES": "ベータ版の更新",
+            "BETA_ROLLBACK": "正式版に戻す",
       "BLOCKLY_AUTO_SAVE": "自動保存",
       "BLOCKLY_AUTO_SAVE_HINT": "最後の編集から 2 秒後にプロジェクトを保存します。保存に成功した場合にのみ完了が表示されます。",
       "BLOCKLY_SETTINGS_AUTO_SAVE": "Blockly の設定は自動で保存されます",

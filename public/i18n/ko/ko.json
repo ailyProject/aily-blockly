@@ -397,6 +397,7 @@
             "BLOCKLY_MINIMAP": "Blockly 미니맵",
             "BLOCKLY_SOUNDS": "조작 효과음",
             "BETA_UPDATES": "베타 버전 업데이트",
+            "BETA_ROLLBACK": "정식 버전으로 복귀",
       "BLOCKLY_AUTO_SAVE": "자동 저장",
       "BLOCKLY_AUTO_SAVE_HINT": "마지막 편집 후 2초가 지나면 프로젝트를 저장합니다. 저장에 성공한 경우에만 완료 표시가 나타납니다.",
       "BLOCKLY_SETTINGS_AUTO_SAVE": "Blockly 설정은 자동으로 저장됩니다",

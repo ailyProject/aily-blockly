@@ -156,6 +156,12 @@
                       {{ 'MENU.UPDATE' | translate }}
                     </button>
                   }
+                  @if (betaHost) {
+                    <button nz-button nzSize="small" [disabled]="betaChecking || blocklySaveState === 'saving'"
+                      (click)="offerStableRollback()">
+                      {{ 'SETTINGS.FIELDS.BETA_ROLLBACK' | translate }}
+                    </button>
+                  }
                 </div>
               </div>
               <!-- <div class="item">

@@ -171,6 +171,7 @@ export class SettingsComponent implements OnDestroy {
   blocklySaveState: 'idle' | 'saving' | 'saved' | 'error' = 'idle';
   private blocklySaveRevision = 0;
 
+  betaHost = false;
   betaChecking = false;
   private betaRevision = 0;
 
@@ -203,8 +204,8 @@ export class SettingsComponent implements OnDestroy {
     }
   }
 
-  private async offerStableRollback() {
-    if (!await window['updater']?.isBetaHost() || this.destroyed || this.configData.blockly.betaUpdates) return;
+  offerStableRollback() {
+    if (!this.betaHost || this.destroyed) return;
 
     const t = (key: string) => this.translateService.instant('UPDATE_DIALOG.' + key);
     this.modal.confirm({
@@ -216,6 +217,11 @@ export class SettingsComponent implements OnDestroy {
       nzCancelText: this.translateService.instant('COMMON.CANCEL'),
       nzMaskClosable: false,
       nzOnOk: async () => {
+        // A direct rollback leaves the switch untouched until the user confirms.
+        if (this.configData.blockly.betaUpdates) {
+          await this.configService.saveBlocklyPreference('betaUpdates', false);
+        }
+
         const status = await window['iWindow'].send({
           to: 'main',
           data: { action: 'rollback-to-stable' },
@@ -245,7 +251,7 @@ export class SettingsComponent implements OnDestroy {
       if (revision === this.blocklySaveRevision) this.blocklySaveState = 'saved';
       if (key === 'betaUpdates' && this.configData.blockly.betaUpdates === value) {
         if (value) void this.checkBetaUpdates();
-        else await this.offerStableRollback();
+        else this.offerStableRollback();
       }
     } catch (error) {
       console.error('Failed to save Blockly preference', error);
@@ -705,6 +711,8 @@ export class SettingsComponent implements OnDestroy {
         }
         void this.refreshCloudCompilationAccess();
       });
+      this.betaHost = await window['updater']?.isBetaHost?.() === true;
+      this.cdr.markForCheck();
       await this.refreshCloudCompilationAccess();
     }
   }
