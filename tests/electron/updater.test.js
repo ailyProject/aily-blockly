@@ -10,7 +10,7 @@ const { AppUpdater } = electronRequire('electron-updater/out/AppUpdater');
 const { CancellationToken } = electronRequire('builder-util-runtime');
 const { createBuildPlan, createBuilderConfig } = require('../../scripts/build-electron');
 
-function fixture({ packaged = true, platform = 'win32', flavor = 'global', product = 'coder', region = flavor === 'cn' ? 'cn' : 'eu', userConfig, beta, betaHost = false } = {}) {
+function fixture({ packaged = true, platform = 'win32', flavor = 'global', product = 'coder', region = flavor === 'cn' ? 'cn' : 'eu', userConfig, beta, betaHost = false, prepareStableSubapps } = {}) {
   const config = structuredClone(require('../../electron/config/config.json'));
   config.lang = 'en';
   const userConfigPath = path.resolve(__dirname, 'fixtures/updater-user/config.json');
@@ -90,11 +90,13 @@ function fixture({ packaged = true, platform = 'win32', flavor = 'global', produ
   const permissions = [];
   const sender = { send: (_channel, status) => statuses.push(status) };
   const revoke = module.exports.registerUpdaterHandlers(
-    { webContents: sender, show() {}, focus() {} }, undefined, value => permissions.push(value), betaHost,
+    { webContents: sender, show() {}, focus() {} }, undefined, value => permissions.push(value), betaHost, prepareStableSubapps,
   );
 
   return {
     config, env, updater, requests, logs, statuses, permissions, revoke,
+    prepareSubapps: () => handlers.get('prepare-stable-subapps')({ sender }),
+    install: () => handlers.get('quit-and-install')({ sender }),
     rollbackCheck: (source = sender) => handlers.get('check-stable-rollback')({ sender: source }),
     rollbackDownload: version => handlers.get('start-download')({ sender }, undefined, version),
     betaCheck: () => handlers.get('check-for-beta-updates')({ sender }, true),
@@ -414,4 +416,40 @@ test('rollback rejects other windows, stable hosts, opted-in users and invalid r
   await app.rollbackDownload('0.1.6');
   assert.equal(app.statuses.at(-1).status, 'error');
   assert.ok(app.requests.every(url => url.endsWith('.yml')));
+});
+
+test('legacy rollback requires successful subapp preparation and activation before handing off to the installer', async () => {
+  const calls = [];
+  let ready = false;
+  const app = fixture({
+    product: 'blockly',
+    betaHost: true,
+    prepareStableSubapps: async () => {
+      calls.push('prepare');
+      return async () => {
+        calls.push('activate');
+        if (!ready) throw new Error('selection changed');
+      };
+    },
+  });
+  app.updater.quitAndInstall = () => calls.push('install');
+  app.updater.doDownloadUpdate = async ({ updateInfoAndProvider }) => {
+    app.updater.emit('update-downloaded', updateInfoAndProvider.info);
+  };
+
+  await assert.rejects(app.prepareSubapps(), /No stable rollback/);
+  app.offerVersion('0.1.5');
+  const result = await app.rollbackCheck();
+  await app.rollbackDownload(result.version);
+  assert.equal(app.statuses.at(-1).rollback, true);
+  await assert.rejects(app.install(), /not ready/);
+  await app.prepareSubapps();
+  assert.deepEqual(calls, ['prepare']);
+  await assert.rejects(app.install(), /selection changed/);
+  await assert.rejects(app.install(), /not ready/);
+
+  ready = true;
+  await app.prepareSubapps();
+  await app.install();
+  assert.deepEqual(calls, ['prepare', 'activate', 'prepare', 'activate', 'install']);
 });

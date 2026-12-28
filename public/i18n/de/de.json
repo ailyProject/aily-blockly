@@ -562,6 +562,7 @@
         "ROLLBACK_DESCRIPTION": "Blockly speichert dein Projekt und startet neu. Auch aily Chat und die anderen Apps wechseln zurück zur stabilen Version. Laufende Aufgaben können unterbrochen werden.",
         "ROLLBACK_NOW": "Zur stabilen Version",
         "ROLLBACK_TITLE": "Wechsel zur stabilen Version {{version}}",
+        "ROLLBACK_APPS_FAILED": "Die Rückkehr wurde angehalten, weil die stabilen Apps noch nicht bereit sind. Prüfe die Verbindung, schließe andere Blockly-Instanzen und wähle „Jetzt installieren“, um es erneut zu versuchen.",
         "ROLLBACK_ERROR": "Die stabile Version konnte nicht abgerufen werden. Versuche es später erneut.",
         "BETA_CONFIRM": "Eine Betaversion ist verfügbar. Jetzt aktualisieren?",
         "BETA_LOGIN": "Melden Sie sich mit einem Konto mit E-Mail-Adresse an.",

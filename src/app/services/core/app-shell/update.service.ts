@@ -288,7 +288,7 @@ export class UpdateService {
   }
 
   quitAndInstall() {
-    window['updater'].quitAndInstall();
+    return window['updater'].quitAndInstall();
   }
 
   registerInstallPreparationHook(id: string, hook: ApplicationUpdatePreparationHook): () => void {
@@ -326,8 +326,15 @@ export class UpdateService {
     }
 
     this.updateStatus.next('preparing-install');
+    const rollback = this.activeUpdateInfo.value?.rollback;
+    let preparingSubapps = rollback;
 
     try {
+      if (rollback) {
+        await window['updater'].prepareStableSubapps();
+        preparingSubapps = false;
+      }
+
       const embeddedPreparation = await this.childHostRegistry.prepareAllForApplicationUpdate();
       if (!embeddedPreparation.ok) {
         throw new Error(this.firstPreparationError(embeddedPreparation.results));
@@ -345,14 +352,15 @@ export class UpdateService {
       }
 
       await this.configService.save();
-      this.quitAndInstall();
+      preparingSubapps = rollback;
+      await this.quitAndInstall();
       return true;
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       console.error('[Updater] Install preparation failed:', error);
       this.updateStatus.next('downloaded');
       this.message.error(
-        this.translate.instant('UPDATE_DIALOG.PREPARATION_FAILED', { detail }),
+        this.translate.instant(preparingSubapps ? 'UPDATE_DIALOG.ROLLBACK_APPS_FAILED' : 'UPDATE_DIALOG.PREPARATION_FAILED', { detail }),
         { nzDuration: 6000 },
       );
       return false;

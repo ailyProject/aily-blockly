@@ -2685,3 +2685,99 @@ test('a Beta-only installation requests a stable package once, unlike a never-in
   await f.manager.uninstall({ id: ID });
   assert.equal((await stableState()).app.autoInstall, false);
 });
+
+test('rollback prepares stable Chat without touching the live Beta and removes the newer previous locator', async t => {
+  const current = compatibleChatArchive('1.0.0');
+  const next = compatibleChatArchive('1.1.0-beta.1');
+  const f = fixture(t, { version: '1.0.0', archive: current.archive });
+  const beta = catalogEntry('1.1.0-beta.1', next.archive);
+  let corrupt = true;
+  const host = createSubappManager({
+    ...f.managerOptions,
+    betaHost: true,
+    fetchImpl: async () => Response.json({ [ID]: beta }),
+    downloadFile: async (url, destination) => {
+      const bytes = url === beta.dist.tarball || corrupt ? next.archive : current.archive;
+      fs.writeFileSync(destination, bytes);
+    },
+  });
+  await host.list({ refresh: true });
+  await host.install({ id: ID });
+  await f.manager.list({ refresh: true });
+
+  await assert.rejects(host.prepareStableSubapps(), /integrity/);
+  assert.equal(versions.readSelection(f.rootDir, f.entry).version, beta.version);
+
+  corrupt = false;
+  const commit = await host.prepareStableSubapps();
+  assert.equal(versions.readSelection(f.rootDir, f.entry).version, beta.version);
+  await commit();
+  assert.equal(versions.readSelection(f.rootDir, f.entry).version, f.entry.version);
+  assert.equal(versions.readActiveManifest(f.rootDir, f.entry).previous, null);
+  assert.ok(versions.readPrepared(f.rootDir, beta));
+});
+
+test('rollback reuses a local stable package and rejects a changed selection before switching', async t => {
+  const stable = compatibleChatArchive('1.0.0');
+  const f = fixture(t, { version: '1.0.0', archive: stable.archive });
+  await f.manager.install({ id: ID });
+  const next = compatibleChatArchive('1.1.0-beta.1');
+  const beta = catalogEntry('1.1.0-beta.1', next.archive);
+  const host = createSubappManager({
+    ...f.managerOptions,
+    betaHost: true,
+    fetchImpl: async () => Response.json({ [ID]: beta }),
+    downloadFile: async (url, destination) => {
+      assert.equal(url, beta.dist.tarball);
+      fs.writeFileSync(destination, next.archive);
+    },
+  });
+  await host.list({ refresh: true });
+  await host.update({ id: ID });
+  await f.manager.list({ refresh: true });
+  assert.equal(versions.readSelection(f.rootDir, f.entry).version, beta.version);
+
+  const commit = await host.prepareStableSubapps();
+  versions.beginUninstall(f.rootDir, f.entry);
+  await assert.rejects(commit(), /uninstall/i);
+  versions.finishUninstall(f.rootDir, f.entry);
+  assert.equal(versions.readSelection(f.rootDir, f.entry).version, beta.version);
+
+  const retry = await host.prepareStableSubapps();
+  await retry();
+  assert.equal(versions.readSelection(f.rootDir, f.entry).version, f.entry.version);
+  assert.equal(versions.readActiveManifest(f.rootDir, f.entry).previous, null);
+  assert.deepEqual(f.downloads, [f.entry.dist.tarball]);
+});
+
+test('a change to the second app restores the first selector and preserves the concurrent change', async t => {
+  const f = fixture(t);
+  const entries = {};
+  for (const id of ['alpha', 'bravo']) {
+    const entry = { ...f.entry, id, package: '@aily-project/' + id, version: '1.0.0', dist: undefined };
+    entries[id] = entry;
+    for (const version of [entry.version, '1.1.0-beta.1']) {
+      const target = { ...entry, version };
+      const candidate = versions.createCandidate(f.rootDir, target);
+      writeRunnablePackage(candidate.source, version, { id, name: entry.package });
+      const ready = await versions.publishCandidate(f.rootDir, target, candidate, { installMode: 'portable' });
+      versions.activate(f.rootDir, entry, ready);
+    }
+  }
+
+  const host = createSubappManager({
+    ...f.managerOptions,
+    betaHost: true,
+    fetchImpl: async () => Response.json(entries),
+  });
+  const original = versions.readActiveManifest(f.rootDir, entries.alpha);
+  const commit = await host.prepareStableSubapps();
+  const stable = versions.readPrepared(f.rootDir, entries.bravo);
+  versions.activate(f.rootDir, entries.bravo, stable, { mode: 'pinned' });
+  const concurrent = versions.readActiveManifest(f.rootDir, entries.bravo);
+  await assert.rejects(commit(), /changed during rollback: bravo/);
+
+  assert.deepEqual(versions.readActiveManifest(f.rootDir, entries.alpha), original);
+  assert.deepEqual(versions.readActiveManifest(f.rootDir, entries.bravo), concurrent);
+  assert.deepEqual(f.downloads, []);
+});

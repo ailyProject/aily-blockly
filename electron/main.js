@@ -966,6 +966,7 @@ const { registerBleHandlers, registerWebBluetoothChooser } = require("./ble");
 const {
   buildSubappIndexUrl,
   registerSubappManagerHandlers,
+  prepareStableSubapps,
   setChatBetaAccess,
   resolveSubappRoot,
 } = require("./subapp-manager");
@@ -3320,7 +3321,7 @@ function createWindow() {
   revokeBetaAccess = registerUpdaterHandlers(mainWindow, async () => ({
     email: hostAuthState.user?.email,
     token: await readHostAccessToken(),
-  }), setChatBetaAccess, isBlocklyBeta());
+  }), setChatBetaAccess, isBlocklyBeta(), prepareStableSubapps);
   registerTerminalHandlers(mainWindow);
   windowController = registerWindowHandlers(mainWindow, {
     readAccessToken: readHostAccessToken,
@@ -3435,6 +3436,7 @@ function createWindow() {
   registerBleHandlers();
   registerSubappManagerHandlers(() => mainWindow, {
     betaHost: isBlocklyBeta(),
+    canMutateSharedTree: () => !hasOtherRunningInstances(),
     requireBlocklyChatCompatibility: getBuildProduct() !== 'coder',
     allowBlocklyChatDevelopment: serve && !app.isPackaged,
     isCoderProjectOpen: () => getBuildProduct() === 'coder'

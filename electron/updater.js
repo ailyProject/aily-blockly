@@ -832,10 +832,12 @@ function cancelActiveDownload() {
 }
 
 // 添加自动更新处理函数
-function registerUpdaterHandlers(mainWindow, readIdentity, setChatBetaAccess, betaHost = false) {
+function registerUpdaterHandlers(mainWindow, readIdentity, setChatBetaAccess, betaHost = false, prepareStableSubapps) {
   let betaUpdate = null;
   let betaRevision = 0;
   let stableRollback = null;
+  let downloadedRollback = false;
+  let activateStableSubapps = null;
 
   ipcMain.handle('is-blockly-beta', () => betaHost);
 
@@ -959,8 +961,25 @@ function registerUpdaterHandlers(mainWindow, readIdentity, setChatBetaAccess, be
     return JSON.parse(JSON.stringify(result))
   });
 
-  // 添加IPC处理程序，允许从渲染进程安装更新
-  ipcMain.on('quit-and-install', () => {
+  ipcMain.handle('prepare-stable-subapps', async event => {
+    if (!downloadedRollback || !canRollback(event)) throw new Error('No stable rollback is ready');
+
+    activateStableSubapps = null;
+    activateStableSubapps = await prepareStableSubapps();
+  });
+
+  ipcMain.handle('quit-and-install', async event => {
+    if (event.sender !== mainWindow.webContents) return;
+
+    if (downloadedRollback) {
+      if (!canRollback(event) || !activateStableSubapps) throw new Error('Stable subapps are not ready');
+
+      // Only switch selectors once the renderer has saved the project and child apps.
+      const activate = activateStableSubapps;
+      activateStableSubapps = null;
+      await activate();
+    }
+
     autoUpdater.quitAndInstall();
   });
 
@@ -1079,10 +1098,12 @@ function registerUpdaterHandlers(mainWindow, readIdentity, setChatBetaAccess, be
   });
 
   autoUpdater.on('update-downloaded', (info) => {
+    downloadedRollback = activeDownloadAttempt?.rollback === true;
+    activateStableSubapps = null;
     mainWindow.webContents.send('update-status', {
       status: 'downloaded',
       beta: activeDownloadAttempt?.beta === true,
-      rollback: activeDownloadAttempt?.rollback === true,
+      rollback: downloadedRollback,
       info: info
     });
   });

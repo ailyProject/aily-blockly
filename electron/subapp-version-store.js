@@ -576,7 +576,8 @@ function activate(rootDir, entry, prepared, options = {}) {
   const selected = inspectVersion(rootDir, entry, validateLocator(prepared, entry));
   let previous = null;
   try {
-    const active = readActiveManifest(rootDir, entry);
+    // Older hosts compare both locators and would reactivate a higher Beta.
+    const active = options.resetHistory ? null : readActiveManifest(rootDir, entry);
     if (active) {
       if (active.selected.version === selected.version && active.selected.path === selected.path
         && (active.selected.integrity || null) === (selected.integrity || null)

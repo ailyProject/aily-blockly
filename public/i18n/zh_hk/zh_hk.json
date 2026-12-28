@@ -591,6 +591,7 @@
         "ROLLBACK_DESCRIPTION": "將儲存專案並重新啟動 Blockly，aily Chat 和其他子應用程式亦會回到正式版。正在執行的工作可能會中斷。",
         "ROLLBACK_NOW": "確認回退",
         "ROLLBACK_TITLE": "正在回退至正式版 {{version}}",
+        "ROLLBACK_APPS_FAILED": "正式版子應用程式尚未準備好，已暫停回退。請檢查網絡並關閉其他 Blockly 實例，再按「立即安裝」重試。",
         "ROLLBACK_ERROR": "無法取得可用的正式版，請稍後再試。",
         "BETA_CONFIRM": "偵測到 Beta 版本，是否更新？",
         "BETA_LOGIN": "請先登入已綁定電郵的帳戶",

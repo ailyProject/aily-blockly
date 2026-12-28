@@ -1098,7 +1098,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
     checkStableRollback: () => ipcRenderer.invoke('check-stable-rollback'),
     downloadUpdate: (betaVersion, rollbackVersion) => ipcRenderer.invoke('start-download', betaVersion, rollbackVersion),
     cancelDownload: () => ipcRenderer.invoke('cancel-download'),
-    quitAndInstall: () => ipcRenderer.send('quit-and-install'),
+    prepareStableSubapps: () => ipcRenderer.invoke('prepare-stable-subapps'),
+    quitAndInstall: () => ipcRenderer.invoke('quit-and-install'),
     onUpdateStatus: (callback) => {
       ipcRenderer.on('update-status', (_, data) => callback(data));
     }
