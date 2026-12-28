@@ -107,12 +107,11 @@ export class CloudService {
     });
 
     console.log('发送请求到:', this.apiUrl);
-    if (params.requestId) {
-      return this.http.post<any>(this.apiUrl, formData, {
-        headers, context: new HttpContext().set(SKIP_CONNECTIVITY_RETRY, true),
-      });
-    }
-    return this.http.post<any>(this.apiUrl, formData, { headers }).pipe(catchError(this.handleError));
+    // A lost response may follow a committed upload, including on legacy servers.
+    // Connectivity recovery must never retransmit a non-idempotent POST.
+    return this.http.post<any>(this.apiUrl, formData, {
+      headers, context: new HttpContext().set(SKIP_CONNECTIVITY_RETRY, true),
+    });
   }
 
   observeSyncRequest(requestId: string): Observable<any> {

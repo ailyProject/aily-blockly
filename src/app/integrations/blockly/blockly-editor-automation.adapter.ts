@@ -23,6 +23,14 @@ export class BlocklyEditorAutomationAdapter implements
     private readonly blocklyService: BlocklyService,
   ) {}
 
+  activePageId(): string | undefined {
+    return this.blocklyService.isWorkspaceEditBlocked() ? undefined : this.blocklyService.getActivePageId();
+  }
+
+  validateLocalLibraryImport(folder: string, name: string): string {
+    return this.blocklyService.validateLocalLibraryImport(folder, name);
+  }
+
   getWorkspace(): Blockly.WorkspaceSvg | null {
     this.blocklyService.assertWorkspaceEditAvailable();
     return this.blocklyService.workspace ?? null;

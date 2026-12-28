@@ -229,3 +229,20 @@ test('failed and non-7z responses leave all existing projects and original packa
   await assert.rejects(importProjectUrl(f.options), /不是 7z/);
   assertPreserved(f);
 });
+
+for (const product of ['blockly', 'coder']) {
+  test(`${product} reports ambiguous project folders before copying anything`, needs7z, async t => {
+    const { importProjectPackage } = require('../../electron/project-package-import');
+    const { root, source } = fixture(t, product);
+    const parent = path.join(root, 'bundle');
+    fs.mkdirSync(parent);
+    for (const dir of ['first', 'second']) fs.cpSync(source, path.join(parent, dir), { recursive: true });
+    fs.writeFileSync(path.join(parent, '.DS_Store'), '');
+    const archivePath = path.join(root, 'multiple.7z');
+    execFileSync(sevenZipPath, ['a', '-t7z', archivePath, '.'], { cwd: parent, stdio: 'ignore' });
+    const destination = path.join(root, 'output');
+    await assert.rejects(importProjectPackage({ archivePath, destination, product, sevenZipPath, tempRoot: root }),
+      error => /多个候选工程目录/.test(error.message) && ['first', 'second'].every(dir => error.message.includes(dir)));
+    assert.equal(fs.existsSync(destination), false);
+  });
+}

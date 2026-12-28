@@ -1,7 +1,7 @@
+import { failedCurrentPreparation } from './testing/failed-current-preparation';
 import { assertNativeBudget, NATIVE_CANDIDATE_LIMITS } from '../../../editors/blockly-editor/services/blockly-native-budget';
 import { assertSynchronousNativeCandidate } from '../../../editors/blockly-editor/services/blockly-native-candidate-policy';
 import { restoreAbsFailure, serializeAbsFailure } from './abs-diagnostics';
-import { AbsGenerationToolsService } from './abs-generation-tools.service';
 
 describe('native candidate operational budget', () => {
   for (const resource of Object.keys(NATIVE_CANDIDATE_LIMITS) as Array<keyof typeof NATIVE_CANDIDATE_LIMITS>) {
@@ -33,10 +33,7 @@ describe('native candidate operational budget', () => {
   });
   it('guides the agent at the real tool boundary without a success receipt', async () => {
     const limit = NATIVE_CANDIDATE_LIMITS.blocks;
-    const sync = { exportGeneration: async () => assertNativeBudget('blocks', limit + 1, 'creation') };
-    const result: any = await new AbsGenerationToolsService(sync as any).execute('abs_projection', {
-      version: 2, requestId: 'native-budget-diagnostic-request', expectedAbiHash: 'sha256:' + 'a'.repeat(64),
-    });
+    const result = await failedCurrentPreparation('native-budget-diagnostic-request', async () => assertNativeBudget('blocks', limit + 1, 'creation'));
     expect(result.ok).toBeFalse(); expect(result.code).toBe('ABS_LIMIT');
     expect(result.diagnostic.capacity).toEqual({ resource: 'blocks', phase: 'creation', actual: limit + 1, limit });
     expect(result.recovery).toContain('local Blockly library'); expect(result.recovery).toContain('validate and build');

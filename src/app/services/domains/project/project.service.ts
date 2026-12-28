@@ -1,3 +1,4 @@
+import { BoardAuthPromptService } from './board-auth-prompt.service';
 import { ensureProjectPartitionFile } from './project-partitions';
 import { ensureAilyCloudIgnoreFile } from './aily-cloud-ignore-file';
 import { normalizeProjectOpenPath, findArduinoSketchEntry, prepareArduinoSketchProject, ensureCoderProjectFile, CODER_BOARD_REQUIRED_MESSAGE } from './coder/arduino-sketch';
@@ -5026,6 +5027,18 @@ export class ProjectService {
     const session = this.dependencyLifecycle.get(projectPath);
     return !!session && !session.signal.aborted && this.dependencyBackendKeys?.get(session) === this.getCompileBackendKey()
       && !!this.localBuildOperations?.get(session)?.local;
+  }
+
+  getPreferredCompileBackend(): 'cloud' | 'local' {
+    return this.configService.data?.compile?.backend === 'cloud' ? 'cloud' : 'local';
+  }
+
+  async requireBoardBuildAccess(root: string, current: () => boolean, moduleName?: string): Promise<void> {
+    const board = moduleName ?? await this.getBoardModule();
+    if (!current() || !board) throw Object.assign(new Error('开发板不可用，请重新选择开发板。'), { buildOutcome: 'not-started' });
+    const file = this.electronService.pathJoin(root, 'node_modules', board, 'package.json');
+    const pkg = JSON.parse(this.electronService.readFile(file));
+    await this.injector.get(BoardAuthPromptService).requireForBuild(pkg, current);
   }
 
   isCloudBuild(projectPath = this.currentProjectPath): boolean {

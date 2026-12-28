@@ -205,7 +205,7 @@ describe('BuilderService background preprocess ownership', () => {
     service.noticeService = { update: jasmine.createSpy('preparationNotice') };
     service.metrics = { record: () => {} };
     service.configService = { getCompileBackend: () => 'local', getCompileSettingsKey: () => 'local', data: {} };
-    service.projectService = { captureCurrentProjectGuard: () => () => true, beginBuildBackendOperation: () => ({ release() {} }), currentProjectPath: 'D:/owned', currentPackageData: {}, getBuildPath: async () => '' };
+    service.projectService = { requireBoardBuildAccess: async () => {}, captureCurrentProjectGuard: () => () => true, beginBuildBackendOperation: () => ({ release() {} }), currentProjectPath: 'D:/owned', currentPackageData: {}, getBuildPath: async () => '' };
     service.workflowService = { currentState: ProcessState.IDLE,
       startBuild: () => { service.workflowService.currentState = ProcessState.BUILDING; return true; },
       finishBuild: jasmine.createSpy('finishBuild').and.callFake(() => { service.workflowService.currentState = ProcessState.IDLE; }) };
@@ -898,6 +898,7 @@ describe('BuilderService non-interrupting code capture', () => {
 describe('BlocklyService prepared code view', () => {
   function viewService() {
     const service = Object.create(BlocklyService.prototype) as any;
+    service.workspaceEditGate = { blocked: false };
     service.workspaceCodeRevision = 4;
     service.generatedCodeRevision = -1;
     service.latestGeneratedCode = '';

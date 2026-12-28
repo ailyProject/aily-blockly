@@ -333,6 +333,9 @@ export class BlocklyService {
   dependencySubject = new BehaviorSubject<string>('');
   private workspaceCodeRevision = 0;
   private generatedCodeRevision = -1;
+  private generatedPageId?: string;
+  private generatedWorkspace?: Blockly.WorkspaceSvg;
+  private generatedRuntime?: ReturnType<typeof getActiveProjectGeneratorRevision>;
   private latestGeneratedCode = '';
   private codeViewerRefreshRequestSubject = new Subject<boolean>();
   private workspaceVisualRefreshRequestSubject = new Subject<Blockly.WorkspaceSvg>();
@@ -497,6 +500,9 @@ export class BlocklyService {
     const normalizedCode = normalizeArduinoGeneratedCode(code);
     this.latestGeneratedCode = normalizedCode;
     this.generatedCodeRevision = this.workspaceCodeRevision;
+    this.generatedPageId = this.activePageIdSubject?.value;
+    this.generatedWorkspace = this.workspace;
+    this.generatedRuntime = getActiveProjectGeneratorRevision();
     this.codeSubject.next(normalizedCode);
   }
 
@@ -525,7 +531,9 @@ export class BlocklyService {
   }
 
   getReusableGeneratedCode(): string | null {
-    if (this.workspaceEditGate.blocked || this.generatedCodeRevision !== this.workspaceCodeRevision) {
+    if (this.workspaceEditGate.blocked || this.generatedCodeRevision !== this.workspaceCodeRevision
+      || this.generatedPageId !== this.activePageIdSubject?.value || this.generatedWorkspace !== this.workspace
+      || this.generatedRuntime !== getActiveProjectGeneratorRevision()) {
       return null;
     }
 
@@ -546,7 +554,7 @@ export class BlocklyService {
   private codeViewerPublisher: CodeViewerPublisher | null = null;
 
   private flushCodeViewer(): void {
-    if (!this.codeViewerPublisher || this.generatedCodeRevision !== this.workspaceCodeRevision) return;
+    if (!this.codeViewerPublisher || this.getReusableGeneratedCode() === null) return;
     this.codeViewerPublisher.publishCodeState(
       this.latestGeneratedCode,
       this.blockCodeMapSubject.value,
@@ -1224,23 +1232,57 @@ export class BlocklyService {
     return this.normalizeProjectDocument(jsonData);
   }
 
-  private activatePage(pageId: string): void {
+  private activatePage(pageId: string): boolean | Promise<boolean> {
     // One native workspace hosts multiple pages. Replaying a cut from a
     // previous page can resurrect a block already pasted on another page.
     if (pageId !== this.activePageIdSubject.value) this.workspace?.clearUndo();
+    const previous = this.readStoredProjectDocument();
+    this.markWorkspaceCodeDirty();
+    this.generatedCodeRevision = -1;
+    if (this.workspace && collectProjectBlocks(composeBlocklyPage(previous, pageId)).length >= 1000) {
+      return this.activateLargePage(previous, pageId);
+    }
     this.activePageIdSubject.next(pageId);
     this.loadActivePageIntoWorkspace();
+    this.requestCodeViewerRefresh(true);
+    return true;
   }
 
-  switchPage(pageId: string): boolean {
+  private async activateLargePage(previous: BlocklyProjectDocument, pageId: string): Promise<boolean> {
+    const workspace = this.workspace;
+    const lease = this.acquireWorkspaceEditLease();
+    const check = () => {
+      lease.assertCurrent();
+      if (this.workspace !== workspace) throw new BlocklyEditError('BLOCKLY_EDIT_STALE', 'Workspace changed while loading page.');
+    };
+    try {
+      await this.loadProjectDocumentSettled({ ...previous, activePageId: pageId }, lease, check);
+      check();
+      return true;
+    } catch (error) {
+      check();
+      try {
+        await this.loadProjectDocumentSettled({ ...previous,
+          openedPageIds: [...new Set([...previous.openedPageIds, previous.activePageId])] }, lease, check);
+      } catch (rollback) {
+        lease.quarantine(String(rollback));
+        throw rollback;
+      }
+      throw error;
+    } finally {
+      lease.release();
+      if (workspace === this.workspace && !this.isWorkspaceEditBlocked()) this.requestCodeViewerRefresh(true);
+    }
+  }
+
+  switchPage(pageId: string): boolean | Promise<boolean> {
     this.assertWorkspaceEditAvailable();
     if (!pageId || pageId === this.activePageIdSubject.value || !this.pagesSubject.value.some(page => page.id === pageId)) {
       return false;
     }
 
     this.persistActiveWorkspaceToState();
-    this.activatePage(pageId);
-    return true;
+    return this.activatePage(pageId);
   }
 
   createPage(title?: string): BlocklyPageSnapshot {
@@ -1261,7 +1303,7 @@ export class BlocklyService {
     return page;
   }
 
-  openPage(pageId: string, activate = true): boolean {
+  openPage(pageId: string, activate = true): boolean | Promise<boolean> {
     this.assertWorkspaceEditAvailable();
     const page = this.pagesSubject.value.find((item) => item.id === pageId);
     if (!page) {
@@ -1284,14 +1326,10 @@ export class BlocklyService {
       this.openedPageIdsSubject.next(nextOpenedPageIds);
     }
 
-    if (activate) {
-      this.activatePage(pageId);
-    }
-
-    return true;
+    return activate ? this.activatePage(pageId) : true;
   }
 
-  closePage(pageId: string): string {
+  closePage(pageId: string): string | Promise<string> {
     this.assertWorkspaceEditAvailable();
     const currentOpenedPageIds = this.openedPageIdsSubject.value;
     if (currentOpenedPageIds.length <= 1) {
@@ -1319,7 +1357,10 @@ export class BlocklyService {
     }
 
     this.openedPageIdsSubject.next(nextOpenedPageIds);
-    if (pageId === currentActivePageId) this.activatePage(nextActivePageId);
+    if (pageId === currentActivePageId) {
+      const activation = this.activatePage(nextActivePageId);
+      if (activation instanceof Promise) return activation.then(() => nextActivePageId);
+    }
 
     return nextActivePageId;
   }
@@ -2392,6 +2433,13 @@ export class BlocklyService {
     const projectDocument = retainedDocument ?? snapshot.document;
     this.hideChaff(true);
     this.rebuildingLibraryRuntime = true;
+    const retained = new Map([...this.blockTypeToLibMap.keys()].map(type => [type, Blockly.Blocks[type]]));
+    const releaseRetained = () => {
+      for (const [type, definition] of retained) {
+        if (definition && Blockly.Blocks[type] === definition && !this.blockTypeToLibMap.has(type)) delete Blockly.Blocks[type];
+      }
+      retained.clear();
+    };
 
     try {
       // Replacing the iframe restores the host Blockly checkpoint first. The
@@ -2409,6 +2457,11 @@ export class BlocklyService {
           || !Object.hasOwn(declared, failure.installation.packageName)) this.failedLibraryLoads.delete(libraryPath);
       }
       this.clearLoadedLibraryStateForRuntimeRebuild();
+      // The workspace lease prevents execution. Keep mounted blocks readable
+      // during async loads, then discard only definitions not registered again.
+      for (const [type, definition] of retained) {
+        if (definition && !Blockly.Blocks[type]) Blockly.Blocks[type] = definition;
+      }
 
       const assertRuntimeCurrent = () => {
         assertCurrent(); owner.assertCurrent();
@@ -2422,6 +2475,7 @@ export class BlocklyService {
         assertRuntimeCurrent();
       }
 
+      releaseRetained();
       for (const libraryPath of this.failedLibraryLoads.keys()) this.restoreFailedLibraryDisplay(libraryPath);
 
       assertRuntimeCurrent();
@@ -2449,6 +2503,7 @@ export class BlocklyService {
       this.generatorRuntime.markReady(options.projectPath);
       this.requestCodeViewerRefresh(true);
     } finally {
+      releaseRetained();
       this.rebuildingLibraryRuntime = false;
     }
   }

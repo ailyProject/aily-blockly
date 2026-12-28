@@ -22,6 +22,7 @@ describe('board cloud support and local fallback', () => {
       getCompileBackend: () => config.data.compile.backend, getCompileSettingsKey: () => config.data.compile.backend,
       getCloudBuildSettings: () => config.data.cloud, isCoderProduct: () => false };
     project = Object.assign(Object.create(ProjectService.prototype), {
+      stateSubject: { value: 'ready' }, requireBoardBuildAccess: async () => {},
       configService: config, currentProjectPathSubject: { value: '/project' },
       electronService: { readFile: (file: string) => files.get(file) },
       translate: { instant: (key: string) => key },

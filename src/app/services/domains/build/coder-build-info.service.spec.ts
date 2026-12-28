@@ -67,7 +67,7 @@ describe('Coder build metadata', () => {
         return [...new Uint8Array(bytes)].map(byte => byte.toString(16).padStart(2, '0')).join('');
       },
     };
-    project = { captureCurrentProjectGuard: () => () => true, beginBuildBackendOperation: () => ({ release() {} }), currentProjectPath: root, isAilyCodeProject: () => true,
+    project = { requireBoardBuildAccess: async () => {}, captureCurrentProjectGuard: () => () => true, beginBuildBackendOperation: () => ({ release() {} }), currentProjectPath: root, isAilyCodeProject: () => true,
       getProjectDependencySession: (projectPath: string) => ({ projectPath, projectSessionId: 'coder-opening', signal: new AbortController().signal }),
       getProjectDependencyStatus: () => 'ready',
       ensureCustomPartitionFile: async (_path: string, assertCurrent: () => void) => { assertCurrent(); return null; },
@@ -162,6 +162,8 @@ describe('Coder build metadata', () => {
   });
 
   function createCompiler(command: (call: number, service: CompileService) => number) {
+    files.set(`${root}/node_modules/@aily-project/board-test/package.json`, '{"name":"@aily-project/board-test","version":"1.0.0"}');
+    files.set(`${root}/node_modules/@aily-project/board-test/board.json`, '{"name":"test"}');
     const service = new CompileService(
       project, {} as any, { createDirectory: async () => {} } as any, electron,
       { startBuild: () => true, finishBuild: () => {}, updateNotice: () => {} } as any,

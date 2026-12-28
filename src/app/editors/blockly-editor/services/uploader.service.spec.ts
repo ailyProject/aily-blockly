@@ -27,7 +27,7 @@ describe('Uploader command lifecycle during project close', () => {
     service = TestBed.runInInjectionContext(() => Reflect.construct(_UploaderService, []));
     service.projectService = {
       beginBuildBackendOperation: () => ({ local: false, release() {} }),
-      isCloudBuild: () => false, captureCurrentProjectGuard: () => () => true,
+      isCloudBuild: () => false, requireBoardBuildAccess: async () => {}, captureCurrentProjectGuard: () => () => true,
       currentProjectPath: '/project', isProjectTransitionInProgress: () => false,
       getProjectDependencySession: (projectPath: string) => ({ projectPath, projectSessionId: 'upload-opening' }),
       isAilyCodeProject: () => false, getBuildPath: async () => '/project/build',

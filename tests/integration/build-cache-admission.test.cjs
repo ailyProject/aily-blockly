@@ -54,7 +54,9 @@ const { WorkflowService, ProcessState } = load('src/app/services/core/app-shell/
 const { ActionService } = load('src/app/services/core/app-shell/action.service.ts', applicationImports);
 const cancellation = load('src/app/services/domains/build/build-cancellation.ts');
 const { runProjectBuild } = load('src/app/integrations/blockly/project-build-operation.ts', { '@domain/build/public-api': cancellation });
-const { ProjectBuildReceipts } = load('src/app/services/integrations/automation/project-build-receipts.ts');
+const { ProjectBuildReceipts } = load('src/app/services/integrations/automation/project-build-receipts.ts', {
+  '../../../utils/cloud-build-progress.utils': load('src/app/utils/cloud-build-progress.utils.ts'),
+});
 const { resolveLinuxBoardProjectRoute } = load('src/app/services/shared/linux-board-project-route.ts');
 const { createCloudBuildLocalRetry } = load('src/app/utils/cloud-build-local-retry.utils.ts');
 const request = load('src/app/utils/build-request.utils.ts');
@@ -77,7 +79,7 @@ const domain = methods('src/app/services/domains/build/builder.service.ts', 'Bui
     isBuildCancelled: cancellation.isBuildCancelled, persistBuildResult: () => {},
   });
 const bridge = methods('src/app/services/integrations/automation/blockly-live-operation-bridge.service.ts',
-  'BlocklyLiveOperationBridgeService', ['executeProjectBuild'], { runProjectBuild });
+  'BlocklyLiveOperationBridgeService', ['executeProjectBuild'], { runProjectBuild, buildFallbackControl: Symbol('buildFallbackControl') });
 
 const caches = [
   '.build/compiler-cache.txt',
@@ -132,6 +134,7 @@ function fixture(t) {
     isAilyCodeProject: () => false,
     beginCoderOperation: () => () => {},
     ensureBlocklyLibraryRuntimeReady: async () => {},
+    async requireBoardBuildAccess() {},
     captureCurrentProjectGuard() {
       const current = this.currentProjectPath;
       return () => current === this.currentProjectPath;
@@ -171,6 +174,9 @@ function fixture(t) {
     ProcessState,
     resolveLinuxBoardProjectRoute,
     createCloudBuildLocalRetry,
+    ...load('src/app/utils/cloud-build-progress.utils.ts'),
+    yieldForNoticePaint: async () => {},
+    ...load('src/app/editors/blockly-editor/services/blockly-build-source.ts'),
     createProjectBuildLog: async (target, requestId) => {
       assert.equal(target, project);
       return { requestId, run: callback => callback() };
@@ -187,6 +193,7 @@ function fixture(t) {
     electronService: { pathJoin: path.join },
     configService: { getCompileBackend: () => 'local' },
     npmService: { ensureLocalCompilerDependencies: async () => {} },
+    noticeService: { update() {} },
     metrics: { record: () => {} },
     message: { warning: () => {} },
     blocklyService: { workspace: {}, dependencySubject: { next: () => {

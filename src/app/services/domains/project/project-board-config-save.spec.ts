@@ -35,89 +35,51 @@ describe('Blockly board configuration save ordering', () => {
   afterEach(() => { window['fs'] = previousFs; });
 
   const change = (target: any) => ProjectService.prototype.setBoardJson.call(target, update);
-  const expectNoCompletion = () => {
-    expect(service.boardChangeSubject.next).not.toHaveBeenCalled();
-    expect(service.application.updateFooterState).not.toHaveBeenCalled();
-    expect(service.message.success).not.toHaveBeenCalled();
-  };
+  const manifest = { name: 'board-test', ailyBoardOverrides: { analog: ['A0'] } };
+  beforeEach(() => {
+    service.getPackageJson = jasmine.createSpy('manifest').and.resolveTo(manifest);
+    service.publishManifestEnvironment = jasmine.createSpy('publish').and.callFake(async () => { events.push('published'); });
+  });
 
-  it('waits for the original save receipt before writing the board or opening the project', async () => {
-    let finish!: (value: { success: boolean }) => void;
-    const saved = new Promise<{ success: boolean }>(resolve => finish = resolve);
-    service.save.and.callFake(() => { events.push('save-start'); return saved.then(result => { events.push('saved'); return result; }); });
-    const pending = change(service);
+  it('waits for native publication before notifying the editor', async () => {
+    let complete!: () => void;
+    service.publishManifestEnvironment.and.returnValue(new Promise<void>(resolve => complete = resolve));
+    const result = change(service);
     await Promise.resolve(); await Promise.resolve();
-    expect(events).toEqual(['save-start']);
+    expect(service.publishManifestEnvironment).toHaveBeenCalledTimes(1);
+    expect(events).toEqual([]);
+    complete();
+    await result;
+    expect(events).toEqual(['notify']);
+  });
+
+  for (const code of ['SAVE_CANCELLED', 'SAVE_UNCONFIRMED', 'PROJECT_RESULT_UNKNOWN', 'PROJECT_CHANGED', 'PROJECT_SAVE_CONFLICT']) {
+    it('preserves the original receipt without writing board.json or reopening on ' + code, async () => {
+      const failure = Object.assign(new Error(code), { code, requestId: 'original' });
+      service.publishManifestEnvironment.and.rejectWith(failure);
+      await expectAsync(change(service)).toBeRejectedWith(failure);
+      expect(service.publishManifestEnvironment).toHaveBeenCalledTimes(1);
+      expect(service.boardChangeSubject.next).not.toHaveBeenCalled();
+      expect(service.projectOpen).not.toHaveBeenCalled();
+      expect(service.save).not.toHaveBeenCalled();
+      expect(write).not.toHaveBeenCalled();
+    });
+  }
+
+  it('does not publish when the current manifest cannot be read', async () => {
+    service.getPackageJson.and.rejectWith(new Error('unavailable'));
+    await expectAsync(change(service)).toBeRejectedWithError('unavailable');
+    expect(service.publishManifestEnvironment).not.toHaveBeenCalled();
+    expect(events).toEqual([]);
+  });
+
+  it('merges pin overrides in one manifest publication and preserves the installed board', async () => {
+    await ProjectService.prototype.setBoardJson.call(service, { ...update, type: 'ignored' });
+    expect(service.publishManifestEnvironment).toHaveBeenCalledOnceWith(
+      { ...manifest, ailyBoardOverrides: { ...manifest.ailyBoardOverrides, ...update } }, 'board-pins');
+    expect(events).toEqual(['published', 'notify']);
     expect(write).not.toHaveBeenCalled();
     expect(service.projectOpen).not.toHaveBeenCalled();
-    expectNoCompletion();
-    finish({ success: true });
-    await pending;
-    expect(events).toEqual(['save-start', 'saved', 'loading', 'write', 'open', 'notify', 'footer', 'success']);
-  });
-
-  it('keeps board files and the current view unchanged when saving is rejected', async () => {
-    service.save.and.resolveTo({ success: false, error: 'Original save still conflicts' });
-    await expectAsync(change(service)).toBeRejectedWithError(/Original save still conflicts/);
-    expect(write).not.toHaveBeenCalled();
-    expect(service.projectOpen).not.toHaveBeenCalled();
-    expect(service.message.loading).not.toHaveBeenCalled();
-    expectNoCompletion();
-    expect(JSON.parse(stored).digital).toEqual(['GPIO1']);
-  });
-
-  it('rejects an unconfirmed save even when its receipt has no error text', async () => {
-    service.save.and.resolveTo({ success: false });
-    await expectAsync(change(service)).toBeRejectedWithError(/未确认保存完成/);
-    expect(write).not.toHaveBeenCalled();
-    expect(service.projectOpen).not.toHaveBeenCalled();
-    expectNoCompletion();
-  });
-
-  it('retains the original unknown save receipt and code without reloading or replaying it', async () => {
-    const saveReceipt = { version: 1, requestId: 'original-ui-save', project,
-      operation: 'project_save', state: 'unknown' };
-    service.save.and.resolveTo({ success: false, code: 'PROJECT_SAVE_RECEIPT_UNKNOWN', saveReceipt,
-      error: 'Observe the original save request' });
-    await expectAsync(change(service)).toBeRejectedWith(jasmine.objectContaining({
-      code: 'PROJECT_SAVE_RECEIPT_UNKNOWN', saveReceipt,
-    }));
-    expect(service.save).toHaveBeenCalledTimes(1);
-    expect(write).not.toHaveBeenCalled();
-    expect(service.projectOpen).not.toHaveBeenCalled();
-    expectNoCompletion();
-  });
-
-  it('does not report completion when reopening returns false after the board write', async () => {
-    service.projectOpen.and.resolveTo(false);
-    await expectAsync(change(service)).toBeRejectedWithError(/项目重新加载失败/);
-    expect(write).toHaveBeenCalledTimes(1);
-    expect(service.projectOpen).toHaveBeenCalledOnceWith(project);
-    expectNoCompletion();
-  });
-
-  it('propagates a failed reopening without publishing a success notification', async () => {
-    service.projectOpen.and.rejectWith(new Error('Native reload failed'));
-    await expectAsync(change(service)).toBeRejectedWithError('Native reload failed');
-    expect(write).toHaveBeenCalledTimes(1);
-    expectNoCompletion();
-  });
-
-  it('rejects a selection change during the original save before changing either board', async () => {
-    service.save.and.callFake(async () => { service.currentProjectPath = '/projects/replacement'; return { success: true }; });
-    await expectAsync(change(service)).toBeRejectedWithError(/当前项目已切换/);
-    expect(write).not.toHaveBeenCalled();
-    expect(service.projectOpen).not.toHaveBeenCalled();
-    expectNoCompletion();
-  });
-
-  it('merges board data and announces completion only after saving and reopening succeed', async () => {
-    await change(service);
-    expect(service.save).toHaveBeenCalledOnceWith(project);
-    expect(service.projectOpen).toHaveBeenCalledOnceWith(project);
-    expect(JSON.parse(stored)).toEqual({ type: 'test', digital: ['GPIO17'], analog: ['A0'] });
-    expect(events).toEqual(['saved', 'loading', 'write', 'open', 'notify', 'footer', 'success']);
-    expect(service.syncCurrentBoardConfig).not.toHaveBeenCalled();
   });
 
   it('retains the Coder in-place pin update without invoking Blockly save or reopen', async () => {

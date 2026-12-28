@@ -34,7 +34,7 @@ import {
 } from '../../../utils/aily-builder-progress.utils';
 import { parseToolLoadFailure } from '../../../utils/aily-builder-tool-load';
 import { appendProjectLog, type ProjectLogLevel } from '../../../utils/project-log.utils';
-import { writeBuildRequest, captureBuildRequestGuard, buildManifestForGuard, buildSourceStale } from '../../../utils/build-request.utils';
+import { writeBuildRequest, captureBuildRequestGuard, captureUploadInputGuard, buildManifestForGuard, buildSourceStale } from '../../../utils/build-request.utils';
 import { BlocklyCodePreparationInvalidatedError, type PreparedBlocklyCode } from './prepared-project-code';
 import { assertBlocklyBuildSource } from './blockly-build-source';
 import { publishGeneratorMacros } from './prepared-generator-config';
@@ -1212,7 +1212,11 @@ export class _BuilderService {
       return { prepared, assertFresh: this.captureBuildSourceGuard(workspace, projectPath, prepared.revision) };
     }, false, isCancelled);
     assertContext();
-    const assertInputs = () => this.blocklyService.readAfterWorkspaceEdit(() => { assertContext(); assertFresh(); });
+    if (!boardModule) return false;
+    const assertBoard = captureUploadInputGuard(projectPath, boardModule, (...parts) => this.electronService.pathJoin(...parts));
+    const assertInputs = () => this.blocklyService.readAfterWorkspaceEdit(() => {
+      assertContext(); assertFresh(); assertBoard();
+    });
     // Pure read: do not publish generated files or acquire a build workspace.
     const config = { currentProjectPath: projectPath, boardModule, code: prepared.code,
       projectMacros: prepared.projectMacros, generatedArtifacts: prepared.artifacts,
@@ -1612,6 +1616,8 @@ export class _BuilderService {
         if (requestedSettingsKey !== this.compileSettingsKey()) {
           throw Object.assign(buildSourceStale('settings', 'Build settings changed before compilation.'), { buildOutcome: 'not-started' });
         }
+        await this.projectService.requireBoardBuildAccess(requestedProjectPath, projectCurrent);
+        if (!projectCurrent() || cancellation.signal.aborted) throw buildSourceStale('project', 'Build was cancelled.');
         this.currentProjectPath = requestedProjectPath;
         if (fallback) {
           if (!cloudBuild || backendOperation.isNested || graphSemanticRevision !== undefined) {

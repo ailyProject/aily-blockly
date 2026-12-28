@@ -555,6 +555,11 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
     this.blocklyService.boardConfig = boardJson;
     window['boardConfig'] = boardJson;
     this.runtimeCdcEnabled = !!boardJson?._cdcEnabled;
+    await this.localLibrarySyncService.start(projectPath, packageJson, undefined, {
+      validate: (path, name) => this.blocklyService.validateLocalLibraryImport(path, name),
+      refresh: () => this.projectService.rebuildBlocklyRuntimeAfterLibraryChange(projectPath, assertCurrent),
+    });
+    assertCurrent();
     const libraryModuleList = (
       await this.npmService.getAllInstalledLibraries(projectPath)
     ).map((item) => item.name).filter(name => !isolatedLibraries.has(name));
@@ -714,7 +719,7 @@ export class BlocklyEditorComponent implements OnInit, OnDestroy {
     }
 
     this.startPackageJsonDependencyWatch(projectPath);
-    this.localLibrarySyncService.start(projectPath);
+
     // 检查是否需要显示新手引导
     this.checkBlocklyOnboarding();
 

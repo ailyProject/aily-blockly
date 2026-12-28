@@ -651,13 +651,13 @@ export class BlocklyComponent implements OnInit, AfterViewInit, OnDestroy {
     this.destroy$.complete();
   }
 
-  onPageSelected(pageId: string) {
+  async onPageSelected(pageId: string) {
     if (!pageId || !this.workspace) {
       return;
     }
 
     this.workspace.hideChaff();
-    if (this.blocklyService.switchPage(pageId)) {
+    if (await this.blocklyService.switchPage(pageId)) {
       this.syncWorkspaceAfterPageChange();
     }
   }
@@ -668,23 +668,23 @@ export class BlocklyComponent implements OnInit, AfterViewInit, OnDestroy {
     this.syncWorkspaceAfterPageChange();
   }
 
-  onPageClosed(pageId: string) {
+  async onPageClosed(pageId: string) {
     if (!pageId) {
       return;
     }
 
     this.workspace?.hideChaff();
-    this.blocklyService.closePage(pageId);
+    await this.blocklyService.closePage(pageId);
     this.syncWorkspaceAfterPageChange();
   }
 
-  onPageReopened(pageId: string) {
+  async onPageReopened(pageId: string) {
     if (!pageId) {
       return;
     }
 
     this.workspace?.hideChaff();
-    if (this.blocklyService.openPage(pageId, true)) {
+    if (await this.blocklyService.openPage(pageId, true)) {
       this.syncWorkspaceAfterPageChange();
     }
   }

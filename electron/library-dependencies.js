@@ -218,7 +218,13 @@ class LibraryDependencies {
         // npm --no-save commands prune earlier additions and resurrect removals.
         plan.install = names;
         if (request.localSource && effective.ailyLocalLibrarySources) {
-          delete effective.ailyLocalLibrarySources[request.localSource.packageName];
+          const { packageName, source } = request.localSource;
+          const previous = effective.ailyLocalLibrarySources[packageName];
+          const canonical = path.join(root, 'local-libraries', packageName);
+          // A reimport of the existing mirror or its author directory preserves the user's binding.
+          if (previous && path.resolve(source) !== canonical && path.resolve(source) !== path.resolve(previous)) {
+            delete effective.ailyLocalLibrarySources[packageName];
+          }
           if (!Object.keys(effective.ailyLocalLibrarySources).length) delete effective.ailyLocalLibrarySources;
         }
       } else throw new Error('Invalid library operation');

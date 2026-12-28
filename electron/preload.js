@@ -805,6 +805,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
     projectCopySourceVersion: 1,
     withProjectCopySource: (projectPath, assertCurrent, action) => require('./project-copy-source').withProjectCopySource(projectPath, assertCurrent, action),
     readCodeDeclaration: (candidate, roots) => require('./code-suggestion-declarations').readCodeDeclaration(candidate, roots),
+    fileContentDigestSync: (path) => require("crypto").createHash("sha256").update(require("fs").readFileSync(path)).digest("hex"),
     readFileSync: (path, encoding = "utf8") => require("fs").readFileSync(path, encoding),
     readFileBufferAsync: async (path) => {
       const buffer = await require("fs").promises.readFile(path);

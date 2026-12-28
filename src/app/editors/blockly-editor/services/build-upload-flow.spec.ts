@@ -26,7 +26,7 @@ describe('Blockly compile and upload handoff', () => {
   function uploadFixture() {
     const events: string[] = [];
     const prepared = { revision: 1, code: 'compiled code', artifacts: [], projectMacros: [] };
-    const project: any = { beginBuildBackendOperation: () => ({ local: false, release() {} }), isCloudBuild: () => false, captureCurrentProjectGuard: () => () => true,
+    const project: any = { beginBuildBackendOperation: () => ({ local: false, release() {} }), isCloudBuild: () => false, requireBoardBuildAccess: async () => {}, captureCurrentProjectGuard: () => () => true,
       currentProjectPath: '/project', getBoardModule: async () => '@aily-project/board-test',
       getProjectDependencySession: (projectPath: string) => ({ projectPath, projectSessionId: 'build-upload-opening' }),
       isAilyCodeProject: () => false, getBoardJson: async () => ({}), getBuildPath: async () => '/project/.build' };
@@ -34,7 +34,7 @@ describe('Blockly compile and upload handoff', () => {
       // Stop at the device boundary; these tests never flash hardware.
       startUpload: () => { events.push('upload'); return false; }, finishUpload() {} };
     const builder: any = Object.create(_BuilderService.prototype);
-    Object.assign(builder, { projectService: project, passed: true, lastCode: prepared.code, currentProjectPath: '/project',
+    Object.assign(builder, { electronService: { pathJoin: (...parts: string[]) => parts.join('/') }, projectService: project, passed: true, lastCode: prepared.code, currentProjectPath: '/project',
       preprocessRunGeneration: 0, workflowService: workflow,
       configService: { getCompileBackend: () => 'local', getCompileSettingsKey: () => 'local' },
       blocklyService: { workspace: {}, getActivePageId: () => 'page', isWorkspaceEditBlocked: () => false,
@@ -49,7 +49,7 @@ describe('Blockly compile and upload handoff', () => {
       serialService: { currentPort: 'TEST-NO-DEVICE', currentPortInfo: { type: 'serial' } }, workflowService: workflow,
       translate: { instant: (text: string) => text }, noticeService: { update() {} }, message: { warning() {} },
       cmdService: { kill() {} }, hostBuilderService: { build: jasmine.createSpy('coderBuild').and.resolveTo({}) } });
-    window['fs'] = { existsSync: () => true };
+    window['fs'] = { existsSync: () => true, readFileSync: () => '{}' };
     const compiledCode = prepared.code;
     window['builder'] = { canReuseBlocklyUpload: jasmine.createSpy('reuse').and.callFake(config => config.code === compiledCode),
       publishArduinoGeneratedCode: jasmine.createSpy('publish').and.throwError('Upload checks must not publish files') };
@@ -450,7 +450,7 @@ describe('Blockly compile and upload handoff', () => {
     const ensureReady = jasmine.createSpy('ensureReady').and.resolveTo(undefined);
     const bridge = Object.assign(Object.create(BlocklyLiveOperationBridgeService.prototype), {
       projectService: { currentProjectPath: '/project', isCloudBuild: () => false,
-        getProjectMode: () => 'blockly', captureCurrentProjectGuard: () => () => true, ensureBlocklyLibraryRuntimeReady: ensureReady },
+        getProjectMode: () => 'blockly', getPreferredCompileBackend: () => 'local', requireBoardBuildAccess: async () => {}, captureCurrentProjectGuard: () => () => true, ensureBlocklyLibraryRuntimeReady: ensureReady },
       configService: { getCompileSettingsKey: () => 'settings' },
       blocklyEditor: { hasUnsavedBuildChanges: jasmine.createSpy('hasUnsavedBuildChanges').and.resolveTo(false),
         getProjectRevisionSnapshot: jasmine.createSpy('getProjectRevisionSnapshot').and.resolveTo({ changed: true }) },
@@ -814,7 +814,7 @@ describe('Blockly compile and upload handoff', () => {
       revision: 1, sourceWorkspace: { documentText: '{}', revision: 1, runtimeRevision: 1, pageId: 'main' } };
     Object.assign(service, {
       metrics: { record: jasmine.createSpy('record') },
-      passed: true, projectService: { captureCurrentProjectGuard: () => () => true, beginBuildBackendOperation: () => ({ release() {} }), currentProjectPath: '/project', currentPackageData: {},
+      passed: true, projectService: { requireBoardBuildAccess: async () => {}, captureCurrentProjectGuard: () => () => true, beginBuildBackendOperation: () => ({ release() {} }), currentProjectPath: '/project', currentPackageData: {},
         getBuildPath: async () => '/project/.build', getBoardModule: async () => '@aily-project/board-test',
         getRuntimeBoardModule: () => '@aily-project/board-test', getBoardJson: async () => ({ name: 'board' }),
         currentBoardConfig: { name: 'board' },

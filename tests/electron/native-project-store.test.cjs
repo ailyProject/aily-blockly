@@ -237,3 +237,29 @@ test('neither a crash nor an external competing edit can authorize rolling the s
   assert.equal(await port.read('project.abs'), 'third version');
   assert.ok(await port.read('native-prepared.json'));
 });
+
+for (const phase of ['before', 'after', 'external', 'uncertain']) {
+  test('native publication interruption preserves a safe retry boundary: ' + phase, async t => {
+    const { port, file } = await fixture(t, abi(1));
+    const input = { abi: abi(2), expectedAbi: abi(1), requestId: randomUUID() };
+    const interrupted = { ...port, withLock: action => port.withLock(access => action({
+      ...access, replace: async (key, hash, value) => {
+        if (key !== 'project.abi') return access.replace(key, hash, value);
+        if (phase === 'after') await access.replace(key, hash, value);
+        if (phase === 'external') fs.writeFileSync(file(key), abi(3));
+        throw Object.assign(new Error(phase), { code: phase === 'uncertain' ? 'ABS_COMMIT_UNCERTAIN' : 'EACCES' });
+      }
+    })) };
+    await assert.rejects(commitNativeProject(interrupted, input, guard), { message: phase });
+    assert.equal((await port.read('native-prepared.json')) !== null, phase !== 'before');
+    if (phase === 'before') {
+      await commitNativeProject(port, { ...input, requestId: randomUUID(), abi: abi(4) }, guard);
+      assert.equal(fs.readFileSync(file('project.abi'), 'utf8'), abi(4));
+    } else if (phase === 'after') {
+      assert.equal((await readNativeProject(port, guard)).requestId, input.requestId);
+    } else if (phase === 'external') {
+      await assert.rejects(readNativeProject(port, guard));
+      assert.equal(fs.readFileSync(file('project.abi'), 'utf8'), abi(3));
+    }
+  });
+}

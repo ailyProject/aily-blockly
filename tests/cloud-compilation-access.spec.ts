@@ -150,7 +150,7 @@ describe('cloud compilation account access', () => {
       noticeService: { update: jasmine.createSpy('preparingNotice') },
       translate: { instant: (key: string) => key },
       configService: config,
-      projectService: { captureCurrentProjectGuard: () => () => true, beginBuildBackendOperation: () => ({ release() {} }), currentProjectPath: '/project', currentPackageData: {} },
+      projectService: { requireBoardBuildAccess: async () => {}, captureCurrentProjectGuard: () => () => true, beginBuildBackendOperation: () => ({ release() {} }), currentProjectPath: '/project', currentPackageData: {} },
       workflowService: { startBuild: () => true, finishBuild: () => {} },
       clearProgressTimer: () => {}, handleCompileError: () => {},
     });

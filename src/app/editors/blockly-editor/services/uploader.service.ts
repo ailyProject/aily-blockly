@@ -427,6 +427,8 @@ export class _UploaderService {
 
         const dependencySession = this.projectService.getProjectDependencySession(projectPath);
         const activationCurrent = this.projectService.captureCurrentProjectGuard();
+        await this.projectService.requireBoardBuildAccess(projectPath, activationCurrent);
+        throwIfUploadCancelled(signal);
         const firmware = prepared?.preparedFirmware;
         const reuseCloud = prepared?.reuseCloudFirmware === true;
 

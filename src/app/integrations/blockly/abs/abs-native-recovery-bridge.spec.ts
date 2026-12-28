@@ -44,76 +44,71 @@ describe('native recovery admission, tools and bridge receipt binding', () => {
     const tools = new AbsGenerationToolsService(sync);
     const bridge: any = Object.create(BlocklyLiveOperationBridgeService.prototype);
     bridge.absGenerationTools = tools;
-    bridge.projectService = { currentProjectPath: '/isolated/project',
+    bridge.projectService = { captureCurrentProjectGuard: () => () => current, currentProjectPath: '/isolated/project',
       ensureBlocklyLibraryRuntimeReady: async () => {},
       getBlocklyLibraryRuntimeFingerprint: jasmine.createSpy('fingerprint').and.callFake(async () => fingerprint) };
-    bridge.readAbsSource = () => 'arduino_setup() {}';
-    expect((await bridge.executeAbsCandidateValidation(request)).ok).toBeFalse();
-    bridge.projectService.getBlocklyLibraryRuntimeFingerprint.calls.reset();
-    return { failures, params, operation, bridge, project: bridge.projectService,
+    // Retained records are read-only via the live protocol. Seed the exact
+    // original operation in its owner and observe it through the real bridge.
+    bridge.nativeRecoveryRuntime = { key: `${params.requestId}:${params.token}`, fingerprint: oldFingerprint };
+    const begin = () => failures.run(params.token, params.requestId, false, operation);
+    const observe = () => bridge.executeAbsRecovery({ ...params, observe: true });
+    return { failures, params, operation, bridge, project: bridge.projectService, begin, observe,
       setCurrent: (value: boolean) => { current = value; }, setFingerprint: (value: string) => { fingerprint = value; } };
   }
 
-  it('retains the original completed prepared receipt across observation without another operation', async () => {
+  it('rejects a retired preparation while retaining the original completed receipt for observation', async () => {
     const f = await fixture();
-    const first = await f.bridge.executeAbsRecovery(f.params);
-    expect(first.ok).toBeTrue(); expect(first.receipt.candidateApplied).toBeFalse();
+    expect((await f.bridge.executeAbsRecovery(f.params)).code).toBe('ABS_PROTOCOL_REQUIRED');
+    expect(f.operation).not.toHaveBeenCalled();
+    await f.begin();
+    const first = await f.observe();
+    expect(first.ok).toBeTrue();
+    expect(first.receipt.candidateApplied).toBeFalse();
     expect(first.receipt.prepared.libraryRuntimeFingerprint).toBe(oldFingerprint);
-    const observed = await f.bridge.executeAbsRecovery({ ...f.params, observe: true });
-    expect(observed.receipt.prepared).toEqual(first.receipt.prepared);
+    expect((await f.observe()).receipt.prepared).toEqual(first.receipt.prepared);
     expect(f.operation).toHaveBeenCalledTimes(1);
   });
 
   it('never relabels an old prepared result with a later runtime fingerprint', async () => {
     const f = await fixture();
-    const first = await f.bridge.executeAbsRecovery(f.params);
-    expect(first.receipt.prepared.libraryRuntimeFingerprint).toBe(oldFingerprint);
+    await f.begin();
     f.setFingerprint(newFingerprint);
-    const observed = await f.bridge.executeAbsRecovery({ ...f.params, observe: true });
+    const observed = await f.observe();
+    expect(observed.code).toBe('ABS_RUNTIME_CONTRACT_STALE');
     expect(observed.receipt?.prepared?.libraryRuntimeFingerprint).not.toBe(newFingerprint);
     expect(f.operation).toHaveBeenCalledTimes(1);
   });
 
-  it('rejects library-file changes before rebuilding, not only after completion', async () => {
+  it('rejects library-file changes before rebuilding', async () => {
     const f = await fixture();
     f.setFingerprint(newFingerprint);
-    const refused = await f.bridge.executeAbsRecovery(f.params);
-    expect(refused.ok).toBeFalse(); expect(refused.code).toBe('ABS_RUNTIME_CONTRACT_STALE');
+    expect((await f.bridge.executeAbsRecovery(f.params)).code).toBe('ABS_RUNTIME_CONTRACT_STALE');
     expect(f.operation).not.toHaveBeenCalled();
   });
 
   it('rejects a replaced runtime before any late fingerprint can be attached', async () => {
     const f = await fixture();
-    await f.bridge.executeAbsRecovery(f.params);
-    const queries = f.project.getBlocklyLibraryRuntimeFingerprint.calls.count();
-    f.setCurrent(false); f.setFingerprint(newFingerprint);
-    await expectAsync(f.bridge.executeAbsRecovery({ ...f.params, observe: true }))
-      .toBeRejectedWith(jasmine.objectContaining({ code: 'ABS_NATIVE_RECOVERY_STALE' }));
-    expect(f.project.getBlocklyLibraryRuntimeFingerprint.calls.count()).toBe(queries);
-    expect(f.operation).toHaveBeenCalledTimes(1);
+    await f.begin(); f.setCurrent(false);
+    await expectAsync(f.observe()).toBeRejectedWith(jasmine.objectContaining({ code: 'ABS_NATIVE_RECOVERY_STALE' }));
+    expect(f.project.getBlocklyLibraryRuntimeFingerprint).not.toHaveBeenCalled();
   });
 
   it('rechecks completion context after an asynchronous fingerprint read', async () => {
     const f = await fixture();
-    let queries = 0;
-    f.project.getBlocklyLibraryRuntimeFingerprint.and.callFake(async () => {
-      if (++queries === 1) return oldFingerprint; // Original failed runtime still admits recovery.
-      f.setCurrent(false); return newFingerprint;
-    });
-    await expectAsync(f.bridge.executeAbsRecovery(f.params))
-      .toBeRejectedWith(jasmine.objectContaining({ code: 'ABS_NATIVE_RECOVERY_STALE' }));
+    await f.begin();
+    f.project.getBlocklyLibraryRuntimeFingerprint.and.callFake(async () => { f.setCurrent(false); return newFingerprint; });
+    await expectAsync(f.observe()).toBeRejectedWith(jasmine.objectContaining({ code: 'ABS_NATIVE_RECOVERY_STALE' }));
     expect(f.operation).toHaveBeenCalledTimes(1);
   });
 
   it('observes an in-flight request without querying or blessing a prepared runtime', async () => {
     const f = await fixture(); let finish!: (value: any) => void;
     f.operation.and.callFake(() => new Promise(resolve => { finish = resolve; }));
-    const first = f.bridge.executeAbsRecovery(f.params);
-    await Promise.resolve(); await Promise.resolve();
-    const observed = await f.bridge.executeAbsRecovery({ ...f.params, observe: true });
+    const first = f.begin();
+    const observed = await f.observe();
     expect(observed.ok).toBeFalse(); expect(observed.recoveryState).toBe('running');
-    expect(f.project.getBlocklyLibraryRuntimeFingerprint).toHaveBeenCalledTimes(1);
-    finish({ version: 2, requestId: 'original-request-id', base: { scope: { projectKey: '/isolated/project' } } });
+    expect(f.project.getBlocklyLibraryRuntimeFingerprint).not.toHaveBeenCalled();
+    finish({ version: 2, requestId: f.params.requestId, base: { scope: { projectKey: '/isolated/project' } } });
     await first; expect(f.operation).toHaveBeenCalledTimes(1);
   });
 
@@ -123,7 +118,8 @@ describe('native recovery admission, tools and bridge receipt binding', () => {
     expect(result.ok).toBeFalse(); expect(result.code).toBe('ABS_NATIVE_RECOVERY_STALE');
     expect(f.operation).not.toHaveBeenCalled();
     expect(f.project.getBlocklyLibraryRuntimeFingerprint).not.toHaveBeenCalled();
-    const completed = await f.bridge.executeAbsRecovery(f.params);
+    await f.begin();
+    const completed = await f.observe();
     const queries = f.project.getBlocklyLibraryRuntimeFingerprint.calls.count();
     const invalid = await f.bridge.executeAbsRecovery({ ...f.params, requestId: crypto.randomUUID() });
     expect(invalid.code).toBe('ABS_NATIVE_RECOVERY_STALE');

@@ -1134,6 +1134,7 @@ export class BlocklyLiveOperationBridgeService {
         const ready = opened && this.coderRuntime.getSession(path).editorReady;
         return { ok: opened, operation: payload.operation, project: path, state: ready ? 'loaded' : opened ? 'loading' : 'default', ready, ...buildPreparation };
       }
+        preferredCompileBackend: this.projectService.getPreferredCompileBackend(),
       return {
         ok: true,
         operation: 'project_load_status',
@@ -1145,6 +1146,8 @@ export class BlocklyLiveOperationBridgeService {
       return this.executeAppInfo(payload.params?.['connectionOnly'] === true);
     }
     if (payload.operation === 'search_boards_libraries') {
+        ...(path === this.projectService.currentProjectPath && this.blocklyEditor?.activePageId
+          ? { activePageId: this.blocklyEditor.activePageId() } : {}),
       return this.executeSearchBoardsLibraries(payload.params || {});
     }
     if (payload.operation === 'project_create') {
@@ -1526,6 +1529,17 @@ export class BlocklyLiveOperationBridgeService {
         // The native rebuild owns its workspace edit lease. Discovery and
         // dependency waits must leave the existing canvas interactive.
         return this.executeLibraryRuntimeSync(payload.params || {});
+        if (params['localSource'] !== undefined) {
+          const names = params['packages'];
+          try {
+            if (typeof params['localSource'] !== 'string' || !Array.isArray(names) ||
+              names.length !== 1 || typeof names[0] !== 'string') throw new Error('本地库来源或包名无效。');
+            this.blocklyEditor.validateLocalLibraryImport(params['localSource'], names[0]);
+          } catch (error) {
+            return { ok: false, changed: false, commandDispatched: false,
+              code: error?.code || 'LIBRARY_LOCAL_SOURCE_INVALID', message: String(error?.message || error) };
+          }
+        }
       case 'project_abi_check':
         return this.executeProjectAbiCheck();
       case 'project_build':
@@ -1692,6 +1706,7 @@ export class BlocklyLiveOperationBridgeService {
 
   private async readAilyToolStatus(name: string, api: any): Promise<Record<string, any>> {
     if (!api?.status) {
+        preferredCompileBackend: this.projectService.getPreferredCompileBackend(),
       return {
         name,
         installed: false,

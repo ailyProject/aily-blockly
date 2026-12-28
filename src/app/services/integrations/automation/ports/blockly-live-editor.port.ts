@@ -24,6 +24,8 @@ export interface BlocklyLibraryRuntimeSnapshot {
 }
 
 export interface BlocklyLiveEditorPort {
+  activePageId?(): string | undefined;
+  validateLocalLibraryImport(folder: string, name: string): string;
   getWorkspace(): Blockly.WorkspaceSvg | null;
   /** Queue only the mutation; saving/importing inside this callback would re-enter the same FIFO. */
   runWorkspaceOperation<T>(operation: () => Promise<T>): Promise<T>;

@@ -44,9 +44,9 @@ describe('repair source commits and derived output observations', () => {
         if (text === null) disk.delete(key); else disk.set(key, text);
         return true;
       } };
-    window['fs'] = { projectSyncStorageVersion: 2, openProjectSyncStorage: async () => ({ read: access.read,
+    window['fs'] = { projectProgramPublicationVersion: 1, nativeSaveReceiptVersion: 2, projectSyncStorageVersion: 2, openProjectSyncStorage: async () => ({ read: access.read,
       withLock: (operation: any) => new Promise((resolve, reject) => operation(access,
-        (result: any) => result.ok ? resolve(result.value) : reject(new Error(result.error.message)))) }) };
+        (result: any) => result.ok ? resolve(result.value) : reject(Object.assign(new Error(result.error.message), result.error)))) }) };
     prepareCode = jasmine.createSpy('prepareCode').and.callFake(async () => ({ code: 'current code', revision: 1 }));
     publisher = jasmine.createSpy('publish').and.resolveTo();
     editor = { workspace, blockTypeToLibMap: new Map(), getActivePageId: () => 'main',
