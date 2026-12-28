@@ -460,6 +460,68 @@ describe('Blockly compile and upload handoff', () => {
     return { bridge, selectSerialPort, upload, inspect, ensureReady };
   }
 
+  function queuedUploadBridge() {
+    const fixture = preparedUploadBridge([{ name: 'COM99', type: 'serial' }]);
+    window['path'] = { join: (...segments: string[]) => segments.join('/') };
+    window['fs'].readFileSync = () => JSON.stringify({ version: 1, projectPath: '/project', success: true, buildRequestId: 'original' });
+    return fixture;
+  }
+
+  it('admits one independent request after the first and checks the saved program again', fakeAsync(() => {
+    const f = queuedUploadBridge();
+    let release!: (value: any) => void;
+    f.upload.and.returnValues(new Promise(resolve => release = resolve), Promise.resolve({ state: 'done' }));
+    let second: any, excess: any;
+    f.bridge.executeProjectUpload({ reuseExistingFirmware: true });
+    tick();
+    f.bridge.executeProjectUpload({ reuseExistingFirmware: true }).then(value => second = value);
+    f.bridge.executeProjectUpload({ reuseExistingFirmware: true }).then(value => excess = value);
+    tick();
+    expect(excess).toEqual(jasmine.objectContaining({ code: 'PROJECT_UPLOAD_BUSY', uploadStarted: false }));
+    expect(f.upload).toHaveBeenCalledTimes(1);
+    expect(f.selectSerialPort).toHaveBeenCalledTimes(1);
+    release({ state: 'done' });
+    tick();
+    expect(second.ok).toBeTrue();
+    expect(f.upload).toHaveBeenCalledTimes(2);
+    expect(f.bridge.blocklyEditor.hasUnsavedBuildChanges).toHaveBeenCalledTimes(2);
+  }));
+
+  for (const reason of ['abort', 'timeout', 'replaced', 'device', 'build', 'unknown']) {
+    it('never dispatches a waiting upload after ' + reason, fakeAsync(() => {
+      const f = queuedUploadBridge();
+      let release!: (value: any) => void, fail!: (value: any) => void;
+      f.upload.and.returnValue(new Promise((resolve, reject) => { release = resolve; fail = reject; }));
+      const controller = new AbortController();
+      let second: any;
+      f.bridge.executeProjectUpload({ reuseExistingFirmware: true });
+      tick();
+      f.bridge.executeProjectUpload({ reuseExistingFirmware: true }, controller.signal).then(value => second = value);
+      tick();
+      if (reason === 'abort') controller.abort();
+      if (reason === 'timeout') tick(120001);
+      if (reason === 'build') window['fs'].readFileSync = () => JSON.stringify({
+        version: 1, projectPath: '/project', success: true, buildRequestId: 'replacement',
+      });
+      if (reason === 'device') f.bridge.serialService.getSerialPorts = async () => [{ name: 'COM1', type: 'serial' }];
+      if (reason === 'replaced') f.bridge.projectService.currentProjectPath = '/other';
+      if (reason === 'unknown') fail({ uploadStarted: true, uploadOutcome: 'unknown' });
+      else release({ state: 'done' });
+      tick();
+      expect(second).toEqual(jasmine.objectContaining({ ok: false, uploadStarted: false, uploadOutcome: 'not-started' }));
+      expect(f.upload).toHaveBeenCalledTimes(1);
+      expect(f.selectSerialPort).toHaveBeenCalledTimes(1);
+    }));
+  }
+
+  it('exposes the Coder upload and selected device to the original receipt', async () => {
+    const f = preparedUploadBridge([]);
+    const result = { state: 'done', selectedPort: { name: 'COM99', serialNumber: 'A' } };
+    f.bridge.coderRuntime = { upload: async () => result };
+    expect(await f.bridge.executeCoderProjectOperation('/coder', 'project_upload', {}))
+      .toEqual(jasmine.objectContaining({ ok: true, uploadResult: result, selectedPort: result.selectedPort }));
+  });
+
   it('cancels a pending prepared firmware inspection before admitting the runtime or serial port', fakeAsync(() => {
     const f = preparedUploadBridge([{ name: 'COM99', type: 'serial' }]);
     const controller = new AbortController();

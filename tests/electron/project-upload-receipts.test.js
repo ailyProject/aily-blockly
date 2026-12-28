@@ -63,6 +63,35 @@ test('an unobserved or interrupted renderer upload remains pending while an admi
   assert.equal(host.status(project, { uploadRequest: other }).uploadReceipt.state, 'not-started');
 });
 
+test('preflight failure follows the original directory without granting the replacement its receipt', t => {
+  const { project, appData } = setup(t);
+  const host = createProjectUploadReceipts(appData);
+  const request = host.beginManual(project, { name: 'TEST' }, 7);
+  const query = { version: 1, since: 0 };
+  const moved = project + '-moved';
+  fs.renameSync(project, moved);
+  fs.mkdirSync(project);
+  host.finishManual(project, request, { state: 'error', notStarted: true, code: 'BUILD_SOURCE_STALE' }, 7);
+  assert.equal(host.latestManual(project, query), null);
+  assert.equal(host.status(project, { uploadRequest: request }).uploadOutcome, 'unknown');
+  assert.deepEqual(fs.readdirSync(project), []);
+  fs.rmdirSync(project);
+  fs.renameSync(moved, project);
+  const original = host.latestManual(project, query);
+  assert.equal(original.uploadReceipt.requestId, request.requestId);
+  assert.equal(original.uploadReceipt.state, 'not-started');
+  assert.equal(original.uploadStarted, false);
+  assert.equal(original.code, 'BUILD_SOURCE_STALE');
+});
+
+test('a declined board selection never starts a manual write', t => {
+  const { project, appData } = setup(t);
+  const host = createProjectUploadReceipts(appData);
+  const request = host.beginManual(project, { name: 'TEST' }, 7);
+  host.finishManual(project, request, { state: 'warn', buildOutcome: 'not-started' }, 7);
+  assert.equal(host.status(project, { uploadRequest: request }).uploadOutcome, 'not-started');
+});
+
 test('toolbar receipt is attached to the exact project, renderer and selected device', t => {
   const { project, appData } = setup(t);
   const host = createProjectUploadReceipts(appData);
@@ -105,4 +134,18 @@ test('toolbar records a confirmed process stop without treating an uncertain exi
   const unconfirmed = host.beginManual(project, device, 4);
   host.finishManual(project, unconfirmed, { state: 'warn' }, 4);
   assert.equal(host.status(project, { uploadRequest: unconfirmed }).uploadReceipt.state, 'running');
+});
+
+test('an abnormal exit after write persists as unknown, never authorizing a second dispatch', async t => {
+  const { project, appData, request } = setup(t);
+  const host = createProjectUploadReceipts(appData);
+  const result = await host.run(project, request, {}, async () => ({
+    operation: 'project_upload', ok: false, uploadOutcome: 'unknown', uploadStarted: true,
+    code: 'PROJECT_UPLOAD_RESULT_UNCONFIRMED', message: 'transfer interrupted',
+  }));
+  assert.equal(result.uploadReceipt.state, 'unknown');
+  assert.equal(result.uploadStarted, true);
+  const resumed = createProjectUploadReceipts(appData);
+  assert.deepEqual(resumed.status(project, { uploadRequest: request }), result);
+  assert.deepEqual(await resumed.run(project, request, {}, () => assert.fail('must not reflash')), result);
 });

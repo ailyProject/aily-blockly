@@ -67,7 +67,7 @@ describe('Coder concurrent process integration', () => {
         if (!contexts.has(path)) contexts.set(path, {
           currentProjectPath: path, isCoderProjectContext: true,
           getProjectDependencySession: () => ({ projectPath: path, projectSessionId: `opening:${path}` }),
-          captureCurrentProjectGuard: () => () => true, beginBuildBackendOperation: () => ({ release() {} }),
+          requireBoardBuildAccess: async () => {}, captureCurrentProjectGuard: () => () => true, beginBuildBackendOperation: () => ({ release() {} }),
           coderProjects: project.coderProjects, currentBoardConfig: {}, boardChangeSubject: new Subject(),
           isAilyCodeProject: () => true, beginCoderOperation: () => () => {},
           ensureCoderBoardSelected: (path: string) => project.ensureCoderBoardSelected(path),
@@ -477,6 +477,25 @@ describe('Coder concurrent process integration', () => {
     expect(resolve).not.toHaveBeenCalled();
     expect(commands).toEqual([]);
     expect(runtime.getState('/a').upload).toBe('default');
+  });
+
+  it('holds a foreground upload to its original activation through the final dispatch check', async () => {
+    const session = runtime.getSession('/a');
+    const get = session.injector.get.bind(session.injector);
+    const flash = jasmine.createSpy('flash');
+    spyOn(session.injector, 'get').and.callFake(((token: any, ...args: any[]) => token === UploaderService ? {
+      requiresLocalPort: () => true,
+      upload: async (_path, _port, _firmware, current) => {
+        project.currentProjectPath = '/b'; project.currentProjectPath$.next('/b');
+        project.currentProjectPath = '/a'; project.currentProjectPath$.next('/a');
+        if (current()) flash();
+      },
+    } : get(token, ...args)) as any);
+    await expectAsync(runtime.upload('/a', '/dev/A')).toBeRejectedWith(jasmine.objectContaining({
+      code: 'PROJECT_UPLOAD_CONTEXT_CHANGED', uploadStarted: false, uploadOutcome: 'not-started',
+    }));
+    expect(flash).not.toHaveBeenCalled();
+    expect(session.busy).toBeNull();
   });
 
   it('lets separate devices upload concurrently, rejects a shared port, and releases the lease after failure', async () => {

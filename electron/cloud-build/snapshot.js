@@ -86,7 +86,32 @@ function collectCloudLibraries(manifest, root, coder, read = readPhysical) {
   }
   return libraries;
 }
-function captureSnapshot(config, profile, { identityOnly = false, onEncode, limits = {}, getBlocklyLibraryInstallFailures } = {}) {
+const SKETCH_SOURCES_INPUT = 'aily-input/sketch-sources.json';
+// Use the native root resolver. Derive populated directories from the captured
+// files. Header-only and nested include roots can also affect lookup order.
+function sketchSourceRoots(root, manifest, nativeEntry, sourceRoot, entry, files) {
+  if (!/\.cpp$/i.test(entry)) return [];
+  const populated = new Set(), additionalUnits = new Set();
+  for (const filename of files.keys()) {
+    const parts = filename.split('/');
+    if (!parts.every(project.isProjectSourceSegment)) continue;
+    const unit = filename !== entry && /\.(?:c|cc|cpp|cxx|s|S)$/.test(filename);
+    while (parts.length > 1) {
+      parts.pop();
+      const directory = parts.join('/');
+      populated.add(directory);
+      if (unit) additionalUnits.add(directory);
+    }
+  }
+  const roots = project.resolveProjectSourceRoots(root, manifest, nativeEntry)
+    .map(dir => path.posix.join('sketch', path.relative(sourceRoot, dir).split(path.sep).join('/')))
+    .filter(dir => populated.has(dir)).sort();
+  if (roots.length > 128) throw fault('Too many project source roots.', 'INPUT_TOO_LARGE');
+  return roots.some(dir => additionalUnits.has(dir) || dir !== path.posix.dirname(entry)) ? roots : [];
+}
+
+function captureSnapshot(config, profile, { identityOnly = false, onEncode, limits = {}, getBlocklyLibraryInstallFailures, onLegacySketchSources,
+  projectSketchSources = profile.capabilities?.projectSketchSourcesV1 === true } = {}) {
   const budget = protocol.inputLimits(limits);
   // 单次捕获内相同物理文件只读取、哈希一次；保留各逻辑路径，维持相对 include 与 __FILE__ 语义。
   // 缓存不跨捕获保存，后续源码修改必须重新参与内容身份计算。
@@ -181,6 +206,18 @@ function captureSnapshot(config, profile, { identityOnly = false, onEncode, limi
     const packageFiles = new Set(['package.json', 'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock']);
     walk(sourceRoot, 'sketch', name => packageFiles.has(name));
     entry = `sketch/${path.relative(sourceRoot, nativeEntry).split(path.sep).join('/')}`;
+    if (projectSketchSources || onLegacySketchSources) {
+      let roots;
+      try { roots = sketchSourceRoots(root, manifest, nativeEntry, sourceRoot, entry, files); }
+      catch (error) {
+        // A compatibility diagnostic must never reject a formerly valid input.
+        if (projectSketchSources) throw error;
+      }
+      if (roots?.length) {
+        if (projectSketchSources) add(SKETCH_SOURCES_INPUT, Buffer.from(protocol.canonicalJson({ schemaVersion: 1, roots })));
+        else onLegacySketchSources();
+      }
+    }
   } else {
     if (fs.existsSync(sourceRoot)) walk(sourceRoot, 'sketch', generator?.artifacts ? isGeneratedBuildHeader : undefined);
     entry = 'sketch/sketch.ino';
@@ -251,4 +288,4 @@ function captureSnapshot(config, profile, { identityOnly = false, onEncode, limi
   return snapshot;
 }
 const captureIdentity = (config, profile, options) => captureSnapshot(config, profile, { ...options, identityOnly: true });
-module.exports = { captureSnapshot, captureIdentity };
+module.exports = { captureSnapshot, captureIdentity, SKETCH_SOURCES_INPUT };

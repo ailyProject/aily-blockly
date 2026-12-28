@@ -116,6 +116,77 @@ describe('Uploader command lifecycle during project close', () => {
     };
   }
 
+  for (const code of [2, null]) {
+    it('retains an unknown result when the process stops after writing with code ' + code, fakeAsync(() => {
+      const f = startProgressUpload();
+      f.emit('Writing at 0x0005446e... (18 %)', 'Hash of data verified.');
+      output.next({ type: 'close', code, signal: code == null ? 'SIGKILL' : undefined, streamId: 'local-upload' });
+      output.complete();
+      flushMicrotasks();
+      expect(f.outcome.rejected).toBeTrue();
+      expect(f.outcome.result).toEqual(jasmine.objectContaining({
+        code: 'PROJECT_UPLOAD_RESULT_UNCONFIRMED', uploadStarted: true, uploadOutcome: 'unknown',
+      }));
+      expect(service.activeUpload).toBeUndefined();
+    }));
+  }
+
+  it('does not log into a replacement project or report validation as a failed compile', async () => {
+    delete service.appendUploadLog;
+    let attached = true;
+    service.projectService.captureCurrentProjectGuard = () => () => attached;
+    service.projectService.isAilyCodeProject = () => true;
+    service.hostBuilderService = { canReuseBuildForUpload: async () => { attached = false; throw new Error('directory changed'); } };
+    window['builder'] = { canReuseCoderUpload: () => true };
+    window['fs'].appendFileSync = jasmine.createSpy('append');
+    await expectAsync(service.upload()).toBeRejectedWith(jasmine.objectContaining({
+      code: 'PROJECT_UPLOAD_CONTEXT_CHANGED', uploadStarted: false, uploadOutcome: 'not-started',
+    }));
+    expect(window['fs'].appendFileSync).not.toHaveBeenCalled();
+    expect(service.noticeService.update.calls.mostRecent().args[0].text).toContain('SOURCE_STALE.project');
+    expect(service.cmdService.spawn).not.toHaveBeenCalled();
+    expect(service.activeUpload).toBeUndefined();
+  });
+
+  it('refuses a confirmed serial retry when the current program needs a new build', async () => {
+    service._builderService.canReuseBuildForUpload = async () => false;
+    service._builderService.build = jasmine.createSpy('newBuild');
+    await expectAsync(service.upload(undefined, undefined, { assertCurrent() {}, retry: true }))
+      .toBeRejectedWith(jasmine.objectContaining({
+        code: 'SERIAL_RETRY_FIRMWARE_CHANGED', uploadStarted: false, uploadOutcome: 'not-started',
+      }));
+    expect(service._builderService.build).not.toHaveBeenCalled();
+    expect(service.cmdService.spawn).not.toHaveBeenCalled();
+  });
+
+  it('checks the serial number again immediately before dispatching a retry', async () => {
+    service.serialService.currentPortInfo.serialNumber = 'original';
+    service.serialService.getSerialPorts = async () => [{ type: 'serial', name: 'COM1', serialNumber: 'replacement' }];
+    await expectAsync(service.upload(undefined, undefined, { assertCurrent() {}, retry: true }))
+      .toBeRejectedWith(jasmine.objectContaining({
+        code: 'SERIAL_RETRY_DEVICE_CHANGED', uploadStarted: false, uploadOutcome: 'not-started',
+      }));
+    expect(service.cmdService.spawn).not.toHaveBeenCalled();
+  });
+
+  it('preserves a known pre-write failure for an explicitly authorized retry', fakeAsync(() => {
+    const f = startProgressUpload();
+    f.emit('Could not connect to device.');
+    output.next({ type: 'close', code: 2, streamId: 'local-upload' });
+    output.complete();
+    flushMicrotasks();
+    expect(f.outcome.result).toEqual(jasmine.objectContaining({ uploadStarted: true, uploadOutcome: 'failed' }));
+  }));
+
+  it('reports an abnormal tool exit reported by the wrapper even without progress output', fakeAsync(() => {
+    const f = startProgressUpload();
+    f.emit('[UPLOAD_TOOL_INTERRUPTED] tool stopped');
+    output.next({ type: 'close', code: 1, streamId: 'local-upload' });
+    output.complete();
+    flushMicrotasks();
+    expect(f.outcome.result).toEqual(jasmine.objectContaining({ uploadStarted: true, uploadOutcome: 'unknown' }));
+  }));
+
   it('reports a boot identity failure before the managed upload starts', fakeAsync(() => {
     const f = startProgressUpload();
     output.error(Object.assign(new Error('native boot diagnostic'), { code: 'BUILD_BOOT_ID_UNAVAILABLE' }));

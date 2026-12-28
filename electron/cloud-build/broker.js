@@ -8,7 +8,7 @@ const { promisify } = require('node:util');
 const gzip = promisify(require('node:zlib').gzip);
 const protocol = require('./protocol');
 const inputManifest = require('./input-manifest');
-const { captureSnapshot, captureIdentity } = require('./snapshot');
+const { captureSnapshot, captureIdentity, SKETCH_SOURCES_INPUT } = require('./snapshot');
 const ciResources = require('./ci-resource-preparation');
 const { cloudArtifactWorkspace, collectCloudArtifacts, removeOwnedDirectory } = require('./artifact-store');
 const { captureCloudBuildAbi, publishCloudBuildSource } = require('./build-source');
@@ -753,12 +753,25 @@ class CloudBuildBroker {
         [...record.targetCandidates].filter(([, profile]) => profile.capabilities?.ciPreparedResourcesV1 === true));
       this.progress(record, { stage: 'capturing', progress: 0 });
       const captureStarted = performance.now();
+      const sourceCandidates = record.targetCandidates && new Map([...record.targetCandidates]
+        .filter(([, profile]) => profile.capabilities?.projectSketchSourcesV1 === true));
+      const sourceProfile = [...(sourceCandidates?.values() || [])].find(
+        profile => !record.uploadPlan || profile.capabilities.localSdkUpload === true);
       let captured;
       try { captured = captureSnapshot(record.config, record.profile, { limits: record.inputLimits,
+        projectSketchSources: record.profile.capabilities?.projectSketchSourcesV1 === true || !!sourceProfile,
+        onLegacySketchSources: () => this.progress(record, { stage: 'capturing', stream: 'stdout',
+          log: '[WARN] 当前云节点未声明支持工程源码目录，已沿用原有编译方式。若缺少头文件或链接失败，可改用本地编译。' }),
         getBlocklyLibraryInstallFailures: this.getBlocklyLibraryInstallFailures, onEncode: metrics => {
         record.inputMetrics.encodingMs += metrics.durationMs; record.inputMetrics.encodedFiles++;
       } }); }
       finally { record.inputMetrics.captureMs += performance.now() - captureStarted; }
+      // Only negotiated interchangeable targets may replace the selected
+      // profile. Legacy snapshots keep their full scheduling pool.
+      if (sourceCandidates?.size && captured.files.some(file => file.path === SKETCH_SOURCES_INPUT)) {
+        record.targetCandidates = sourceCandidates;
+        record.profile = sourceProfile || record.profile;
+      }
       record.sourceAbiHash = captureCloudBuildAbi(record.root);
       if ((input.action || 'compile') === 'compile') {
         record.ciPreparation = await ciResources.prepare(record.config, captured, record.profile, {

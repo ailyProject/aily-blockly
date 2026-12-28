@@ -143,6 +143,42 @@ describe('Coder upload dependency preflight', () => {
       .toBeRejectedWith(jasmine.objectContaining(result));
   });
 
+  it('binds an explicitly failed upload to its own device and build without granting another retry', async () => {
+    const original = { fs: window['fs'], path: window['path'] };
+    try {
+      window['path'] = { join: (...segments: string[]) => segments.join('/') };
+      window['fs'] = { readFileSync: () => JSON.stringify({
+        version: 1, projectPath: '/project', success: true, buildRequestId: 'build', buildProvenance: { backend: 'local' },
+      }) };
+      delete uploader.uploadCurrentProject;
+      uploader.projectService.captureCurrentProjectGuard = () => () => true;
+      uploader.isPythonProject = () => false;
+      uploader.serialService = { currentPort: 'COM1', currentPortInfo: { type: 'serial', serialNumber: 'first' } };
+      uploader.translate = { instant: (key: string) => key };
+      uploader.sendSerialResourceUploadSignal = async () => {};
+      uploader.electronService = { isWindowFocused: () => true };
+      const flash = jasmine.createSpy('flash').and.callFake(async (_signal, guard) => {
+        guard.assertCurrent();
+        guard.selectFirmware('local', 'build');
+        throw { state: 'error', uploadStarted: true, uploadOutcome: 'failed' };
+      });
+      uploader.application = { beginUploadPreparation: () => undefined, hasActionListener: () => false, uploadFromBlocklyEditor: flash };
+      const failure = await uploader.upload().catch(error => error);
+      expect(failure.selectedPort).toEqual(jasmine.objectContaining({ serialNumber: 'first', uploadRetryId: jasmine.any(String) }));
+      const retry = () => uploader.upload('/project', 'COM1', undefined, undefined, undefined, failure.selectedPort);
+      const repeated = await retry().catch(error => error);
+      expect(repeated.selectedPort.uploadRetryId).toBeUndefined();
+      await expectAsync(retry()).toBeRejectedWith(jasmine.objectContaining({ code: 'SERIAL_RETRY_FIRMWARE_CHANGED' }));
+      expect(flash).toHaveBeenCalledTimes(2);
+      let current = true;
+      const foreground = await uploader.upload('/project', 'COM1', undefined, () => current).catch(error => error);
+      current = false;
+      await expectAsync(uploader.upload('/project', 'COM1', undefined, undefined, undefined, foreground.selectedPort))
+        .toBeRejectedWith(jasmine.objectContaining({ code: 'SERIAL_RETRY_FIRMWARE_CHANGED' }));
+      expect(flash).toHaveBeenCalledTimes(3);
+    } finally { Object.assign(window, original); }
+  });
+
   it('preserves Blockly upload dispatch without invoking the Coder preflight', async () => {
     uploader.configService.isCoderProduct = () => false;
     uploader.npmService.assertCoderDependenciesReady.and.rejectWith(new Error('must not run'));
@@ -153,7 +189,7 @@ describe('Coder upload dependency preflight', () => {
   });
 });
 
-describe('manual Blockly upload receipt', () => {
+describe('manual firmware upload receipt', () => {
   let uploader: any;
   let bridge: any;
   const request = { version: 1, requestId: 'd839ad93-3b31-4701-a72f-87bc9e5e6d32' };
@@ -176,6 +212,28 @@ describe('manual Blockly upload receipt', () => {
   });
 
   afterEach(() => { window['uploader'] = bridge; });
+
+  it('keeps a toolbar receipt when Coder delegates to its project session', async () => {
+    const order: string[] = [];
+    const manualReceipt = jasmine.createSpy('manual receipt').and.callFake(async (input: any) => {
+      order.push(input.action);
+      return request;
+    });
+    window['uploader'] = { manualReceipt };
+    uploader.projectService.isAilyCodeProject = () => true;
+    uploader.projectService.ensureCoderBoardSelected = async () => true;
+    uploader.configService.isCoderProduct = () => true;
+    const result = { state: 'done', firmwareBuildRequestId: 'coder-request' };
+    uploader.coderExecution = { upload: async (project: string, port: string) => {
+      order.push('delegate');
+      expect(project).toBe('/project');
+      expect(port).toBe('TEST');
+      return result;
+    } };
+    expect(await uploader.uploadManual()).toBe(result);
+    expect(order).toEqual(['begin', 'delegate', 'finish']);
+    expect(manualReceipt.calls.mostRecent().args[0]).toEqual({ action: 'finish', project: '/project', request, result });
+  });
 
   it('begins a receipt before dispatch and confirms exactly what the uploader returned', async () => {
     const stages: string[] = [];

@@ -7,7 +7,7 @@ import { CmdService, LogService } from '@core/platform/public-api';
 import { ProjectService, CODER_BOARD_REQUIRED_MESSAGE, type CoderExecutionPort } from '@domain/project/public-api';
 import { BuilderService, CompileService, BUILD_APPLICATION_PORT } from '@domain/build/public-api';
 import { SerialService, UploaderService, DEVICE_APPLICATION_PORT, assertSerialRetryDevice,
-  selectSerialPort, throwIfUploadCancelled } from '@domain/device/public-api';
+  captureSerialUploadDevice, selectSerialPort, throwIfUploadCancelled, uploadRefused } from '@domain/device/public-api';
 import { NpmService, DEPENDENCY_APPLICATION_PORT } from '@domain/dependencies/public-api';
 import { BuildApplicationAdapter } from '../build/build-application.adapter';
 import { DeviceApplicationAdapter } from '../device/device-application.adapter';
@@ -42,6 +42,7 @@ export class CoderProjectRuntimeService implements CoderExecutionPort {
   private readonly uploadDevices = new Map<string, string>();
   readonly states$ = new BehaviorSubject<ReadonlyMap<string, CoderProjectRunState>>(new Map());
   private activePath = '';
+  private activation = 0;
   private nextLogStreamId = 0;
 
   constructor(
@@ -57,6 +58,7 @@ export class CoderProjectRuntimeService implements CoderExecutionPort {
       const previous = this.sessions.get(this.key(this.activePath));
       if (previous) this.capturePort(previous);
       this.activePath = path;
+      this.activation++;
       if (!path || projects.getProjectMode(path) !== 'coder') {
         this.logs.setDisplaySource(null);
         return;
@@ -291,19 +293,31 @@ export class CoderProjectRuntimeService implements CoderExecutionPort {
     return { session, ports, selection };
   }
 
-  async upload(path: string, port?: string, signal?: AbortSignal, serialRetryDevice?: unknown): Promise<any> {
+  async upload(path: string, port?: string, signal?: AbortSignal, serialRetryDevice?: unknown,
+    manualTargetCurrent?: () => boolean): Promise<any> {
     throwIfUploadCancelled(signal);
+    // Addressed background sessions remain independent. An upload started
+    // from the active project cannot follow a tab switch during preflight.
+    const activation = this.isActive(path) ? this.activation : undefined;
+    const assertTarget = () => {
+      if (activation !== undefined && (this.activation !== activation || !this.isActive(path))) {
+        throw uploadRefused('PROJECT_UPLOAD_CONTEXT_CHANGED', this.translate.instant('BLOCKLY_EDITOR.BUILD.SOURCE_STALE.project'));
+      }
+    };
     if (!await this.projects.ensureCoderBoardSelected(path)) {
       return { state: 'warn', text: CODER_BOARD_REQUIRED_MESSAGE, buildOutcome: 'not-started' };
     }
+    let enteredUploader = false;
     return this.run(path, 'upload', async session => {
       throwIfUploadCancelled(signal);
+      assertTarget();
       if (this.isActive(path)) this.capturePort(session);
       const uploader = session.injector.get(UploaderService);
       let device = '';
       if (uploader.requiresLocalPort()) {
         const { selection } = await this.resolvePort(path, port);
         throwIfUploadCancelled(signal);
+        assertTarget();
         if (!selection.selected) throw new Error(selection.message);
         assertSerialRetryDevice(serialRetryDevice, selection.selected);
         session.serial.currentPort = selection.selected.name;
@@ -316,8 +330,21 @@ export class CoderProjectRuntimeService implements CoderExecutionPort {
           this.serial.currentPortInfo = session.serial.currentPortInfo;
         }
       }
-      try { return signal ? await uploader.upload(path, port, undefined, undefined, signal) : await uploader.upload(); }
-      finally { if (device) this.uploadDevices.delete(device); }
+      const targetCurrent = () => {
+        assertTarget();
+        return !manualTargetCurrent || manualTargetCurrent();
+      };
+      try {
+        enteredUploader = true;
+        const selectedPort = device ? captureSerialUploadDevice(session.serial.currentPort, session.serial.currentPortInfo) : undefined;
+        const result = await uploader.upload(path, port, undefined, targetCurrent, signal, serialRetryDevice);
+        return selectedPort && result?.state === 'done' ? { ...result, selectedPort } : result;
+      } finally { if (device) this.uploadDevices.delete(device); }
+    }).catch(error => {
+      if (!enteredUploader && error && typeof error === 'object') {
+        Object.assign(error, { uploadStarted: false, uploadOutcome: 'not-started' });
+      }
+      throw error;
     });
   }
 

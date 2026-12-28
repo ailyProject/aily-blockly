@@ -26,6 +26,9 @@ import { boardPublicationRequest } from '../../domains/project/project-board-pub
 import {
   selectSerialPort,
   assertSerialRetryDevice,
+  captureSerialUploadDevice,
+  uploadBuildIdentity,
+  type SerialUploadDevice,
   serialUploadConflictResult,
   SerialService,
   type FirmwareUploadOptions,
@@ -141,6 +144,8 @@ export class BlocklyLiveOperationBridgeService {
   private createReceipts?: ProjectCreateReceipts;
   private navigationReceipts?: ProjectNavigationReceipts;
   private readonly pendingOriginalAdmissions = new Set<string>();
+  private activeProjectUpload?: Promise<Record<string, any>>;
+  private waitingProjectUpload = false;
   private readonly pendingUploads = new Map<string, { controller: AbortController; generation?: number }>();
   private readonly pendingChecks = new Map<string, { controller: AbortController; generation?: number }>();
 
@@ -282,6 +287,8 @@ export class BlocklyLiveOperationBridgeService {
       respond({
         ok: false,
         code: (original as any)?.code,
+        ...(upload && (original as any)?.uploadStarted === false
+          ? { operation: 'project_upload', project: payload.path, ...uploadNotStarted } : {}),
         message: original instanceof Error ? original.message : String(original),
         ...((original as any)?.commandDispatched === false ? { commandDispatched: false, stateChanged: false, candidateApplied: false } : {}),
         ...(localDependencyConflict ? { project, operation: payload.operation,
@@ -2426,6 +2433,11 @@ export class BlocklyLiveOperationBridgeService {
         : await this.coderRuntime.build(path, { preprocessOnly: params['preprocess_only'] === true, clearCache: params['clear_cache'] === true,
           ...(params['backend'] === 'local' ? { backend: 'local' as const } : {}),
           requestId: params['buildLogRequestId'], ...(params[buildFallbackControl] ? { localFallback: params[buildFallbackControl] } : {}) });
+      if (operation === 'project_upload') {
+        return { ok: result?.state === 'done', operation, project: path, message: result?.text || '', result,
+          uploadResult: result, selectedPort: result?.selectedPort,
+          ...(result?.buildOutcome === 'not-started' ? uploadNotStarted : {}) };
+      }
       return { ok: true, operation, project: path, message: result?.text || '', result,
         ...(operation === 'project_build' && result?.buildProvenance ? { buildProvenance: result.buildProvenance } : {}),
         ...(result?.buildLog ? { buildLog: result.buildLog } : {}) };
@@ -2433,6 +2445,7 @@ export class BlocklyLiveOperationBridgeService {
       const dependencyFailure = error?.details?.dependencyFailure ?? error?.buildResult?.details?.dependencyFailure;
       return { ok: false, operation, project: path, buildOutcome: error?.buildOutcome, ...(error?.code ? { code: error.code } : {}),
         ...serialUploadConflictResult(error),
+        ...(operation === 'project_upload' && error?.selectedPort ? { selectedPort: error.selectedPort } : {}),
         ...(error?.code === 'SERIAL_RETRY_DEVICE_CHANGED' ? uploadNotStarted : {}),
         ...(typeof error?.uploadStarted === 'boolean' ? { uploadStarted: error.uploadStarted, uploadOutcome: error.uploadOutcome } : {}),
         message: error?.text || error?.message || String(error), result: error?.result || error?.buildResult,
@@ -2553,6 +2566,65 @@ export class BlocklyLiveOperationBridgeService {
 
   private async executeProjectUpload(params: Record<string, any>, signal?: AbortSignal): Promise<Record<string, any>> {
     const project = this.projectService.currentProjectPath;
+    const refused = (code: string, message: string) => ({ ok: false, operation: 'project_upload', project,
+      ...uploadNotStarted, code, message });
+    // A Blockly window has one selected device and one uploader. Keep one bounded
+    // waiting slot for an independent request. The main process deduplicates IDs.
+    if (this.waitingProjectUpload) return refused('PROJECT_UPLOAD_BUSY', '已有其他烧录任务在等待。');
+    let queued: { current: () => boolean; device: SerialUploadDevice } | undefined;
+    if (this.activeProjectUpload) {
+      const previous = this.activeProjectUpload;
+      const attached = this.projectService.captureCurrentProjectGuard();
+      const settings = this.configService.getCompileSettingsKey();
+      const build = uploadBuildIdentity(project);
+      const requestedPort = typeof params['port'] === 'string' ? params['port'].trim() : undefined;
+      const originalPort = this.serialService.currentPort;
+      if (!build && !params['preparedFirmware'])
+        return refused('PROJECT_UPLOAD_CONTEXT_CHANGED', '未能确认等待烧录的原固件，请重新核对工程。');
+      const current = () => this.projectService.currentProjectPath === project && attached()
+        && this.configService.getCompileSettingsKey() === settings && uploadBuildIdentity(project) === build;
+      this.waitingProjectUpload = true;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let stop: () => void;
+      try {
+        const stopped = new Promise<undefined>(resolve => {
+          stop = () => resolve(undefined);
+          timer = setTimeout(stop, 120000);
+          signal?.addEventListener('abort', stop, { once: true });
+        });
+        throwIfUploadCancelled(signal);
+        // Snapshot the requested device without changing the live selection.
+        const selection = this.getSerialPortSelection(requestedPort || originalPort)
+          .then(({ selection }) => selection.selected?.name
+            ? captureSerialUploadDevice(selection.selected.name, selection.selected) : undefined);
+        const ready = await Promise.race([Promise.all([previous, selection]), stopped]);
+        throwIfUploadCancelled(signal);
+        if (!ready) return refused(UPLOAD_TIMEOUT, '等待前一次烧录结束超时。');
+        const [result, device] = ready;
+        if (result['uploadOutcome'] === 'unknown' || result['code'] === 'PREPARED_FIRMWARE_UPLOAD_UNCONFIRMED')
+          return refused('PROJECT_UPLOAD_PREDECESSOR_UNCONFIRMED', '前一次烧录结果待确认，请先核对设备。');
+        if (!device || !current() || (originalPort && originalPort !== this.serialService.currentPort
+          && device.name !== this.serialService.currentPort))
+          return refused('PROJECT_UPLOAD_CONTEXT_CHANGED', '等待期间工程、固件或设备已变化。');
+        queued = { current, device };
+      } catch (error: any) {
+        return refused(error?.code || 'PROJECT_UPLOAD_BUSY', error?.message || '未能确认前一次烧录的状态。');
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', stop!);
+        this.waitingProjectUpload = false;
+      }
+    }
+    // A queued request may only reuse the verified selection it waited for.
+    if (queued && !firmwareUploadFields.some(key => Object.hasOwn(params, key))) params = { ...params, reuseExistingFirmware: true };
+    const pending = this.dispatchProjectUpload(project, params, signal, queued);
+    this.activeProjectUpload = pending;
+    try { return await pending; }
+    finally { if (this.activeProjectUpload === pending) this.activeProjectUpload = undefined; }
+  }
+
+  private async dispatchProjectUpload(project: string, params: Record<string, any>, signal?: AbortSignal,
+    queued?: { current: () => boolean; device: SerialUploadDevice }): Promise<Record<string, any>> {
     const firmware = Object.hasOwn(params, 'preparedFirmware') ? readPreparedBuildInput(params['preparedFirmware']) : undefined;
     const reuseCloud = Object.hasOwn(params, 'reuseCloudFirmware');
     const reuseExisting = Object.hasOwn(params, 'reuseExistingFirmware');
@@ -2578,8 +2650,12 @@ export class BlocklyLiveOperationBridgeService {
         throw Object.assign(new Error('The active Blockly project changed during verification.'), { code: 'BUILD_ARTIFACT_STALE' });
       }
     };
-    if (firmware) await verifyPrepared();
-    await this.projectService.ensureBlocklyLibraryRuntimeReady(project);
+    try {
+      if (firmware) await verifyPrepared();
+      await this.projectService.ensureBlocklyLibraryRuntimeReady(project);
+    } catch (error) {
+      throw Object.assign(error, uploadNotStarted);
+    }
     const requestedPort = typeof params['port'] === 'string' ? params['port'].trim() : undefined;
     let uploadDispatched = false;
     try {
@@ -2615,14 +2691,18 @@ export class BlocklyLiveOperationBridgeService {
       }
 
       throwIfUploadCancelled(signal);
+      assertSerialRetryDevice(queued?.device, selection.selected);
       const selectedPort = await this.serialService.selectSerialPort(selection.selected.name);
+      assertSerialRetryDevice(queued?.device, selectedPort);
       assertSerialRetryDevice(params['serialRetryDevice'], selectedPort);
       throwIfUploadCancelled(signal);
       if (options && (!current() || selectedPort?.name !== selection.selected.name)) {
         throw Object.assign(new Error('The active Blockly project or selected port changed before upload.'), { code: 'BUILD_ARTIFACT_STALE' });
       }
       uploadDispatched = true;
-      const uploadResult = signal ? await this.uploaderService.upload(project, selectedPort.name, options, undefined, signal)
+      const uploadResult = queued || params['serialRetryDevice'] !== undefined
+        ? await this.uploaderService.upload(project, selectedPort.name, options, queued?.current, signal, params['serialRetryDevice'])
+        : signal ? await this.uploaderService.upload(project, selectedPort.name, options, undefined, signal)
         : options ? await this.uploaderService.upload(project, selectedPort.name, options) : await this.uploaderService.upload();
       if (options && uploadResult?.state !== 'done') {
         throw Object.assign(new Error('The host did not confirm completion of the prepared firmware upload.'),
@@ -2649,13 +2729,15 @@ export class BlocklyLiveOperationBridgeService {
         ok: false,
         operation: 'project_upload',
         project: options ? project : this.projectService.currentProjectPath,
-        ...(options && typeof error?.code === 'string' ? { code: error.code } : {}),
-        ...(options && (!uploadDispatched || error?.code === 'PROJECT_REUSABLE_FIRMWARE_REQUIRED') ? uploadNotStarted : {}),
+        ...(typeof error?.code === 'string' ? { code: error.code } : {}),
+        ...(!uploadDispatched || error?.code === 'PROJECT_REUSABLE_FIRMWARE_REQUIRED' ? uploadNotStarted : {}),
         ...serialUploadConflictResult(error),
         ...(typeof error?.uploadStarted === 'boolean' ? { code: error.code,
           uploadStarted: error.uploadStarted, uploadOutcome: error.uploadOutcome } : {}),
+        ...((queued || params['serialRetryDevice']) && error?.code === 'PROJECT_REUSABLE_FIRMWARE_REQUIRED'
+          ? { code: queued ? 'PROJECT_UPLOAD_CONTEXT_CHANGED' : 'SERIAL_RETRY_FIRMWARE_CHANGED' } : {}),
         ...(options && error?.requiresSave === true ? { requiresSave: true } : {}),
-        selectedPort: this.serialService.currentPort || null,
+        selectedPort: error?.selectedPort ?? (this.serialService.currentPort || null),
         message: error?.text || error?.message || String(error),
         uploadResult: error?.result,
       };
