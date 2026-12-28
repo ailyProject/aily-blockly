@@ -179,7 +179,7 @@ export class UpdateService {
     });
 
     setTimeout(async () => {
-      if (this.betaEnabled) {
+      if (this.configService.betaUpdatesEnabled) {
         const { status } = await this.checkBetaUpdates(false);
         if (status === 'available' || status === 'busy') return;
       }
@@ -203,10 +203,6 @@ export class UpdateService {
     this.openUpdateDialog();
   }
 
-  private get betaEnabled(): boolean {
-    return !this.configService.isCoderProduct() && this.configService.data.blockly?.betaUpdates === true;
-  }
-
   private get updateBusy(): boolean {
     return !!this.betaCheck || !!this.updateDialogRef
       || ['checking', 'downloading', 'downloaded', 'preparing-install'].includes(this.updateStatus.value);
@@ -224,7 +220,7 @@ export class UpdateService {
 
       if (this.betaCheck !== check) return { status: 'disabled' };
       const result = await window['updater'].checkForBetaUpdates();
-      if (!this.betaEnabled || result.status === 'disabled') return { status: 'disabled' };
+      if (!this.configService.betaUpdatesEnabled || result.status === 'disabled') return { status: 'disabled' };
 
       if (result.status === 'available') {
         if (this.betaCheck !== check) return { status: 'disabled' };
@@ -248,7 +244,7 @@ export class UpdateService {
     if (this.updateBusy) return 'busy';
 
     const info = this.activeUpdateInfo.value;
-    if (!this.betaEnabled || !info?.beta || info.version !== version) return 'disabled';
+    if (!this.configService.betaUpdatesEnabled || !info?.beta || info.version !== version) return 'disabled';
 
     this.downloadUpdate();
     this.openUpdateDialog();
@@ -372,7 +368,9 @@ export class UpdateService {
       console.error('[Updater] Install preparation failed:', error);
       this.updateStatus.next('downloaded');
       this.message.error(
-        this.translate.instant(preparingSubapps ? 'UPDATE_DIALOG.ROLLBACK_APPS_FAILED' : 'UPDATE_DIALOG.PREPARATION_FAILED', { detail }),
+        this.translate.instant(preparingSubapps ? 'UPDATE_DIALOG.ROLLBACK_APPS_FAILED' : 'UPDATE_DIALOG.PREPARATION_FAILED', {
+          detail, product: this.configService.productLabel,
+        }),
         { nzDuration: 6000 },
       );
       return false;

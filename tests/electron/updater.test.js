@@ -10,7 +10,7 @@ const { AppUpdater } = electronRequire('electron-updater/out/AppUpdater');
 const { CancellationToken } = electronRequire('builder-util-runtime');
 const { createBuildPlan, createBuilderConfig } = require('../../scripts/build-electron');
 
-function fixture({ packaged = true, platform = 'win32', flavor = 'global', product = 'coder', region = flavor === 'cn' ? 'cn' : 'eu', userConfig, beta, betaHost = false, prepareStableSubapps } = {}) {
+function fixture({ packaged = true, platform = 'win32', flavor = 'global', product = 'coder', installerProduct = product, region = flavor === 'cn' ? 'cn' : 'eu', userConfig, beta, betaHost = false, prepareStableSubapps } = {}) {
   const config = structuredClone(require('../../electron/config/config.json'));
   config.lang = 'en';
   const userConfigPath = path.resolve(__dirname, 'fixtures/updater-user/config.json');
@@ -42,8 +42,8 @@ function fixture({ packaged = true, platform = 'win32', flavor = 'global', produ
         // Domestic sync publishes the CN manifest under the common channel name.
         const targetFlavor = url.hostname === 'dl.yiyu.pro' ? 'CN-' : '';
         const file = platform === 'darwin'
-          ? `aily-${product}-${targetFlavor}macos-${offeredVersion}-arm64.zip`
-          : `aily-${product}-${targetFlavor}Setup-${offeredVersion}.exe`;
+          ? `aily-${installerProduct}-${targetFlavor}macos-${offeredVersion}-arm64.zip`
+          : `aily-${installerProduct}-${targetFlavor}Setup-${offeredVersion}.exe`;
         return JSON.stringify({ version: offeredVersion, files: [{ url: file, sha512, size: payload.length }] });
       }
       if (failingDownloadHosts.has(url.hostname)) throw new Error('mirror unavailable');
@@ -99,7 +99,8 @@ function fixture({ packaged = true, platform = 'win32', flavor = 'global', produ
     install: () => handlers.get('quit-and-install')({ sender }),
     rollbackCheck: (source = sender) => handlers.get('check-stable-rollback')({ sender: source }),
     rollbackDownload: version => handlers.get('start-download')({ sender }, undefined, version),
-    betaCheck: () => handlers.get('check-for-beta-updates')({ sender }, true),
+    betaCheck: (source = sender) => handlers.get('check-for-beta-updates')({ sender: source }),
+    isBetaHost: () => handlers.get('is-beta-host')(),
     betaDownload: version => handlers.get('start-download')({ sender }, version),
     check: () => handlers.get('check-for-updates')(),
     download: () => handlers.get('start-download')(),
@@ -453,3 +454,61 @@ test('legacy rollback requires successful subapp preparation and activation befo
   await app.install();
   assert.deepEqual(calls, ['prepare', 'activate', 'prepare', 'activate', 'install']);
 });
+
+for (const product of ['coder', 'blockly']) {
+  const other = product === 'coder' ? 'blockly' : 'coder';
+  test(`${product} only checks and downloads a Beta enabled by this product`, async () => {
+    const userConfig = { [product]: { betaUpdates: false }, [other]: { betaUpdates: true } };
+    const calls = [];
+    const app = fixture({ product, userConfig, beta: {
+      authorizeBeta: async (_read, _signal, id) => { calls.push(id); return { product: id }; },
+      checkBetaUpdate: async (_updater, _flavor, { product: id }) => ({
+        status: 'available', product: id, info: { version: '1.0.0-beta.1' },
+        provider: { resolveFiles: () => [] },
+      }),
+      authorizeBetaDownload: async update => { calls.push(update.product); },
+    } });
+    app.updater.doDownloadUpdate = async () => ['verified'];
+    assert.equal(app.isBetaHost(), false);
+    assert.notEqual((await app.betaCheck()).status, 'available');
+    userConfig[product].betaUpdates = true;
+    assert.equal((await app.betaCheck({})).status, 'denied');
+    assert.deepEqual(calls, []);
+    const result = await app.betaCheck();
+    assert.equal(result.status, 'available');
+    userConfig[other].betaUpdates = false;
+    assert.deepEqual(await app.betaDownload(result.version), ['verified']);
+    assert.deepEqual(calls, [product, product]);
+    userConfig[product].betaUpdates = false;
+    await app.betaDownload(result.version);
+    assert.equal(app.statuses.at(-1).status, 'error');
+    assert.deepEqual(calls, [product, product]);
+  });
+
+  test(`${product} rolls back only its own package, independently of ${other}`, async () => {
+    for (const platform of ['win32', 'darwin']) {
+      for (const flavor of ['cn', 'global']) {
+        const userConfig = { [product]: { betaUpdates: false }, [other]: { betaUpdates: true } };
+        const opts = { platform, flavor, userConfig, product, betaHost: true };
+        const app = fixture(opts);
+        assert.equal(app.isBetaHost(), true);
+        app.offerVersion('0.1.5');
+        const result = await app.rollbackCheck();
+        assert.equal(result.status, 'available');
+        const manifest = (product === 'coder' ? 'latest-coder' : 'latest') + (platform === 'darwin' ? '-mac' : '') + '.yml';
+        assert.equal(path.basename(app.requests[0]), manifest);
+        const [url] = await app.rollbackDownload(result.version);
+        assert.ok(path.basename(url).startsWith('aily-' + product + '-'));
+        assert.equal(app.updater.allowDowngrade, false);
+        const wrong = fixture({ ...opts, installerProduct: other });
+        assert.equal((await wrong.rollbackCheck()).status, 'error');
+        userConfig[product].betaUpdates = true;
+        userConfig[other].betaUpdates = false;
+        assert.equal((await app.rollbackCheck()).status, 'disabled');
+        await app.rollbackDownload(result.version);
+        assert.equal(app.statuses.at(-1).status, 'error');
+        assert.equal(app.requests.length, 2);
+      }
+    }
+  });
+}

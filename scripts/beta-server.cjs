@@ -5,13 +5,13 @@ const os = require('node:os');
 const path = require('node:path');
 const { pipeline } = require('node:stream/promises');
 const { regions } = require('../electron/config/config.json');
+const { getProductUpdateChannel } = require('../electron/build-product');
 
-const home = process.env.AILY_BETA_HOME || path.join(os.homedir(), '.aily-blockly', 'beta');
-const releases = path.join(home, 'releases');
-const key = randomBytes(32);
-const tickets = new Set();
+async function authorize(req, res, { tickets, fetchProfile }) {
+  // Older Blockly clients did not send a product header.
+  const product = req.headers['x-aily-product'] ?? 'blockly';
+  if (product !== 'blockly' && product !== 'coder') return res.writeHead(400).end();
 
-async function authorize(req, res) {
   const { authorization, 'x-aily-email': address, 'x-aily-region': region } = req.headers;
   if (!authorization?.startsWith('Bearer ') || !address) return res.writeHead(401).end();
 
@@ -19,7 +19,7 @@ async function authorize(req, res) {
   if (!email) return res.writeHead(401).end();
 
   const api = regions[region === 'eu' ? 'eu' : 'cn'].api_server;
-  const response = await fetch(api + '/api/v1/auth/me', {
+  const response = await fetchProfile(api + '/api/v1/auth/me', {
     headers: { authorization },
     redirect: 'error',
     signal: AbortSignal.timeout(8000),
@@ -39,12 +39,13 @@ async function authorize(req, res) {
 
   // Only the short-lived ticket reaches electron-updater.
   const ticket = randomBytes(32).toString('hex');
-  tickets.add(ticket);
+  tickets.set(ticket, product);
   setTimeout(() => tickets.delete(ticket), 60_000).unref();
   res.end(ticket);
 }
 
-async function handle(req, res) {
+async function handle(req, res, service) {
+  const { key, tickets, releases } = service;
   res.setHeader('Cache-Control', 'no-store');
 
   const challenge = /^\/challenge\/([a-f0-9]{32})$/.exec(req.url);
@@ -52,17 +53,20 @@ async function handle(req, res) {
     return res.end(createHmac('sha256', key).update(challenge[1]).digest('hex'));
   }
 
-  if (req.method === 'POST' && req.url === '/authorize') return authorize(req, res);
+  if (req.method === 'POST' && req.url === '/authorize') return authorize(req, res, service);
 
   const auth = req.headers.authorization;
-  if (!auth?.startsWith('Bearer ') || !tickets.has(auth.slice(7))) return res.writeHead(403).end();
+  const product = auth?.startsWith('Bearer ') && tickets.get(auth.slice(7));
+  if (!product) return res.writeHead(403).end();
 
   const match = /^\/(cn|global)\/([\w.+-]+)(?:\?.*)?$/.exec(req.url);
   if (req.method !== 'GET' || !match) return res.writeHead(404).end();
 
   const [, flavor, name] = match;
-  const manifest = /^latest(?:-mac|-linux(?:-\w+)?)?\.yml$/.test(name);
-  if (!manifest && !/^aily-blockly-[\w.+-]+\.(exe|zip|AppImage)$/.test(name)) {
+  const channel = getProductUpdateChannel(product);
+  const manifest = name.startsWith(channel) && /^(?:-mac|-linux(?:-\w+)?)?\.yml$/.test(name.slice(channel.length));
+  const installer = name.startsWith('aily-' + product + '-') && /\.(exe|zip|AppImage)$/.test(name);
+  if (!manifest && !installer) {
     return res.writeHead(404).end();
   }
 
@@ -75,15 +79,26 @@ async function handle(req, res) {
   await pipeline(fs.createReadStream(file), res);
 }
 
-http.createServer((req, res) => {
-  handle(req, res).catch(error => {
-    if (!res.headersSent) res.writeHead(500).end();
-    console.error('Beta request failed:', error.code || error.name);
+function createBetaServer(home, fetchProfile = fetch) {
+  const releases = path.join(home, 'releases');
+  const service = { key: randomBytes(32), tickets: new Map(), releases, fetchProfile };
+  return http.createServer((req, res) => {
+    handle(req, res, service).catch(error => {
+      if (!res.headersSent) res.writeHead(500).end();
+      console.error('Beta request failed:', error.code || error.name);
+    });
+  }).once('listening', () => {
+    fs.mkdirSync(releases, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(home, 'service.key'), service.key, { mode: 0o600 });
   });
-}).listen(4876, '127.0.0.1', () => {
-  fs.mkdirSync(releases, { recursive: true, mode: 0o700 });
-  fs.writeFileSync(path.join(home, 'service.key'), key, { mode: 0o600 });
+}
 
-  console.log('Blockly Beta listening on http://127.0.0.1:4876');
-  console.log('Releases:', releases);
-});
+if (require.main === module) {
+  const home = process.env.AILY_BETA_HOME || path.join(os.homedir(), '.aily-blockly', 'beta');
+  createBetaServer(home).listen(4876, '127.0.0.1', () => {
+    console.log('Aily Beta listening on http://127.0.0.1:4876');
+    console.log('Releases:', path.join(home, 'releases'));
+  });
+}
+
+module.exports = { createBetaServer };

@@ -5,6 +5,16 @@ const path = require('path');
 const { createHash, randomUUID } = require('crypto');
 const semver = require('semver');
 
+// Keep immutable releases shared. Each product may opt into its own preview
+// without changing the active.json used by stable hosts and the external CLI.
+const BETA_SELECTOR = Symbol('betaSelector');
+const BETA_SELECTORS = Object.freeze({ blockly: 'active.blockly-beta.json', coder: 'active.coder-beta.json' });
+
+function betaSelector(entry, product) {
+  if (!Object.hasOwn(BETA_SELECTORS, product)) throw new Error('Invalid Beta product');
+  return { ...entry, [BETA_SELECTOR]: BETA_SELECTORS[product] };
+}
+
 const SCHEMA_VERSION = 2;
 const READY_FILE = 'ready.json';
 const RETAINED_RELEASES = 3;
@@ -306,15 +316,12 @@ async function renameDirectory(source, destination, options = {}) {
 }
 
 function versionIsReferenced(rootDir, entry) {
-  let manifest;
   try {
-    manifest = readActiveManifest(rootDir, entry);
+    return referencedVersions(rootDir, entry).has(entry.version);
   } catch {
     // A corrupt selector must not be used as permission to move the live directory.
     return true;
   }
-  if (!manifest) return false;
-  return manifest.selected.version === entry.version || manifest.previous?.version === entry.version;
 }
 
 function discardStaging(candidate) {
@@ -460,7 +467,7 @@ function readPrepared(rootDir, entry) {
 
 function activePath(rootDir, entry, create = false) {
   const parent = storeRoot(rootDir, entry, { create, optional: !create });
-  return parent ? path.join(parent, 'active.json') : null;
+  return parent ? path.join(parent, entry[BETA_SELECTOR] || 'active.json') : null;
 }
 
 function readActiveManifest(rootDir, entry) {
@@ -521,6 +528,7 @@ function referencedVersions(rootDir, entry) {
   if (!parent) return protectedVersions;
   for (const [filename, missingFlag] of [
     ['active.json'],
+    ...Object.values(BETA_SELECTORS).map(name => [name]),
     ['active.json.aily-dev-backup', 'devActiveOriginallyMissing'],
     ['active.json.aily-next-backup', 'nextActiveOriginallyMissing'],
   ]) {
@@ -701,6 +709,7 @@ function finishUninstall(rootDir, entry) {
 module.exports = {
   SCHEMA_VERSION,
   activePath,
+  betaSelector,
   activate,
   beginUninstall,
   collectObsoleteVersions,

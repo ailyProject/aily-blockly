@@ -1,6 +1,6 @@
 const path = require('path');
 const { spawnSync } = require('child_process');
-const { getProductAppId, getProductAuthConfig } = require('../electron/build-product');
+const { getProductAppId, getProductAuthConfig, getProductUpdateChannel } = require('../electron/build-product');
 
 const BUILD_PRODUCTS = Object.freeze({
   blockly: Object.freeze({
@@ -64,6 +64,7 @@ function createBuilderConfig(plan, baseConfig) {
         : {}),
       ailyBuildFlavor: plan.buildFlavor,
       ailyBuildProduct: plan.buildProduct,
+      ...(plan.beta ? { ailyBuildChannel: 'beta' } : {}),
       ailyAppUserModelId: product.appUserModelId,
     },
     directories: {
@@ -78,7 +79,7 @@ function createBuilderConfig(plan, baseConfig) {
     publish: [{
       provider: 'generic',
       url: plan.updateBaseUrl,
-      ...(plan.buildProduct === 'coder' ? { channel: 'latest-coder' } : {}),
+      ...(plan.buildProduct === 'coder' ? { channel: getProductUpdateChannel(plan.buildProduct) } : {}),
     }],
     protocols: (baseConfig.protocols || []).map((protocol) => ({
       ...protocol,
@@ -142,7 +143,9 @@ function createBuildPlan(args, appConfig) {
       `-c.mac.artifactName=${artifactPrefix}-macos-\${version}-\${arch}.\${ext}`,
     ];
 
-  if (buildProduct === 'blockly' && (args.includes('--beta') || process.env.GITHUB_REF_NAME === 'beta')) {
+  const betaBranch = buildProduct === 'coder' ? 'beta-coder' : 'beta';
+  const beta = args.includes('--beta') || process.env.GITHUB_REF_NAME === betaBranch;
+  if (beta) {
     builderArgs.push('-c.extraMetadata.ailyBuildChannel=beta');
   }
 
@@ -153,6 +156,7 @@ function createBuildPlan(args, appConfig) {
   return {
     buildFlavor,
     buildProduct,
+    beta,
     product,
     artifactPrefix,
     officialRegionKey,

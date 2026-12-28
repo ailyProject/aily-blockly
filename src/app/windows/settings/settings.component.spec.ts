@@ -69,6 +69,77 @@ describe('SettingsComponent development mode preference', () => {
   }
 });
 
+describe('Settings Beta updates', () => {
+  let previous: any;
+  let send: jasmine.Spy;
+  let confirm: jasmine.Spy;
+  let component: SettingsComponent;
+  let config: any;
+
+  beforeEach(() => {
+    previous = window['iWindow'];
+    send = jasmine.createSpy('send');
+    window['iWindow'] = { send };
+    confirm = jasmine.createSpy('confirm');
+    config = {
+      productLabel: 'Coder',
+      betaUpdatesEnabled: true,
+      saveBetaUpdates: jasmine.createSpy('saveBetaUpdates').and.callFake(async (value: boolean) => {
+        config.betaUpdatesEnabled = value;
+      }),
+    };
+    component = Object.assign(Object.create(SettingsComponent.prototype), {
+      configService: config, betaHost: true, betaRevision: 0,
+      modal: { confirm }, cdr: { markForCheck() {} },
+      translateService: { instant: (key: string, params: any) => params?.product || key },
+      uiService: { closeWindow() {} }, message: { error: jasmine.createSpy() },
+    });
+  });
+  afterEach(() => { window['iWindow'] = previous; });
+
+  it('leaves the switch unchanged until a direct rollback is confirmed and never prompts twice', async () => {
+    component.offerStableRollback();
+    const dialog = confirm.calls.first().args[0];
+    expect(dialog.nzContent).toBe('Coder');
+    expect(config.saveBetaUpdates).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    send.and.resolveTo('started');
+    await dialog.nzOnOk();
+    expect(config.saveBetaUpdates).toHaveBeenCalledOnceWith(false);
+    expect(config.saveBetaUpdates).toHaveBeenCalledBefore(send);
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(send.calls.first().args[0].data.action).toBe('rollback-to-stable');
+  });
+
+  it('stops a direct rollback when the switch cannot be saved', async () => {
+    config.saveBetaUpdates.and.rejectWith(new Error('disk full'));
+    component.offerStableRollback();
+    expect(await confirm.calls.first().args[0].nzOnOk()).toBeFalse();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('ignores a late preview offer when the switch has been turned off', async () => {
+    component.betaHost = false;
+    let finish!: (value: any) => void;
+    send.and.returnValue(new Promise(resolve => { finish = resolve; }));
+    const checking = component.checkBetaUpdates();
+    await component.saveBetaUpdates(false);
+    finish({ status: 'available', version: '1.2.3-beta.1' });
+    await checking;
+    expect(confirm).not.toHaveBeenCalled();
+    expect(component.betaChecking).toBeFalse();
+  });
+
+  it('requires the settings confirmation before starting the checked version', async () => {
+    send.and.resolveTo({ status: 'available', version: '1.2.3-beta.1' });
+    await component.checkBetaUpdates();
+    expect(send).toHaveBeenCalledTimes(1);
+    send.and.resolveTo('started');
+    await confirm.calls.first().args[0].nzOnOk();
+    expect(send.calls.mostRecent().args[0].data).toEqual({ action: 'start-beta-update', version: '1.2.3-beta.1' });
+  });
+});
+
 describe('Settings managed tool update recovery', () => {
   it('retains the original npm stage and attaches the host retry only to the failed tool', async () => {
     const originalApis = { builder: window['builder'], linter: window['linter'], connector: window['connector'] };

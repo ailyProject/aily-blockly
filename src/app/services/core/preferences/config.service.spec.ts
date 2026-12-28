@@ -179,6 +179,89 @@ describe('ConfigService Aily Coder product mode', () => {
   });
 });
 
+describe('ConfigService product Beta preferences', () => {
+  const initial = {
+    coder: { enabled: true, betaUpdates: false },
+    blockly: { renderer: 'zelos', betaUpdates: false },
+    project_path: '/saved',
+  };
+  let disk: typeof initial;
+  let original: any;
+  let send: jasmine.Spy;
+
+  beforeEach(() => {
+    disk = structuredClone(initial);
+    original = { path: window['path'], fs: window['fs'], ipcRenderer: window['ipcRenderer'] };
+    send = jasmine.createSpy('send');
+    Object.assign(window, {
+      path: { getAppDataPath: () => '/profile' },
+      fs: { writeFileSync: (_path: string, contents: string) => { disk = JSON.parse(contents); } },
+      ipcRenderer: { send },
+    });
+  });
+  afterEach(() => { Object.assign(window, original); });
+
+  function create(product: 'coder' | 'blockly') {
+    const service = new ConfigService({} as any, {
+      isElectron: true, exists: () => true, readFile: () => JSON.stringify(disk),
+    } as any, { isLoggedIn$: EMPTY } as any);
+    (service as any).runtimeBuildProduct = product;
+    (service as any).persistedDataSnapshot = structuredClone(disk);
+    service.data = { ...structuredClone(disk), project_path: '/draft', developmentModePreference: product === 'coder' ? 'blockly' : 'coder' };
+    return service;
+  }
+
+  it('alternates writes from stale Coder and Blockly windows without applying drafts or overwriting the other switch', async () => {
+    const coder = create('coder');
+    const blockly = create('blockly');
+    await coder.saveBetaUpdates(true);
+    expect(disk.coder).toEqual({ enabled: true, betaUpdates: true });
+    expect(disk.blockly).toEqual(initial.blockly);
+    expect(create('blockly').betaUpdatesEnabled).toBeFalse();
+    await blockly.saveBetaUpdates(true);
+    expect(disk.coder.betaUpdates).toBeTrue();
+    expect(disk.blockly).toEqual({ renderer: 'zelos', betaUpdates: true });
+    await coder.saveBetaUpdates(false);
+    expect(create('blockly').betaUpdatesEnabled).toBeTrue();
+    expect(create('coder').betaUpdatesEnabled).toBeFalse();
+    await blockly.saveBetaUpdates(false);
+    expect(disk).toEqual(initial);
+    expect(coder.data.project_path).toBe('/draft');
+    expect(send.calls.allArgs().map(args => args[1])).toEqual([
+      { action: 'coder-preference-changed', data: { key: 'betaUpdates', value: true } },
+      { action: 'blockly-preference-changed', data: { key: 'betaUpdates', value: true } },
+      { action: 'coder-preference-changed', data: { key: 'betaUpdates', value: false } },
+      { action: 'blockly-preference-changed', data: { key: 'betaUpdates', value: false } },
+    ]);
+  });
+
+  for (const product of ['coder', 'blockly'] as const) {
+    it(`only accepts boolean ${product} Beta notifications in its main window`, () => {
+      const service = create(product);
+      const on = jasmine.createSpy('on');
+      window['ipcRenderer'].on = on;
+      (service as any).registerDevelopmentModePreferenceSync();
+      const receive = on.calls.first().args[1];
+      const other = product === 'coder' ? 'blockly' : 'coder';
+      receive({}, { action: `${other}-preference-changed`, data: { key: 'betaUpdates', value: true } });
+      receive({}, { action: `${product}-preference-changed`, data: { key: 'betaUpdates', value: 'true' } });
+      expect(service.data[other].betaUpdates).toBeFalse();
+      expect(service.betaUpdatesEnabled).toBeFalse();
+      receive({}, { action: `${product}-preference-changed`, data: { key: 'betaUpdates', value: true } });
+      expect(service.betaUpdatesEnabled).toBeTrue();
+      expect((service as any).persistedDataSnapshot[product].betaUpdates).toBeTrue();
+    });
+  }
+
+  it('restores the switch on a failed write and does not notify other windows', async () => {
+    const service = create('coder');
+    spyOn(window['fs'], 'writeFileSync').and.throwError('disk full');
+    await expectAsync(service.saveBetaUpdates(true)).toBeRejectedWithError('disk full');
+    expect(service.betaUpdatesEnabled).toBeFalse();
+    expect(send).not.toHaveBeenCalled();
+  });
+});
+
 describe('ConfigService Hub navigation', () => {
   let service: ConfigService;
 

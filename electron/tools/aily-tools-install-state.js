@@ -1,4 +1,5 @@
 const fs = require("fs");
+const { updateConfigFile } = require("../config-persistence");
 
 function isRecord(value) {
   return !!value && typeof value === "object" && !Array.isArray(value);
@@ -33,15 +34,13 @@ function markToolRefreshedForAppVersion(configPath, toolKey, appVersion) {
     throw new Error("Config path, tool key and application version are required for the tool refresh marker");
   }
 
-  const config = readConfig(configPath);
-  if (config.toolVersions?.[toolKey] === version) {
-    return false;
-  }
-
-  // 每次读取最新配置后只合并本工具的完成状态，保留其他工具与用户设置。
-  config.toolVersions = { ...(isRecord(config.toolVersions) ? config.toolVersions : {}), [toolKey]: version };
-  fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
-  return true;
+  let updated = false;
+  updateConfigFile(configPath, config => {
+    if (config?.toolVersions?.[toolKey] === version) return config;
+    updated = true;
+    return { ...config, toolVersions: { ...config?.toolVersions, [toolKey]: version } };
+  });
+  return updated;
 }
 
 module.exports = {

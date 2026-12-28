@@ -104,6 +104,7 @@
     "betaUpdates": false
   },
   "coder": {
-    "enabled": false
+    "enabled": false,
+    "betaUpdates": false
   }
 }

@@ -2824,3 +2824,189 @@ test('a change to the second app restores the first selector and preserves the c
   assert.deepEqual(versions.readActiveManifest(f.rootDir, entries.bravo), concurrent);
   assert.deepEqual(f.downloads, []);
 });
+
+test('Coder and Blockly can independently preview Chat, including manual install and revocation during launch', async t => {
+  const current = compatibleChatArchive('1.0.0');
+  const next = compatibleChatArchive('1.1.0-beta.1');
+  const beta = catalogEntry('1.1.0-beta.1', next.archive);
+  const f = fixture(t, { version: '1.0.0', archive: current.archive });
+  await f.manager.install({ id: ID });
+  const active = () => fs.readFileSync(versions.activePath(f.rootDir, f.entry), 'utf8');
+  const original = active();
+  const manager = buildProduct => createSubappManager({
+    ...f.managerOptions, buildProduct, requireBlocklyChatCompatibility: buildProduct === 'blockly',
+    env: { AILY_NPM_REGISTRY: 'https://registry.example.test' },
+    fetchImpl: async url => url === f.managerOptions.indexUrl
+      ? Response.json({ [ID]: f.entry })
+      : Response.json({ name: PACKAGE, 'dist-tags': { beta: beta.version }, versions: { [beta.version]: beta } }),
+    downloadFile: async (_, destination) => fs.writeFileSync(destination, next.archive),
+  });
+  const coder = manager('coder');
+  const blockly = manager('blockly');
+  const launch = async host => {
+    const prepared = await host.prepareLaunch({ id: ID });
+    const unlock = await prepared.lockForDispatch();
+    unlock(); prepared.release();
+    return prepared.config;
+  };
+
+  await coder.setChatBetaAccess(true);
+  await coder.downloadUpdate({ id: ID });
+  await coder.installUpdate({ id: ID });
+  assert.equal((await launch(coder)).version, beta.version);
+  assert.equal((await launch(coder)).env.AILY_SUBAPP_SOURCE, 'beta');
+  assert.equal((await launch(blockly)).version, f.entry.version);
+  assert.equal(active(), original);
+
+  await blockly.setChatBetaAccess(true);
+  const pending = await coder.prepareLaunch({ id: ID });
+  assert.equal(pending.config.version, beta.version);
+  await coder.setChatBetaAccess(false);
+  await assert.rejects(pending.lockForDispatch(), { code: 'SUBAPP_LAUNCH_CHANGED' });
+  pending.release();
+  assert.equal((await launch(coder)).version, f.entry.version);
+  const preview = await launch(blockly);
+  assert.equal(preview.version, beta.version);
+  assert.ok(preview.blocklyChatFingerprint);
+
+  await coder.setChatBetaAccess(true);
+  await blockly.setChatBetaAccess(false);
+  assert.equal((await launch(blockly)).version, f.entry.version);
+  assert.equal((await launch(coder)).version, beta.version);
+  assert.equal(active(), original);
+});
+
+test('product Beta editor selections survive the other product updating and rolling back in either order', async t => {
+  const f = fixture(t);
+  const id = 'aily-coder-editor';
+  const packageName = '@aily-project/subapp-aily-coder-editor';
+  const releases = new Map();
+  const build = version => {
+    const archive = portableSubappTarball({ packageName, version, id });
+    const entry = catalogEntry(version, archive, { id, package: packageName });
+    releases.set(entry.dist.tarball, archive);
+    return entry;
+  };
+  const stable = build('1.0.0');
+  const products = { blockly: build('1.1.0-beta.1'), coder: build('1.2.0-beta.1') };
+  const manager = (buildProduct, betaHost = true) => createSubappManager({
+    ...f.managerOptions, buildProduct, betaHost,
+    env: { AILY_NPM_REGISTRY: 'https://registry.example.test' },
+    fetchImpl: async url => {
+      if (url === f.managerOptions.indexUrl) return Response.json({ [id]: stable });
+      const beta = products[buildProduct];
+      return Response.json({ name: packageName, 'dist-tags': { beta: beta.version }, versions: { [beta.version]: beta } });
+    },
+    downloadFile: async (url, destination) => fs.writeFileSync(destination, releases.get(url)),
+  });
+  const launch = async host => {
+    const prepared = await host.prepareLaunch({ id });
+    prepared.release();
+    return prepared.config.version;
+  };
+  await manager('coder', false).install({ id });
+  const shared = () => fs.readFileSync(versions.activePath(f.rootDir, stable), 'utf8');
+  const original = shared();
+  for (const [first, second] of [['blockly', 'coder'], ['coder', 'blockly']]) {
+    for (const product of [first, second]) {
+      const host = manager(product);
+      await host.list({ refresh: true });
+      await host.update({ id });
+      assert.equal(await launch(host), products[product].version);
+      assert.equal(await launch(manager(product, false)), stable.version);
+      assert.equal(shared(), original);
+    }
+    const references = versions.referencedVersions(f.rootDir, stable);
+    for (const product of [first, second]) assert.ok(references.has(products[product].version));
+    const firstHost = manager(first);
+    const commit = await firstHost.prepareStableSubapps();
+    assert.equal(await launch(firstHost), products[first].version);
+    await commit();
+    assert.equal(await launch(manager(first)), stable.version);
+    assert.equal(await launch(manager(second)), products[second].version);
+    await (await manager(second).prepareStableSubapps())();
+    assert.equal(await launch(manager(second)), stable.version);
+    assert.equal(shared(), original);
+  }
+});
+
+test('each Beta host cold-starts its own prepared Chat and ignores previews staged only by the other product', async t => {
+  const f = fixture(t, { version: '1.0.0', archive: compatibleChatArchive('1.0.0').archive });
+  await f.manager.install({ id: ID });
+  const previews = {
+    '1.1.0-beta.1': compatibleChatArchive('1.1.0-beta.1').archive,
+    '1.2.0-beta.1': compatibleChatArchive('1.2.0-beta.1').archive,
+  };
+  const manager = (buildProduct, version = buildProduct === 'coder' ? '1.2.0-beta.1' : '1.1.0-beta.1') => {
+    const archive = previews[version];
+    const beta = catalogEntry(version, archive);
+    return createSubappManager({
+      ...f.managerOptions, buildProduct, betaHost: true, requireBlocklyChatCompatibility: buildProduct === 'blockly',
+      env: { AILY_NPM_REGISTRY: 'https://registry.example.test' },
+      fetchImpl: async url => url === f.managerOptions.indexUrl
+        ? Response.json({ [ID]: f.entry })
+        : Response.json({ name: PACKAGE, 'dist-tags': { beta: version }, versions: { [version]: beta } }),
+      downloadFile: async (_, destination) => fs.writeFileSync(destination, archive),
+    });
+  };
+  const launch = async product => {
+    const prepared = await manager(product).prepareLaunch({ id: ID });
+    prepared.release();
+    return prepared.config.version;
+  };
+  const coder = manager('coder');
+  await coder.list({ refresh: true });
+  await coder.downloadUpdate({ id: ID });
+  assert.equal(await launch('coder'), '1.2.0-beta.1');
+  assert.equal(await launch('blockly'), '1.0.0');
+
+  const blockly = manager('blockly');
+  const state = await blockly.list({ refresh: true });
+  assert.equal(state.apps[0].availableVersion, '1.1.0-beta.1');
+  await blockly.downloadUpdate({ id: ID });
+  assert.equal(await launch('blockly'), '1.1.0-beta.1');
+  assert.equal(await launch('coder'), '1.2.0-beta.1');
+
+  // When both products now offer the same preview, reusing its shared package
+  // must leave both products able to start that preview with no network.
+  const shared = await manager('blockly', '1.2.0-beta.1').list({ refresh: true });
+  assert.equal(shared.apps[0].updateStatus.state, 'ready');
+  assert.equal(await launch('blockly'), '1.2.0-beta.1');
+  assert.equal(versions.readSelection(f.rootDir, f.entry).version, '1.0.0');
+});
+
+test('Coder rollback preserves the legacy Blockly preview and both products continue to prefer a development link', async t => {
+  const f = fixture(t);
+  const id = 'alpha';
+  const entry = { ...f.entry, id, package: '@aily-project/alpha', version: '1.0.0', dist: undefined };
+  const activate = async (version, installMode = 'portable') => {
+    const target = { ...entry, version };
+    const candidate = versions.createCandidate(f.rootDir, target);
+    writeRunnablePackage(candidate.source, version, { id, name: entry.package });
+    const ready = await versions.publishCandidate(f.rootDir, target, candidate, { installMode });
+    versions.activate(f.rootDir, entry, ready, { mode: installMode === 'development' ? 'pinned' : 'auto' });
+  };
+  const manager = buildProduct => createSubappManager({
+    ...f.managerOptions, buildProduct, betaHost: true, fetchImpl: async () => Response.json({ [id]: entry }),
+  });
+  const launch = async product => {
+    const prepared = await manager(product).prepareLaunch({ id });
+    prepared.release();
+    return prepared.config.version;
+  };
+  await activate(entry.version);
+  await activate('1.1.0-beta.1');
+  assert.equal(await launch('coder'), entry.version);
+  assert.equal(await launch('blockly'), '1.1.0-beta.1');
+  await (await manager('coder').prepareStableSubapps())();
+  assert.equal(versions.readSelection(f.rootDir, entry).version, entry.version);
+  assert.equal(versions.readActiveManifest(f.rootDir, entry).previous, null);
+  assert.equal(await launch('blockly'), '1.1.0-beta.1');
+
+  await activate('1.0.0-dev', 'development');
+  for (const product of ['blockly', 'coder']) {
+    assert.equal(await launch(product), '1.0.0-dev');
+    await (await manager(product).prepareStableSubapps())();
+    assert.equal(await launch(product), '1.0.0-dev');
+  }
+});

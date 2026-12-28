@@ -243,6 +243,14 @@ export class ConfigService {
     return this.runtimeBuildProduct === 'coder';
   }
 
+  get productLabel(): 'Coder' | 'Blockly' {
+    return this.isCoderProduct() ? 'Coder' : 'Blockly';
+  }
+
+  get betaUpdatesEnabled(): boolean {
+    return this.data[this.runtimeBuildProduct]?.betaUpdates === true;
+  }
+
   getApplicationName(): string {
     return this.isCoderProduct() ? 'aily coder' : 'aily blockly';
   }
@@ -348,13 +356,20 @@ export class ConfigService {
     }
 
     ipcRenderer.on('setting-changed', (_event: unknown, message: any) => {
-      if (message?.action === 'blockly-preference-changed') {
+      if (message?.action === 'blockly-preference-changed' || message?.action === 'coder-preference-changed') {
+        const product = message.action === 'coder-preference-changed' ? 'coder' : 'blockly';
         const { key, value } = message.data || {};
-        if (['renderer', 'autoSave', 'minimap', 'sounds', 'betaUpdates'].includes(key)) {
-          this.data.blockly = { ...this.data.blockly, [key]: value };
-          if (this.persistedDataSnapshot) this.persistedDataSnapshot.blockly = { ...this.persistedDataSnapshot.blockly, [key]: value };
-          this.configReloaded$.next();
+        if (key === 'betaUpdates') {
+          if (product !== this.runtimeBuildProduct || typeof value !== 'boolean') return;
+        } else if (product !== 'blockly' || !['renderer', 'autoSave', 'minimap', 'sounds'].includes(key)) {
+          return;
         }
+
+        this.data[product] = { ...this.data[product], [key]: value };
+        if (this.persistedDataSnapshot) {
+          this.persistedDataSnapshot[product] = { ...this.persistedDataSnapshot[product], [key]: value };
+        }
+        this.configReloaded$.next();
         return;
       }
       if (message?.action === 'blockly-autosave-changed' && typeof message.data === 'boolean') {
@@ -640,21 +655,37 @@ export class ConfigService {
     return operation;
   }
 
-  /** Persist one Blockly preference without committing other settings drafts. */
-  async saveBlocklyPreference(key: 'renderer' | 'autoSave' | 'minimap' | 'sounds' | 'betaUpdates', value: string | boolean): Promise<void> {
+  async saveBlocklyPreference(key: 'renderer' | 'autoSave' | 'minimap' | 'sounds', value: string | boolean): Promise<void> {
     if (key === 'renderer' ? !['thrasos', 'zelos'].includes(String(value)) : typeof value !== 'boolean') {
       throw new Error('Invalid Blockly preference');
     }
-    this.data.blockly = { ...this.data.blockly, [key]: value };
+    return this.saveProductPreference('blockly', key, value);
+  }
+
+  async saveBetaUpdates(enabled: boolean): Promise<void> {
+    if (typeof enabled !== 'boolean') throw new Error('Invalid Beta preference');
+    const product = this.runtimeBuildProduct;
+    const previous = this.betaUpdatesEnabled;
+    try {
+      await this.saveProductPreference(product, 'betaUpdates', enabled);
+    } catch (error) {
+      this.data[product] = { ...this.data[product], betaUpdates: previous };
+      throw error;
+    }
+  }
+
+  /** Persist just the selected field, preserving other windows' settings and local drafts. */
+  private async saveProductPreference(product: 'blockly' | 'coder', key: string, value: string | boolean): Promise<void> {
+    this.data[product] = { ...this.data[product], [key]: value };
     if (this.electronService.isElectron) {
       const operation = this.configSaveQueue.then(() => {
         const base = this.persistedDataSnapshot || {};
-        return this.persistCurrentData({ ...base, blockly: { ...base.blockly, [key]: value } });
+        return this.persistCurrentData({ ...base, [product]: { ...base[product], [key]: value } });
       });
       this.configSaveQueue = operation.catch(() => undefined);
       await operation;
     }
-    window['ipcRenderer']?.send?.('setting-changed', { action: 'blockly-preference-changed', data: { key, value } });
+    window['ipcRenderer']?.send?.('setting-changed', { action: `${product}-preference-changed`, data: { key, value } });
     this.configReloaded$.next();
   }
 
@@ -2234,6 +2265,7 @@ interface AppConfig {
   /** Coder 模式开关（由 electron/config/config.json 控制） */
   coder?: {
     enabled?: boolean;
+    betaUpdates?: boolean;
   };
 
   /** 最近打开的项目列表 */

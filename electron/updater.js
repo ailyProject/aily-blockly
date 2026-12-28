@@ -4,7 +4,7 @@ const path = require("path");
 const semver = require('semver');
 const { app, BrowserWindow, ipcMain, dialog, screen, shell } = require("electron");
 const { authorizeBeta, checkBetaUpdate, authorizeBetaDownload } = require('./beta-update');
-const { normalizeBuildProduct } = require('./build-product');
+const { normalizeBuildProduct, getProductUpdateChannel } = require('./build-product');
 // 添加autoUpdater引入
 const { autoUpdater, CancellationToken } = require('electron-updater');
 const { GenericProvider } = require('electron-updater/out/providers/GenericProvider');
@@ -196,7 +196,7 @@ function getForcedUpdateManifestSource() {
   return {
     provider: 'generic',
     url: updaterUrl.trim().replace(/\/+$/, ''),
-    ...(buildProduct === 'coder' ? { channel: 'latest-coder' } : {}),
+    ...(buildProduct === 'coder' ? { channel: getProductUpdateChannel(buildProduct) } : {}),
     reason: 'china-timezone-and-zh-cn-language',
   };
 }
@@ -357,7 +357,7 @@ function getDownloadGuardConfig() {
   };
 }
 
-function createMirrorProvider(url) {
+function createMirrorProvider(url, channel) {
   const runtimeOptions = typeof autoUpdater.createProviderRuntimeOptions === 'function'
     ? autoUpdater.createProviderRuntimeOptions()
     : {
@@ -367,7 +367,7 @@ function createMirrorProvider(url) {
       };
 
   return new GenericProvider(
-    { provider: 'generic', url },
+    { provider: 'generic', url, channel },
     autoUpdater,
     {
       ...runtimeOptions,
@@ -839,11 +839,13 @@ function registerUpdaterHandlers(mainWindow, readIdentity, setChatBetaAccess, be
   let downloadedRollback = false;
   let activateStableSubapps = null;
 
-  ipcMain.handle('is-blockly-beta', () => betaHost);
+  const product = getCurrentBuildProduct();
+  const betaEnabled = () => loadMergedConfig()[product]?.betaUpdates === true;
+  ipcMain.handle('is-beta-host', () => betaHost);
 
   function canRollback(event) {
     return event.sender === mainWindow.webContents && betaHost && app.isPackaged
-      && loadMergedConfig().blockly?.betaUpdates === false;
+      && !betaEnabled();
   }
 
   ipcMain.handle('check-stable-rollback', async event => {
@@ -855,15 +857,18 @@ function registerUpdaterHandlers(mainWindow, readIdentity, setChatBetaAccess, be
     try {
       // Use the packaged stable feed only. Never enable global downgrades or reuse a Beta ticket.
       const feed = normalizePublishConfig(await autoUpdater.configOnDisk.value);
-      const provider = createMirrorProvider(feed.url);
+      const channel = getProductUpdateChannel(product);
+      if (!feed?.url || (feed.channel && feed.channel !== channel)) throw new Error('Unexpected product update channel');
+      const provider = createMirrorProvider(feed.url, channel);
       const info = await provider.getLatestVersion();
       const version = semver.parse(info.version);
       const files = provider.resolveFiles(info);
       const extension = process.platform === 'darwin' ? '.zip' : process.platform === 'win32' ? '.exe' : '.AppImage';
 
-      if (!version || version.prerelease.length || info.ailyBuildChannel === 'beta'
+      if (!version || version.prerelease.length || info.ailyBuildChannel === 'beta' || info.packages
+        || (info.ailyBuildProduct && info.ailyBuildProduct !== product)
         || !files.some(file => file.url.pathname.endsWith(extension))
-        || !files.every(file => path.basename(file.url.pathname).startsWith('aily-blockly-') && file.info.sha512)
+        || !files.every(file => path.basename(file.url.pathname).startsWith('aily-' + product + '-') && file.info.sha512)
         || !autoUpdater.isUpdaterActive() || !await autoUpdater.isUpdateSupported(info)
         || !await autoUpdater.isUserWithinRollout(info)) {
         throw new Error('Invalid or unavailable stable release');
@@ -890,25 +895,25 @@ function registerUpdaterHandlers(mainWindow, readIdentity, setChatBetaAccess, be
   }
 
   ipcMain.handle('check-for-beta-updates', async event => {
-    if (event.sender !== mainWindow.webContents || getCurrentBuildProduct() !== 'blockly') {
+    if (event.sender !== mainWindow.webContents) {
       return { status: 'denied' };
     }
 
     const config = loadMergedConfig();
-    if (!config.blockly?.betaUpdates || cancellationToken) return { status: 'busy' };
+    if (config[product]?.betaUpdates !== true || cancellationToken) return { status: 'busy' };
 
     const revision = ++betaRevision;
     betaUpdate = null;
     let authorized = false;
     try {
-      const access = await authorizeBeta(readIdentity, AbortSignal.timeout(10_000));
+      const access = await authorizeBeta(readIdentity, AbortSignal.timeout(10_000), product);
       if (revision !== betaRevision) return { status: 'disabled' };
       if (access.status) {
         revokeBetaAccess();
         return access;
       }
 
-      // Chat can update even if Blockly has no new release for this platform.
+      // Chat can update even if the host has no new release for this platform.
       authorized = true;
       setChatBetaAccess(true);
       const result = await checkBetaUpdate(autoUpdater, getCurrentBuildFlavor(config), access);
@@ -989,7 +994,7 @@ function registerUpdaterHandlers(mainWindow, readIdentity, setChatBetaAccess, be
               throw new Error('Check the stable release before rollback');
             }
           } else if (event.sender !== mainWindow.webContents || betaUpdate?.info.version !== betaVersion
-            || !loadMergedConfig().blockly?.betaUpdates) {
+            || !betaEnabled()) {
             throw new Error('Check for Beta updates first');
           }
 

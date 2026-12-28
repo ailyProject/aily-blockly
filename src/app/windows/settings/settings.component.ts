@@ -173,10 +173,39 @@ export class SettingsComponent implements OnDestroy {
 
   betaHost = false;
   betaChecking = false;
+  betaSaving = false;
   private betaRevision = 0;
 
+  get betaEnabled(): boolean {
+    return this.configService.betaUpdatesEnabled;
+  }
+
+  async saveBetaUpdates(enabled: boolean, fromRollback = false): Promise<boolean> {
+    if (this.betaSaving) return false;
+    this.betaSaving = true;
+    if (!enabled) {
+      this.betaRevision++;
+      this.betaChecking = false;
+    }
+
+    try {
+      await this.configService.saveBetaUpdates(enabled);
+    } catch {
+      if (!this.destroyed) this.message.error(this.translateService.instant('UPDATE_DIALOG.BETA_SAVE_FAILED'));
+      return false;
+    } finally {
+      this.betaSaving = false;
+      if (!this.destroyed) this.cdr.markForCheck();
+    }
+
+    if (this.destroyed || this.betaEnabled !== enabled) return false;
+    if (enabled) void this.checkBetaUpdates();
+    else if (!fromRollback) this.offerStableRollback();
+    return true;
+  }
+
   async checkBetaUpdates() {
-    if (this.betaChecking) return;
+    if (!this.betaEnabled || this.betaChecking || this.betaSaving) return;
 
     const revision = ++this.betaRevision;
     this.betaChecking = true;
@@ -186,7 +215,7 @@ export class SettingsComponent implements OnDestroy {
         data: { action: 'check-beta-updates' },
         timeout: 30_000,
       });
-      if (this.destroyed || revision !== this.betaRevision || !this.configData.blockly.betaUpdates || status === 'disabled') return;
+      if (this.destroyed || revision !== this.betaRevision || !this.betaEnabled || status === 'disabled') return;
 
       if (status === 'available') {
         this.offerBetaUpdate(version);
@@ -200,7 +229,9 @@ export class SettingsComponent implements OnDestroy {
         busy: 'BETA_BUSY',
         packaged: 'BETA_PACKAGED',
       };
-      this.message.info(this.translateService.instant('UPDATE_DIALOG.' + (messages[status] || 'BETA_ERROR')));
+      this.message.info(this.translateService.instant('UPDATE_DIALOG.' + (messages[status] || 'BETA_ERROR'), {
+        product: this.configService.productLabel,
+      }));
     } catch {
       if (revision === this.betaRevision) this.message.error(this.translateService.instant('UPDATE_DIALOG.BETA_ERROR'));
     } finally {
@@ -232,9 +263,9 @@ export class SettingsComponent implements OnDestroy {
   }
 
   offerStableRollback() {
-    if (!this.betaHost || this.destroyed) return;
+    if (!this.betaHost || this.destroyed || this.betaSaving || this.betaChecking) return;
 
-    const t = (key: string) => this.translateService.instant('UPDATE_DIALOG.' + key);
+    const t = (key: string) => this.translateService.instant('UPDATE_DIALOG.' + key, { product: this.configService.productLabel });
     this.modal.confirm({
       nzClassName: 'subapp-service-confirm-modal',
       nzCentered: true,
@@ -245,9 +276,7 @@ export class SettingsComponent implements OnDestroy {
       nzMaskClosable: false,
       nzOnOk: async () => {
         // A direct rollback leaves the switch untouched until the user confirms.
-        if (this.configData.blockly.betaUpdates) {
-          await this.configService.saveBlocklyPreference('betaUpdates', false);
-        }
+        if (this.betaEnabled && !await this.saveBetaUpdates(false, true)) return false;
 
         const status = await window['iWindow'].send({
           to: 'main',
@@ -265,21 +294,12 @@ export class SettingsComponent implements OnDestroy {
     });
   }
 
-  async saveBlocklyPreference(key: 'renderer' | 'autoSave' | 'minimap' | 'sounds' | 'betaUpdates', value: string | boolean) {
-    if (key === 'betaUpdates' && !value) {
-      this.betaRevision++;
-      this.betaChecking = false;
-    }
-
+  async saveBlocklyPreference(key: 'renderer' | 'autoSave' | 'minimap' | 'sounds', value: string | boolean) {
     const revision = ++this.blocklySaveRevision;
     this.blocklySaveState = 'saving';
     try {
       await this.configService.saveBlocklyPreference(key, value);
       if (revision === this.blocklySaveRevision) this.blocklySaveState = 'saved';
-      if (key === 'betaUpdates' && this.configData.blockly.betaUpdates === value) {
-        if (value) void this.checkBetaUpdates();
-        else this.offerStableRollback();
-      }
     } catch (error) {
       console.error('Failed to save Blockly preference', error);
       if (revision === this.blocklySaveRevision) this.blocklySaveState = 'error';
