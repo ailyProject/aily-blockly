@@ -167,6 +167,9 @@ export class UiService {
         } else if (message.data?.action === 'check-beta-updates') {
           const { UpdateService } = await import('./update.service');
           data = await this.injector.get(UpdateService).checkBetaUpdates(true);
+        } else if (message.data?.action === 'rollback-to-stable') {
+          const { UpdateService } = await import('./update.service');
+          data = await this.injector.get(UpdateService).rollbackToStable();
         } else if (message.data?.action === 'get-auth-state') {
           const initializationState = this.authService.getAuthInitializationState();
           if (initializationState === 'idle' || initializationState === 'checking') {

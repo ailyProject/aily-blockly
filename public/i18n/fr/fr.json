@@ -558,6 +558,11 @@
         "SWITCH_FAILED": "Échec du changement de carte"
     },
     "UPDATE_DIALOG": {
+        "ROLLBACK_CONFIRM": "Revenir à la dernière version stable ?",
+        "ROLLBACK_DESCRIPTION": "Blockly enregistrera votre projet et redémarrera. aily Chat et les autres applications reviendront aussi à leur version stable. Les tâches en cours risquent d’être interrompues.",
+        "ROLLBACK_NOW": "Revenir à la version stable",
+        "ROLLBACK_TITLE": "Retour à la version stable {{version}}",
+        "ROLLBACK_ERROR": "Impossible de récupérer la version stable. Réessayez plus tard.",
         "BETA_CONFIRM": "Une version bêta est disponible. Mettre à jour maintenant ?",
         "BETA_LOGIN": "Connectez-vous avec un compte associé à une adresse e-mail.",
         "BETA_DENIED": "Ce compte n’a pas accès à la bêta.",

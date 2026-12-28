@@ -638,6 +638,11 @@
         "SWITCH_FAILED": "Failed to switch board"
     },
     "UPDATE_DIALOG": {
+        "ROLLBACK_CONFIRM": "Return to the latest stable release?",
+        "ROLLBACK_DESCRIPTION": "Blockly will save your project and restart. aily Chat and other apps will also return to stable releases. Running tasks may be interrupted.",
+        "ROLLBACK_NOW": "Return to stable",
+        "ROLLBACK_TITLE": "Returning to stable version {{version}}",
+        "ROLLBACK_ERROR": "No stable release is available. Please try again later.",
         "BETA_CONFIRM": "A beta version is available. Update now?",
         "BETA_LOGIN": "Sign in with an account that has an email address.",
         "BETA_DENIED": "This account does not have beta access.",

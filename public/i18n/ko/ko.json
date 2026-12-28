@@ -558,6 +558,11 @@
         "SWITCH_FAILED": "보드 전환 실패"
     },
     "UPDATE_DIALOG": {
+        "ROLLBACK_CONFIRM": "최신 정식 버전으로 돌아갈까요?",
+        "ROLLBACK_DESCRIPTION": "프로젝트를 저장하고 Blockly를 다시 시작합니다. aily Chat과 다른 앱도 정식 버전으로 돌아갑니다. 실행 중인 작업이 중단될 수 있습니다.",
+        "ROLLBACK_NOW": "정식 버전으로 복귀",
+        "ROLLBACK_TITLE": "정식 버전 {{version}}으로 돌아가는 중",
+        "ROLLBACK_ERROR": "정식 버전을 가져올 수 없습니다. 나중에 다시 시도하세요.",
         "BETA_CONFIRM": "베타 버전이 있습니다. 업데이트할까요?",
         "BETA_LOGIN": "이메일이 등록된 계정으로 로그인하세요.",
         "BETA_DENIED": "이 계정에는 베타 버전 이용 권한이 없습니다.",

@@ -762,12 +762,14 @@ function resolveInstalledPackagePath(rootDir, entry) {
     return { packagePath: legacyPath, development: true, source: 'development' };
   }
   const betaHost = entry[BETA_HOST] ?? defaultManager?.betaHost;
+  let needsStableInstall = false;
   let selectionError;
   let selection = null;
   try {
     selection = versions.readSelection(rootDir, entry, prepared => {
       if (!prepared.development && !prepared.localNext && !acceptsRelease(prepared.version, betaHost)) {
-        // Let the version store try the previous selection without changing it.
+        // Try the previous selection first. A Beta-only install needs its stable package on startup.
+        needsStableInstall = semver.prerelease(prepared.version)?.[0] === 'beta';
         throw new Error('Selected subapp is outside the host release channel');
       }
       const manifest = readJson(path.join(prepared.packagePath, 'package.json'));
@@ -788,7 +790,7 @@ function resolveInstalledPackagePath(rootDir, entry) {
       const legacy = readJson(path.join(legacyPath, 'package.json'));
       const legacyVersion = legacy.name === entry.package && semver.valid(legacy.version) ? legacy.version : null;
       if (!acceptsRelease(legacyVersion, betaHost)) {
-        return selection || { packagePath: legacyPath, disabled: true };
+        return selection || { packagePath: legacyPath, disabled: true, needsStableInstall: semver.prerelease(legacyVersion)?.[0] === 'beta' };
       }
       if (!selection || (legacyVersion && semver.gt(legacyVersion, selection.version))) {
         return { packagePath: legacyPath, source: 'legacy-npm', selectionError };
@@ -798,7 +800,7 @@ function resolveInstalledPackagePath(rootDir, entry) {
     }
   }
   if (selection) return selection;
-  return { packagePath: legacyPath, source: 'legacy-npm', selectionError };
+  return { packagePath: legacyPath, source: 'legacy-npm', selectionError, needsStableInstall };
 }
 
 function readInstalledState(rootDir, entry, selected = resolveInstalledPackagePath(rootDir, entry)) {
@@ -811,6 +813,7 @@ function readInstalledState(rootDir, entry, selected = resolveInstalledPackagePa
       packagePath,
       config: null,
       ...(selected.uninstalling ? { uninstalling: true } : {}),
+      ...(selected.needsStableInstall ? { needsStableInstall: true } : {}),
     };
   }
 
@@ -986,6 +989,7 @@ function createCatalogState(rootDir, index, locale, meta = {}) {
         return {
           app: {
             ...entry.app,
+            ...(installedState.needsStableInstall ? { autoInstall: true } : {}),
             name: copy.name,
             description: copy.description,
           },

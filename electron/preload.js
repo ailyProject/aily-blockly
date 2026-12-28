@@ -1094,7 +1094,9 @@ contextBridge.exposeInMainWorld("electronAPI", {
   updater: {
     checkForUpdates: () => ipcRenderer.invoke('check-for-updates'),
     checkForBetaUpdates: (manual) => ipcRenderer.invoke('check-for-beta-updates', manual),
-    downloadUpdate: (betaVersion) => ipcRenderer.invoke('start-download', betaVersion),
+    isBetaHost: () => ipcRenderer.invoke('is-blockly-beta'),
+    checkStableRollback: () => ipcRenderer.invoke('check-stable-rollback'),
+    downloadUpdate: (betaVersion, rollbackVersion) => ipcRenderer.invoke('start-download', betaVersion, rollbackVersion),
     cancelDownload: () => ipcRenderer.invoke('cancel-download'),
     quitAndInstall: () => ipcRenderer.send('quit-and-install'),
     onUpdateStatus: (callback) => {

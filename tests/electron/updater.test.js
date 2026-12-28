@@ -10,7 +10,7 @@ const { AppUpdater } = electronRequire('electron-updater/out/AppUpdater');
 const { CancellationToken } = electronRequire('builder-util-runtime');
 const { createBuildPlan, createBuilderConfig } = require('../../scripts/build-electron');
 
-function fixture({ packaged = true, platform = 'win32', flavor = 'global', product = 'coder', region = flavor === 'cn' ? 'cn' : 'eu', userConfig, beta } = {}) {
+function fixture({ packaged = true, platform = 'win32', flavor = 'global', product = 'coder', region = flavor === 'cn' ? 'cn' : 'eu', userConfig, beta, betaHost = false } = {}) {
   const config = structuredClone(require('../../electron/config/config.json'));
   config.lang = 'en';
   const userConfigPath = path.resolve(__dirname, 'fixtures/updater-user/config.json');
@@ -90,11 +90,13 @@ function fixture({ packaged = true, platform = 'win32', flavor = 'global', produ
   const permissions = [];
   const sender = { send: (_channel, status) => statuses.push(status) };
   const revoke = module.exports.registerUpdaterHandlers(
-    { webContents: sender, show() {}, focus() {} }, undefined, value => permissions.push(value),
+    { webContents: sender, show() {}, focus() {} }, undefined, value => permissions.push(value), betaHost,
   );
 
   return {
     config, env, updater, requests, logs, statuses, permissions, revoke,
+    rollbackCheck: (source = sender) => handlers.get('check-stable-rollback')({ sender: source }),
+    rollbackDownload: version => handlers.get('start-download')({ sender }, undefined, version),
     betaCheck: () => handlers.get('check-for-beta-updates')({ sender }, true),
     betaDownload: version => handlers.get('start-download')({ sender }, version),
     check: () => handlers.get('check-for-updates')(),
@@ -364,4 +366,52 @@ test('revoking permission between confirmation and download never contacts an in
   assert.equal(app.statuses.at(-1).reason, 'denied');
   assert.deepEqual(app.permissions, [true, false]);
   assert.deepEqual(app.requests, []);
+});
+
+test('explicit Beta exit uses only the checked stable installer without enabling normal downgrades', async () => {
+  for (const platform of ['darwin', 'win32']) {
+    const app = fixture({ platform, product: 'blockly', betaHost: true });
+    app.offerVersion('0.1.4');
+    await app.check();
+    assert.equal(app.statuses.at(-1).status, 'not-available');
+
+    const result = await app.rollbackCheck();
+    assert.equal(result.status, 'available');
+    assert.equal(result.version, '0.1.4');
+    await app.rollbackDownload('0.1.3');
+    assert.equal(app.statuses.at(-1).status, 'error');
+    assert.equal(app.requests.length, 2);
+
+    const [url] = await app.rollbackDownload(result.version);
+    assert.equal(new URL(url).origin, new URL(app.requests[0]).origin);
+    assert.ok(url.includes(result.version));
+    assert.equal(app.updater.autoInstallOnAppQuit, false);
+    assert.equal(app.updater.allowDowngrade, false);
+    await app.check();
+    assert.equal(app.statuses.at(-1).status, 'not-available');
+  }
+});
+
+test('rollback rejects other windows, stable hosts, opted-in users and invalid releases', async () => {
+  const opts = { product: 'blockly', betaHost: true };
+  for (const overrides of [{ betaHost: false }, { packaged: false }, { userConfig: { blockly: { betaUpdates: true } } }]) {
+    const app = fixture({ ...opts, ...overrides });
+    assert.equal((await app.rollbackCheck()).status, 'disabled');
+    assert.equal(app.requests.length, 0);
+  }
+
+  const app = fixture(opts);
+  assert.equal((await app.rollbackCheck({})).status, 'disabled');
+  for (const version of ['0.1.5-beta.1', '0.1.8-rc.1', 'invalid']) {
+    app.offerVersion(version);
+    assert.equal((await app.rollbackCheck()).status, 'error');
+  }
+
+  app.offerVersion('0.1.6');
+  assert.equal((await app.rollbackCheck()).status, 'available');
+  app.updater.isUpdateSupported = () => false;
+  assert.equal((await app.rollbackCheck()).status, 'error');
+  await app.rollbackDownload('0.1.6');
+  assert.equal(app.statuses.at(-1).status, 'error');
+  assert.ok(app.requests.every(url => url.endsWith('.yml')));
 });

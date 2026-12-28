@@ -203,6 +203,35 @@ export class SettingsComponent implements OnDestroy {
     }
   }
 
+  private async offerStableRollback() {
+    if (!await window['updater']?.isBetaHost() || this.destroyed || this.configData.blockly.betaUpdates) return;
+
+    const t = (key: string) => this.translateService.instant('UPDATE_DIALOG.' + key);
+    this.modal.confirm({
+      nzClassName: 'subapp-service-confirm-modal',
+      nzCentered: true,
+      nzTitle: t('ROLLBACK_CONFIRM'),
+      nzContent: t('ROLLBACK_DESCRIPTION'),
+      nzOkText: t('ROLLBACK_NOW'),
+      nzCancelText: this.translateService.instant('COMMON.CANCEL'),
+      nzMaskClosable: false,
+      nzOnOk: async () => {
+        const status = await window['iWindow'].send({
+          to: 'main',
+          data: { action: 'rollback-to-stable' },
+          timeout: 30_000,
+        });
+        if (status === 'started') {
+          this.uiService.closeWindow();
+          return;
+        }
+
+        this.message.error(t(status === 'busy' ? 'BETA_BUSY' : 'ROLLBACK_ERROR'));
+        return false;
+      },
+    });
+  }
+
   async saveBlocklyPreference(key: 'renderer' | 'autoSave' | 'minimap' | 'sounds' | 'betaUpdates', value: string | boolean) {
     if (key === 'betaUpdates' && !value) {
       this.betaRevision++;
@@ -214,7 +243,10 @@ export class SettingsComponent implements OnDestroy {
     try {
       await this.configService.saveBlocklyPreference(key, value);
       if (revision === this.blocklySaveRevision) this.blocklySaveState = 'saved';
-      if (key === 'betaUpdates' && value && this.configData.blockly.betaUpdates) void this.checkBetaUpdates();
+      if (key === 'betaUpdates' && this.configData.blockly.betaUpdates === value) {
+        if (value) void this.checkBetaUpdates();
+        else await this.offerStableRollback();
+      }
     } catch (error) {
       console.error('Failed to save Blockly preference', error);
       if (revision === this.blocklySaveRevision) this.blocklySaveState = 'error';

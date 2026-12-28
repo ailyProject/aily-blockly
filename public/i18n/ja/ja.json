@@ -558,6 +558,11 @@
         "SWITCH_FAILED": "ボードの切り替えに失敗しました"
     },
     "UPDATE_DIALOG": {
+        "ROLLBACK_CONFIRM": "最新の正式版に戻しますか？",
+        "ROLLBACK_DESCRIPTION": "プロジェクトを保存して Blockly を再起動します。aily Chat と他のアプリも正式版に戻ります。実行中のタスクは中断される場合があります。",
+        "ROLLBACK_NOW": "正式版に戻す",
+        "ROLLBACK_TITLE": "正式版 {{version}} に戻しています",
+        "ROLLBACK_ERROR": "正式版を取得できません。しばらくしてからもう一度お試しください。",
         "BETA_CONFIRM": "ベータ版が見つかりました。更新しますか？",
         "BETA_LOGIN": "メールアドレスを登録したアカウントでログインしてください。",
         "BETA_DENIED": "このアカウントはベータ版の対象外です。",

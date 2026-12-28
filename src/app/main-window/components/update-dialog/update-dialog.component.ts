@@ -48,6 +48,8 @@ export class UpdateDialogComponent implements OnInit, OnDestroy {
     if (this.mode === 'downloaded') {
       this.title = this.translate.instant('UPDATE_DIALOG.TITLE_READY');
       this.text = this.translate.instant('UPDATE_DIALOG.TEXT_DOWNLOADED', params);
+    } else if (this.data.rollback) {
+      this.title = this.translate.instant('UPDATE_DIALOG.ROLLBACK_TITLE', params);
     } else {
       this.title = this.translate.instant('UPDATE_DIALOG.TITLE_NEW_VERSION', params);
       this.text = this.translate.instant(this.data.beta ? 'UPDATE_DIALOG.BETA_CONFIRM' : 'UPDATE_DIALOG.TEXT_AVAILABLE', params);
@@ -77,7 +79,7 @@ export class UpdateDialogComponent implements OnInit, OnDestroy {
       this.downloadSourceStatus = status;
       this.cd.detectChanges();
     });
-    if (!this.data.beta) this.loadChangelog();
+    if (!this.data.beta && !this.data.rollback) this.loadChangelog();
   }
 
   ngOnDestroy() {

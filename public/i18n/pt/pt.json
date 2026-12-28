@@ -558,6 +558,11 @@
         "SWITCH_FAILED": "Falha ao trocar placa"
     },
     "UPDATE_DIALOG": {
+        "ROLLBACK_CONFIRM": "Voltar à versão estável mais recente?",
+        "ROLLBACK_DESCRIPTION": "O Blockly salvará o projeto e será reiniciado. O aily Chat e os outros aplicativos também voltarão às versões estáveis. Tarefas em andamento podem ser interrompidas.",
+        "ROLLBACK_NOW": "Voltar à versão estável",
+        "ROLLBACK_TITLE": "Voltando à versão estável {{version}}",
+        "ROLLBACK_ERROR": "Não foi possível obter a versão estável. Tente novamente mais tarde.",
         "BETA_CONFIRM": "Há uma versão beta disponível. Atualizar agora?",
         "BETA_LOGIN": "Entre com uma conta que tenha e-mail cadastrado.",
         "BETA_DENIED": "Esta conta não tem acesso à versão beta.",

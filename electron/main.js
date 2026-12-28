@@ -3320,7 +3320,7 @@ function createWindow() {
   revokeBetaAccess = registerUpdaterHandlers(mainWindow, async () => ({
     email: hostAuthState.user?.email,
     token: await readHostAccessToken(),
-  }), setChatBetaAccess);
+  }), setChatBetaAccess, isBlocklyBeta());
   registerTerminalHandlers(mainWindow);
   windowController = registerWindowHandlers(mainWindow, {
     readAccessToken: readHostAccessToken,

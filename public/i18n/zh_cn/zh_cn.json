@@ -634,6 +634,11 @@
         "SWITCH_FAILED": "切换开发板失败"
     },
     "UPDATE_DIALOG": {
+        "ROLLBACK_CONFIRM": "是否回退到最新正式版？",
+        "ROLLBACK_DESCRIPTION": "将保存项目并重启 Blockly，aily Chat 和其他子应用也会回到正式版。正在运行的任务可能会中断。",
+        "ROLLBACK_NOW": "确认回退",
+        "ROLLBACK_TITLE": "正在回退到正式版 {{version}}",
+        "ROLLBACK_ERROR": "无法获取可用的正式版，请稍后重试。",
         "BETA_CONFIRM": "检查到 Beta 版本，是否更新？",
         "BETA_LOGIN": "请先登录绑定邮箱的账号",
         "BETA_DENIED": "当前账号不在 Beta 白名单中",

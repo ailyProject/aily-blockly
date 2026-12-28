@@ -1,6 +1,7 @@
 // 管理应用更新检查、下载、取消和安装流程。
 const fs = require("fs");
 const path = require("path");
+const semver = require('semver');
 const { app, BrowserWindow, ipcMain, dialog, screen, shell } = require("electron");
 const { authorizeBeta, checkBetaUpdate, authorizeBetaDownload } = require('./beta-update');
 const { normalizeBuildProduct } = require('./build-product');
@@ -697,6 +698,7 @@ async function downloadWithCurrentProvider(mirror, options = {}) {
   activeDownloadAttempt = {
     mirror,
     beta: !!options.beta,
+    rollback: !!options.rollback,
     cancelReason: null,
     cancellationToken,
     requests: new Set(),
@@ -830,9 +832,52 @@ function cancelActiveDownload() {
 }
 
 // 添加自动更新处理函数
-function registerUpdaterHandlers(mainWindow, readIdentity, setChatBetaAccess) {
+function registerUpdaterHandlers(mainWindow, readIdentity, setChatBetaAccess, betaHost = false) {
   let betaUpdate = null;
   let betaRevision = 0;
+  let stableRollback = null;
+
+  ipcMain.handle('is-blockly-beta', () => betaHost);
+
+  function canRollback(event) {
+    return event.sender === mainWindow.webContents && betaHost && app.isPackaged
+      && loadMergedConfig().blockly?.betaUpdates === false;
+  }
+
+  ipcMain.handle('check-stable-rollback', async event => {
+    if (!canRollback(event)) return { status: 'disabled' };
+    if (cancellationToken || autoUpdater.checkForUpdatesPromise) return { status: 'busy' };
+
+    stableRollback = null;
+
+    try {
+      // Use the packaged stable feed only. Never enable global downgrades or reuse a Beta ticket.
+      const feed = normalizePublishConfig(await autoUpdater.configOnDisk.value);
+      const provider = createMirrorProvider(feed.url);
+      const info = await provider.getLatestVersion();
+      const version = semver.parse(info.version);
+      const files = provider.resolveFiles(info);
+      const extension = process.platform === 'darwin' ? '.zip' : process.platform === 'win32' ? '.exe' : '.AppImage';
+
+      if (!version || version.prerelease.length || info.ailyBuildChannel === 'beta'
+        || !files.some(file => file.url.pathname.endsWith(extension))
+        || !files.every(file => path.basename(file.url.pathname).startsWith('aily-blockly-') && file.info.sha512)
+        || !autoUpdater.isUpdaterActive() || !await autoUpdater.isUpdateSupported(info)
+        || !await autoUpdater.isUserWithinRollout(info)) {
+        throw new Error('Invalid or unavailable stable release');
+      }
+
+      if (!canRollback(event)) return { status: 'disabled' };
+
+      stableRollback = { info, provider };
+
+      return { status: 'available', version: info.version };
+    } catch (error) {
+      logUpdater('Stable rollback check failed', { error: serializeError(error) });
+
+      return { status: 'error' };
+    }
+  });
 
   function revokeBetaAccess(reason) {
     betaRevision++;
@@ -920,21 +965,27 @@ function registerUpdaterHandlers(mainWindow, readIdentity, setChatBetaAccess) {
   });
 
   // 添加IPC处理程序，手动下载更新
-  ipcMain.handle('start-download', async (event, betaVersion) => {
+  ipcMain.handle('start-download', async (event, betaVersion, rollbackVersion) => {
     if (!cancellationToken) { // 防止重复下载
       try {
-        if (betaVersion) {
-          if (event.sender !== mainWindow.webContents || betaUpdate?.info.version !== betaVersion
+        if (betaVersion || rollbackVersion) {
+          if (rollbackVersion) {
+            if (betaVersion || !canRollback(event) || stableRollback?.info.version !== rollbackVersion) {
+              throw new Error('Check the stable release before rollback');
+            }
+          } else if (event.sender !== mainWindow.webContents || betaUpdate?.info.version !== betaVersion
             || !loadMergedConfig().blockly?.betaUpdates) {
             throw new Error('Check for Beta updates first');
           }
 
-          // Keep Beta credentials and installers off the stable mirror path.
+          const target = rollbackVersion ? stableRollback : betaUpdate;
           const previous = autoUpdater.updateInfoAndProvider;
-          autoUpdater.updateInfoAndProvider = { info: betaUpdate.info, provider: betaUpdate.provider };
+
+          autoUpdater.updateInfoAndProvider = { info: target.info, provider: target.provider };
           autoUpdater.autoInstallOnAppQuit = false;
           try {
-            return await downloadWithCurrentProvider(null, { beta: betaUpdate, readIdentity });
+            return await downloadWithCurrentProvider(null, rollbackVersion
+              ? { rollback: true } : { beta: betaUpdate, readIdentity });
           } finally {
             autoUpdater.updateInfoAndProvider = previous;
           }
@@ -1031,6 +1082,7 @@ function registerUpdaterHandlers(mainWindow, readIdentity, setChatBetaAccess) {
     mainWindow.webContents.send('update-status', {
       status: 'downloaded',
       beta: activeDownloadAttempt?.beta === true,
+      rollback: activeDownloadAttempt?.rollback === true,
       info: info
     });
   });

@@ -35,6 +35,7 @@ export type ApplicationUpdateStatus =
 
 export interface ApplicationUpdateInfo {
   beta?: boolean;
+  rollback?: boolean;
   version: string;
   [key: string]: unknown;
 }
@@ -161,15 +162,17 @@ export class UpdateService {
           break;
 
         case 'downloaded': {
-          if (status.beta && (this.updateStatus.value !== 'downloading'
+          const automatic = status.beta || status.rollback;
+          if (automatic && (this.updateStatus.value !== 'downloading'
+            || !!this.activeUpdateInfo.value?.rollback !== !!status.rollback
             || this.activeUpdateInfo.value?.version !== status.info.version)) break;
 
-          if (status.info?.version && !status.beta) {
+          if (status.info?.version && !automatic) {
             this.activeUpdateInfo.next(status.info);
           }
           this.updateProgress.next(100);
           this.updateStatus.next('downloaded');
-          if (status.beta) void this.prepareAndInstall();
+          if (automatic) void this.prepareAndInstall();
           break;
         }
       }
@@ -240,6 +243,25 @@ export class UpdateService {
     }
   }
 
+  async rollbackToStable(): Promise<string> {
+    if (this.updateBusy) return 'busy';
+
+    this.updateStatus.next('checking');
+    try {
+      const result = await window['updater'].checkStableRollback();
+      if (result.status !== 'available') return result.status;
+
+      this.activeUpdateInfo.next({ version: result.version, rollback: true });
+      this.downloadUpdate();
+      this.openUpdateDialog();
+      return 'started';
+    } catch {
+      return 'error';
+    } finally {
+      if (this.updateStatus.value === 'checking') this.updateStatus.next('');
+    }
+  }
+
   checkForUpdates(manual: boolean = false) {
     if (this.electronService.isElectron && !this.updateBusy) {
       window['updater'].checkForUpdates();
@@ -252,7 +274,7 @@ export class UpdateService {
     this.downloadSourceStatus.next(null);
     this.updateStatus.next('downloading');
     const info = this.activeUpdateInfo.value;
-    window['updater'].downloadUpdate(info?.beta ? info.version : undefined);
+    window['updater'].downloadUpdate(info?.beta ? info.version : undefined, info?.rollback ? info.version : undefined);
   }
 
   cancelDownload() {
@@ -261,6 +283,7 @@ export class UpdateService {
     }
     this.updateProgress.next(0);
     this.downloadSourceStatus.next(null);
+    if (this.activeUpdateInfo.value?.rollback) this.activeUpdateInfo.next(null);
     this.updateStatus.next(this.activeUpdateInfo.value ? 'available' : '');
   }
 
@@ -291,7 +314,8 @@ export class UpdateService {
     const activeChildAppIds = this.childAppSafety.collectActiveChildAppIds(
       this.uiService.openWindowPathList,
     );
-    if (activeChildAppIds.length > 0) {
+    // The rollback confirmation already warns about interrupting child apps.
+    if (activeChildAppIds.length > 0 && !this.activeUpdateInfo.value?.rollback) {
       const confirmed = await this.childAppSafety.confirmInterruption(
         'application-update',
         activeChildAppIds,
@@ -493,6 +517,7 @@ export class UpdateService {
       nzData: {
         mode: mode,
         beta: info.beta,
+        rollback: info.rollback,
         progress: 0,
         version: info.version,
         currentVersion: this.currentVersion,

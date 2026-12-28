@@ -2658,3 +2658,30 @@ test('a lagging Beta tag skips a redundant Chat download only for a newer verifi
   await host.downloadUpdate({ id: ID });
   assert.equal(downloads.length, 2);
 });
+
+test('a Beta-only installation requests a stable package once, unlike a never-installed or removed app', async t => {
+  const f = fixture(t, { version: '1.0.0' });
+  const betaVersion = '1.1.0-beta.1';
+  const archive = portableSubappTarball({ packageName: PACKAGE, version: betaVersion, id: ID });
+  const beta = createSubappManager({
+    ...f.managerOptions,
+    betaHost: true,
+    fetchImpl: async () => Response.json({ [ID]: catalogEntry(betaVersion, archive) }),
+    downloadFile: async (_, destination) => fs.writeFileSync(destination, archive),
+  });
+
+  const stableState = async () => (await f.manager.list({ refresh: true })).apps[0];
+  assert.equal((await stableState()).app.autoInstall, false);
+  await beta.list({ refresh: true });
+  await beta.install({ id: ID });
+  const item = await stableState();
+  assert.equal(item.installed, false);
+  assert.equal(item.app.autoInstall, true);
+  assert.equal(item.availableVersion, f.entry.version);
+
+  await f.manager.install({ id: ID });
+  assert.equal((await stableState()).installedVersion, f.entry.version);
+  assert.equal((await stableState()).app.autoInstall, false);
+  await f.manager.uninstall({ id: ID });
+  assert.equal((await stableState()).app.autoInstall, false);
+});
