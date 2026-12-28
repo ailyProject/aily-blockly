@@ -23,6 +23,10 @@ export class BlocklyEditorAutomationAdapter implements
     private readonly blocklyService: BlocklyService,
   ) {}
 
+  navigateCanvas(params: Record<string, unknown>): Record<string, unknown> {
+    return this.blocklyService.navigateCanvas(params);
+  }
+
   activePageId(): string | undefined {
     return this.blocklyService.isWorkspaceEditBlocked() ? undefined : this.blocklyService.getActivePageId();
   }

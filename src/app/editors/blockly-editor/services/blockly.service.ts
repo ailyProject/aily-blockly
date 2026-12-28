@@ -3,6 +3,7 @@ import { Injectable, NgZone } from '@angular/core';
 import { BehaviorSubject, Subject, debounceTime, filter, firstValueFrom, fromEvent, map, switchMap, take, takeUntil, timer } from 'rxjs';
 import * as Blockly from 'blockly';
 import { loadBlocklyWorkspace, isBlocklyWorkspaceInteracting } from '../utils/blockly-performance';
+import { navigateBlocklyCanvas } from './blockly-canvas-navigation';
 import { BlocklyFunctionView, emptyBlocklyFunctionView, isBlocklyFunctionViewBlockVisible } from '../utils/blockly-function-view';
 import { installBlocklyVariableComparator } from '../utils/blockly-variable-order';
 import { shouldRetainBlocklySelection, type BlocklySelectionChange } from '../utils/blockly-selection-focus';
@@ -213,6 +214,21 @@ export class BlocklyService {
   private workspaceReadySubject = new BehaviorSubject<Blockly.WorkspaceSvg | null>(null);
   private functionView: BlocklyFunctionView | null = null;
   readonly functionViewSubject = new BehaviorSubject(emptyBlocklyFunctionView());
+
+  navigateCanvas(params: Record<string, unknown>): Record<string, unknown> {
+    this.assertWorkspaceEditAvailable();
+    return navigateBlocklyCanvas({
+      workspace: this.workspace,
+      view: () => this.functionViewSubject.value,
+      selectView: id => this.setFunctionView(id),
+      search: query => this.searchWorkspaceBlocks(query),
+      selectBlock: block => {
+        block.select();
+        this.selectedBlockSubject.next(block.id);
+        this.selectedBlockIdsSubject.next([block.id]);
+      },
+    }, params);
+  }
 
   setFunctionView(scopeId: string): void {
     this.assertWorkspaceEditAvailable();

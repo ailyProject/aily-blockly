@@ -1507,6 +1507,12 @@ export class BlocklyLiveOperationBridgeService {
       case 'abs_check_documentation':
         return { ok: true, operation: 'abs_check_documentation', project: this.projectService.currentProjectPath,
           documentation: checkAbsDocumentation(payload.params) };
+      case 'blockly_view':
+        if (!requestedProject || currentProject !== this.projectService.currentProjectPath ||
+          recoveryView !== this.projectService.projectViewRevision || !this.blocklyEditor.navigateCanvas) {
+          return { ok: false, code: 'BLOCKLY_VIEW_UNAVAILABLE', operation: payload.operation };
+        }
+        return { operation: payload.operation, project: currentProject, ...this.blocklyEditor.navigateCanvas(payload.params || {}) };
       case 'block_metadata_snapshot':
         return this.executeBlockMetadataSnapshot();
       case 'library_history_navigation': {
@@ -1613,6 +1619,7 @@ export class BlocklyLiveOperationBridgeService {
       'abs_compose',
       'abs_precheck',
       'block_metadata_snapshot',
+      'blockly_view',
       'library_runtime_sync',
       'library_history_navigation',
       'library_mutation_prepare',
