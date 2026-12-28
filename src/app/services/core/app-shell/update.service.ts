@@ -72,7 +72,7 @@ export class UpdateService {
   // private updateInfo: any = null;
   private ailyBuilderUpdateDialogOpen = false;
   private installTask: Promise<boolean> | null = null;
-  private betaChecking = false;
+  private betaCheck: symbol | null = null;
   private updateDialogRef: NzModalRef | null = null;
 
   constructor(
@@ -99,6 +99,18 @@ export class UpdateService {
     window['updater'].onUpdateStatus((status) => {
       // console.log('更新状态:', status);
       switch (status.status) {
+        case 'beta-revoked':
+          this.betaCheck = null;
+          if (status.reason) {
+            this.message.info(this.translate.instant(status.reason === 'login' ? 'UPDATE_DIALOG.BETA_LOGIN' : 'UPDATE_DIALOG.BETA_DENIED'));
+          }
+          if (this.activeUpdateInfo.value?.beta && this.updateStatus.value !== 'preparing-install') {
+            this.updateDialogRef?.close();
+            this.activeUpdateInfo.next(null);
+            this.updateStatus.next('');
+          }
+          break;
+
         case 'checking':
           this.updateStatus.next('checking');
           break;
@@ -163,15 +175,6 @@ export class UpdateService {
       }
     });
 
-    this.configService.configReloaded$.subscribe(() => {
-      if (!this.betaEnabled && this.activeUpdateInfo.value?.beta
-        && ['available', 'error'].includes(this.updateStatus.value)) {
-        this.updateDialogRef?.close();
-        this.activeUpdateInfo.next(null);
-        this.updateStatus.next('');
-      }
-    });
-
     setTimeout(async () => {
       if (this.betaEnabled) {
         const status = await this.checkBetaUpdates(false);
@@ -202,23 +205,26 @@ export class UpdateService {
   }
 
   private get updateBusy(): boolean {
-    return this.betaChecking || !!this.updateDialogRef
+    return !!this.betaCheck || !!this.updateDialogRef
       || ['checking', 'downloading', 'downloaded', 'preparing-install'].includes(this.updateStatus.value);
   }
 
   async checkBetaUpdates(manual: boolean): Promise<string> {
     if (this.updateBusy) return 'busy';
 
-    this.betaChecking = true;
+    const check = Symbol();
+    this.betaCheck = check;
     try {
       if (this.authService.getAuthInitializationState() === 'checking') {
         await this.authService.initializeAuth('identity');
       }
 
+      if (this.betaCheck !== check) return 'disabled';
       const result = await window['updater'].checkForBetaUpdates(manual);
-      if (!this.betaEnabled) return 'disabled';
+      if (!this.betaEnabled || result.status === 'disabled') return 'disabled';
 
       if (result.status === 'available') {
+        if (this.betaCheck !== check) return 'disabled';
         const info = { version: result.version, beta: true };
         this.updateStatus.next('available');
         this.openUpdateDialog(info);
@@ -230,7 +236,7 @@ export class UpdateService {
     } catch {
       return 'error';
     } finally {
-      this.betaChecking = false;
+      if (this.betaCheck === check) this.betaCheck = null;
     }
   }
 

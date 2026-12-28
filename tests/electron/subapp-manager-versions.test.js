@@ -2511,3 +2511,111 @@ test('explicit reinstall completes an interrupted uninstall before selecting the
   const launch = await f.manager.prepareLaunch({ id: ID });
   assert.equal(launch.config.version, f.entry.version); launch.release();
 });
+
+test('stable catalogs ignore prereleases from network and disk even on direct install requests', async t => {
+  const f = fixture(t, { version: '1.0.0-beta.1' });
+  const entries = {
+    [ID]: f.entry,
+    other: { ...f.entry, id: 'other', package: 'other', version: '1.1.0-rc.1' },
+  };
+  fs.writeFileSync(path.join(f.rootDir, 'subapp-index.json'), JSON.stringify(entries));
+
+  for (const strategy of ['cache-only', 'network-first']) {
+    const state = await f.manager.list({ strategy });
+    assert.deepEqual(state.apps, []);
+    await assert.rejects(f.manager.install({ id: ID }), /not present/);
+    await assert.rejects(f.manager.downloadUpdate({ id: ID }), /not present/);
+  }
+  assert.deepEqual(f.downloads, []);
+});
+
+test('Chat opt-in is scoped, preserves the shared selection and safely returns to stable', async t => {
+  const current = compatibleChatArchive('1.0.0');
+  const next = compatibleChatArchive('1.1.0-beta.1');
+  const f = fixture(t, { version: '1.0.0', archive: current.archive });
+  await f.manager.install({ id: ID });
+
+  const other = { ...f.entry, id: 'other', package: '@aily-project/other' };
+  const beta = catalogEntry('1.1.0-beta.1', next.archive);
+  const requests = [];
+  let running;
+  const options = {
+    ...f.managerOptions,
+    env: { AILY_NPM_REGISTRY: 'https://registry.example.test' },
+    requireBlocklyChatCompatibility: true,
+    getRunningSubappConfig: id => id === ID ? running : null,
+    fetchImpl: async url => {
+      if (url === f.managerOptions.indexUrl) return Response.json({ [ID]: f.entry, other });
+      const name = decodeURIComponent(new URL(url).pathname.slice(1));
+      requests.push(name);
+      return Response.json({ name, 'dist-tags': { beta: beta.version }, versions: { [beta.version]: beta } });
+    },
+    downloadFile: async (_url, destination) => fs.writeFileSync(destination, next.archive),
+  };
+
+  const host = createSubappManager(options);
+  const load = async chatUpdate => {
+    const launch = await host.prepareLaunch({ id: ID, chatUpdate });
+    const unlock = await launch.lockForDispatch();
+    unlock();
+    launch.release();
+    return launch.config;
+  };
+
+  await host.list({ refresh: true });
+  running = await load();
+  assert.equal(running.version, '1.0.0');
+  assert.deepEqual(requests, []);
+
+  await host.setChatBetaAccess(true);
+  await host.downloadUpdate({ id: ID });
+  assert.deepEqual(requests, [PACKAGE]);
+  running = await load({ from: running.version, to: beta.version, packagePath: running.packagePath });
+  assert.equal(running.version, beta.version);
+  assert.equal(versions.readSelection(f.rootDir, f.entry).version, f.entry.version);
+
+  await host.setChatBetaAccess(false);
+  await assert.rejects(load({ from: running.version, to: '0.1.0', packagePath: running.packagePath }),
+    { code: 'CHAT_UPDATE_UNAVAILABLE' });
+  running = await load({ from: running.version, to: f.entry.version, packagePath: running.packagePath });
+  assert.equal(running.version, f.entry.version);
+
+  const preview = createSubappManager({ ...options, betaHost: true });
+  const state = await preview.list({ refresh: true });
+  assert.equal(state.apps.find(app => app.id === 'other').availableVersion, beta.version);
+  assert.equal(state.apps.find(app => app.id === 'other').updatePolicy, undefined);
+  const stable = await createSubappManager(options).list({ strategy: 'cache-only' });
+  assert.deepEqual(stable.apps.map(app => app.availableVersion), ['1.0.0', '1.0.0']);
+});
+
+test('a late registry response after Chat opt-out cannot stage or expose Beta', async t => {
+  const f = fixture(t);
+  await f.manager.install({ id: ID });
+
+  const entered = Promise.withResolvers();
+  const reply = Promise.withResolvers();
+  const preview = catalogEntry('1.0.0-beta.1', f.archive);
+  const host = createSubappManager({
+    ...f.managerOptions,
+    env: { AILY_NPM_REGISTRY: 'https://registry.example.test' },
+    requireBlocklyChatCompatibility: true,
+    fetchImpl: async url => {
+      if (url === f.managerOptions.indexUrl) return Response.json({ [ID]: f.entry });
+      entered.resolve();
+      return reply.promise;
+    },
+  });
+
+  const checking = host.setChatBetaAccess(true);
+  await entered.promise;
+  await host.setChatBetaAccess(false);
+  reply.resolve(Response.json({
+    name: PACKAGE, 'dist-tags': { beta: preview.version }, versions: { [preview.version]: preview },
+  }));
+  await checking;
+
+  const state = await host.list({ strategy: 'cache-only' });
+  assert.equal(state.apps[0].availableVersion, f.entry.version);
+  assert.equal(state.apps[0].updateAvailable, false);
+  assert.deepEqual(f.downloads, [f.entry.dist.tarball]);
+});

@@ -51,16 +51,23 @@ export class ChatUpdateService {
     const config = runtime.hostInfo?.runtimeConfig ?? item.config;
     const running = config.version;
     const status = item.updateStatus;
-    const target = status.state === 'ready' ? item.availableVersion : item.installedVersion;
-    const eligible = (version: string) => {
-      const tag = prerelease(version)?.[0];
-      return valid(version) && (tag === undefined || (item.betaHost && tag === 'beta'));
-    };
+    const rollback = !item.betaAllowed && prerelease(running)?.[0] === 'beta';
+    const target = status.state === 'ready' && !rollback ? item.availableVersion : item.installedVersion;
 
     if (config.env?.['AILY_SUBAPP_SOURCE'] === 'development'
-      || !eligible(running) || !eligible(target) || !gt(target, running)
-      || status.state === 'installing' || status.state === 'downloading'
-      || (status.state === 'ready' && status.targetVersion !== target)) return null;
+      || !valid(running) || !valid(target)
+      || status.state === 'installing' || status.state === 'downloading') return null;
+
+    if (rollback) {
+      if (prerelease(target)) return null;
+    } else {
+      const eligible = (version: string) => {
+        const tag = prerelease(version)?.[0];
+        return tag === undefined || (item.betaAllowed && tag === 'beta');
+      };
+      if (!eligible(running) || !eligible(target) || !gt(target, running)
+        || (status.state === 'ready' && status.targetVersion !== target)) return null;
+    }
     return { running, target, key: [running, target, status.downloadedAt].join('/') };
   }
 

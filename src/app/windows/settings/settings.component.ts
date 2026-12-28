@@ -172,10 +172,12 @@ export class SettingsComponent implements OnDestroy {
   private blocklySaveRevision = 0;
 
   betaChecking = false;
+  private betaRevision = 0;
 
   async checkBetaUpdates() {
     if (this.betaChecking) return;
 
+    const revision = ++this.betaRevision;
     this.betaChecking = true;
     try {
       const status = await window['iWindow'].send({
@@ -183,7 +185,7 @@ export class SettingsComponent implements OnDestroy {
         data: { action: 'check-beta-updates' },
         timeout: 30_000,
       });
-      if (!this.configData.blockly.betaUpdates || status === 'available') return;
+      if (revision !== this.betaRevision || !this.configData.blockly.betaUpdates || status === 'available' || status === 'disabled') return;
 
       const messages = {
         login: 'BETA_LOGIN',
@@ -194,14 +196,19 @@ export class SettingsComponent implements OnDestroy {
       };
       this.message.info(this.translateService.instant('UPDATE_DIALOG.' + (messages[status] || 'BETA_ERROR')));
     } catch {
-      this.message.error(this.translateService.instant('UPDATE_DIALOG.BETA_ERROR'));
+      if (revision === this.betaRevision) this.message.error(this.translateService.instant('UPDATE_DIALOG.BETA_ERROR'));
     } finally {
-      this.betaChecking = false;
+      if (revision === this.betaRevision) this.betaChecking = false;
       if (!this.destroyed) this.cdr.markForCheck();
     }
   }
 
   async saveBlocklyPreference(key: 'renderer' | 'autoSave' | 'minimap' | 'sounds' | 'betaUpdates', value: string | boolean) {
+    if (key === 'betaUpdates' && !value) {
+      this.betaRevision++;
+      this.betaChecking = false;
+    }
+
     const revision = ++this.blocklySaveRevision;
     this.blocklySaveState = 'saving';
     try {

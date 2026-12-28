@@ -42,10 +42,7 @@ class BetaProvider extends GenericProvider {
   }
 }
 
-async function checkBetaUpdate(updater, flavor, readIdentity) {
-  const access = await authorize(readIdentity, AbortSignal.timeout(10_000));
-  if (access.status) return access;
-
+async function checkBetaUpdate(updater, flavor, access) {
   const url = origin + '/' + flavor + '/';
   const provider = new BetaProvider({ provider: 'generic', url }, updater, updater.createProviderRuntimeOptions());
   provider.setRequestHeaders(access.headers);
@@ -74,9 +71,11 @@ async function checkBetaUpdate(updater, flavor, readIdentity) {
 
 async function authorizeBetaDownload(update, readIdentity, signal) {
   const access = await authorize(readIdentity, signal);
-  if (access.status || access.email !== update.email) throw new Error('Beta access denied');
+  if (access.status || access.email !== update.email) {
+    throw Object.assign(new Error('Beta access denied'), { code: 'BETA_ACCESS_REVOKED', reason: access.status || 'login' });
+  }
 
   update.provider.setRequestHeaders(access.headers);
 }
 
-module.exports = { checkBetaUpdate, authorizeBetaDownload };
+module.exports = { authorizeBeta: authorize, checkBetaUpdate, authorizeBetaDownload };

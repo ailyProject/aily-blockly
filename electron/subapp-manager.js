@@ -1322,12 +1322,13 @@ async function fetchRemoteIndex(indexUrl, fetchImpl = globalThis.fetch, betaHost
   }
 }
 
-async function withBetaReleases(index, registry, fetchImpl = globalThis.fetch) {
+async function withBetaReleases(index, registry, fetchImpl = globalThis.fetch, chatOnly = false) {
   const result = { ...index };
   const signal = AbortSignal.timeout(5000);
 
   await Promise.all(Object.values(index).map(async entry => {
-    if (!entry.app.enabled) return;
+    const chat = entry.id === CHAT_ID && entry.package === CHAT_PACKAGE;
+    if (!entry.app.enabled || (chatOnly && !chat)) return;
 
     try {
       const url = registry.replace(/\/+$/, '') + '/' + entry.package.replace('/', '%2f');
@@ -1346,7 +1347,6 @@ async function withBetaReleases(index, registry, fetchImpl = globalThis.fetch) {
         throw new Error('Invalid Beta package metadata');
       }
 
-      const chat = entry.id === CHAT_ID && entry.package === CHAT_PACKAGE;
       result[entry.id] = {
         ...entry,
         version: validateVersion(version),
@@ -2536,6 +2536,7 @@ function createSubappManager(options = {}) {
   const backgroundAttempts = new Set();
   const backgroundDownloads = new Map();
   let lastChatCompatibilityRefresh = null;
+  let chatBetaAccess = false;
   let currentIndex = null;
   let currentMeta = null;
   let currentIndexUrl = null;
@@ -2678,9 +2679,9 @@ function createSubappManager(options = {}) {
     const request = ++catalogRequest;
     try {
       const stableIndex = await fetchRemoteIndex(indexUrl, options.fetchImpl, options.betaHost);
-      const registry = process.env.AILY_NPM_REGISTRY;
-      const remoteIndex = options.betaHost && registry && !stableIndex.dev
-        ? await withBetaReleases(stableIndex, registry, options.fetchImpl)
+      const registry = (options.env || process.env).AILY_NPM_REGISTRY;
+      const remoteIndex = (options.betaHost || chatBetaAccess) && registry && !stableIndex.dev
+        ? await withBetaReleases(stableIndex, registry, options.fetchImpl, !options.betaHost)
         : stableIndex;
       if (
         loadGeneration !== indexUrlGeneration
@@ -2758,11 +2759,11 @@ function createSubappManager(options = {}) {
       updateOperations,
     });
     for (const item of state.apps) {
-      if (options.betaHost && item.id === CHAT_ID) item.betaHost = true;
+      if ((options.betaHost || chatBetaAccess) && item.id === CHAT_ID) item.betaAllowed = true;
       const runningConfig = options.getRunningSubappConfig?.(item.id);
       if (!runningConfig
         || (runningConfig.env?.AILY_SUBAPP_SOURCE !== 'development'
-          && runningConfig.version !== item.installedVersion && !acceptsRelease(runningConfig.version, options.betaHost))
+          && runningConfig.version !== item.installedVersion && !acceptsRelease(runningConfig.version, item.betaAllowed || options.betaHost))
         || (runningConfig.catalogId && runningConfig.catalogId !== item.id)
         || (runningConfig.id && runningConfig.id !== item.toolId)
         || (runningConfig.packageName && runningConfig.packageName !== item.packageName)) continue;
@@ -2798,6 +2799,29 @@ function createSubappManager(options = {}) {
         runningSource: running?.env?.AILY_SUBAPP_SOURCE || null,
       },
     };
+  }
+
+  function acceptsChat(version) {
+    const optedIn = chatBetaAccess && currentIndex?.[CHAT_ID]?.version === version;
+    return acceptsRelease(version, options.betaHost || optedIn);
+  }
+
+  async function setChatBetaAccess(enabled) {
+    if (options.betaHost || !options.requireBlocklyChatCompatibility) return;
+
+    const chat = currentIndex?.[CHAT_ID];
+    if (enabled !== chatBetaAccess) {
+      chatBetaAccess = enabled;
+      currentIndex = null;
+      currentMeta = null;
+      indexUrlGeneration++;
+    } else if (!enabled) {
+      return;
+    }
+
+    if (chat) backgroundAttempts.delete(updateKey(chat));
+    await list({ refresh: enabled });
+    notifyChanged('chat-channel', CHAT_ID);
   }
 
   function updateKey(entry) {
@@ -2857,7 +2881,11 @@ function createSubappManager(options = {}) {
       updateRootDir,
       entry,
       options.runNpm || runNpm,
-      { ...options, progressTracker: tracker },
+      {
+        ...options,
+        progressTracker: tracker,
+        betaHost: options.betaHost || (entry.id === CHAT_ID && entry.package === CHAT_PACKAGE && chatBetaAccess),
+      },
     ).then((record) => {
       updateOperations.delete(key);
       scheduleVersionCleanup({ [entry.id]: currentIndex?.[entry.id] ?? entry });
@@ -2941,7 +2969,7 @@ function createSubappManager(options = {}) {
   // release that isn't on disk yet. Both hosts consider ready releases newest first.
   function newerPreparedChatReleases(entry, installedVersion) {
     return versions.listPreparedReleases(rootDir, entry).filter(prepared => {
-      return prepared.distribution && acceptsRelease(prepared.version, options.betaHost)
+      return prepared.distribution && acceptsChat(prepared.version)
         && hasUpdate(installedVersion, prepared.version)
         && (prepared.version !== entry.version || !entry.dist || prepared.integrity === entry.dist.integrity);
     });
@@ -2969,7 +2997,7 @@ function createSubappManager(options = {}) {
   async function prepareBlocklyChat(entry, installed, ordinaryCatalog, meta, background = false) {
     const eligible = candidate => candidate?.id === CHAT_ID && candidate.app?.enabled !== false
       && candidate.package === CHAT_PACKAGE && (installed.development || installed.localNext
-        || acceptsRelease(candidate.version, options.betaHost));
+        || acceptsChat(candidate.version));
     if (!eligible(entry) || installed.uninstalling) throw chatCompatibilityError();
     const check = async (state, compatibilityOverride = false) => {
       if (!state?.config) return null;
@@ -3134,13 +3162,19 @@ function createSubappManager(options = {}) {
         || chatInstall.development || chatInstall.localNext || chatInstall.uninstalling
         || entry.package !== CHAT_PACKAGE || !running?.blocklyChatFingerprint
         || running.blocklyChatFingerprint.development || running.version !== chatUpdate?.from
-        || !semver.valid(running.version) || !semver.valid(chatUpdate.to)
-        || !semver.gt(chatUpdate.to, running.version)) {
+        || !semver.valid(running.version) || !semver.valid(chatUpdate.to)) {
         throw fault('CHAT_UPDATE_UNAVAILABLE', 'The running Blockly Chat does not have a prepared update.');
       }
-      const prepared = newerPreparedChatReleases(entry, running.version)
-        .find(candidate => candidate.version === chatUpdate.to);
-      updateConfig = prepared && await verifyPreparedBlocklyChat(entry, prepared);
+      const rollback = !options.betaHost && !chatBetaAccess && semver.prerelease(running.version)?.[0] === 'beta'
+        && !semver.prerelease(chatUpdate.to) && chatUpdate.to === chatInstall.installedVersion;
+      if (rollback) {
+        const { current } = await prepareBlocklyChat(entry, chatInstall, true, meta);
+        if (current?.version === chatUpdate.to) updateConfig = current;
+      } else {
+        const prepared = newerPreparedChatReleases(entry, running.version)
+          .find(candidate => candidate.version === chatUpdate.to);
+        updateConfig = prepared && await verifyPreparedBlocklyChat(entry, prepared);
+      }
       if (!updateConfig) throw fault('CHAT_UPDATE_UNAVAILABLE', 'The prepared Chat update could not be verified.');
     }
     let compatibleChat = null;
@@ -3205,7 +3239,7 @@ function createSubappManager(options = {}) {
         // A previously verified runtime stays pinned as the catalog moves. The
         // renderer still checks its live evidence before attaching.
         if (runningConfig?.blocklyChatFingerprint && (runningConfig.blocklyChatFingerprint.development
-          || acceptsRelease(runningConfig.version, options.betaHost))) return snapshot(runningConfig);
+          || acceptsChat(runningConfig.version))) return snapshot(runningConfig);
         if (!currentChatCatalog(meta) || !sameChatInstall(chatInstall, installed)) {
           return prepareLaunch(payload, signal);
         }
@@ -3544,6 +3578,7 @@ function createSubappManager(options = {}) {
   return {
     rootDir,
     betaHost: options.betaHost === true,
+    setChatBetaAccess,
     get indexUrl() {
       return resolveIndexUrl();
     },
@@ -3562,6 +3597,12 @@ function createSubappManager(options = {}) {
 
 let handlersRegistered = false;
 let defaultManager = null;
+
+function setChatBetaAccess(enabled) {
+  defaultManager?.setChatBetaAccess(enabled).catch(error => {
+    console.warn('[subapp-manager] Chat channel refresh failed:', error.message);
+  });
+}
 
 function readSubappBusyDialogStringsFromI18n(getLocale = () => 'en') {
   const defaults = getDefaultBusyDialogStrings();
@@ -3747,6 +3788,7 @@ module.exports = {
   runNpm,
   quoteWindowsShellPath,
   registerSubappManagerHandlers,
+  setChatBetaAccess,
   renamePackagePathWithForceClose,
   renameWithBusyRetry,
   resolveBusyConflictAndRetry,

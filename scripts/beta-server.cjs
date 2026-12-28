@@ -38,6 +38,9 @@ async function authorize(req, res) {
     return res.writeHead(401).end();
   }
 
+  // The operator may have removed this account during the profile request.
+  if (!allowed(email)) return res.writeHead(403).end();
+
   // Only the short-lived ticket reaches electron-updater.
   const ticket = randomBytes(32).toString('hex');
   tickets.set(ticket, email);

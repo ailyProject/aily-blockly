@@ -2,7 +2,7 @@
 const fs = require("fs");
 const path = require("path");
 const { app, BrowserWindow, ipcMain, dialog, screen, shell } = require("electron");
-const { checkBetaUpdate, authorizeBetaDownload } = require('./beta-update');
+const { authorizeBeta, checkBetaUpdate, authorizeBetaDownload } = require('./beta-update');
 const { normalizeBuildProduct } = require('./build-product');
 // 添加autoUpdater引入
 const { autoUpdater, CancellationToken } = require('electron-updater');
@@ -830,8 +830,17 @@ function cancelActiveDownload() {
 }
 
 // 添加自动更新处理函数
-function registerUpdaterHandlers(mainWindow, readIdentity) {
+function registerUpdaterHandlers(mainWindow, readIdentity, setChatBetaAccess) {
   let betaUpdate = null;
+  let betaRevision = 0;
+
+  function revokeBetaAccess(reason) {
+    betaRevision++;
+    betaUpdate = null;
+    setChatBetaAccess(false);
+    if (activeDownloadAttempt?.beta) cancelActiveDownload();
+    mainWindow.webContents.send('update-status', { status: 'beta-revoked', reason });
+  }
 
   ipcMain.handle('check-for-beta-updates', async (event, manual) => {
     if (event.sender !== mainWindow.webContents || getCurrentBuildProduct() !== 'blockly') {
@@ -841,11 +850,23 @@ function registerUpdaterHandlers(mainWindow, readIdentity) {
     const config = loadMergedConfig();
     if (!config.blockly?.betaUpdates || cancellationToken) return { status: 'busy' };
 
+    const revision = ++betaRevision;
     betaUpdate = null;
+    let authorized = false;
     try {
-      const result = await checkBetaUpdate(autoUpdater, getCurrentBuildFlavor(config), readIdentity);
+      const access = await authorizeBeta(readIdentity, AbortSignal.timeout(10_000));
+      if (revision !== betaRevision) return { status: 'disabled' };
+      if (access.status) {
+        revokeBetaAccess();
+        return access;
+      }
+
+      // Chat can update even if Blockly has no new release for this platform.
+      authorized = true;
+      setChatBetaAccess(true);
+      const result = await checkBetaUpdate(autoUpdater, getCurrentBuildFlavor(config), access);
+      if (revision !== betaRevision) return { status: 'disabled' };
       if (result.status !== 'available') return result;
-      if (!loadMergedConfig().blockly?.betaUpdates) return { status: 'disabled' };
 
       betaUpdate = result;
       if (manual) {
@@ -854,6 +875,12 @@ function registerUpdaterHandlers(mainWindow, readIdentity) {
       }
       return { status: 'available', version: result.info.version };
     } catch (error) {
+      if (revision !== betaRevision) return { status: 'disabled' };
+      if (error.statusCode === 403) {
+        revokeBetaAccess();
+        return { status: 'denied' };
+      }
+      if (!authorized) revokeBetaAccess();
       logUpdater('Beta check failed', { code: error.code || error.name });
       return { status: 'error' };
     }
@@ -918,6 +945,10 @@ function registerUpdaterHandlers(mainWindow, readIdentity) {
         console.log('Download finished:', result);
         return result;
       } catch (error) {
+        if (betaVersion && (error.code === 'BETA_ACCESS_REVOKED' || error.statusCode === 403)) {
+          revokeBetaAccess(error.reason || 'denied');
+          return;
+        }
         if (isCancellationError(error)) {
           console.log('Download cancelled by user.');
           mainWindow?.webContents.send('download-cancelled'); // 发送取消事件
@@ -1004,8 +1035,7 @@ function registerUpdaterHandlers(mainWindow, readIdentity) {
     });
   });
 
-  // 启动时检查更新
-  // autoUpdater.checkForUpdates();
+  return revokeBetaAccess;
 }
 
 

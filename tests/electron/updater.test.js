@@ -10,7 +10,7 @@ const { AppUpdater } = electronRequire('electron-updater/out/AppUpdater');
 const { CancellationToken } = electronRequire('builder-util-runtime');
 const { createBuildPlan, createBuilderConfig } = require('../../scripts/build-electron');
 
-function fixture({ packaged = true, platform = 'win32', flavor = 'global', product = 'coder', region = flavor === 'cn' ? 'cn' : 'eu', userConfig } = {}) {
+function fixture({ packaged = true, platform = 'win32', flavor = 'global', product = 'coder', region = flavor === 'cn' ? 'cn' : 'eu', userConfig, beta } = {}) {
   const config = structuredClone(require('../../electron/config/config.json'));
   config.lang = 'en';
   const userConfigPath = path.resolve(__dirname, 'fixtures/updater-user/config.json');
@@ -68,12 +68,13 @@ function fixture({ packaged = true, platform = 'win32', flavor = 'global', produ
     process: { platform, execPath: `G:\\Program Files\\aily ${product}\\aily ${product}.exe`, arch: platform === 'darwin' ? 'arm64' : 'x64', env },
     Intl: { DateTimeFormat: () => ({ resolvedOptions: () => ({ timeZone: 'Asia/Shanghai' }) }) },
     console: { log() {}, warn() {}, error() {} },
-    setTimeout, clearTimeout,
+    setTimeout, clearTimeout, AbortSignal, AbortController,
     require(id) {
       if (id === 'electron') return {
         app: { isPackaged: packaged, getLocale: () => config.lang },
         ipcMain: { handle: (name, handler) => handlers.set(name, handler), on() {} },
       };
+      if (id === './beta-update' && beta) return beta;
       if (id === 'electron-updater') return { autoUpdater: updater, CancellationToken };
       if (id === 'electron-log') return logger;
       if (id === 'fs') return {
@@ -85,9 +86,17 @@ function fixture({ packaged = true, platform = 'win32', flavor = 'global', produ
       return electronRequire(id);
     },
   }, { filename: path.join(__dirname, '../../electron/updater.js') });
-  module.exports.registerUpdaterHandlers({ webContents: { send() {} } });
+  const statuses = [];
+  const permissions = [];
+  const sender = { send: (_channel, status) => statuses.push(status) };
+  const revoke = module.exports.registerUpdaterHandlers(
+    { webContents: sender, show() {}, focus() {} }, undefined, value => permissions.push(value),
+  );
+
   return {
-    config, env, updater, requests, logs,
+    config, env, updater, requests, logs, statuses, permissions, revoke,
+    betaCheck: () => handlers.get('check-for-beta-updates')({ sender }, true),
+    betaDownload: version => handlers.get('start-download')({ sender }, version),
     check: () => handlers.get('check-for-updates')(),
     download: () => handlers.get('start-download')(),
     cancel: () => handlers.get('cancel-download')(),
@@ -289,4 +298,70 @@ test('Blockly retains its original feed and source switch behavior', async () =>
     'https://dl.aily.pro/blockly/latest-mac.yml',
   ]);
   assert.equal(app.updater.allowDowngrade, false);
+});
+
+function betaFixture(overrides = {}) {
+  return fixture({
+    product: 'blockly',
+    userConfig: { blockly: { betaUpdates: true } },
+    beta: {
+      authorizeBeta: async () => ({ email: 'approved@example.invalid' }),
+      checkBetaUpdate: async () => ({ status: 'available', info: { version: '0.1.7' } }),
+      ...overrides,
+    },
+  });
+}
+
+test('an eligible account may update Chat even without a Blockly release', async () => {
+  const app = betaFixture({ checkBetaUpdate: async () => ({ status: 'current' }) });
+  assert.equal((await app.betaCheck()).status, 'current');
+  assert.deepEqual(app.permissions, [true]);
+});
+
+test('denied, signed out and offline checks cannot offer an update or enable Chat Beta', async () => {
+  for (const status of ['denied', 'login', 'error']) {
+    const app = betaFixture({
+      authorizeBeta: async () => {
+        if (status === 'error') throw new Error('offline');
+        return { status };
+      },
+    });
+
+    assert.equal((await app.betaCheck()).status, status);
+    assert.deepEqual(app.permissions, [false]);
+    assert.equal(app.statuses.at(-1).status, 'beta-revoked');
+    assert.deepEqual(app.requests, []);
+  }
+});
+
+test('turning off Beta or switching accounts invalidates pending checks at either network step', async () => {
+  for (const phase of ['authorizeBeta', 'checkBetaUpdate']) {
+    const { promise: pending, resolve } = Promise.withResolvers();
+    const { promise: entered, resolve: started } = Promise.withResolvers();
+    const app = betaFixture({ [phase]: () => { started(); return pending; } });
+    const checking = app.betaCheck();
+    await entered;
+    app.revoke();
+    resolve(phase === 'authorizeBeta' ? { email: 'old@example.invalid' }
+      : { status: 'available', info: { version: '0.1.7' } });
+
+    assert.equal((await checking).status, 'disabled');
+    assert.equal(app.permissions.at(-1), false);
+    assert.equal(app.statuses.at(-1).status, 'beta-revoked');
+  }
+});
+
+test('revoking permission between confirmation and download never contacts an installer mirror', async () => {
+  const app = betaFixture({
+    authorizeBetaDownload: async () => {
+      throw Object.assign(new Error('Access denied'), { code: 'BETA_ACCESS_REVOKED', reason: 'denied' });
+    },
+  });
+
+  const available = await app.betaCheck();
+  await app.betaDownload(available.version);
+  assert.equal(app.statuses.at(-1).status, 'beta-revoked');
+  assert.equal(app.statuses.at(-1).reason, 'denied');
+  assert.deepEqual(app.permissions, [true, false]);
+  assert.deepEqual(app.requests, []);
 });
