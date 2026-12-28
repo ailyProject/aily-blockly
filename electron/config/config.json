@@ -100,7 +100,8 @@
   "blockly": {
     "autoSave": false,
     "renderer": "thrasos",
-    "sounds": true
+    "sounds": true,
+    "betaUpdates": false
   },
   "coder": {
     "enabled": false

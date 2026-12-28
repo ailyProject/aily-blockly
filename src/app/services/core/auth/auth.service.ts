@@ -1230,7 +1230,8 @@ export class AuthService {
    * 是否具备功能预览资格
    */
   hasFeaturePreviewAccess(): boolean {
-    return this.hasEntitlement('feature-preview:access');
+    const permissions = this.currentUser?.permissions;
+    return Array.isArray(permissions) && permissions.includes('feature-preview:access');
   }
 
   /**

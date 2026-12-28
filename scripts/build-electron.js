@@ -142,6 +142,10 @@ function createBuildPlan(args, appConfig) {
       `-c.mac.artifactName=${artifactPrefix}-macos-\${version}-\${arch}.\${ext}`,
     ];
 
+  if (buildProduct === 'blockly' && (args.includes('--beta') || process.env.GITHUB_REF_NAME === 'beta')) {
+    builderArgs.push('-c.extraMetadata.ailyBuildChannel=beta');
+  }
+
   if (args.includes('--dir')) {
     builderArgs.push('--dir');
   }

@@ -171,12 +171,115 @@ export class SettingsComponent implements OnDestroy {
   blocklySaveState: 'idle' | 'saving' | 'saved' | 'error' = 'idle';
   private blocklySaveRevision = 0;
 
-  async saveBlocklyPreference(key: 'renderer' | 'autoSave' | 'minimap' | 'sounds', value: string | boolean) {
+  betaHost = false;
+  betaChecking = false;
+  private betaRevision = 0;
+
+  async checkBetaUpdates() {
+    if (this.betaChecking) return;
+
+    const revision = ++this.betaRevision;
+    this.betaChecking = true;
+    try {
+      const { status, version } = await window['iWindow'].send({
+        to: 'main',
+        data: { action: 'check-beta-updates' },
+        timeout: 30_000,
+      });
+      if (this.destroyed || revision !== this.betaRevision || !this.configData.blockly.betaUpdates || status === 'disabled') return;
+
+      if (status === 'available') {
+        this.offerBetaUpdate(version);
+        return;
+      }
+
+      const messages = {
+        login: 'BETA_LOGIN',
+        denied: 'BETA_DENIED',
+        current: 'BETA_CURRENT',
+        busy: 'BETA_BUSY',
+        packaged: 'BETA_PACKAGED',
+      };
+      this.message.info(this.translateService.instant('UPDATE_DIALOG.' + (messages[status] || 'BETA_ERROR')));
+    } catch {
+      if (revision === this.betaRevision) this.message.error(this.translateService.instant('UPDATE_DIALOG.BETA_ERROR'));
+    } finally {
+      if (revision === this.betaRevision) this.betaChecking = false;
+      if (!this.destroyed) this.cdr.markForCheck();
+    }
+  }
+
+  private offerBetaUpdate(version: string) {
+    const t = (key: string) => this.translateService.instant('UPDATE_DIALOG.' + key, { version });
+    this.modal.confirm({
+      nzClassName: 'subapp-service-confirm-modal',
+      nzCentered: true,
+      nzTitle: t('TITLE_NEW_VERSION'),
+      nzContent: t('BETA_CONFIRM'),
+      nzOkText: t('UPDATE_NOW'),
+      nzCancelText: t('REMIND_LATER'),
+      nzMaskClosable: false,
+      nzOnOk: async () => {
+        const status = await window['iWindow'].send({
+          to: 'main',
+          data: { action: 'start-beta-update', version },
+        });
+
+        if (status === 'started') this.uiService.closeWindow();
+        else this.message.error(t(status === 'busy' ? 'BETA_BUSY' : 'BETA_ERROR'));
+      },
+    });
+  }
+
+  offerStableRollback() {
+    if (!this.betaHost || this.destroyed) return;
+
+    const t = (key: string) => this.translateService.instant('UPDATE_DIALOG.' + key);
+    this.modal.confirm({
+      nzClassName: 'subapp-service-confirm-modal',
+      nzCentered: true,
+      nzTitle: t('ROLLBACK_CONFIRM'),
+      nzContent: t('ROLLBACK_DESCRIPTION'),
+      nzOkText: t('ROLLBACK_NOW'),
+      nzCancelText: this.translateService.instant('COMMON.CANCEL'),
+      nzMaskClosable: false,
+      nzOnOk: async () => {
+        // A direct rollback leaves the switch untouched until the user confirms.
+        if (this.configData.blockly.betaUpdates) {
+          await this.configService.saveBlocklyPreference('betaUpdates', false);
+        }
+
+        const status = await window['iWindow'].send({
+          to: 'main',
+          data: { action: 'rollback-to-stable' },
+          timeout: 30_000,
+        });
+        if (status === 'started') {
+          this.uiService.closeWindow();
+          return;
+        }
+
+        this.message.error(t(status === 'busy' ? 'BETA_BUSY' : 'ROLLBACK_ERROR'));
+        return false;
+      },
+    });
+  }
+
+  async saveBlocklyPreference(key: 'renderer' | 'autoSave' | 'minimap' | 'sounds' | 'betaUpdates', value: string | boolean) {
+    if (key === 'betaUpdates' && !value) {
+      this.betaRevision++;
+      this.betaChecking = false;
+    }
+
     const revision = ++this.blocklySaveRevision;
     this.blocklySaveState = 'saving';
     try {
       await this.configService.saveBlocklyPreference(key, value);
       if (revision === this.blocklySaveRevision) this.blocklySaveState = 'saved';
+      if (key === 'betaUpdates' && this.configData.blockly.betaUpdates === value) {
+        if (value) void this.checkBetaUpdates();
+        else this.offerStableRollback();
+      }
     } catch (error) {
       console.error('Failed to save Blockly preference', error);
       if (revision === this.blocklySaveRevision) this.blocklySaveState = 'error';
@@ -635,6 +738,8 @@ export class SettingsComponent implements OnDestroy {
         }
         void this.refreshCloudCompilationAccess();
       });
+      this.betaHost = await window['updater']?.isBetaHost?.() === true;
+      this.cdr.markForCheck();
       await this.refreshCloudCompilationAccess();
     }
   }

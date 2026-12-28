@@ -3,6 +3,7 @@ const path = require("path");
 const os = require("os");
 const fs = require("fs");
 const { spawn } = require("child_process");
+const semver = require('semver');
 const WinState = require('electron-win-state').default;
 const {
   app,
@@ -112,6 +113,12 @@ function getPackagedMetadata() {
 
 function getPackagedBuildProduct() {
   return getPackagedMetadata()?.ailyBuildProduct;
+}
+
+function isBlocklyBeta() {
+  return getBuildProduct() === 'blockly' && (
+    getPackagedMetadata()?.ailyBuildChannel === 'beta' || semver.prerelease(app.getVersion())?.[0] === 'beta'
+  );
 }
 
 function getBuildProduct() {
@@ -959,6 +966,8 @@ const { registerBleHandlers, registerWebBluetoothChooser } = require("./ble");
 const {
   buildSubappIndexUrl,
   registerSubappManagerHandlers,
+  prepareStableSubapps,
+  setChatBetaAccess,
   resolveSubappRoot,
 } = require("./subapp-manager");
 const { shouldBeginRendererGeneration, createRendererCommandGate } = require("./renderer-lifecycle");
@@ -975,6 +984,7 @@ let projectContextState = {
   version: 0,
 };
 let readHostAccessToken;
+let revokeBetaAccess;
 let hostAuthState = {
   authenticated: false,
   version: 0,
@@ -2705,7 +2715,7 @@ function applyChildToolEnv(childPath) {
 
 function runInstallEnv(childPath) {
   try {
-    if (isDarwin) {
+    if (isDarwin && !app.isPackaged) {
       macosInstallEnv(childPath);
     } else if (isWin32) {
       windowsInstallEnv(childPath);
@@ -2834,6 +2844,20 @@ function loadEnv() {
 
     // TODO: 下一版删除，统一修正 regions.cn 下所有地址为标准地址
     let needSave = false;
+    if (app.isPackaged && buildProduct === 'blockly') {
+      const beta = isBlocklyBeta();
+      if (beta !== (userConf.lastBlocklyBeta === true)) {
+        if (beta) {
+          userConf.lastBlocklyBeta = true;
+        } else {
+          // A return to stable must not opt Chat straight back into Beta.
+          delete userConf.lastBlocklyBeta;
+          userConf.blockly = { ...userConf.blockly, betaUpdates: false };
+        }
+        needSave = true;
+      }
+    }
+
     if (userConf.regions && userConf.regions.cn) {
       for (const key of cnRegionUrlKeys) {
         const correctValue = forcedCnRegionUrls[key];
@@ -3294,7 +3318,10 @@ function createWindow() {
   });
 
   // 注册ipc handlers
-  registerUpdaterHandlers(mainWindow);
+  revokeBetaAccess = registerUpdaterHandlers(mainWindow, async () => ({
+    email: hostAuthState.user?.email,
+    token: await readHostAccessToken(),
+  }), setChatBetaAccess, isBlocklyBeta(), prepareStableSubapps);
   registerTerminalHandlers(mainWindow);
   windowController = registerWindowHandlers(mainWindow, {
     readAccessToken: readHostAccessToken,
@@ -3408,6 +3435,8 @@ function createWindow() {
   registerProbeRsHandlers(mainWindow);
   registerBleHandlers();
   registerSubappManagerHandlers(() => mainWindow, {
+    betaHost: isBlocklyBeta(),
+    canMutateSharedTree: () => !hasOtherRunningInstances(),
     requireBlocklyChatCompatibility: getBuildProduct() !== 'coder',
     allowBlocklyChatDevelopment: serve && !app.isPackaged,
     isCoderProjectOpen: () => getBuildProduct() === 'coder'
@@ -4444,6 +4473,9 @@ ipcMain.handle("open-new-instance", async (event, data) => {
 
 // settingChanged
 ipcMain.on("setting-changed", (event, data) => {
+  if (data?.action === 'blockly-preference-changed' && data.data?.key === 'betaUpdates'
+    && data.data.value === false) revokeBetaAccess?.();
+
   BrowserWindow.getAllWindows().forEach((win) => {
     try {
       if (win && !win.isDestroyed() && win.webContents && !win.webContents.isDestroyed()) {
@@ -4515,6 +4547,9 @@ ipcMain.on("host-auth-state-changed", (event, data = {}) => {
   if (!mainWindow || senderWindow !== mainWindow || typeof data.authenticated !== "boolean") {
     return;
   }
+
+  if (hostAuthState.authenticated && (!data.authenticated || hostAuthState.user?.id !== data.user?.id
+    || hostAuthState.user?.email !== data.user?.email)) revokeBetaAccess?.();
 
   const previousUserId = hostAuthState.authenticated ? hostAuthState.user?.id : undefined;
   hostAuthState = {

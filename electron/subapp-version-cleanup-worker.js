@@ -156,6 +156,20 @@ async function run() {
   // An interrupted uninstall can still need the detached package manifest to
   // identify the legacy executable shims it owns.
   if (versions.isUninstalling(rootDir, entry)) return true;
+  // Running subapps use published versions, never the private extraction trees.
+  // Snapshot names before checking locks. A later installer uses a fresh UUID.
+  const parent = versions.storeRoot(rootDir, entry, { optional: true });
+  if (parent) {
+    const abandoned = directoryEntries(parent).filter(item => item.isDirectory() && versions.isStagingDirectory(item.name));
+    if (abandoned.length && storeIsBusy()) return true;
+
+    for (const item of abandoned) {
+      try { fs.rmSync(path.join(parent, item.name), { recursive: true, force: true }); }
+      catch { retry = true; }
+    }
+  }
+  if (workerData.stagingOnly) return true;
+
   const uninstallTrees = [
     [rootDir, packagePathFor(rootDir, entry.package)],
     [rootDir, path.join(rootDir, 'store', versions.storeKeyForPackage(entry.package))],
@@ -176,7 +190,6 @@ async function run() {
     }
   }
 
-  const parent = versions.storeRoot(rootDir, entry, { optional: true });
   if (!parent) return retry;
 
   const retired = directoryEntries(parent)

@@ -42,6 +42,7 @@ export interface AuthUserInfo {
   readonly login?: string;
   readonly avatar?: string;
   readonly groups?: readonly string[];
+  readonly permissions?: readonly string[];
   readonly invitation?: AuthInvitationInfo;
   readonly subscription_plan?: {
     readonly name?: string;

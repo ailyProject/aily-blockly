@@ -2,7 +2,7 @@
 // Layout: store/<package-basename>/<version>/source and store/<package-basename>/active.json.
 const fs = require('fs');
 const path = require('path');
-const { randomUUID } = require('crypto');
+const { createHash, randomUUID } = require('crypto');
 const semver = require('semver');
 
 const SCHEMA_VERSION = 2;
@@ -208,6 +208,29 @@ function inspectVersion(rootDir, entry, locator, generation = locator.version) {
     ...(installMode === 'development' ? { development: true } : {}),
     ...(installMode === 'next' ? { localNext: true } : {}),
   };
+}
+
+function isStagingDirectory(name) {
+  const match = /^\.staging-(.+)-(.{36})$/.exec(name);
+  return Boolean(match && GENERATION_TOKEN.test(match[2]) && semver.valid(match[1]));
+}
+
+// The package install lock covers both the shared partial file and the private extraction tree.
+async function prepareDownload(candidate, entry, integrity) {
+  const parent = path.dirname(candidate.project);
+  const key = createHash('sha256').update(JSON.stringify([entry.package, entry.version, integrity])).digest('hex');
+  const filename = `.download-${key}.part`;
+
+  for (const item of await fs.promises.readdir(parent, { withFileTypes: true })) {
+    const obsolete = item.isFile() && /^\.download-[a-f0-9]{64}\.part$/.test(item.name) && item.name !== filename;
+    const interrupted = item.isDirectory() && isStagingDirectory(item.name) && item.name !== candidate.token;
+
+    if (obsolete || interrupted) {
+      await fs.promises.rm(path.join(parent, item.name), { recursive: interrupted, force: true });
+    }
+  }
+
+  return path.join(parent, filename);
 }
 
 function createCandidate(rootDir, entry) {
@@ -576,7 +599,8 @@ function activate(rootDir, entry, prepared, options = {}) {
   const selected = inspectVersion(rootDir, entry, validateLocator(prepared, entry));
   let previous = null;
   try {
-    const active = readActiveManifest(rootDir, entry);
+    // Older hosts compare both locators and would reactivate a higher Beta.
+    const active = options.resetHistory ? null : readActiveManifest(rootDir, entry);
     if (active) {
       if (active.selected.version === selected.version && active.selected.path === selected.path
         && (active.selected.integrity || null) === (selected.integrity || null)
@@ -584,7 +608,11 @@ function activate(rootDir, entry, prepared, options = {}) {
         clearManualUninstall(rootDir, entry);
         return selected;
       }
-      previous = active.selected;
+      // Stable hosts share this selector but cannot launch a Beta predecessor.
+      const keepStable = semver.prerelease(selected.version)?.[0] === 'beta'
+        && semver.prerelease(active.selected.version)?.[0] === 'beta'
+        && active.previous && !semver.prerelease(active.previous.version);
+      previous = keepStable ? active.previous : active.selected;
     }
   } catch {
     // A verified version repairs an invalid selector without retaining the corrupt locator.
@@ -677,6 +705,8 @@ module.exports = {
   beginUninstall,
   collectObsoleteVersions,
   createCandidate,
+  prepareDownload,
+  isStagingDirectory,
   finishUninstall,
   isManuallyUninstalled,
   isUninstalling,
