@@ -2714,7 +2714,7 @@ function applyChildToolEnv(childPath) {
 
 function runInstallEnv(childPath) {
   try {
-    if (isDarwin) {
+    if (isDarwin && !app.isPackaged) {
       macosInstallEnv(childPath);
     } else if (isWin32) {
       windowsInstallEnv(childPath);

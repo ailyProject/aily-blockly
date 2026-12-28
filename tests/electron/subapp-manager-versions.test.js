@@ -2619,3 +2619,42 @@ test('a late registry response after Chat opt-out cannot stage or expose Beta', 
   assert.equal(state.apps[0].updateAvailable, false);
   assert.deepEqual(f.downloads, [f.entry.dist.tarball]);
 });
+
+test('a lagging Beta tag skips a redundant Chat download only for a newer verified package', async t => {
+  const current = compatibleChatArchive('1.0.0');
+  const f = fixture(t, { version: '1.0.0', archive: current.archive });
+  await f.manager.install({ id: ID });
+
+  const newest = compatibleChatArchive('1.2.0-beta.1');
+  const older = compatibleChatArchive('1.1.0-beta.2');
+  let offered = catalogEntry('1.2.0-beta.1', newest.archive);
+  const downloads = [];
+  const host = createSubappManager({
+    ...f.managerOptions,
+    betaHost: true,
+    requireBlocklyChatCompatibility: true,
+    env: { AILY_NPM_REGISTRY: 'https://registry.example.test' },
+    fetchImpl: async url => url === f.managerOptions.indexUrl
+      ? Response.json({ [ID]: f.entry })
+      : Response.json({ name: PACKAGE, 'dist-tags': { beta: offered.version }, versions: { [offered.version]: offered } }),
+    downloadFile: async (url, destination) => {
+      downloads.push(url);
+      fs.writeFileSync(destination, downloads.length === 1 ? newest.archive : older.archive);
+    },
+  });
+
+  await host.list({ refresh: true });
+  await host.downloadUpdate({ id: ID });
+  const prepared = versions.readPrepared(f.rootDir, offered);
+  offered = catalogEntry('1.1.0-beta.2', older.archive);
+  const state = await host.list({ refresh: true });
+  assert.equal(state.apps[0].availableVersion, prepared.version);
+  assert.equal(state.apps[0].updateStatus.state, 'ready');
+  assert.equal(downloads.length, 1);
+
+  fs.writeFileSync(path.join(prepared.packagePath, 'server/index.js'), 'broken');
+  const fallback = await host.list({ refresh: true });
+  assert.equal(fallback.apps[0].availableVersion, offered.version);
+  await host.downloadUpdate({ id: ID });
+  assert.equal(downloads.length, 2);
+});

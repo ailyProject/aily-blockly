@@ -584,7 +584,11 @@ function activate(rootDir, entry, prepared, options = {}) {
         clearManualUninstall(rootDir, entry);
         return selected;
       }
-      previous = active.selected;
+      // Stable hosts share this selector but cannot launch a Beta predecessor.
+      const keepStable = semver.prerelease(selected.version)?.[0] === 'beta'
+        && semver.prerelease(active.selected.version)?.[0] === 'beta'
+        && active.previous && !semver.prerelease(active.previous.version);
+      previous = keepStable ? active.previous : active.selected;
     }
   } catch {
     // A verified version repairs an invalid selector without retaining the corrupt locator.

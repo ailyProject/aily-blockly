@@ -2683,6 +2683,14 @@ function createSubappManager(options = {}) {
       const remoteIndex = (options.betaHost || chatBetaAccess) && registry && !stableIndex.dev
         ? await withBetaReleases(stableIndex, registry, options.fetchImpl, !options.betaHost)
         : stableIndex;
+
+      // A lagging Beta tag must not download an older Chat than cold launch selects.
+      const chat = remoteIndex[CHAT_ID];
+      if (options.betaHost && chat?.package === CHAT_PACKAGE && semver.prerelease(chat.version)?.[0] === 'beta') {
+        const local = await newestVerifiedChat(chat, chat.version);
+        if (local) remoteIndex[CHAT_ID] = { ...chat, version: local.prepared.version, dist: local.prepared.distribution };
+      }
+
       if (
         loadGeneration !== indexUrlGeneration
         || currentIndexUrl !== indexUrl
@@ -2975,6 +2983,14 @@ function createSubappManager(options = {}) {
     });
   }
 
+  async function newestVerifiedChat(entry, version) {
+    for (const prepared of newerPreparedChatReleases(entry, version)) {
+      const config = await verifyPreparedBlocklyChat(entry, prepared);
+      if (config) return { config, prepared };
+    }
+    return null;
+  }
+
   async function verifyPreparedBlocklyChat(entry, prepared) {
     if (prepared.installMode !== 'portable') return null;
     const state = readInstalledState(rootDir, entry, prepared);
@@ -3028,10 +3044,7 @@ function createSubappManager(options = {}) {
     let next = null;
     if (regularInstall && !background) {
       try {
-        for (const prepared of newerPreparedChatReleases(entry, installed.installedVersion)) {
-          next = await verifyPreparedBlocklyChat(entry, prepared);
-          if (next) break;
-        }
+        next = (await newestVerifiedChat(entry, installed.installedVersion))?.config;
       } catch (error) {
         console.warn('[subapp-manager] prepared Chat update deferred:', error.message || error);
       }
