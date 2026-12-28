@@ -889,7 +889,7 @@ function registerUpdaterHandlers(mainWindow, readIdentity, setChatBetaAccess, be
     mainWindow.webContents.send('update-status', { status: 'beta-revoked', reason });
   }
 
-  ipcMain.handle('check-for-beta-updates', async (event, manual) => {
+  ipcMain.handle('check-for-beta-updates', async event => {
     if (event.sender !== mainWindow.webContents || getCurrentBuildProduct() !== 'blockly') {
       return { status: 'denied' };
     }
@@ -916,10 +916,6 @@ function registerUpdaterHandlers(mainWindow, readIdentity, setChatBetaAccess, be
       if (result.status !== 'available') return result;
 
       betaUpdate = result;
-      if (manual) {
-        mainWindow.show();
-        mainWindow.focus();
-      }
       return { status: 'available', version: result.info.version };
     } catch (error) {
       if (revision !== betaRevision) return { status: 'disabled' };

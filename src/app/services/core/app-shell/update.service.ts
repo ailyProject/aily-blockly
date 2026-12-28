@@ -180,7 +180,7 @@ export class UpdateService {
 
     setTimeout(async () => {
       if (this.betaEnabled) {
-        const status = await this.checkBetaUpdates(false);
+        const { status } = await this.checkBetaUpdates(false);
         if (status === 'available' || status === 'busy') return;
       }
       this.checkForUpdates(false);
@@ -212,8 +212,8 @@ export class UpdateService {
       || ['checking', 'downloading', 'downloaded', 'preparing-install'].includes(this.updateStatus.value);
   }
 
-  async checkBetaUpdates(manual: boolean): Promise<string> {
-    if (this.updateBusy) return 'busy';
+  async checkBetaUpdates(fromSettings: boolean): Promise<{ status: string; version?: string }> {
+    if (this.updateBusy) return { status: 'busy' };
 
     const check = Symbol();
     this.betaCheck = check;
@@ -222,25 +222,37 @@ export class UpdateService {
         await this.authService.initializeAuth('identity');
       }
 
-      if (this.betaCheck !== check) return 'disabled';
-      const result = await window['updater'].checkForBetaUpdates(manual);
-      if (!this.betaEnabled || result.status === 'disabled') return 'disabled';
+      if (this.betaCheck !== check) return { status: 'disabled' };
+      const result = await window['updater'].checkForBetaUpdates();
+      if (!this.betaEnabled || result.status === 'disabled') return { status: 'disabled' };
 
       if (result.status === 'available') {
-        if (this.betaCheck !== check) return 'disabled';
+        if (this.betaCheck !== check) return { status: 'disabled' };
         const info = { version: result.version, beta: true };
+        this.activeUpdateInfo.next(info);
         this.updateStatus.next('available');
-        this.openUpdateDialog(info);
+        if (!fromSettings) this.openUpdateDialog();
       } else if (this.activeUpdateInfo.value?.beta) {
         this.activeUpdateInfo.next(null);
         this.updateStatus.next('');
       }
-      return result.status;
+      return result;
     } catch {
-      return 'error';
+      return { status: 'error' };
     } finally {
       if (this.betaCheck === check) this.betaCheck = null;
     }
+  }
+
+  startBetaUpdate(version: string): string {
+    if (this.updateBusy) return 'busy';
+
+    const info = this.activeUpdateInfo.value;
+    if (!this.betaEnabled || !info?.beta || info.version !== version) return 'disabled';
+
+    this.downloadUpdate();
+    this.openUpdateDialog();
+    return 'started';
   }
 
   async rollbackToStable(): Promise<string> {

@@ -167,6 +167,9 @@ export class UiService {
         } else if (message.data?.action === 'check-beta-updates') {
           const { UpdateService } = await import('./update.service');
           data = await this.injector.get(UpdateService).checkBetaUpdates(true);
+        } else if (message.data?.action === 'start-beta-update') {
+          const { UpdateService } = await import('./update.service');
+          data = this.injector.get(UpdateService).startBetaUpdate(message.data.version);
         } else if (message.data?.action === 'rollback-to-stable') {
           const { UpdateService } = await import('./update.service');
           data = await this.injector.get(UpdateService).rollbackToStable();

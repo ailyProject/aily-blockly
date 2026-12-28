@@ -181,12 +181,17 @@ export class SettingsComponent implements OnDestroy {
     const revision = ++this.betaRevision;
     this.betaChecking = true;
     try {
-      const status = await window['iWindow'].send({
+      const { status, version } = await window['iWindow'].send({
         to: 'main',
         data: { action: 'check-beta-updates' },
         timeout: 30_000,
       });
-      if (revision !== this.betaRevision || !this.configData.blockly.betaUpdates || status === 'available' || status === 'disabled') return;
+      if (this.destroyed || revision !== this.betaRevision || !this.configData.blockly.betaUpdates || status === 'disabled') return;
+
+      if (status === 'available') {
+        this.offerBetaUpdate(version);
+        return;
+      }
 
       const messages = {
         login: 'BETA_LOGIN',
@@ -202,6 +207,28 @@ export class SettingsComponent implements OnDestroy {
       if (revision === this.betaRevision) this.betaChecking = false;
       if (!this.destroyed) this.cdr.markForCheck();
     }
+  }
+
+  private offerBetaUpdate(version: string) {
+    const t = (key: string) => this.translateService.instant('UPDATE_DIALOG.' + key, { version });
+    this.modal.confirm({
+      nzClassName: 'subapp-service-confirm-modal',
+      nzCentered: true,
+      nzTitle: t('TITLE_NEW_VERSION'),
+      nzContent: t('BETA_CONFIRM'),
+      nzOkText: t('UPDATE_NOW'),
+      nzCancelText: t('REMIND_LATER'),
+      nzMaskClosable: false,
+      nzOnOk: async () => {
+        const status = await window['iWindow'].send({
+          to: 'main',
+          data: { action: 'start-beta-update', version },
+        });
+
+        if (status === 'started') this.uiService.closeWindow();
+        else this.message.error(t(status === 'busy' ? 'BETA_BUSY' : 'BETA_ERROR'));
+      },
+    });
   }
 
   offerStableRollback() {

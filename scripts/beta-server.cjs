@@ -6,23 +6,17 @@ const path = require('node:path');
 const { pipeline } = require('node:stream/promises');
 const { regions } = require('../electron/config/config.json');
 
-const home = path.join(os.homedir(), '.aily-blockly', 'beta');
+const home = process.env.AILY_BETA_HOME || path.join(os.homedir(), '.aily-blockly', 'beta');
 const releases = path.join(home, 'releases');
-const whitelist = path.join(home, 'whitelist.txt');
 const key = randomBytes(32);
-const tickets = new Map();
-
-function allowed(email) {
-  return fs.readFileSync(whitelist, 'utf8').split(/\r?\n/)
-    .some(line => line.trim().toLowerCase() === email);
-}
+const tickets = new Set();
 
 async function authorize(req, res) {
   const { authorization, 'x-aily-email': address, 'x-aily-region': region } = req.headers;
   if (!authorization?.startsWith('Bearer ') || !address) return res.writeHead(401).end();
 
   const email = decodeURIComponent(address).trim().toLowerCase();
-  if (!email || !allowed(email)) return res.writeHead(403).end();
+  if (!email) return res.writeHead(401).end();
 
   const api = regions[region === 'eu' ? 'eu' : 'cn'].api_server;
   const response = await fetch(api + '/api/v1/auth/me', {
@@ -38,12 +32,14 @@ async function authorize(req, res) {
     return res.writeHead(401).end();
   }
 
-  // The operator may have removed this account during the profile request.
-  if (!allowed(email)) return res.writeHead(403).end();
+  const permissions = profile.data.permissions;
+  if (!Array.isArray(permissions) || !permissions.includes('feature-preview:access')) {
+    return res.writeHead(403).end();
+  }
 
   // Only the short-lived ticket reaches electron-updater.
   const ticket = randomBytes(32).toString('hex');
-  tickets.set(ticket, email);
+  tickets.add(ticket);
   setTimeout(() => tickets.delete(ticket), 60_000).unref();
   res.end(ticket);
 }
@@ -58,8 +54,8 @@ async function handle(req, res) {
 
   if (req.method === 'POST' && req.url === '/authorize') return authorize(req, res);
 
-  const email = tickets.get(req.headers.authorization?.slice(7));
-  if (!email || !allowed(email)) return res.writeHead(403).end();
+  const auth = req.headers.authorization;
+  if (!auth?.startsWith('Bearer ') || !tickets.has(auth.slice(7))) return res.writeHead(403).end();
 
   const match = /^\/(cn|global)\/([\w.+-]+)(?:\?.*)?$/.exec(req.url);
   if (req.method !== 'GET' || !match) return res.writeHead(404).end();
@@ -86,10 +82,8 @@ http.createServer((req, res) => {
   });
 }).listen(4876, '127.0.0.1', () => {
   fs.mkdirSync(releases, { recursive: true, mode: 0o700 });
-  fs.appendFileSync(whitelist, '', { mode: 0o600 });
   fs.writeFileSync(path.join(home, 'service.key'), key, { mode: 0o600 });
 
   console.log('Blockly Beta listening on http://127.0.0.1:4876');
-  console.log('Whitelist:', whitelist);
   console.log('Releases:', releases);
 });

@@ -643,7 +643,7 @@
         "ROLLBACK_ERROR": "无法获取可用的正式版，请稍后重试。",
         "BETA_CONFIRM": "检查到 Beta 版本，是否更新？",
         "BETA_LOGIN": "请先登录绑定邮箱的账号",
-        "BETA_DENIED": "当前账号不在 Beta 白名单中",
+        "BETA_DENIED": "当前账号没有 Beta 更新权限",
         "BETA_CURRENT": "暂无可用的 Beta 更新",
         "BETA_BUSY": "正在处理其他更新，请稍后再试",
         "BETA_PACKAGED": "发现 Beta 版本，请使用已安装的 Blockly 进行更新",

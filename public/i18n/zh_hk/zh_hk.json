@@ -596,7 +596,7 @@
         "ROLLBACK_ERROR": "無法取得可用的正式版，請稍後再試。",
         "BETA_CONFIRM": "偵測到 Beta 版本，是否更新？",
         "BETA_LOGIN": "請先登入已綁定電郵的帳戶",
-        "BETA_DENIED": "目前帳戶不在 Beta 白名單中",
+        "BETA_DENIED": "目前帳戶沒有 Beta 更新權限",
         "BETA_CURRENT": "暫無可用的 Beta 更新",
         "BETA_BUSY": "正在處理其他更新，請稍後再試",
         "BETA_PACKAGED": "找到 Beta 版本，請使用已安裝的 Blockly 進行更新",

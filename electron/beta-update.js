@@ -11,7 +11,8 @@ async function authorize(readIdentity, signal) {
   if (!email || !token) return { status: 'login' };
 
   // Verify the local service before sending credentials to a loopback port.
-  const key = await fs.readFile(path.join(os.homedir(), '.aily-blockly', 'beta', 'service.key'));
+  const home = process.env.AILY_BETA_HOME || path.join(os.homedir(), '.aily-blockly', 'beta');
+  const key = await fs.readFile(path.join(home, 'service.key'));
   const nonce = randomBytes(16).toString('hex');
   const proof = await fetch(origin + '/challenge/' + nonce, { signal, redirect: 'error' });
   if (await proof.text() !== createHmac('sha256', key).update(nonce).digest('hex')) {
