@@ -1127,6 +1127,7 @@ export class BlocklyLiveOperationBridgeService {
       const path = registered ?? requested;
       const buildPreparation = {
         dependenciesPreparing: this.projectService.isProjectDependencyPreparationInProgress(path),
+        preferredCompileBackend: this.projectService.getPreferredCompileBackend(),
         compileBackend: this.projectService.isCloudBuild(path) ? 'cloud' : 'local',
       };
       if (isCoder) {
@@ -1134,11 +1135,12 @@ export class BlocklyLiveOperationBridgeService {
         const ready = opened && this.coderRuntime.getSession(path).editorReady;
         return { ok: opened, operation: payload.operation, project: path, state: ready ? 'loaded' : opened ? 'loading' : 'default', ready, ...buildPreparation };
       }
-        preferredCompileBackend: this.projectService.getPreferredCompileBackend(),
       return {
         ok: true,
         operation: 'project_load_status',
         ...this.projectService.getBlocklyProjectLoadStatus(payload.path || undefined),
+        ...(path === this.projectService.currentProjectPath && this.blocklyEditor?.activePageId
+          ? { activePageId: this.blocklyEditor.activePageId() } : {}),
         ...buildPreparation,
       };
     }
@@ -1146,8 +1148,6 @@ export class BlocklyLiveOperationBridgeService {
       return this.executeAppInfo(payload.params?.['connectionOnly'] === true);
     }
     if (payload.operation === 'search_boards_libraries') {
-        ...(path === this.projectService.currentProjectPath && this.blocklyEditor?.activePageId
-          ? { activePageId: this.blocklyEditor.activePageId() } : {}),
       return this.executeSearchBoardsLibraries(payload.params || {});
     }
     if (payload.operation === 'project_create') {
@@ -1528,13 +1528,6 @@ export class BlocklyLiveOperationBridgeService {
         const params = payload.params || {};
         const request = (params['requestId'] !== undefined || params['expiresAt'] !== undefined)
           ? { requestId: params['requestId'], expiresAt: params['expiresAt'] } : undefined;
-        const result = await this.projectService.beginLibraryMutation(params['packages'], params['savedHashes'], params['removedPackages'], request);
-        return { ok: true, operation: payload.operation, project: currentProject, ...result };
-      }
-      case 'library_runtime_sync':
-        // The native rebuild owns its workspace edit lease. Discovery and
-        // dependency waits must leave the existing canvas interactive.
-        return this.executeLibraryRuntimeSync(payload.params || {});
         if (params['localSource'] !== undefined) {
           const names = params['packages'];
           try {
@@ -1546,6 +1539,13 @@ export class BlocklyLiveOperationBridgeService {
               code: error?.code || 'LIBRARY_LOCAL_SOURCE_INVALID', message: String(error?.message || error) };
           }
         }
+        const result = await this.projectService.beginLibraryMutation(params['packages'], params['savedHashes'], params['removedPackages'], request);
+        return { ok: true, operation: payload.operation, project: currentProject, ...result };
+      }
+      case 'library_runtime_sync':
+        // The native rebuild owns its workspace edit lease. Discovery and
+        // dependency waits must leave the existing canvas interactive.
+        return this.executeLibraryRuntimeSync(payload.params || {});
       case 'project_abi_check':
         return this.executeProjectAbiCheck();
       case 'project_build':
@@ -1706,6 +1706,7 @@ export class BlocklyLiveOperationBridgeService {
         platform: window['platform']?.type || null,
         versions: (window['electronAPI'] as any)?.versions?.() || null,
         absProtocol: ABS_LIVE_PROTOCOL,
+        preferredCompileBackend: this.projectService.getPreferredCompileBackend(),
         compileBackend: this.projectService.isCloudBuild() ? 'cloud' : 'local',
       },
     };
@@ -1713,7 +1714,6 @@ export class BlocklyLiveOperationBridgeService {
 
   private async readAilyToolStatus(name: string, api: any): Promise<Record<string, any>> {
     if (!api?.status) {
-        preferredCompileBackend: this.projectService.getPreferredCompileBackend(),
       return {
         name,
         installed: false,
