@@ -20,6 +20,8 @@ const { downloadFileWithProgress, fault, duration } = require('./subapp-download
 const { CHAT_ID, CHAT_PACKAGE, chatCompatibilityError, supportsChatStartup,
   verifyBlocklyChatArtifact, verifyBlocklyChatRuntime } = require('./blockly-chat-compatibility');
 
+// Host permissions must never come from JSON supplied by a catalog.
+const BETA_HOST = Symbol('betaHost');
 const STABLE_INSTALL = Symbol('stableInstall');
 const INDEX_CACHE_FILE = 'subapp-index.json';
 const INDEX_CACHE_META_FILE = 'subapp-index.meta.json';
@@ -190,7 +192,12 @@ function validateDistribution(value, id) {
   return { tarball, integrity };
 }
 
-function validateIndex(rawIndex) {
+function acceptsRelease(version, betaHost) {
+  const tag = semver.prerelease(version)?.[0];
+  return tag === undefined || (betaHost === true && tag === 'beta');
+}
+
+function validateIndex(rawIndex, betaHost = false, local = false) {
   if (!isObject(rawIndex)) {
     throw new Error('Subapp index must be a JSON object');
   }
@@ -204,6 +211,10 @@ function validateIndex(rawIndex) {
     if (!isObject(rawEntry)) throw new Error(`Invalid subapp entry: ${indexId}`);
     const id = validateId(rawEntry.id || indexId);
     if (id !== indexId) throw new Error(`Subapp index key does not match id: ${indexId}`);
+    const version = validateVersion(rawEntry.version);
+    const linked = local && rawIndex.dev && ['dev', 'next'].includes(semver.prerelease(version)?.[0]);
+    if (!linked && !acceptsRelease(version, betaHost)) continue;
+
     const namespace = requireText(rawEntry.namespace, `${id} namespace`);
     const titleKey = requireText(rawEntry.titleKey, `${id} titleKey`);
     const app = isObject(rawEntry.app) ? rawEntry.app : {};
@@ -225,7 +236,8 @@ function validateIndex(rawIndex) {
       titleKey,
       namespace,
       package: validatePackageName(rawEntry.package),
-      version: validateVersion(rawEntry.version),
+      version,
+      ...(betaHost ? { [BETA_HOST]: true } : {}),
       app: {
         ...app,
         name: typeof app.name === 'string' && app.name.trim() ? app.name.trim() : titleKey,
@@ -749,10 +761,15 @@ function resolveInstalledPackagePath(rootDir, entry) {
   if (fs.lstatSync(legacyPath, { throwIfNoEntry: false })?.isSymbolicLink()) {
     return { packagePath: legacyPath, development: true, source: 'development' };
   }
+  const betaHost = entry[BETA_HOST] ?? defaultManager?.betaHost;
   let selectionError;
   let selection = null;
   try {
     selection = versions.readSelection(rootDir, entry, prepared => {
+      if (!prepared.development && !prepared.localNext && !acceptsRelease(prepared.version, betaHost)) {
+        // Let the version store try the previous selection without changing it.
+        throw new Error('Selected subapp is outside the host release channel');
+      }
       const manifest = readJson(path.join(prepared.packagePath, 'package.json'));
       const runnable = resolveRunnablePackage(prepared.packagePath, entry.id, manifest);
       if (!hasRunnableEntries(runnable)) {
@@ -770,6 +787,9 @@ function resolveInstalledPackagePath(rootDir, entry) {
     try {
       const legacy = readJson(path.join(legacyPath, 'package.json'));
       const legacyVersion = legacy.name === entry.package && semver.valid(legacy.version) ? legacy.version : null;
+      if (!acceptsRelease(legacyVersion, betaHost)) {
+        return selection || { packagePath: legacyPath, disabled: true };
+      }
       if (!selection || (legacyVersion && semver.gt(legacyVersion, selection.version))) {
         return { packagePath: legacyPath, source: 'legacy-npm', selectionError };
       }
@@ -1024,6 +1044,7 @@ function readBundledCoderFallback(options = {}) {
     throw new Error('Invalid bundled aily Coder Editor manifest');
   }
   const entry = validateIndex({ [BUNDLED_CODER_ID]: manifest.entry })[BUNDLED_CODER_ID];
+  if (!entry) return null;
   parseIntegrity(manifest.integrity);
   return { entry, tarballPath, integrity: manifest.integrity };
 }
@@ -1281,7 +1302,7 @@ async function resolvePackageDistribution(entry, npmRunner, options = {}) {
   return validateDistribution(dist, entry.id);
 }
 
-async function fetchRemoteIndex(indexUrl, fetchImpl = globalThis.fetch) {
+async function fetchRemoteIndex(indexUrl, fetchImpl = globalThis.fetch, betaHost = false) {
   if (typeof fetchImpl !== 'function') throw new Error('Fetch API is not available');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15000);
@@ -1295,7 +1316,7 @@ async function fetchRemoteIndex(indexUrl, fetchImpl = globalThis.fetch) {
     if (Buffer.byteLength(text, 'utf8') > MAX_INDEX_BYTES) {
       throw new Error('Subapp index is too large');
     }
-    return validateIndex(JSON.parse(text));
+    return validateIndex(JSON.parse(text), betaHost);
   } finally {
     clearTimeout(timer);
   }
@@ -1357,7 +1378,7 @@ function writeIndexCache(rootDir, index, indexUrl) {
   fs.renameSync(metaTempPath, metaPath);
 }
 
-function readIndexCache(rootDir, indexUrl) {
+function readIndexCache(rootDir, indexUrl, betaHost) {
   const cachePath = path.join(rootDir, INDEX_CACHE_FILE);
   const metaPath = path.join(rootDir, INDEX_CACHE_META_FILE);
   if (fs.existsSync(metaPath)) {
@@ -1366,14 +1387,14 @@ function readIndexCache(rootDir, indexUrl) {
       return null;
     }
   }
-  return fs.existsSync(cachePath) ? validateIndex(readJson(cachePath)) : null;
+  return fs.existsSync(cachePath) ? validateIndex(readJson(cachePath), betaHost) : null;
 }
 
-function readDevelopmentIndexCache(rootDir) {
+function readDevelopmentIndexCache(rootDir, betaHost) {
   const cachePath = path.join(rootDir, INDEX_CACHE_FILE);
   if (!fs.existsSync(cachePath)) return null;
   const rawIndex = readJson(cachePath);
-  return rawIndex?.dev === true ? validateIndex(rawIndex) : null;
+  return rawIndex?.dev === true ? validateIndex(rawIndex, betaHost, true) : null;
 }
 
 function mergeDevelopmentLinkedEntries(rootDir, remoteIndex, developmentIndex) {
@@ -1617,6 +1638,10 @@ function readPreparedVersion(rootDir, entry) {
 }
 
 async function prepareVersionPackage(rootDir, entry, npmRunner, options = {}) {
+  if (!acceptsRelease(entry.version, options.betaHost)) {
+    throw fault('SUBAPP_RELEASE_NOT_ALLOWED', 'Subapp version is outside the host release channel');
+  }
+
   const key = operationKey(rootDir, entry.id);
   if (pendingUninstalls.has(key)) throw fault('SUBAPP_UNINSTALLING', `Subapp uninstall is in progress: ${entry.id}`);
   const controller = new AbortController();
@@ -2466,6 +2491,10 @@ async function renamePackagePathWithForceClose(src, dest, entry, options = {}) {
 }
 
 async function activateStagedSubappUpdate(rootDir, updateRootDir, entry, npmRunner, options = {}) {
+  if (!acceptsRelease(entry.version, options.betaHost)) {
+    throw fault('SUBAPP_RELEASE_NOT_ALLOWED', 'Subapp version is outside the host release channel');
+  }
+
   let prepared = readPreparedVersion(rootDir, entry);
   if (!prepared) {
     const record = readUpdateRecord(updateRootDir, entry);
@@ -2609,7 +2638,7 @@ function createSubappManager(options = {}) {
     let cacheError = null;
     let localIndex = null;
     try {
-      localIndex = readDevelopmentIndexCache(rootDir);
+      localIndex = readDevelopmentIndexCache(rootDir, options.betaHost);
     } catch (error) {
       cacheError = error;
     }
@@ -2627,7 +2656,7 @@ function createSubappManager(options = {}) {
 
     if (strategy !== 'network-first') {
       try {
-        const cached = readIndexCache(rootDir, indexUrl);
+        const cached = readIndexCache(rootDir, indexUrl, options.betaHost);
         if (cached) {
           currentIndex = cached;
           currentMeta = {
@@ -2648,7 +2677,7 @@ function createSubappManager(options = {}) {
 
     const request = ++catalogRequest;
     try {
-      const stableIndex = await fetchRemoteIndex(indexUrl, options.fetchImpl);
+      const stableIndex = await fetchRemoteIndex(indexUrl, options.fetchImpl, options.betaHost);
       const registry = process.env.AILY_NPM_REGISTRY;
       const remoteIndex = options.betaHost && registry && !stableIndex.dev
         ? await withBetaReleases(stableIndex, registry, options.fetchImpl)
@@ -2667,7 +2696,10 @@ function createSubappManager(options = {}) {
         : remoteIndex;
       if (localIndex?.dev !== true) {
         // This cache is shared with stable Blockly and Coder.
-        writeIndexCache(rootDir, stableIndex, indexUrl);
+        const shared = options.betaHost
+          ? Object.fromEntries(Object.entries(stableIndex).filter(([id, item]) => id === 'dev' || acceptsRelease(item.version)))
+          : stableIndex;
+        writeIndexCache(rootDir, shared, indexUrl);
       }
       appliedCatalogRequest = request;
       currentIndex = index;
@@ -2696,7 +2728,7 @@ function createSubappManager(options = {}) {
 
       let cached = null;
       try {
-        cached = readIndexCache(rootDir, indexUrl);
+        cached = readIndexCache(rootDir, indexUrl, options.betaHost);
       } catch (readError) {
         cacheError = readError;
       }
@@ -2729,6 +2761,8 @@ function createSubappManager(options = {}) {
       if (options.betaHost && item.id === CHAT_ID) item.betaHost = true;
       const runningConfig = options.getRunningSubappConfig?.(item.id);
       if (!runningConfig
+        || (runningConfig.env?.AILY_SUBAPP_SOURCE !== 'development'
+          && runningConfig.version !== item.installedVersion && !acceptsRelease(runningConfig.version, options.betaHost))
         || (runningConfig.catalogId && runningConfig.catalogId !== item.id)
         || (runningConfig.id && runningConfig.id !== item.toolId)
         || (runningConfig.packageName && runningConfig.packageName !== item.packageName)) continue;
@@ -2907,8 +2941,7 @@ function createSubappManager(options = {}) {
   // release that isn't on disk yet. Both hosts consider ready releases newest first.
   function newerPreparedChatReleases(entry, installedVersion) {
     return versions.listPreparedReleases(rootDir, entry).filter(prepared => {
-      const tag = semver.prerelease(prepared.version)?.[0];
-      return prepared.distribution && (tag === undefined || (options.betaHost && tag === 'beta'))
+      return prepared.distribution && acceptsRelease(prepared.version, options.betaHost)
         && hasUpdate(installedVersion, prepared.version)
         && (prepared.version !== entry.version || !entry.dist || prepared.integrity === entry.dist.integrity);
     });
@@ -2935,7 +2968,8 @@ function createSubappManager(options = {}) {
 
   async function prepareBlocklyChat(entry, installed, ordinaryCatalog, meta, background = false) {
     const eligible = candidate => candidate?.id === CHAT_ID && candidate.app?.enabled !== false
-      && candidate.package === CHAT_PACKAGE;
+      && candidate.package === CHAT_PACKAGE && (installed.development || installed.localNext
+        || acceptsRelease(candidate.version, options.betaHost));
     if (!eligible(entry) || installed.uninstalling) throw chatCompatibilityError();
     const check = async (state, compatibilityOverride = false) => {
       if (!state?.config) return null;
@@ -3012,10 +3046,10 @@ function createSubappManager(options = {}) {
     let selected = current;
     let selectedIntegrity = installed.integrity;
     try {
-      const cachedEntry = validateIndex({ [CHAT_ID]: readJson(cachedEntryPath) })[CHAT_ID];
+      const cachedEntry = validateIndex({ [CHAT_ID]: readJson(cachedEntryPath) }, options.betaHost)[CHAT_ID];
       // A private replacement may supersede only the same shared artifact
       // that it was verified against. Do not override a later installation.
-      const replacesCurrent = current && cachedEntry.version === current.version
+      const replacesCurrent = current && cachedEntry?.version === current.version
         && isDeepStrictEqual(cachedEntry.compatibilityPredecessor, predecessor)
         && (!entry.dist || entry.dist.integrity !== installed.integrity);
       if (eligible(cachedEntry) && cachedEntry.dist && (!current || replacesCurrent)) {
@@ -3053,7 +3087,7 @@ function createSubappManager(options = {}) {
     }
     if (next) return { current: next };
     if (background) return null;
-    const catalog = await fetchRemoteIndex(indexUrl, options.fetchImpl);
+    const catalog = await fetchRemoteIndex(indexUrl, options.fetchImpl, options.betaHost);
     const target = catalog[CHAT_ID];
     if (!eligible(target) || catalog.dev === true || indexUrl !== resolveIndexUrl()) throw chatCompatibilityError();
     return { current: await prepareReplacement(target, await resolveDistribution(target)) };
@@ -3170,7 +3204,8 @@ function createSubappManager(options = {}) {
         const { current, next } = compatibleChat;
         // A previously verified runtime stays pinned as the catalog moves. The
         // renderer still checks its live evidence before attaching.
-        if (runningConfig?.blocklyChatFingerprint) return snapshot(runningConfig);
+        if (runningConfig?.blocklyChatFingerprint && (runningConfig.blocklyChatFingerprint.development
+          || acceptsRelease(runningConfig.version, options.betaHost))) return snapshot(runningConfig);
         if (!currentChatCatalog(meta) || !sameChatInstall(chatInstall, installed)) {
           return prepareLaunch(payload, signal);
         }
@@ -3508,6 +3543,7 @@ function createSubappManager(options = {}) {
 
   return {
     rootDir,
+    betaHost: options.betaHost === true,
     get indexUrl() {
       return resolveIndexUrl();
     },
