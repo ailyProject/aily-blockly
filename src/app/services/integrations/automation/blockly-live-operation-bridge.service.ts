@@ -471,7 +471,7 @@ export class BlocklyLiveOperationBridgeService {
             };
           }
           return this.executeAdmittedOperation({ ...payload, path: project, params });
-        }, fromRequestId);
+        }, fromRequestId, params['preprocess_only'] === true ? 'preprocess' : 'compile');
       } catch (error) {
         return { ok: false, operation: payload.operation, project, code: (error as any)?.code, buildOutcome: 'not-started',
           message: error instanceof Error ? error.message : String(error) };

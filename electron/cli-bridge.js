@@ -86,6 +86,9 @@ function startCliBridge({ handleCommand, getStatus, quitApplication, logger = co
     });
   };
 
+  // Only an incomplete HTTP body is proof that this particular transmission
+  // never reached handleCommand. Socket loss after 'end' proves nothing.
+  const incompleteBuilds = new Map();
   const server = http.createServer((req, res) => {
     const sendJson = (statusCode, obj) => {
       if (res.destroyed || res.writableEnded) return;
@@ -117,6 +120,17 @@ function startCliBridge({ handleCommand, getStatus, quitApplication, logger = co
     const chunks = [];
     let size = 0;
     let aborted = false;
+    const transfer = req.headers['x-aily-build-transfer'];
+    const declared = Number(req.headers['content-length']);
+    if (typeof transfer === 'string' && /^[a-f0-9]{64}$/.test(transfer)
+      && Number.isSafeInteger(declared) && declared > 0 && declared <= 1024 * 1024) {
+      req.once('aborted', () => {
+        if (aborted || req.complete || size >= declared) return;
+        aborted = true;
+        if (incompleteBuilds.size >= 128) incompleteBuilds.delete(incompleteBuilds.keys().next().value);
+        incompleteBuilds.set(transfer, Date.now() + 30000);
+      });
+    }
     req.on('data', (chunk) => {
       size += chunk.length;
       if (size > 1024 * 1024) {
@@ -192,6 +206,22 @@ function startCliBridge({ handleCommand, getStatus, quitApplication, logger = co
         .then(() => handleCommand(action, payload, connection.signal))
         .then((result) => {
           const out = result || { ok: false, message: 'No result' };
+          // Ordinary status lookup still runs first. Bind the one-shot proof
+          // to this bridge, project, original request and unpredictable attempt.
+          const nonce = req.headers['x-aily-build-observe'];
+          const id = payload.params?.buildRequest?.requestId;
+          if (action === 'blockly-live-operation' && payload.operation === 'project_build_status'
+            && typeof nonce === 'string' && /^[a-f0-9-]{36}$/.test(nonce)
+            && typeof id === 'string' && typeof payload.path === 'string') {
+            const key = crypto.createHash('sha256').update(JSON.stringify([token, payload.path, id, nonce])).digest('hex');
+            const expires = incompleteBuilds.get(key);
+            incompleteBuilds.delete(key);
+            if (expires > Date.now() && out.ok === true && out.buildReceipt?.version === 1
+              && out.buildReceipt.requestId === id && out.buildReceipt.state === 'unknown' && !out.result) {
+              sendJson(200, { ...out, incompleteBuildTransfer: nonce });
+              return;
+            }
+          }
           sendJson(out.ok ? 200 : 400, out);
         })
         .catch((err) => {

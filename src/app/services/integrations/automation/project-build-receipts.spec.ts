@@ -209,3 +209,39 @@ describe('project build receipt store', () => {
     });
   }
 });
+
+describe('restarting a host without a native compile index', () => {
+  const key = 'aily.compile.completions.v1';
+  const project = '/isolated-project';
+  const request = { version: 1 as const, requestId: 'compiler-result', waitMs: 200 };
+  const result = { ok: true, project, operation: 'project_build', result: { state: 'done' },
+    buildProvenance: { version: 1, buildRequestId: request.requestId, sourceSha256: 'a'.repeat(64) },
+    buildLog: { version: 1, project, requestId: request.requestId, path: '/isolated-project/log', complete: true } };
+  let saved: string | null;
+  beforeEach(() => { saved = localStorage.getItem(key); localStorage.removeItem(key); });
+  afterEach(() => { if (saved == null) localStorage.removeItem(key); else localStorage.setItem(key, saved); });
+
+  it('recovers a matching completion without a new compile or artifact authorization', async () => {
+    await new ProjectBuildReceipts().start(project, request, 'compile', async () => result, undefined, 'compile');
+    const next = new ProjectBuildReceipts(undefined, undefined, readNativeBuildReceipt);
+    expect((await next.status(project, request)).result?.['ok']).toBeTrue();
+    expect((await next.status('/other', request)).buildReceipt.state).toBe('unknown');
+    expect((await next.status(project, { ...request, requestId: 'new' })).buildReceipt.state).toBe('unknown');
+    const run = jasmine.createSpy('compile');
+    const recovered = await next.start(project, request, 'compile', run);
+    expect(run).not.toHaveBeenCalled();
+    expect(recovered.result?.['buildInput']).toBeUndefined();
+    expect(recovered.result?.['buildCompletion'].success).toBeTrue();
+    localStorage.setItem(key, '{broken');
+    expect((await next.status(project, request)).buildReceipt.state).toBe('unknown');
+  });
+
+  it('rejects incomplete, mismatched and non-compilation outcomes', async () => {
+    for (const patch of [{ buildOutcome: 'unknown' }, { buildOutcome: 'cancelled' },
+      { buildLog: { ...result.buildLog, complete: false } }, { buildProvenance: { ...result.buildProvenance, buildRequestId: 'other' } }]) {
+      await new ProjectBuildReceipts().start(project, request, 'compile', async () => ({ ...result, ...patch }), undefined, 'compile');
+    }
+    await new ProjectBuildReceipts().start(project, request, 'preprocess', async () => result, undefined, 'preprocess');
+    expect(localStorage.getItem(key)).toBeNull();
+  });
+});
