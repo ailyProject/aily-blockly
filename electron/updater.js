@@ -2,6 +2,7 @@
 const fs = require("fs");
 const path = require("path");
 const { app, BrowserWindow, ipcMain, dialog, screen, shell } = require("electron");
+const { checkBetaUpdate, authorizeBetaDownload } = require('./beta-update');
 const { normalizeBuildProduct } = require('./build-product');
 // 添加autoUpdater引入
 const { autoUpdater, CancellationToken } = require('electron-updater');
@@ -695,6 +696,7 @@ async function downloadWithCurrentProvider(mirror, options = {}) {
   cancellationToken = new CancellationToken();
   activeDownloadAttempt = {
     mirror,
+    beta: !!options.beta,
     cancelReason: null,
     cancellationToken,
     requests: new Set(),
@@ -707,6 +709,13 @@ async function downloadWithCurrentProvider(mirror, options = {}) {
     urls: getResolvedDownloadUrls(autoUpdater.updateInfoAndProvider),
   });
   try {
+    if (options.beta) {
+      const controller = new AbortController();
+      cancellationToken.onCancel(() => controller.abort());
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
+      await authorizeBetaDownload(options.beta, options.readIdentity, signal);
+    }
+
     return await autoUpdater.downloadUpdate(cancellationToken);
   } catch (error) {
     const reason = activeDownloadAttempt && activeDownloadAttempt.cancelReason
@@ -821,7 +830,34 @@ function cancelActiveDownload() {
 }
 
 // 添加自动更新处理函数
-function registerUpdaterHandlers(mainWindow) {
+function registerUpdaterHandlers(mainWindow, readIdentity) {
+  let betaUpdate = null;
+
+  ipcMain.handle('check-for-beta-updates', async (event, manual) => {
+    if (event.sender !== mainWindow.webContents || getCurrentBuildProduct() !== 'blockly') {
+      return { status: 'denied' };
+    }
+
+    const config = loadMergedConfig();
+    if (!config.blockly?.betaUpdates || cancellationToken) return { status: 'busy' };
+
+    betaUpdate = null;
+    try {
+      const result = await checkBetaUpdate(autoUpdater, getCurrentBuildFlavor(config), readIdentity);
+      if (result.status !== 'available') return result;
+      if (!loadMergedConfig().blockly?.betaUpdates) return { status: 'disabled' };
+
+      betaUpdate = result;
+      if (manual) {
+        mainWindow.show();
+        mainWindow.focus();
+      }
+      return { status: 'available', version: result.info.version };
+    } catch (error) {
+      logUpdater('Beta check failed', { code: error.code || error.name });
+      return { status: 'error' };
+    }
+  });
 
   // 强制使用开发环境配置
   // if (process.env.DEV === 'true' || process.env.DEV === true) {
@@ -842,6 +878,8 @@ function registerUpdaterHandlers(mainWindow) {
 
   // 添加IPC处理程序，允许从渲染进程手动检查更新
   ipcMain.handle('check-for-updates', async () => {
+    if (cancellationToken) return null;
+
     const source = await applyUpdateManifestSourceBeforeCheck();
     if (!source) await logDefaultUpdateCheckUrl();
     const result = await autoUpdater.checkForUpdates();
@@ -855,9 +893,27 @@ function registerUpdaterHandlers(mainWindow) {
   });
 
   // 添加IPC处理程序，手动下载更新
-  ipcMain.handle('start-download', async () => {
+  ipcMain.handle('start-download', async (event, betaVersion) => {
     if (!cancellationToken) { // 防止重复下载
       try {
+        if (betaVersion) {
+          if (event.sender !== mainWindow.webContents || betaUpdate?.info.version !== betaVersion
+            || !loadMergedConfig().blockly?.betaUpdates) {
+            throw new Error('Check for Beta updates first');
+          }
+
+          // Keep Beta credentials and installers off the stable mirror path.
+          const previous = autoUpdater.updateInfoAndProvider;
+          autoUpdater.updateInfoAndProvider = { info: betaUpdate.info, provider: betaUpdate.provider };
+          autoUpdater.autoInstallOnAppQuit = false;
+          try {
+            return await downloadWithCurrentProvider(null, { beta: betaUpdate, readIdentity });
+          } finally {
+            autoUpdater.updateInfoAndProvider = previous;
+          }
+        }
+
+        autoUpdater.autoInstallOnAppQuit = true;
         const result = await downloadWithMirrors(mainWindow);
         console.log('Download finished:', result);
         return result;
@@ -943,6 +999,7 @@ function registerUpdaterHandlers(mainWindow) {
   autoUpdater.on('update-downloaded', (info) => {
     mainWindow.webContents.send('update-status', {
       status: 'downloaded',
+      beta: activeDownloadAttempt?.beta === true,
       info: info
     });
   });

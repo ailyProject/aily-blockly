@@ -450,6 +450,7 @@
             "BLOCKLY_THEME": "Blockly主题",
             "BLOCKLY_MINIMAP": "Blockly缩略图",
             "BLOCKLY_SOUNDS": "操作音效",
+            "BETA_UPDATES": "Beta版更新",
       "BLOCKLY_AUTO_SAVE": "自动保存",
       "BLOCKLY_AUTO_SAVE_HINT": "停止编辑 2 秒后保存工程；仅在实际保存成功后显示已保存。",
       "BLOCKLY_SETTINGS_AUTO_SAVE": "Blockly 设置自动保存",
@@ -633,6 +634,13 @@
         "SWITCH_FAILED": "切换开发板失败"
     },
     "UPDATE_DIALOG": {
+        "BETA_CONFIRM": "检查到 Beta 版本，是否更新？",
+        "BETA_LOGIN": "请先登录绑定邮箱的账号",
+        "BETA_DENIED": "当前账号不在 Beta 白名单中",
+        "BETA_CURRENT": "暂无可用的 Beta 更新",
+        "BETA_BUSY": "正在处理其他更新，请稍后再试",
+        "BETA_PACKAGED": "发现 Beta 版本，请使用已安装的 Blockly 进行更新",
+        "BETA_ERROR": "无法检查 Beta 更新，请检查本地服务和网络连接",
         "TITLE": "软件更新",
         "TITLE_READY": "更新已准备就绪",
         "TITLE_NEW_VERSION": "发现新版本 {{version}}",

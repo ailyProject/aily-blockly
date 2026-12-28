@@ -454,6 +454,7 @@
             "BLOCKLY_THEME": "Blockly Theme",
             "BLOCKLY_MINIMAP": "Blockly Minimap",
             "BLOCKLY_SOUNDS": "Interaction sounds",
+            "BETA_UPDATES": "Beta updates",
       "BLOCKLY_AUTO_SAVE": "Auto save",
       "BLOCKLY_AUTO_SAVE_HINT": "Save the project 2 seconds after the last edit. Saved appears only after a successful write.",
       "BLOCKLY_SETTINGS_AUTO_SAVE": "Blockly settings save automatically",
@@ -637,6 +638,13 @@
         "SWITCH_FAILED": "Failed to switch board"
     },
     "UPDATE_DIALOG": {
+        "BETA_CONFIRM": "A beta version is available. Update now?",
+        "BETA_LOGIN": "Sign in with an account that has an email address.",
+        "BETA_DENIED": "This account does not have beta access.",
+        "BETA_CURRENT": "No beta update is available.",
+        "BETA_BUSY": "Another update is in progress. Try again later.",
+        "BETA_PACKAGED": "A beta version is available. Update from the installed Blockly app.",
+        "BETA_ERROR": "Could not check for beta updates. Check the local service and your connection.",
         "TITLE": "Software Update",
         "TITLE_READY": "Update Ready",
         "TITLE_NEW_VERSION": "New Version {{version}} Available",

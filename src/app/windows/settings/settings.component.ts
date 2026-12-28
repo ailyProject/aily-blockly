@@ -171,12 +171,43 @@ export class SettingsComponent implements OnDestroy {
   blocklySaveState: 'idle' | 'saving' | 'saved' | 'error' = 'idle';
   private blocklySaveRevision = 0;
 
-  async saveBlocklyPreference(key: 'renderer' | 'autoSave' | 'minimap' | 'sounds', value: string | boolean) {
+  betaChecking = false;
+
+  async checkBetaUpdates() {
+    if (this.betaChecking) return;
+
+    this.betaChecking = true;
+    try {
+      const status = await window['iWindow'].send({
+        to: 'main',
+        data: { action: 'check-beta-updates' },
+        timeout: 30_000,
+      });
+      if (!this.configData.blockly.betaUpdates || status === 'available') return;
+
+      const messages = {
+        login: 'BETA_LOGIN',
+        denied: 'BETA_DENIED',
+        current: 'BETA_CURRENT',
+        busy: 'BETA_BUSY',
+        packaged: 'BETA_PACKAGED',
+      };
+      this.message.info(this.translateService.instant('UPDATE_DIALOG.' + (messages[status] || 'BETA_ERROR')));
+    } catch {
+      this.message.error(this.translateService.instant('UPDATE_DIALOG.BETA_ERROR'));
+    } finally {
+      this.betaChecking = false;
+      if (!this.destroyed) this.cdr.markForCheck();
+    }
+  }
+
+  async saveBlocklyPreference(key: 'renderer' | 'autoSave' | 'minimap' | 'sounds' | 'betaUpdates', value: string | boolean) {
     const revision = ++this.blocklySaveRevision;
     this.blocklySaveState = 'saving';
     try {
       await this.configService.saveBlocklyPreference(key, value);
       if (revision === this.blocklySaveRevision) this.blocklySaveState = 'saved';
+      if (key === 'betaUpdates' && value && this.configData.blockly.betaUpdates) void this.checkBetaUpdates();
     } catch (error) {
       console.error('Failed to save Blockly preference', error);
       if (revision === this.blocklySaveRevision) this.blocklySaveState = 'error';

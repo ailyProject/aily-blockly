@@ -1,5 +1,6 @@
 import { Injectable, Optional } from '@angular/core';
 import { BehaviorSubject } from 'rxjs';
+import { AuthService } from '@core/auth/public-api';
 import { ElectronService } from '@core/platform/public-api';
 // import { NzMessageService } from 'ng-zorro-antd/message';
 import { NzModalRef, NzModalService } from 'ng-zorro-antd/modal';
@@ -33,6 +34,7 @@ export type ApplicationUpdateStatus =
   | 'error';
 
 export interface ApplicationUpdateInfo {
+  beta?: boolean;
   version: string;
   [key: string]: unknown;
 }
@@ -70,6 +72,7 @@ export class UpdateService {
   // private updateInfo: any = null;
   private ailyBuilderUpdateDialogOpen = false;
   private installTask: Promise<boolean> | null = null;
+  private betaChecking = false;
   private updateDialogRef: NzModalRef | null = null;
 
   constructor(
@@ -83,6 +86,7 @@ export class UpdateService {
     private message: NzMessageService,
     private translate: TranslateService,
     private childAppSafety: ChildAppSafetyService,
+    private authService: AuthService,
     @Optional() private operationFailures?: OperationFailureNoticeService,
   ) { }
 
@@ -144,17 +148,35 @@ export class UpdateService {
           this.updateStatus.next('downloading');
           break;
 
-        case 'downloaded':
-          if (status.info?.version) {
+        case 'downloaded': {
+          if (status.beta && (this.updateStatus.value !== 'downloading'
+            || this.activeUpdateInfo.value?.version !== status.info.version)) break;
+
+          if (status.info?.version && !status.beta) {
             this.activeUpdateInfo.next(status.info);
           }
           this.updateProgress.next(100);
           this.updateStatus.next('downloaded');
+          if (status.beta) void this.prepareAndInstall();
           break;
+        }
       }
     });
-    // 应用启动时检查更新
-    setTimeout(() => {
+
+    this.configService.configReloaded$.subscribe(() => {
+      if (!this.betaEnabled && this.activeUpdateInfo.value?.beta
+        && ['available', 'error'].includes(this.updateStatus.value)) {
+        this.updateDialogRef?.close();
+        this.activeUpdateInfo.next(null);
+        this.updateStatus.next('');
+      }
+    });
+
+    setTimeout(async () => {
+      if (this.betaEnabled) {
+        const status = await this.checkBetaUpdates(false);
+        if (status === 'available' || status === 'busy') return;
+      }
       this.checkForUpdates(false);
     }, 5000);
     setTimeout(() => {
@@ -175,8 +197,45 @@ export class UpdateService {
     this.openUpdateDialog();
   }
 
+  private get betaEnabled(): boolean {
+    return !this.configService.isCoderProduct() && this.configService.data.blockly?.betaUpdates === true;
+  }
+
+  private get updateBusy(): boolean {
+    return this.betaChecking || !!this.updateDialogRef
+      || ['checking', 'downloading', 'downloaded', 'preparing-install'].includes(this.updateStatus.value);
+  }
+
+  async checkBetaUpdates(manual: boolean): Promise<string> {
+    if (this.updateBusy) return 'busy';
+
+    this.betaChecking = true;
+    try {
+      if (this.authService.getAuthInitializationState() === 'checking') {
+        await this.authService.initializeAuth('identity');
+      }
+
+      const result = await window['updater'].checkForBetaUpdates(manual);
+      if (!this.betaEnabled) return 'disabled';
+
+      if (result.status === 'available') {
+        const info = { version: result.version, beta: true };
+        this.updateStatus.next('available');
+        this.openUpdateDialog(info);
+      } else if (this.activeUpdateInfo.value?.beta) {
+        this.activeUpdateInfo.next(null);
+        this.updateStatus.next('');
+      }
+      return result.status;
+    } catch {
+      return 'error';
+    } finally {
+      this.betaChecking = false;
+    }
+  }
+
   checkForUpdates(manual: boolean = false) {
-    if (this.electronService.isElectron) {
+    if (this.electronService.isElectron && !this.updateBusy) {
       window['updater'].checkForUpdates();
       this.checkPackageUpdates(manual);
     }
@@ -186,7 +245,8 @@ export class UpdateService {
     this.updateProgress.next(0);
     this.downloadSourceStatus.next(null);
     this.updateStatus.next('downloading');
-    window['updater'].downloadUpdate();
+    const info = this.activeUpdateInfo.value;
+    window['updater'].downloadUpdate(info?.beta ? info.version : undefined);
   }
 
   cancelDownload() {
@@ -426,6 +486,7 @@ export class UpdateService {
       nzContent: UpdateDialogComponent,
       nzData: {
         mode: mode,
+        beta: info.beta,
         progress: 0,
         version: info.version,
         currentVersion: this.currentVersion,

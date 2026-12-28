@@ -350,7 +350,7 @@ export class ConfigService {
     ipcRenderer.on('setting-changed', (_event: unknown, message: any) => {
       if (message?.action === 'blockly-preference-changed') {
         const { key, value } = message.data || {};
-        if (['renderer', 'autoSave', 'minimap', 'sounds'].includes(key)) {
+        if (['renderer', 'autoSave', 'minimap', 'sounds', 'betaUpdates'].includes(key)) {
           this.data.blockly = { ...this.data.blockly, [key]: value };
           if (this.persistedDataSnapshot) this.persistedDataSnapshot.blockly = { ...this.persistedDataSnapshot.blockly, [key]: value };
           this.configReloaded$.next();
@@ -641,7 +641,7 @@ export class ConfigService {
   }
 
   /** Persist one Blockly preference without committing other settings drafts. */
-  async saveBlocklyPreference(key: 'renderer' | 'autoSave' | 'minimap' | 'sounds', value: string | boolean): Promise<void> {
+  async saveBlocklyPreference(key: 'renderer' | 'autoSave' | 'minimap' | 'sounds' | 'betaUpdates', value: string | boolean): Promise<void> {
     if (key === 'renderer' ? !['thrasos', 'zelos'].includes(String(value)) : typeof value !== 'boolean') {
       throw new Error('Invalid Blockly preference');
     }
@@ -2227,6 +2227,7 @@ interface AppConfig {
     autoSave?: boolean; // 工程自动保存，缺省时关闭
     renderer: string; // Blockly渲染器
     sounds?: boolean; // 操作音效，缺省时开启
+    betaUpdates?: boolean;
     viewportRendering?: boolean;
   }
 

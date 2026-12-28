@@ -396,6 +396,7 @@
             "BLOCKLY_THEME": "Blockly-Theme",
             "BLOCKLY_MINIMAP": "Blockly-Miniaturansicht",
             "BLOCKLY_SOUNDS": "Interaktionsklänge",
+            "BETA_UPDATES": "Beta-Updates",
       "BLOCKLY_AUTO_SAVE": "Automatisch speichern",
       "BLOCKLY_AUTO_SAVE_HINT": "Das Projekt wird 2 Sekunden nach der letzten Änderung gespeichert. Die Bestätigung erscheint erst nach erfolgreichem Speichern.",
       "BLOCKLY_SETTINGS_AUTO_SAVE": "Blockly-Einstellungen werden automatisch gespeichert",
@@ -557,6 +558,13 @@
         "SWITCH_FAILED": "Board-Wechsel fehlgeschlagen"
     },
     "UPDATE_DIALOG": {
+        "BETA_CONFIRM": "Eine Betaversion ist verfügbar. Jetzt aktualisieren?",
+        "BETA_LOGIN": "Melden Sie sich mit einem Konto mit E-Mail-Adresse an.",
+        "BETA_DENIED": "Dieses Konto hat keinen Beta-Zugriff.",
+        "BETA_CURRENT": "Kein Beta-Update verfügbar.",
+        "BETA_BUSY": "Ein anderes Update läuft. Versuchen Sie es später erneut.",
+        "BETA_PACKAGED": "Eine Betaversion ist verfügbar. Aktualisieren Sie über die installierte Blockly-App.",
+        "BETA_ERROR": "Suche nach Beta-Updates fehlgeschlagen. Prüfen Sie den lokalen Dienst und Ihre Verbindung.",
         "TITLE": "Software-Update",
         "TITLE_READY": "Update bereit",
         "TITLE_NEW_VERSION": "Neue Version {{version}} verfügbar",

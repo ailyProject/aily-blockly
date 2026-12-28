@@ -396,6 +396,7 @@
             "BLOCKLY_THEME": "Blocklyテーマ",
             "BLOCKLY_MINIMAP": "Blocklyミニマップ",
             "BLOCKLY_SOUNDS": "操作音",
+            "BETA_UPDATES": "ベータ版の更新",
       "BLOCKLY_AUTO_SAVE": "自動保存",
       "BLOCKLY_AUTO_SAVE_HINT": "最後の編集から 2 秒後にプロジェクトを保存します。保存に成功した場合にのみ完了が表示されます。",
       "BLOCKLY_SETTINGS_AUTO_SAVE": "Blockly の設定は自動で保存されます",
@@ -557,6 +558,13 @@
         "SWITCH_FAILED": "ボードの切り替えに失敗しました"
     },
     "UPDATE_DIALOG": {
+        "BETA_CONFIRM": "ベータ版が見つかりました。更新しますか？",
+        "BETA_LOGIN": "メールアドレスを登録したアカウントでログインしてください。",
+        "BETA_DENIED": "このアカウントはベータ版の対象外です。",
+        "BETA_CURRENT": "ベータ版の更新はありません。",
+        "BETA_BUSY": "他の更新が進行中です。後でもう一度お試しください。",
+        "BETA_PACKAGED": "ベータ版が見つかりました。インストール済みの Blockly から更新してください。",
+        "BETA_ERROR": "ベータ版の更新を確認できません。ローカルサービスとネットワーク接続を確認してください。",
         "TITLE": "ソフトウェアアップデート",
         "TITLE_READY": "アップデート準備完了",
         "TITLE_NEW_VERSION": "新しいバージョン {{version}} が利用可能です",

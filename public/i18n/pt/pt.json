@@ -396,6 +396,7 @@
             "BLOCKLY_THEME": "Tema do Blockly",
             "BLOCKLY_MINIMAP": "Minimapa do Blockly",
             "BLOCKLY_SOUNDS": "Sons de interação",
+            "BETA_UPDATES": "Atualizações beta",
       "BLOCKLY_AUTO_SAVE": "Salvamento automático",
       "BLOCKLY_AUTO_SAVE_HINT": "O projeto é salvo 2 segundos após a última edição. A confirmação só aparece quando o salvamento é concluído.",
       "BLOCKLY_SETTINGS_AUTO_SAVE": "As configurações do Blockly são salvas automaticamente",
@@ -557,6 +558,13 @@
         "SWITCH_FAILED": "Falha ao trocar placa"
     },
     "UPDATE_DIALOG": {
+        "BETA_CONFIRM": "Há uma versão beta disponível. Atualizar agora?",
+        "BETA_LOGIN": "Entre com uma conta que tenha e-mail cadastrado.",
+        "BETA_DENIED": "Esta conta não tem acesso à versão beta.",
+        "BETA_CURRENT": "Nenhuma atualização beta disponível.",
+        "BETA_BUSY": "Há outra atualização em andamento. Tente novamente mais tarde.",
+        "BETA_PACKAGED": "Há uma versão beta disponível. Atualize pelo aplicativo Blockly instalado.",
+        "BETA_ERROR": "Não foi possível verificar as atualizações beta. Verifique o serviço local e a conexão.",
         "TITLE": "Atualização de software",
         "TITLE_READY": "Atualização pronta",
         "TITLE_NEW_VERSION": "Nova versão {{version}} disponível",

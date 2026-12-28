@@ -52,8 +52,13 @@ export class ChatUpdateService {
     const running = config.version;
     const status = item.updateStatus;
     const target = status.state === 'ready' ? item.availableVersion : item.installedVersion;
-    if (config.env?.['AILY_SUBAPP_SOURCE'] === 'development' || !valid(running) || prerelease(running)
-      || !valid(target) || prerelease(target) || !gt(target, running)
+    const eligible = (version: string) => {
+      const tag = prerelease(version)?.[0];
+      return valid(version) && (tag === undefined || (item.betaHost && tag === 'beta'));
+    };
+
+    if (config.env?.['AILY_SUBAPP_SOURCE'] === 'development'
+      || !eligible(running) || !eligible(target) || !gt(target, running)
       || status.state === 'installing' || status.state === 'downloading'
       || (status.state === 'ready' && status.targetVersion !== target)) return null;
     return { running, target, key: [running, target, status.downloadedAt].join('/') };

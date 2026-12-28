@@ -396,6 +396,7 @@
             "BLOCKLY_THEME": "Thème Blockly",
             "BLOCKLY_MINIMAP": "Miniature Blockly",
             "BLOCKLY_SOUNDS": "Sons des interactions",
+            "BETA_UPDATES": "Mises à jour bêta",
       "BLOCKLY_AUTO_SAVE": "Enregistrement automatique",
       "BLOCKLY_AUTO_SAVE_HINT": "Le projet est enregistré 2 secondes après la dernière modification. La confirmation apparaît uniquement après un enregistrement réussi.",
       "BLOCKLY_SETTINGS_AUTO_SAVE": "Les paramètres de Blockly sont enregistrés automatiquement",
@@ -557,6 +558,13 @@
         "SWITCH_FAILED": "Échec du changement de carte"
     },
     "UPDATE_DIALOG": {
+        "BETA_CONFIRM": "Une version bêta est disponible. Mettre à jour maintenant ?",
+        "BETA_LOGIN": "Connectez-vous avec un compte associé à une adresse e-mail.",
+        "BETA_DENIED": "Ce compte n’a pas accès à la bêta.",
+        "BETA_CURRENT": "Aucune mise à jour bêta disponible.",
+        "BETA_BUSY": "Une autre mise à jour est en cours. Réessayez plus tard.",
+        "BETA_PACKAGED": "Une version bêta est disponible. Lancez la mise à jour depuis l’application Blockly installée.",
+        "BETA_ERROR": "Recherche de mises à jour bêta impossible. Vérifiez le service local et votre connexion.",
         "TITLE": "Mise à jour du logiciel",
         "TITLE_READY": "Mise à jour prête",
         "TITLE_NEW_VERSION": "Nouvelle version {{version}} disponible",

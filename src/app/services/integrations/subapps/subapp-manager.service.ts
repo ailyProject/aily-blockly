@@ -34,6 +34,7 @@ export interface SubappUpdatePolicy {
 }
 
 export interface SubappCatalogItem {
+  betaHost?: boolean;
   id: string;
   toolId: string;
   only: string;

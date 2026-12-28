@@ -417,6 +417,7 @@
             "BLOCKLY_THEME": "Blockly主題",
             "BLOCKLY_MINIMAP": "Blockly縮略圖",
             "BLOCKLY_SOUNDS": "操作音效",
+            "BETA_UPDATES": "Beta 版更新",
       "BLOCKLY_AUTO_SAVE": "自動儲存",
       "BLOCKLY_AUTO_SAVE_HINT": "停止編輯 2 秒後儲存工程；僅在實際儲存成功後顯示已儲存。",
       "BLOCKLY_SETTINGS_AUTO_SAVE": "Blockly 設定會自動儲存",
@@ -586,6 +587,13 @@
         "SWITCH_FAILED": "切換開發板失敗"
     },
     "UPDATE_DIALOG": {
+        "BETA_CONFIRM": "偵測到 Beta 版本，是否更新？",
+        "BETA_LOGIN": "請先登入已綁定電郵的帳戶",
+        "BETA_DENIED": "目前帳戶不在 Beta 白名單中",
+        "BETA_CURRENT": "暫無可用的 Beta 更新",
+        "BETA_BUSY": "正在處理其他更新，請稍後再試",
+        "BETA_PACKAGED": "找到 Beta 版本，請使用已安裝的 Blockly 進行更新",
+        "BETA_ERROR": "無法檢查 Beta 更新，請檢查本機服務及網絡連線",
         "TITLE": "軟體更新",
         "TITLE_READY": "更新已準備就緒",
         "TITLE_NEW_VERSION": "發現新版本 {{version}}",

@@ -146,6 +146,18 @@
                 <nz-switch nzId="blockly-sounds-enabled" [ngModel]="configData.blockly.sounds !== false"
                   (ngModelChange)="saveBlocklyPreference('sounds', $event)"></nz-switch>
               </div>
+              <div class="item">
+                <div><label for="blockly-beta-updates">{{ 'SETTINGS.FIELDS.BETA_UPDATES' | translate }}:</label></div>
+                <div class="tool-setting-inline">
+                  <nz-switch nzId="blockly-beta-updates" [ngModel]="configData.blockly.betaUpdates === true"
+                    (ngModelChange)="saveBlocklyPreference('betaUpdates', $event)"></nz-switch>
+                  @if (configData.blockly.betaUpdates) {
+                    <button nz-button nzSize="small" [nzLoading]="betaChecking" (click)="checkBetaUpdates()">
+                      {{ 'MENU.UPDATE' | translate }}
+                    </button>
+                  }
+                </div>
+              </div>
               <!-- <div class="item">
                 <div>{{ 'SETTINGS.FIELDS.FLYOUT_AUTO_CLOSE' | translate }}:</div>
                 <nz-switch [(ngModel)]="configData.blockly.flyoutAutoClose" [ngModelOptions]="{standalone: true}"

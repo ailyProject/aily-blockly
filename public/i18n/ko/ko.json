@@ -396,6 +396,7 @@
             "BLOCKLY_THEME": "Blockly 테마",
             "BLOCKLY_MINIMAP": "Blockly 미니맵",
             "BLOCKLY_SOUNDS": "조작 효과음",
+            "BETA_UPDATES": "베타 버전 업데이트",
       "BLOCKLY_AUTO_SAVE": "자동 저장",
       "BLOCKLY_AUTO_SAVE_HINT": "마지막 편집 후 2초가 지나면 프로젝트를 저장합니다. 저장에 성공한 경우에만 완료 표시가 나타납니다.",
       "BLOCKLY_SETTINGS_AUTO_SAVE": "Blockly 설정은 자동으로 저장됩니다",
@@ -557,6 +558,13 @@
         "SWITCH_FAILED": "보드 전환 실패"
     },
     "UPDATE_DIALOG": {
+        "BETA_CONFIRM": "베타 버전이 있습니다. 업데이트할까요?",
+        "BETA_LOGIN": "이메일이 등록된 계정으로 로그인하세요.",
+        "BETA_DENIED": "이 계정에는 베타 버전 이용 권한이 없습니다.",
+        "BETA_CURRENT": "사용 가능한 베타 업데이트가 없습니다.",
+        "BETA_BUSY": "다른 업데이트가 진행 중입니다. 나중에 다시 시도하세요.",
+        "BETA_PACKAGED": "베타 버전이 있습니다. 설치된 Blockly 앱에서 업데이트하세요.",
+        "BETA_ERROR": "베타 업데이트를 확인할 수 없습니다. 로컬 서비스와 네트워크 연결을 확인하세요.",
         "TITLE": "소프트웨어 업데이트",
         "TITLE_READY": "업데이트 준비 완료",
         "TITLE_NEW_VERSION": "새 버전 {{version}} 사용 가능",

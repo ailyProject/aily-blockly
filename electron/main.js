@@ -3,6 +3,7 @@ const path = require("path");
 const os = require("os");
 const fs = require("fs");
 const { spawn } = require("child_process");
+const semver = require('semver');
 const WinState = require('electron-win-state').default;
 const {
   app,
@@ -3294,7 +3295,10 @@ function createWindow() {
   });
 
   // 注册ipc handlers
-  registerUpdaterHandlers(mainWindow);
+  registerUpdaterHandlers(mainWindow, async () => ({
+    email: hostAuthState.user?.email,
+    token: await readHostAccessToken(),
+  }));
   registerTerminalHandlers(mainWindow);
   windowController = registerWindowHandlers(mainWindow, {
     readAccessToken: readHostAccessToken,
@@ -3408,6 +3412,9 @@ function createWindow() {
   registerProbeRsHandlers(mainWindow);
   registerBleHandlers();
   registerSubappManagerHandlers(() => mainWindow, {
+    betaHost: getBuildProduct() === 'blockly' && (
+      getPackagedMetadata()?.ailyBuildChannel === 'beta' || semver.prerelease(app.getVersion())?.[0] === 'beta'
+    ),
     requireBlocklyChatCompatibility: getBuildProduct() !== 'coder',
     allowBlocklyChatDevelopment: serve && !app.isPackaged,
     isCoderProjectOpen: () => getBuildProduct() === 'coder'

@@ -20,6 +20,7 @@ const { downloadFileWithProgress, fault, duration } = require('./subapp-download
 const { CHAT_ID, CHAT_PACKAGE, chatCompatibilityError, supportsChatStartup,
   verifyBlocklyChatArtifact, verifyBlocklyChatRuntime } = require('./blockly-chat-compatibility');
 
+const STABLE_INSTALL = Symbol('stableInstall');
 const INDEX_CACHE_FILE = 'subapp-index.json';
 const INDEX_CACHE_META_FILE = 'subapp-index.meta.json';
 const UPDATE_STATE_FILE = 'state.json';
@@ -1298,6 +1299,49 @@ async function fetchRemoteIndex(indexUrl, fetchImpl = globalThis.fetch) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function withBetaReleases(index, registry, fetchImpl = globalThis.fetch) {
+  const result = { ...index };
+  const signal = AbortSignal.timeout(5000);
+
+  await Promise.all(Object.values(index).map(async entry => {
+    if (!entry.app.enabled) return;
+
+    try {
+      const url = registry.replace(/\/+$/, '') + '/' + entry.package.replace('/', '%2f');
+      const response = await fetchImpl(url, {
+        headers: { Accept: 'application/vnd.npm.install-v1+json' },
+        signal,
+      });
+      if (!response.ok) throw new Error('HTTP ' + response.status);
+
+      const metadata = await response.json();
+      const version = metadata['dist-tags']?.beta;
+      if (!version || semver.prerelease(version)?.[0] !== 'beta' || !semver.gt(version, entry.version)) return;
+
+      const release = metadata.versions?.[version];
+      if (metadata.name !== entry.package || release?.version !== version || !release.dist) {
+        throw new Error('Invalid Beta package metadata');
+      }
+
+      const chat = entry.id === CHAT_ID && entry.package === CHAT_PACKAGE;
+      result[entry.id] = {
+        ...entry,
+        version: validateVersion(version),
+        dist: validateDistribution(release.dist, entry.id),
+        app: { ...entry.app, autoInstall: chat || entry.app.autoInstall },
+        update: chat ? entry.update : undefined,
+        // Install defaults on the shared stable selection first. Only Beta
+        // Blockly automatically switches Chat to the prepared preview.
+        [STABLE_INSTALL]: chat || entry.app.autoInstall ? entry : undefined,
+      };
+    } catch (error) {
+      console.warn('[subapp-manager] Beta lookup failed:', entry.id, error.message);
+    }
+  }));
+
+  return result;
 }
 
 function writeIndexCache(rootDir, index, indexUrl) {
@@ -2604,7 +2648,11 @@ function createSubappManager(options = {}) {
 
     const request = ++catalogRequest;
     try {
-      const remoteIndex = await fetchRemoteIndex(indexUrl, options.fetchImpl);
+      const stableIndex = await fetchRemoteIndex(indexUrl, options.fetchImpl);
+      const registry = process.env.AILY_NPM_REGISTRY;
+      const remoteIndex = options.betaHost && registry && !stableIndex.dev
+        ? await withBetaReleases(stableIndex, registry, options.fetchImpl)
+        : stableIndex;
       if (
         loadGeneration !== indexUrlGeneration
         || currentIndexUrl !== indexUrl
@@ -2618,7 +2666,8 @@ function createSubappManager(options = {}) {
         ? mergeDevelopmentLinkedEntries(rootDir, remoteIndex, localIndex)
         : remoteIndex;
       if (localIndex?.dev !== true) {
-        writeIndexCache(rootDir, index, indexUrl);
+        // This cache is shared with stable Blockly and Coder.
+        writeIndexCache(rootDir, stableIndex, indexUrl);
       }
       appliedCatalogRequest = request;
       currentIndex = index;
@@ -2677,6 +2726,7 @@ function createSubappManager(options = {}) {
       updateOperations,
     });
     for (const item of state.apps) {
+      if (options.betaHost && item.id === CHAT_ID) item.betaHost = true;
       const runningConfig = options.getRunningSubappConfig?.(item.id);
       if (!runningConfig
         || (runningConfig.catalogId && runningConfig.catalogId !== item.id)
@@ -2856,10 +2906,12 @@ function createSubappManager(options = {}) {
   // The cached catalog can lag behind a completed download or already name a
   // release that isn't on disk yet. Both hosts consider ready releases newest first.
   function newerPreparedChatReleases(entry, installedVersion) {
-    return versions.listPreparedReleases(rootDir, entry).filter(prepared =>
-      prepared.distribution && !semver.prerelease(prepared.version)
-      && hasUpdate(installedVersion, prepared.version)
-      && (prepared.version !== entry.version || !entry.dist || prepared.integrity === entry.dist.integrity));
+    return versions.listPreparedReleases(rootDir, entry).filter(prepared => {
+      const tag = semver.prerelease(prepared.version)?.[0];
+      return prepared.distribution && (tag === undefined || (options.betaHost && tag === 'beta'))
+        && hasUpdate(installedVersion, prepared.version)
+        && (prepared.version !== entry.version || !entry.dist || prepared.integrity === entry.dist.integrity);
+    });
   }
 
   async function verifyPreparedBlocklyChat(entry, prepared) {
@@ -3253,7 +3305,8 @@ function createSubappManager(options = {}) {
           } else {
             const bundle = (action === 'install' || resumesUninstall) && !installed.installed && id === BUNDLED_CODER_ID
               ? readBundledCoderFallback(options) : null;
-            targetEntry = bundle?.entry || entry;
+            const initial = action === 'install' && !installed.installed;
+            targetEntry = bundle?.entry || (initial && entry[STABLE_INSTALL]) || entry;
             if (action === 'reinstall' && typeof options.forceStopChildToolByCatalogId === 'function') {
               const stopResult = await options.forceStopChildToolByCatalogId(entry.id);
               if (stopResult?.success === false && stopResult.reason !== 'not-found') {
@@ -3533,6 +3586,7 @@ function registerSubappManagerHandlers(getMainWindow = () => null, handlerOption
     versionCleanupProfiles,
     requireBlocklyChatCompatibility,
     allowBlocklyChatDevelopment,
+    betaHost,
   } = handlerOptions;
 
   const sendProgress = (progress) => {
@@ -3546,6 +3600,7 @@ function registerSubappManagerHandlers(getMainWindow = () => null, handlerOption
 
   defaultManager = createSubappManager({
     backgroundVersionCleanup: true,
+    betaHost,
     onProgress: sendProgress,
     onChanged: sendChanged,
     platform: process.platform,

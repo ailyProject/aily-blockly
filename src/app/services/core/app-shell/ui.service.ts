@@ -164,6 +164,9 @@ export class UiService {
           data = await this.partitionManagerRequest(message.data);
         } else if (message.data?.action === 'get-feedback-context') {
           data = await this.getFeedbackContext();
+        } else if (message.data?.action === 'check-beta-updates') {
+          const { UpdateService } = await import('./update.service');
+          data = await this.injector.get(UpdateService).checkBetaUpdates(true);
         } else if (message.data?.action === 'get-auth-state') {
           const initializationState = this.authService.getAuthInitializationState();
           if (initializationState === 'idle' || initializationState === 'checking') {
