@@ -1679,25 +1679,35 @@ async function prepareVersionPackage(rootDir, entry, npmRunner, options = {}) {
     }
     candidate = versions.createCandidate(rootDir, entry);
     const tracker = options.progressTracker;
-    const tarball = candidate.tarball;
     const bundle = options.bundledCoderFallback;
     const distribution = bundle ? null : (options.distribution || await resolvePackageDistribution(entry, npmRunner, options));
     const source = bundle?.tarballPath || options.tarballPath;
+    let tarball = candidate.tarball;
+
     if (source) {
       await fs.promises.copyFile(source, tarball);
     } else {
+      tarball = await versions.prepareDownload(candidate, entry, distribution.integrity);
       await (options.downloadFile || downloadFileWithProgress)(
         distribution.tarball, tarball, percent => tracker?.setDownload(percent),
-        { ...options, downloadIntoPrivateStaging: true },
+        { ...options, resumeIntegrity: distribution.integrity },
       );
     }
+
     tracker?.setDownload(100);
-    await extractNpmTarballInBackground(tarball, candidate.source, {
-      integrity: bundle?.integrity || distribution.integrity,
-      onProgress: percent => tracker?.setExtract(percent),
-      signal: options.signal,
-      timeoutMs: options.extractTimeoutMs,
-    });
+    try {
+      await extractNpmTarballInBackground(tarball, candidate.source, {
+        integrity: bundle?.integrity || distribution.integrity,
+        onProgress: percent => tracker?.setExtract(percent),
+        signal: options.signal,
+        timeoutMs: options.extractTimeoutMs,
+      });
+    } finally {
+      // A crash during extraction leaves a resumable file. On normal completion
+      // or verification failure the candidate owns the archive and its cleanup.
+      if (!source) await fs.promises.rename(tarball, candidate.tarball);
+    }
+
     let { manifest } = validatePreparedPackage(candidate.source, entry);
     let portability = portablePackageStatus(candidate.source, manifest, options);
     if (bundle && !portability.portable) {
@@ -2573,8 +2583,8 @@ function createSubappManager(options = {}) {
               isBusy: () => pendingUninstalls.has(key) || mutationQueues.has(key)
                 || preparationControllers.has(key)
                 || [...backgroundDownloads.keys()].some(downloadKey => downloadKey.startsWith(`${entry.id}@`))
-                || options.canMutateSharedTree?.() === false
-                || Boolean(options.listChildToolHolders?.(entry.id)?.length),
+                || options.canMutateSharedTree?.() === false,
+              isRunning: () => Boolean(options.listChildToolHolders?.(entry.id)?.length),
             });
           } catch {
             retry = true;

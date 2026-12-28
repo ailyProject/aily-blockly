@@ -1365,6 +1365,49 @@ test('portable install downloads and extracts directly to A without npm or chang
   assert.equal(fs.readFileSync(path.join(f.rootDir, 'package.json'), 'utf8'), rootManifest);
 });
 
+test('cleanup reclaims abandoned staging while Chat runs but respects another installer', async t => {
+  const f = fixture(t);
+  const candidate = versions.createCandidate(f.rootDir, f.entry);
+  const parent = path.dirname(candidate.project);
+  const unrelated = path.join(parent, '.staging-not-an-install');
+  fs.mkdirSync(unrelated);
+
+  const cleanup = () => runSubappVersionCleanup(f.rootDir, f.entry, {
+    isBusy: () => false,
+    isRunning: () => true,
+  });
+
+  const release = acquireInstallLock(path.join(f.rootDir, 'store', '.locks', versions.storeKeyForPackage(f.entry.package)));
+  try {
+    await cleanup();
+    assert.ok(fs.existsSync(candidate.project));
+  } finally {
+    release();
+  }
+
+  await cleanup();
+  assert.equal(fs.existsSync(candidate.project), false);
+  assert.ok(fs.existsSync(unrelated));
+});
+
+test('only the same subapp version and integrity can reuse a partial download', async t => {
+  const f = fixture(t);
+  const prepare = async (entry, integrity) => {
+    const candidate = versions.createCandidate(f.rootDir, entry);
+    return versions.prepareDownload(candidate, entry, integrity);
+  };
+
+  const partial = await prepare(f.entry, f.entry.dist.integrity);
+  fs.writeFileSync(partial, 'prefix');
+  assert.equal(await prepare(f.entry, f.entry.dist.integrity), partial);
+  assert.equal(fs.readFileSync(partial, 'utf8'), 'prefix');
+
+  const changed = await prepare(f.entry, 'sha512-bmV3');
+  assert.notEqual(changed, partial);
+  assert.equal(fs.existsSync(partial), false);
+  assert.notEqual(await prepare({ ...f.entry, version: '1.1.0' }, 'sha512-bmV3'), changed);
+});
+
 test('background cleanup waits for process inventory and releases obsolete versions silently', async t => {
   const id = 'fixture-tool';
   const entry = catalogEntry('0.1.33', Buffer.from('fixture-tool'), {

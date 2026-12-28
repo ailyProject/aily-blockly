@@ -2,7 +2,7 @@
 // Layout: store/<package-basename>/<version>/source and store/<package-basename>/active.json.
 const fs = require('fs');
 const path = require('path');
-const { randomUUID } = require('crypto');
+const { createHash, randomUUID } = require('crypto');
 const semver = require('semver');
 
 const SCHEMA_VERSION = 2;
@@ -208,6 +208,29 @@ function inspectVersion(rootDir, entry, locator, generation = locator.version) {
     ...(installMode === 'development' ? { development: true } : {}),
     ...(installMode === 'next' ? { localNext: true } : {}),
   };
+}
+
+function isStagingDirectory(name) {
+  const match = /^\.staging-(.+)-(.{36})$/.exec(name);
+  return Boolean(match && GENERATION_TOKEN.test(match[2]) && semver.valid(match[1]));
+}
+
+// The package install lock covers both the shared partial file and the private extraction tree.
+async function prepareDownload(candidate, entry, integrity) {
+  const parent = path.dirname(candidate.project);
+  const key = createHash('sha256').update(JSON.stringify([entry.package, entry.version, integrity])).digest('hex');
+  const filename = `.download-${key}.part`;
+
+  for (const item of await fs.promises.readdir(parent, { withFileTypes: true })) {
+    const obsolete = item.isFile() && /^\.download-[a-f0-9]{64}\.part$/.test(item.name) && item.name !== filename;
+    const interrupted = item.isDirectory() && isStagingDirectory(item.name) && item.name !== candidate.token;
+
+    if (obsolete || interrupted) {
+      await fs.promises.rm(path.join(parent, item.name), { recursive: interrupted, force: true });
+    }
+  }
+
+  return path.join(parent, filename);
 }
 
 function createCandidate(rootDir, entry) {
@@ -682,6 +705,8 @@ module.exports = {
   beginUninstall,
   collectObsoleteVersions,
   createCandidate,
+  prepareDownload,
+  isStagingDirectory,
   finishUninstall,
   isManuallyUninstalled,
   isUninstalling,
