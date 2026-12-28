@@ -21,6 +21,8 @@ describe('library rebuild transfers runtime ownership without acknowledging edit
   let storageCapabilities: Array<{ assertCurrent(): void; read(key: string): Promise<string | null>; locks: number }>;
   const path = 'D:/runtime-test';
   const options = () => ({ projectPath: path, packageJson: {}, libraryNames: ['test-library'], projectService: {} });
+  const updateLegacyMetadata = (title: string) => internal.pagesSubject.next(internal.pagesSubject.value.map(item =>
+    item.id === 'other' ? { ...item, title } : item));
   const field = () => live.getBlockById('text')!;
   const recoveryFiles = () => [...files.keys()].filter(name => name.endsWith('.recovery.json'));
 
@@ -41,7 +43,7 @@ describe('library rebuild transfers runtime ownership without acknowledging edit
       libraryLoadTasks: new Map(), libraryIntegrityFailureLogSignatures: new Map(), libraryIntegrityWarningLogSignatures: new Map(),
       blockTypeToLibMap: new Map(), setAiWritingActive() {}, hideChaff() {}, refreshToolboxFromContents() {}, requestCodeViewerRefresh() {},
       pagesSubject: new BehaviorSubject([]), sharedModelSubject: new BehaviorSubject({ procedureBlocks: [] }),
-      activePageIdSubject: new BehaviorSubject('one'), openedPageIdsSubject: new BehaviorSubject(['one']),
+      activePageIdSubject: new BehaviorSubject('one'),
       selectedBlockSubject: new BehaviorSubject(null), selectedBlockIdsSubject: new BehaviorSubject([]),
       loadLibraryFinishedLoadingSubject: new Subject(), projectPageHydrated: new Subject(),
       workspaceVisualRefreshRequestSubject: new Subject(), closeWorkspaceBlockSearch() {}, mountExternalToolbox() {},
@@ -166,11 +168,11 @@ describe('library rebuild transfers runtime ownership without acknowledging edit
     ]);
   });
   it('retains dirty state and the original saved baseline through a reload and a manual revert', async () => {
-    field().setFieldValue('unsaved', 'TEXT'); editor.renamePage('other', 'renamed');
+    field().setFieldValue('unsaved', 'TEXT'); updateLegacyMetadata('renamed');
     await project.rebuildLibraryRuntime(options());
     expect(field().getFieldValue('TEXT')).toBe('unsaved'); expect(await project.hasUnsavedChanges()).toBeTrue();
     field().setFieldValue('saved', 'TEXT'); expect(await project.hasUnsavedChanges()).toBeTrue();
-    editor.renamePage('other', 'Other'); expect(await project.hasUnsavedChanges()).toBeFalse();
+    updateLegacyMetadata('Other'); expect(await project.hasUnsavedChanges()).toBeFalse();
   });
   for (const [name, edit] of [
     ['comment', (workspace: Blockly.Workspace) => workspace.getBlockById('text')!.setCommentText('user note')],
@@ -203,7 +205,7 @@ describe('library rebuild transfers runtime ownership without acknowledging edit
   it('owns the edit gate throughout library loading and passes ownership to the loader', async () => {
     load.and.callFake(async (_name, _path, owner) => {
       expect(owner).toBeTruthy(); owner.assertCurrent(); expect(editor.isWorkspaceEditInProgress()).toBeTrue();
-      expect(() => editor.renamePage('other', 'forbidden')).toThrow();
+      expect(() => editor.captureProjectSnapshot()).toThrow();
       expect(() => editor.getProjectDocument()).toThrow();
       await Promise.resolve(); owner.assertCurrent();
     });
@@ -278,7 +280,7 @@ describe('library rebuild transfers runtime ownership without acknowledging edit
   }
 
   it('restores the complete pre-rebuild dirty document and clean checkpoint after a real partial native load failure', async () => {
-    field().setFieldValue('retained unsaved source', 'TEXT'); editor.renamePage('other', 'retained page');
+    field().setFieldValue('retained unsaved source', 'TEXT'); updateLegacyMetadata('retained page');
     files.set(`${path}/project.abs`, 'unapplied original ABS candidate');
     const before = editor.getProjectAbiForSave(), disk = files.get(`${path}/project.abi`), candidate = files.get(`${path}/project.abs`);
     const nativeLoad = failOneNativeLoad();
@@ -300,7 +302,7 @@ describe('library rebuild transfers runtime ownership without acknowledging edit
     expect((await project.recoverLibraryRuntime(offer.token, offer.requestId, false)).status).toBe('completed');
     expect(load.calls.count()).toBe(attempts); expect(nativeLoad.calls.count()).toBe(documentLoads);
     expect((await project.recoverLibraryRuntime(offer.token, crypto.randomUUID(), false)).status).toBe('unavailable');
-    field().setFieldValue('saved', 'TEXT'); editor.renamePage('other', 'Other');
+    field().setFieldValue('saved', 'TEXT'); updateLegacyMetadata('Other');
     expect(await project.hasUnsavedChanges()).toBeFalse();
   });
 

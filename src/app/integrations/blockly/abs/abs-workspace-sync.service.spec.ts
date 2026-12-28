@@ -194,7 +194,7 @@ describe('v2 actual workspace generation coordinator', () => {
       },
       setViewState: viewState => { views.set(document.activePageId, viewState); },
       mutateOtherPage: () => { document.pages[1].custom.preserved = false; },
-      switchPage: id => {
+      loadLegacyWorkspaceFixture: id => {
         document = replaceBlocklyPageWorkspace(document, document.activePageId, nativeState(), () => undefined);
         document.activePageId = id;
         Blockly.serialization.workspaces.load(composeBlocklyPage(document, id), editor.workspace);
@@ -1189,7 +1189,7 @@ describe('v2 actual workspace generation coordinator', () => {
     const capture = await service.captureWorkingCandidate(), source = capture.abs.replace('TEXT="before"', 'TEXT="candidate A"');
     expect(capture.published).toBeNull();
     const workingCandidate = await retainWorkingCandidate(capture, source);
-    editor.switchPage('other');
+    editor.loadLegacyWorkspaceFixture('other');
     const bound = await service.bindWorkingCandidate(source, { version: 2, requestId: crypto.randomUUID(), workingCandidate,
       candidate: { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).byteLength } } as any);
     const validation = await service.validateGeneration(source, bound);
@@ -1265,7 +1265,7 @@ describe('v2 actual workspace generation coordinator', () => {
     const original = { generation: saved.generation, absHash: await hashAbsText(saved.source),
       mapHash: (await hashAbsText(disk.get('project.abs.map.json')!)).slice(7) };
     editor.workspace.getBlockById('child').setFieldValue(72, 'NUM'); await service.exportGeneration({ save: true });
-    roots().setFieldValue('dirty current', 'TEXT'); editor.switchPage('other'); const before = [...disk];
+    roots().setFieldValue('dirty current', 'TEXT'); editor.loadLegacyWorkspaceFixture('other'); const before = [...disk];
     const restored = await service.captureLegacyCandidate(original);
     expect(restored.abs).toBe(saved.source); expect(JSON.parse(restored.map).generation).toBe(saved.generation);
     expect(restored.scope.pageIds).toEqual(['main']); expect(editor.getActivePageId()).toBe('other');
@@ -3468,7 +3468,7 @@ describe('v2 actual workspace generation coordinator', () => {
     expect(disk.size).toBe(0); expect(editor.prepareProjectCode).not.toHaveBeenCalled(); expect(probe).not.toHaveBeenCalled();
     editor.blockTypeToLibMap.set('abs_declared_text', { name: 'unique-library' });
     expect(service.describeCapabilities({ version: 1, filter: 'unique-library' }).blocks.map(block => block.type)).toEqual(['abs_declared_text']);
-    editor.switchPage('other');
+    editor.loadLegacyWorkspaceFixture('other');
     expect(service.describeCapabilities({ version: 1, type: 'abs_declared_text' }).scope.pageId).toBe('other');
   });
 
@@ -3534,7 +3534,7 @@ describe('v2 actual workspace generation coordinator', () => {
     expect(probe).not.toHaveBeenCalled(); expect(editor.prepareProjectCode).not.toHaveBeenCalled();
     expect(absJson(nativeState())).toBe(before); expect(disk.size).toBe(0);
     const pending = tools.configuredCapabilities(input);
-    editor.switchPage('other');
+    editor.loadLegacyWorkspaceFixture('other');
     await expectAsync(pending).toBeRejectedWith(jasmine.objectContaining({ code: 'ABS_CONTEXT_STALE' }));
   });
 
@@ -4080,7 +4080,7 @@ describe('v2 actual workspace generation coordinator', () => {
     expect(editor.workspace.getAllVariables().length).toBe(1);
     expect(JSON.parse(disk.get('project.abi')!).sharedModel.variables).toEqual(nativeState()['variables']);
     expect(disk.has('project.abs')).toBeFalse(); expect(roots().isDeletable()).toBeFalse();
-    editor.switchPage('other'); editor.switchPage('main');
+    editor.loadLegacyWorkspaceFixture('other'); editor.loadLegacyWorkspaceFixture('main');
     expect(editor.workspace.getVariable('counter').getId()).toBe(model.getId());
     // The stub publishing generated files does not advance ProjectService's saved ABI recipe.
     loadSavedAbi(disk.get('project.abi')!, editor.captureProjectSnapshot().document);

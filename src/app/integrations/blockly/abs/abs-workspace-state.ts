@@ -152,6 +152,6 @@ export function assertAbsProjectEnvelope(before: BlocklyProjectDocument, after: 
     }) };
   };
   if (!sameAbsProgram(envelope(before), envelope(after))) {
-    throw new AbsSyncError('ABS_PROJECT_ENVELOPE_CHANGED', 'Applying ABS changed another page or unrelated project metadata.');
+    throw new AbsSyncError('ABS_PROJECT_ENVELOPE_CHANGED', 'Applying ABS changed unrelated project data.');
   }
 }

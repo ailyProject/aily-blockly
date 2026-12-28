@@ -179,7 +179,7 @@ export class _ProjectService {
     }));
     if (this.blocklyService.projectDirtyState) this.hydration.add(merge(
       this.blocklyService.pagesSubject, this.blocklyService.activePageIdSubject,
-      this.blocklyService.openedPageIdsSubject, this.blocklyService.sharedModelSubject,
+      this.blocklyService.sharedModelSubject,
       this.blocklyService.aiWriting$,
     ).subscribe(() => this.blocklyService.projectDirtyState?.invalidate()));
 

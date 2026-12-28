@@ -37,19 +37,12 @@
                </button>
           </div>
           }
-          <app-blockly-workspace-pages
+          <app-blockly-workspace
                [functionView]="functionViewState"
                [functionViewDisabled]="functionViewDisabled"
                (functionSelected)="onFunctionViewSelected($event)"
-               [pages]="pages"
-               [closedPages]="closedPages"
-               [activePageId]="activePageId"
                [aiWriting]="aiWriting"
                [showSpinOverlay]="showSpinOverlay"
-               [isFadingOut]="isFadingOut"
-               (pageSelected)="onPageSelected($event)"
-               (pageAdded)="onPageAdded()"
-               (pageClosed)="onPageClosed($event)"
-               (pageReopened)="onPageReopened($event)"></app-blockly-workspace-pages>
+               [isFadingOut]="isFadingOut"></app-blockly-workspace>
      </div>
 </div>

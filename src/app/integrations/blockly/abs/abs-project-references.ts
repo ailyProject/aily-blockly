@@ -54,21 +54,21 @@ export function assertAbsProjectSharedChange(
     if (page.id === targetPageId) continue;
     const current = after.pages.find(candidate => candidate.id === page.id);
     if (!current || absJson(current.content) !== absJson(page.content)) {
-      throw new AbsSyncError('ABS_PAGE_SCOPE_CHANGED', 'A target-page edit cannot rewrite another page.');
+      throw new AbsSyncError('ABS_PAGE_SCOPE_CHANGED', 'A canvas edit cannot overwrite unrelated project data.');
     }
     // Even an empty page may contain custom model references in a workspace serializer.
     const payloadKeys = Object.keys(page.content).filter(key => key !== 'blocks');
     if (!page.content.blocks?.blocks?.length && !payloadKeys.length) continue;
     const coverage = Object.hasOwn(pages, page.id) ? pages[page.id] : undefined;
     if (!coverage?.complete) throw new AbsSyncError('ABS_SHARED_CONTRACT_REQUIRED',
-      `Shared state changed, but page ${page.id} has no complete reference contract. Existing project was retained.`);
+      `Shared state changed, but the project references could not be verified. Existing project was retained.`);
     const references = (document: BlocklyProjectDocument) => {
       const workspace = composeBlocklyPage(document, page.id);
       const blocks = indexAbsAbi(workspace);
       const symbols = new AbsSymbols(workspace, document, coverage.contracts);
       for (const key of Object.keys(workspace)) {
         if (key !== 'blocks' && key !== 'variables' && !coverage.serializers.includes(key)) {
-          throw new AbsSyncError('ABS_SHARED_CONTRACT_REQUIRED', `Uncovered workspace serializer ${key} on page ${page.id}.`);
+          throw new AbsSyncError('ABS_SHARED_CONTRACT_REQUIRED', `Unverified project references for workspace serializer ${key}.`);
         }
       }
       const refs = new Map<string, string>();

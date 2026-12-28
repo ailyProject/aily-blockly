@@ -38,21 +38,8 @@ async function testGenerationRebinding(page, source) {
   const repaired = await call('rebind'); assert.deepEqual(repaired.diagnostics.issues, ['ABS_MAP_INVALID']);
   assert.equal(await native(), initial);
 
-  const otherId = await page.evaluate(async copy => {
-    const component = window.ng.getComponent(document.querySelector('app-blockly-editor'));
-    const other = component.blocklyService.createPage('Rebind test page');
-    const saved = await window.projectDataSmokeService.save(copy);
-    if (!saved.success) throw new Error(saved.error || 'Saving new page failed');
-    return other.id;
-  }, copy);
-  const other = await native(), pageOut = await call('rebind');
-  assert.equal(pageOut.rebound.base.scope.pageId, otherId); assert.equal(await native(), other);
-  await page.evaluate(pageId => {
-    const editor = window.ng.getComponent(document.querySelector('app-blockly-editor')).blocklyService;
-    if (!editor.switchPage(pageId)) throw new Error('Switching back failed');
-  }, originalMap.scope.pageId);
+  assert.equal(repaired.rebound.base.scope.pageId, originalMap.scope.pageId);
   assert.equal(await native(), initial);
-  const pageBack = await call('rebind'); assert.equal(pageBack.rebound.base.scope.pageId, originalMap.scope.pageId);
   const applied = await call('verify-rebound'); assert.equal(await native(), initial);
   const finalMirrors = files.map(file => fs.readFileSync(path.join(copy, file)));
   await page.evaluate(async copy => {
@@ -63,8 +50,8 @@ async function testGenerationRebinding(page, source) {
   assert.deepEqual(files.map(file => fs.readFileSync(path.join(copy, file))), finalMirrors, 'Reopen does not save/rewrite mirrors');
   assert.deepEqual(files.map(file => fs.readFileSync(path.join(source, file))), original, 'Source project remains unchanged');
   const state = JSON.parse(fs.readFileSync(path.join(copy, 'project.abi'), 'utf8'));
-  assert.ok(state.pages.some(item => item.id === otherId)); assert.equal(state.activePageId, originalMap.scope.pageId);
-  return { success: true, copy, copied, repaired, pageOut, pageBack, applied, otherPageId: otherId,
+  assert.equal(state.pages.length, 1); assert.equal(state.activePageId, originalMap.scope.pageId);
+  return { success: true, copy, copied, repaired, applied,
     workspaceHash: createHash('sha256').update(initial).digest('hex'), finalGeneration: applied.applied.output.binding.generation };
 }
 

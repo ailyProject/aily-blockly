@@ -1,6 +1,6 @@
 import { writeFile } from 'node:fs/promises';
 import { test, expect } from '../fixtures/electron-app';
-import { changePage, openEditProject, removeRoots } from '../fixtures/blockly-clipboard';
+import { protectTemplate, openEditProject, removeRoots } from '../fixtures/blockly-clipboard';
 
 test.skip(!process.env['AILY_E2E_PLATFORM_SEED'] || !process.env['AILY_E2E_BOARD'], 'Requires a platform seed and board template.');
 
@@ -11,9 +11,7 @@ test('clipboard toolbox matrix', async ({}, info) => {
   try {
     const b = await openEditProject(info, 'target');
     try {
-      const first = await changePage(a, 'create-source', 'createPage', '样本');
-      const second = await changePage(a, 'create-destination', 'createPage', '粘贴');
-      await changePage(b, 'create-target', 'createPage', '接收');
+      const template = await protectTemplate(a);
       const categories = await a.win.evaluate(async () => {
         const w = window as any, ws = w.blocklyWorkspace, toolbox = ws.getToolbox();
         const groups: { name: string; templates: any[] }[] = [];
@@ -41,7 +39,6 @@ test('clipboard toolbox matrix', async ({}, info) => {
       for (const [index, category] of batches.entries()) {
         const tag = 'group-' + index + '-';
         console.log('Category', category.name, category.templates.length);
-        if (index === 0) await changePage(a, tag + 'switch', 'switchPage', first);
         const originals = await a.win.evaluate(templates => {
           const w = window as any, ws = w.blocklyWorkspace;
           return templates.map((state, i) => {
@@ -55,29 +52,25 @@ test('clipboard toolbox matrix', async ({}, info) => {
         for (const enabled of [false, true]) {
           await a.action('blockDisable');
           await a.verify(tag + (enabled ? 'enable' : 'disable'));
-          expect(await a.win.evaluate(() => (window as any).blocklyWorkspace.getTopBlocks(false)
-            .map(block => block.isEnabled()))).toEqual(originals.map(() => enabled));
+          expect(await a.win.evaluate(template => (window as any).blocklyWorkspace.getTopBlocks(false)
+            .filter(block => !template.includes(block.id)).map(block => block.isEnabled()), template)).toEqual(originals.map(() => enabled));
         }
         const text = await a.copy(tag + 'copy');
         const expected = originals.filter(item => item.movable && item.deletable).map(item => item.type).sort();
         expect(JSON.parse(text).blocks.map(item => JSON.parse(item).blockState.type).sort()).toEqual(expected);
-        const same = await a.paste(tag + 'same-page', text);
+        const same = await a.paste(tag + 'same-canvas', text);
         await removeRoots(a, tag + 'remove-same', same.map(b => b.id));
-        await changePage(a, tag + 'switch-other', 'switchPage', second);
-        const other = await a.paste(tag + 'cross-page', text, 'blockPasteFromStorage');
+        const other = await a.paste(tag + 'from-storage', text, 'blockPasteFromStorage');
         const source = await a.disk();
         const target = await b.paste(tag + 'cross-project', text);
         expect(await a.disk()).toBe(source);
         await removeRoots(b, tag + 'clear-target', target.map(b => b.id));
-        await removeRoots(a, tag + 'clear-other', other.map(b => b.id));
-        await changePage(a, tag + 'return', 'switchPage', first);
+        await removeRoots(a, tag + 'clear-storage', other.map(b => b.id));
         await removeRoots(a, tag + 'clear', originals.map(b => b.id));
         coverage.push({ name: category.name, copied: expected, protected: originals.filter(item => !item.movable || !item.deletable) });
         await writeFile(info.outputPath('coverage.json'), JSON.stringify(coverage, null, 2));
       }
       expect(coverage).toHaveLength(batches.length);
-      await changePage(a, 'back-to-source', 'switchPage', a.main);
-      await changePage(b, 'back-to-target', 'switchPage', b.main);
     } finally { await b.close(); }
   } finally { await a.close(); }
 });
@@ -222,11 +215,17 @@ test('clipboard missing dependency cancel and install', async ({}, info) => {
   } finally { await a.close(); }
 });
 
-test('clipboard page lifecycle and connected multi-selection', async ({}, info) => {
+test('clipboard single canvas, function views and connected multi-selection', async ({}, info) => {
   const a = await openEditProject(info, 'source');
   try {
-    const first = await changePage(a, 'page-add', 'createPage', '编辑');
-    await changePage(a, 'page-rename', 'renamePage', first, '剪贴板 🧩');
+    const template = await protectTemplate(a);
+    const userRoots = async () => (await a.roots()).filter(item => !template.includes(item.id));
+    const view = async (id: string) => {
+      const trigger = a.win.locator('.function-view__trigger');
+      await trigger.click();
+      await a.win.locator('.function-view__item[data-scope-id="' + id + '"]').click();
+      await expect(trigger).toHaveAttribute('data-scope-id', id);
+    };
     const delay = (NUM: number) => ({ type: 'time_delay', inputs: { DELAY_TIME: { shadow: { type: 'math_number', fields: { NUM } } } } });
     await a.win.evaluate(stack => {
       const w = window as any;
@@ -236,22 +235,22 @@ test('clipboard page lifecycle and connected multi-selection', async ({}, info) 
     await a.action('workspaceSelectAll');
     await a.verify('select-pair', true);
     const text = await a.copy('cut-pair', undefined, 'multiselectCut');
-    expect(await a.roots()).toHaveLength(0);
+    expect(await userRoots()).toHaveLength(0);
     expect(JSON.parse(text).connections).toHaveLength(1);
-    const second = await changePage(a, 'new-destination', 'createPage', '接收');
-    const [pair] = await a.paste('move-to-other-page', text);
+    const [pair] = await a.paste('restore-stack', text);
     expect(pair.id).toBe('start');
     const checkPair = async (id: string) => expect(await a.win.evaluate(id => {
       const root = (window as any).blocklyWorkspace.getBlockById(id);
       return [root, root.getNextBlock()].map(b => Number(b.getInputTargetBlock('DELAY_TIME').getFieldValue('NUM')));
     }, id)).toEqual([921, 922]);
     await checkPair(pair.id);
-    await changePage(a, 'return-to-source', 'switchPage', first);
+    await view('setup');
+    await view('');
     await a.win.evaluate(() => (window as any).blocklyWorkspace.undo(false));
-    expect(await a.roots()).toHaveLength(0);
-    await a.verify('undo-after-switch', true);
-    await changePage(a, 'close-inactive', 'closePage', second);
-    await changePage(a, 'open-again', 'openPage', second);
+    expect(await userRoots()).toHaveLength(0);
+    await a.verify('undo-after-view');
+    await a.win.evaluate(() => (window as any).blocklyWorkspace.undo(true));
+    await a.verify('redo-after-view');
     await checkPair(pair.id);
     await a.reopen('reload-pair');
     // New renderer has no in-process clipboard. Use the app's localStorage
@@ -262,9 +261,9 @@ test('clipboard page lifecycle and connected multi-selection', async ({}, info) 
       w.Blockly.getFocusManager().focusNode(w.blocklyWorkspace.getRootFocusableNode());
     });
     await a.win.keyboard.press('ControlOrMeta+v');
-    await expect.poll(a.roots).toHaveLength(2);
+    await expect.poll(userRoots).toHaveLength(2);
     await a.verify('keyboard-paste');
-    const clone = (await a.roots()).find(b => b.id !== pair.id)!;
+    const clone = (await userRoots()).find(b => b.id !== pair.id)!;
     await checkPair(clone.id);
     await a.win.evaluate(id => {
       const w = window as any;
@@ -275,15 +274,13 @@ test('clipboard page lifecycle and connected multi-selection', async ({}, info) 
     await a.verify('keyboard-copy', true);
     const copied = await a.win.evaluate(() => (window as any).clipboardTestText as string);
     expect(JSON.parse(copied).blocks.length).toBeGreaterThan(0);
-    await changePage(a, 'close-active', 'closePage', second);
-    await changePage(a, 'back-to-main', 'switchPage', a.main);
     const [pasted] = await a.paste('paste-into-main', copied);
     await a.win.evaluate(id => {
       const ws = (window as any).blocklyWorkspace;
       ws.getBlockById('loop').getInput('ARDUINO_LOOP').connection.connect(ws.getBlockById(id).previousConnection);
     }, pasted.id);
     expect(await a.verify('attach-pair')).toContain('delay(921)');
-    await a.reopen('reload-pages');
+    await a.reopen('reload-canvas');
   } finally { await a.close(); }
 });
 

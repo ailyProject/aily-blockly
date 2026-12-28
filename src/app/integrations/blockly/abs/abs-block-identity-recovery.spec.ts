@@ -124,9 +124,9 @@ describe('live Blockly identity recovery', () => {
     const editor: BlocklyService = Object.create(BlocklyService.prototype);
     const refresh = spyOn(editor, 'requestCodeViewerRefresh');
     Object.assign(editor, { _workspace: workspace, workspaceEditGate: gate, projectDocumentSchemaVersion: current.schemaVersion,
-      documentMetadata: { preferredTheme: 'dark' }, pagesSubject: new BehaviorSubject(current.pages),
+      documentMetadata: { preferredTheme: 'dark', openedPageIds: current.openedPageIds }, pagesSubject: new BehaviorSubject(current.pages),
       activePageIdSubject: new BehaviorSubject(current.activePageId),
-      openedPageIdsSubject: new BehaviorSubject(current.openedPageIds), sharedModelSubject: new BehaviorSubject(current.sharedModel) });
+      sharedModelSubject: new BehaviorSubject(current.sharedModel) });
     const owner = workspace.newBlock('identity_repair_owner', 'owner');
     const value = workspace.newBlock('identity_repair_value', 'visible');
     const connection = owner.getInput('VALUE')!.connection!;

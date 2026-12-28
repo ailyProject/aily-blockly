@@ -211,7 +211,7 @@ describe('Blockly service document boundary', () => {
       declarativeBlocks: new BlocklyDeclarativeBlockCatalog(),
       setAiWritingActive() {},
       pagesSubject: new BehaviorSubject([]), sharedModelSubject: new BehaviorSubject({ procedureBlocks: [] }),
-      activePageIdSubject: new BehaviorSubject('one'), openedPageIdsSubject: new BehaviorSubject(['one']),
+      activePageIdSubject: new BehaviorSubject('one'),
       selectedBlockSubject: new BehaviorSubject(null), selectedBlockIdsSubject: new BehaviorSubject([]),
       loadLibraryFinishedLoadingSubject: new BehaviorSubject(undefined),
       workspaceVisualRefreshRequestSubject: new Subject(),
@@ -244,41 +244,17 @@ describe('Blockly service document boundary', () => {
     expect(capture.pages[0].title).toBe('One');
   });
 
-  it('does not discard page-local calls during normalization or change the active page to a missing ID', () => {
+  it('keeps one canvas without tab commands and retains older file data', () => {
     const input = source();
     input.pages[0].content = workspace(root('c', 'procedures_callnoreturn'));
     expect(service.normalizeProjectAbi(input).pages[0].content.blocks.blocks).toEqual(input.pages[0].content.blocks.blocks);
-    const publish = spyOn(internal.pagesSubject, 'next').and.callThrough();
-    expect(service.switchPage('missing')).toBeFalse();
+    for (const method of ['createPage', 'openPage', 'closePage', 'renamePage', 'switchPage', 'getOpenPages', 'getClosedPages']) {
+      expect(internal[method]).withContext(method).toBeUndefined();
+    }
     expect(service.getActivePageId()).toBe('one');
-    expect(publish).not.toHaveBeenCalled();
   });
 
-  it('does not replay a cut across pages or discard undo on a same-page operation', async () => {
-    const flush = () => new Promise<void>(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
-    const block = live.newBlock('text', 'moving');
-    const state = Blockly.serialization.blocks.save(block)!;
-    await flush();
-    live.clearUndo();
-    block.dispose(false);
-    await flush();
-    expect(live.getUndoStack().length).toBeGreaterThan(0);
-    expect(service.switchPage('one')).toBeFalse();
-    service.closePage('two');
-    expect(live.getUndoStack().length).toBeGreaterThan(0);
-    service.openPage('two');
-    expect(live.getUndoStack()).toEqual([]);
-    Blockly.serialization.blocks.append(state, live, { recordUndo: true });
-    await flush();
-    expect(live.getUndoStack().length).toBeGreaterThan(0);
-    service.switchPage('one');
-    live.undo(false);
-    live.undo(false);
-    expect(live.getBlockById('moving')).toBeNull();
-    expect(service.getProjectDocument().pages[1].content.blocks.blocks[0].id).toBe('moving');
-  });
-
-  it('round trips native procedure definitions and page-owned calls across actual page switches', () => {
+  it('round trips functions and calls without exposing or discarding legacy content', () => {
     const refresh = spyOn(internal.workspaceVisualRefreshRequestSubject, 'next').and.callThrough();
     const input = source();
     input.sharedModel.procedureBlocks = [{ type: 'procedures_defnoreturn', id: 'd', fields: { NAME: 'work' }, deletable: false }];
@@ -288,13 +264,10 @@ describe('Blockly service document boundary', () => {
     for (let round = 0; round < 3; round++) {
       expect(live.getBlockById('c')).toBeTruthy();
       expect(live.getBlockById('d')?.isDeletable()).toBeFalse();
-      expect(service.switchPage('two')).toBeTrue();
-      expect(live.getBlockById('c')).toBeNull();
-      expect(live.getBlockById('t')?.getFieldValue('TEXT')).toBe('other page');
-      expect(live.getBlockById('d')?.isDeletable()).toBeFalse();
-      expect(service.switchPage('one')).toBeTrue();
+      expect(live.getBlockById('t')).toBeNull();
+      service.loadProjectDocument(service.getProjectDocument());
     }
-    expect(refresh).toHaveBeenCalledTimes(7);
+    expect(refresh).toHaveBeenCalledTimes(4);
     expect(refresh).toHaveBeenCalledWith(live);
     const saved = service.getProjectDocument();
     expect(saved.sharedModel.procedureBlocks.map(block => block.id)).toEqual(['d']);
@@ -309,8 +282,9 @@ describe('Blockly service document boundary', () => {
     service.loadProjectDocument(input);
     const snapshot = service.getProjectDocument();
     live.getBlockById('t')!.setFieldValue('imported', 'TEXT');
-    service.renamePage('two', 'concurrent title');
-    service.renamePage('one', 'new active title');
+    internal.pagesSubject.next(internal.pagesSubject.value.map(item => ({
+      ...item, title: item.id === 'one' ? 'new active title' : 'concurrent title',
+    })));
     service.restoreProjectWorkspaceSnapshot(snapshot);
     const result = service.getProjectDocument();
     expect(live.getBlockById('t')?.getFieldValue('TEXT')).toBe('original');
@@ -318,9 +292,8 @@ describe('Blockly service document boundary', () => {
     expect(result.pages[0].title).toBe('new active title');
     expect(result.pages[1].title).toBe('concurrent title');
     expect(result.pages[1].content).toEqual(snapshot.pages[1].content);
-    service.switchPage('two');
-    expect(() => service.restoreProjectWorkspaceSnapshot(snapshot)).toThrowError(/different page/);
-    expect(service.getActivePageId()).toBe('two');
+    expect(() => service.restoreProjectWorkspaceSnapshot({ ...snapshot, activePageId: 'two' })).toThrowError(/different page/);
+    expect(service.getActivePageId()).toBe('one');
   });
 
   it('compares saved/reopened documents semantically despite metadata key insertion order', async () => {
@@ -335,7 +308,7 @@ describe('Blockly service document boundary', () => {
       const project = new _ProjectService(service, {} as any, {} as any);
       project.currentProjectPath = 'D:/project';
       expect(await project.hasUnsavedChanges()).toBeFalse();
-      service.renamePage('two', 'changed');
+      live.getBlockById('t')!.setFieldValue('changed', 'TEXT');
       expect(await project.hasUnsavedChanges()).toBeTrue();
     } finally { window['fs'] = oldFiles; }
   });
@@ -351,15 +324,13 @@ describe('Blockly service document boundary', () => {
     expect(service.normalizeProjectAbiForLoad(result)).toEqual(result);
   });
 
-  it('blocks page/load mutations during a lease without changing serialized protection flags', () => {
+  it('blocks workspace mutations during a lease without changing serialized protection flags', () => {
     live.newBlock('text', 't').setDeletable(false);
     const snapshot = service.captureProjectSnapshot();
     const serialized = Blockly.serialization.workspaces.save(live);
     const lease = service.acquireWorkspaceEditLease();
     try {
-      for (const operation of [() => service.switchPage('two'), () => service.renamePage('two', 'changed'),
-        () => service.createPage(), () => service.openPage('two'), () => service.closePage('one'),
-        () => service.loadProjectDocument(snapshot.document), () => service.captureProjectSnapshot()]) {
+      for (const operation of [() => service.loadProjectDocument(snapshot.document), () => service.captureProjectSnapshot()]) {
         expect(operation).toThrowMatching(error => error.code === 'BLOCKLY_EDIT_BUSY');
       }
       expect(Blockly.serialization.workspaces.save(live)).toEqual(serialized);
@@ -369,7 +340,7 @@ describe('Blockly service document boundary', () => {
       service.restoreProjectWorkspaceSnapshot(snapshot.document, lease);
       expect(Blockly.serialization.workspaces.save(live)).toEqual(serialized);
     } finally { lease.release(); }
-    expect(() => service.renamePage('two', 'allowed')).not.toThrow();
+    expect(() => service.captureProjectSnapshot()).not.toThrow();
   });
 
   it('rejects destructive shared edits before native load when other-page contracts are unavailable', () => {
@@ -383,17 +354,23 @@ describe('Blockly service document boundary', () => {
     expect(service.getProjectDocument()).toEqual(before);
   });
 
-  const loadVisitedReferencePage = () => {
+  // Legacy documents may carry validated references from an earlier snapshot.
+  // Load those snapshots directly. No navigation APIs exist in the editor.
+  const loadLegacySnapshots = (document = service.getProjectDocument()) => {
+    service.loadProjectDocument({ ...document, activePageId: 'two' });
+    service.loadProjectDocument({ ...service.getProjectDocument(), activePageId: document.activePageId });
+  };
+  const loadLegacyReferences = () => {
     const input = source();
     input.sharedModel.variables = [{ id: 'v', name: 'Value', type: '' }, { id: 'unused', name: 'Unused', type: '' }];
     input.pages[0].content = workspace({ type: 'text', id: 'text', fields: { TEXT: 'one' } });
     input.pages[1].content = workspace({ type: 'variables_get', id: 'get', fields: { VAR: { id: 'v' } } });
     service.loadProjectDocument(input);
-    service.switchPage('two'); service.switchPage('one');
+    loadLegacySnapshots();
     return service.getProjectDocument();
   };
-  it('uses actual visited-page contracts to allow unused model removal and reject lost live references', () => {
-    const before = loadVisitedReferencePage();
+  it('uses actual legacy reference contracts to allow unused model removal and reject lost live references', () => {
+    const before = loadLegacyReferences();
     const candidate = composeBlocklyPage(before, 'one');
     candidate.variables = candidate.variables.filter(model => model.id !== 'unused');
     expect(() => service.assertWorkspaceSharedChange(before, candidate)).not.toThrow();
@@ -406,7 +383,7 @@ describe('Blockly service document boundary', () => {
     const input = source();
     input.sharedModel.procedureBlocks = [{ type: 'procedures_defnoreturn', id: 'd', fields: { NAME: 'unused' } }];
     input.pages[1].content = workspace({ type: 'text', id: 't', fields: { TEXT: 'other' } });
-    service.loadProjectDocument(input); service.switchPage('two'); service.switchPage('one');
+    service.loadProjectDocument(input); loadLegacySnapshots();
     const before = service.getProjectDocument();
     const candidate = composeBlocklyPage(before, 'one');
     candidate.blocks.blocks[0].fields.NAME = 'changed';
@@ -415,12 +392,12 @@ describe('Blockly service document boundary', () => {
     expect(() => service.assertWorkspaceSharedChange(before, candidate)).not.toThrow();
   });
 
-  it('invalidates visited-page evidence when a library is registered or the data runtime changes', () => {
-    const before = loadVisitedReferencePage();
+  it('invalidates legacy reference evidence when a library is registered or the data runtime changes', () => {
+    const before = loadLegacyReferences();
     const candidate = composeBlocklyPage(before, 'one'); candidate.variables.pop();
     service.loadLibBlocks([], null);
     expect(() => service.assertWorkspaceSharedChange(before, candidate)).toThrowMatching(error => error.code === 'ABS_SHARED_CONTRACT_REQUIRED');
-    service.switchPage('two'); service.switchPage('one');
+    loadLegacySnapshots();
     expect(() => service.assertWorkspaceSharedChange(service.getProjectDocument(), candidate)).not.toThrow();
     spyOn(projectDataRuntime, 'getSessionToken').and.returnValue('different-data-session');
     expect(() => service.assertWorkspaceSharedChange(service.getProjectDocument(), candidate)).toThrowMatching(error => error.code === 'ABS_SHARED_CONTRACT_REQUIRED');
@@ -433,7 +410,7 @@ describe('Blockly service document boundary', () => {
       const input = source(); input.sharedModel.variables = [{ id: 'unused', name: 'Unused', type: '' }];
       input.pages[1].content = workspace({ type, id: 'custom', extraState: { foreignModelId: 'hidden' } });
       service.loadProjectDocument(input);
-      expect(() => { service.switchPage('two'); service.switchPage('one'); }).not.toThrow();
+      expect(() => { loadLegacySnapshots(); }).not.toThrow();
       const before = service.getProjectDocument(); const candidate = composeBlocklyPage(before, 'one'); candidate.variables = [];
       expect(() => service.assertWorkspaceSharedChange(before, candidate)).toThrowMatching(error => error.code === 'ABS_SHARED_CONTRACT_REQUIRED');
     } finally { delete Blockly.Blocks[type]; }
@@ -458,11 +435,12 @@ describe('Blockly service document boundary', () => {
         const block = live.getBlockById('changing')!;
         spyOn(block.getField('MODE') as Blockly.FieldDropdown, 'getOptions').and.callFake(() => {
           if (mutation === 'workspace') { block.data = 'new data'; throw new Error('provider threw after mutation'); }
-          if (mutation === 'metadata') service.renamePage('two', 'latest title');
+          if (mutation === 'metadata') internal.pagesSubject.next(internal.pagesSubject.value.map(item =>
+            item.id === 'two' ? { ...item, title: 'latest title' } : item));
           if (mutation === 'registry') service.loadLibBlocks([], null);
           return [['A', 'a']];
         });
-        expect(() => service.switchPage('two')).toThrow();
+        expect(() => internal.persistActiveWorkspaceToState()).toThrow();
         expect(service.getActivePageId()).toBe('one');
         expect(live.getBlockById('changing')).toBe(block);
         if (mutation === 'metadata') expect(service.getProjectDocument().pages[1].title).toBe('latest title');

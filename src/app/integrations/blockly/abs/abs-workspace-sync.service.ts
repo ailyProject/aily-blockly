@@ -2271,7 +2271,7 @@ export class AbsWorkspaceSyncService {
         if (committed && expected.abs !== null && observedAuthorHash && !acceptedAuthor && !fixed?.sourceHashes.has(observedAuthorHash)) {
           const draftBase = splitAbsState(expected.abs).state === splitAbsState(baseline.abs).state ? baseline : committed;
           if (draftBase.map.scope.pageId !== candidatePageId) throw new AbsSyncError('ABS_DOCUMENT_MERGE_CONFLICT',
-            'A retained public draft belongs to another page; both immutable sources are preserved.', undefined, [], { reason: 'public-draft-page-identity', field: '/pages' });
+            'A retained public draft does not match this canvas. Both immutable sources are preserved.', undefined, [], { reason: 'public-draft-page-identity', field: '/pages' });
           const draft = await this.reconcile(draftBase, expected.abs, absJson({ runtimeRevision: context.runtimeRevision, session: context.session }))
             .draft({ ...reconcileOptions, unusedDuplicates: undefined, keepRebuildModels: undefined, recoverOwners: false,
               sourceEdits: undefined, sourceEditOrigin: undefined,
@@ -2336,7 +2336,7 @@ export class AbsWorkspaceSyncService {
         assertPreparing();
       }
       // Persistence composes shared definitions before page-local roots. Apply the
-      // same stable partition before loading, so save/page switch/reopen cannot
+      // same stable partition before loading, so save/reopen cannot
       // change the live root order. Only captured/prepared ownership is authority.
       await checkpoint();
       orderAbsSharedRoots(materialized, before.document, candidate.contracts);
