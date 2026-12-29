@@ -889,6 +889,31 @@ test('upload verification checks live inputs in a worker and keeps the exact bui
     assert.equal((await bridge.inspectBuildExecutionInWorker(f.root, 'upload-live')).result, undefined);
 });
 
+test('upload verification drains a worker receipt delivered after exit but before IPC close', async t => {
+    const { resolveBuildExecutionInWorker } = require('../electron/build-workspace-publication');
+    const replies = [
+        { ok: true, checkedLiveInputs: true, execution: { buildRequestId: 'verified' } },
+        { ok: false, code: 'BUILD_ARTIFACT_STALE', error: 'changed inputs' },
+        undefined,
+    ];
+    t.mock.method(require('node:child_process'), 'fork', () => {
+        const worker = new (require('node:events').EventEmitter)();
+        const reply = replies.shift();
+        worker.send = () => {
+            worker.emit('exit', 0);
+            setImmediate(() => {
+                if (reply) worker.emit('message', reply);
+                worker.emit('close', 0);
+            });
+        };
+        return worker;
+    });
+    const lookup = () => resolveBuildExecutionInWorker('/project', { code: 'live' });
+    assert.deepEqual(await lookup(), { buildRequestId: 'verified' });
+    await assert.rejects(lookup(), { code: 'BUILD_ARTIFACT_STALE', message: 'changed inputs' });
+    await assert.rejects(lookup(), /before its receipt \(0\)/);
+});
+
 test('upload verification rejects an older worker that accepted the request but ignored live inputs', async t => {
     const { createUploadVerificationBridge } = require('../electron/build-workspace-publication');
     const bridge = createUploadVerificationBridge(async config => config);
