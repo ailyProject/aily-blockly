@@ -49,6 +49,8 @@ type Role =
 export interface AbsStrictDocumentMergeOptions {
   /** Only native import review can return a batch of independent choices. */
   collectConflicts?: boolean;
+  /** Native tracked edits may already include the same canvas insertion. */
+  reuseMatchingInsertions?: boolean;
   /** Host-captured schema only. Opaque payloads never imply model references.
    * Complete-page coverage for shared changes remains a host admission. */
   referenceContracts?: Readonly<Record<string, AbsProjectionContracts>>;
@@ -581,6 +583,39 @@ function reviewRemoval(
   return true;
 }
 
+/** Both branches are exclusive and newly allocated. Compare their exact
+ * payloads and named edges, normalizing only structural IDs. A common tail
+ * is a boundary: its concurrent edits still go through the ordinary merge.
+ * Do not match calls across slots or collapse duplicates within a branch. */
+function matchingInsertion(
+  live: Graph, desired: Graph, a: string, b: string, tail?: string,
+) {
+  const pending: [string, string][] = [[a, b]];
+  while (pending.length) {
+    const [left, right] = pending.pop()!;
+    if (left === tail || right === tail) {
+      if (left !== right) return false;
+      continue;
+    }
+    const current = live.nodes.get(left)!.value;
+    const target = copy(desired.nodes.get(right)!.value);
+    target.id = left;
+    const pair = (x: any, y: any, edge: 'block' | 'shadow') => {
+      if (!x?.[edge] || !y?.[edge]) return;
+      pending.push([x[edge], y[edge]]);
+      y[edge] = x[edge];
+    };
+    pair(current.next, target.next, 'block');
+    for (const [name, slot] of Object.entries(target.inputs ?? {})) {
+      const input = own(current.inputs ?? {}, name);
+      pair(input, slot, 'block');
+      pair(input, slot, 'shadow');
+    }
+    if (!equal(current, target)) return false;
+  }
+  return true;
+}
+
 /** Resolve competing inserts before merging nodes. Otherwise the new blocks
  * from the discarded edge would survive as orphans, or their common tail
  * would have two parents. Only detached graph copies are touched here. */
@@ -589,6 +624,7 @@ function resolveInsertions(
   live: Graph,
   desired: Graph,
   choices: ReturnType<typeof mergeChoices>,
+  reuseMatchingInsertions: boolean,
 ) {
   for (const [id, original] of before.nodes) {
     const old = original.value,
@@ -615,7 +651,9 @@ function resolveInsertions(
       )
         return;
       const path = input === undefined ? 'next' : 'inputs/' + key(input);
-      const side = choices.choose(
+      const reuse = reuseMatchingInsertions && (!anchor || left.reachesStop)
+        && matchingInsertion(live, desired, a, b, anchor);
+      const side = reuse ? 'current' : choices.choose(
         `/nodes/${key(id)}/value/${path}/block`,
         'different-value-or-delete-edit',
         anchor,
@@ -766,7 +804,7 @@ export function mergeAbsStrictDocument<T>(
   if (before.kind !== live.kind || before.kind !== desired.kind)
     return conflict('', 'different-document-kind');
   const choices = mergeChoices(options.resolutions, [before, live, desired], options.collectConflicts === true);
-  resolveInsertions(before, live, desired, choices);
+  resolveInsertions(before, live, desired, choices, options.reuseMatchingInsertions === true);
   const nodes = new Map<string, Node>(),
     rootIds = new Map<string, Set<string>>();
   const childRole = (role: Role, property: string): Role => {

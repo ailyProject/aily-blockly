@@ -2301,6 +2301,7 @@ export class AbsWorkspaceSyncService {
         const collectConflicts = changes?.evidence.version === 2 && !!binding?.workingCandidate && (!replacement || rebuild) && !probeOnly;
         const merge = (resolutions?: AbsMergeChoice[]) => {
           const mergeOptions = { collectConflicts, referenceContracts: { [candidatePageId]: candidate.contracts },
+            reuseMatchingInsertions: changes?.evidence.version === 2 && !!binding?.workingCandidate && !replacement,
             ...(resolutions ? { resolutions: resolutions.map(({ field, reason, choice }) => ({ field, reason, choice })) } : {}) };
           return computation
             ? computation.merge(baseline.document as BlocklyProjectDocument, userDocument, targetDocument, mergeOptions)

@@ -1361,3 +1361,76 @@ test('an unchanged removed branch stays removed and only the deliberate scalar d
   const info = await inspect();
   assert.equal(branch(await run([decision(info)])).fields.VALUE, 55);
 });
+
+// A session can already have copied the user's insertion into the draft.
+// Its transient IDs are independent of the IDs on the current canvas.
+function matchingInsertFixture(input, tail, copies = 1) {
+  const make = (side) => {
+    let next = tail ? block('tail', side === 'live' ? 8 : 1, side === 'draft' ? { comment: 'edited' } : {}) : undefined;
+    for (let i = copies; side && i > 0; i--) {
+      const id = side + i;
+      const inputs = {
+        TEXT: { block: block(id + '-text', 3), shadow: block(id + '-shadow', 1) },
+        'V/A~': { block: block(id + '-other', 1), check: 'String' },
+      };
+      next = block(id, 2, {
+        disabledReasons: ['MANUALLY_DISABLED'],
+        inputs: side === 'draft' ? Object.fromEntries(Object.entries(inputs).reverse()) : inputs,
+        ...(next && { next: { block: next } }),
+      });
+    }
+    const slot = next ? { block: next } : {};
+    const item = block('head', 10, input ? { inputs: { STACK: slot } } : { next: slot });
+    return document(workspace(item));
+  };
+  const first = (doc) => {
+    const item = root(doc.pages[0].content, 'head');
+    return (input ? item.inputs.STACK : item.next).block;
+  };
+  const versions = [make(), make('live'), make('draft')];
+  const merge = () => kernel.mergeAbsStrictDocument(...versions, { collectConflicts: true, reuseMatchingInsertions: true });
+  return { first, versions, merge };
+}
+
+for (const input of [true, false]) {
+  for (const tail of [true, false]) {
+    test('tracked matching inserts retain every current ID and shadow (' +
+      (input ? 'input' : 'next') + ', ' + (tail ? 'shared tail' : 'empty slot') + ')', () => {
+      const { first, versions, merge } = matchingInsertFixture(input, tail, 2);
+      const saved = clone(versions);
+      const expected = clone(versions[1]);
+      if (tail) first(expected).next.block.next.block.comment = 'edited';
+      assert.deepEqual(merge(), expected);
+      assert.deepEqual(versions, saved);
+      // History and ordinary merge callers still require explicit choices.
+      conflict(() => kernel.mergeAbsStrictDocument(...versions));
+    });
+  }
+}
+
+test('tracked inserts with a different count, slot, metadata, state or field still require review', () => {
+  for (const change of [
+    b => { b.disabledReasons = []; },
+    b => { b.inputs.TEXT.block.fields.VALUE = 4; },
+    b => { b.inputs.TEXT.shadow.fields.VALUE = 6; },
+    b => { b.inputs['V/A~'].check = 'Number'; },
+    b => { b.comment = 'new'; },
+    b => { b.extraState = { producer: 1 }; },
+    b => { b.next = b.next.block.next; },
+    b => { b.inputs.MOVED = b.inputs.TEXT; delete b.inputs.TEXT; },
+    b => { b.inputs.TEXT.block.type = 'other'; },
+  ]) {
+    const { first, versions, merge } = matchingInsertFixture(false, true, 2);
+    change(first(versions[2]));
+    const saved = clone(versions);
+    conflict(merge);
+    assert.deepEqual(versions, saved);
+  }
+});
+
+test('an independently replaced original subtree is not treated as an insertion', () => {
+  const { first, versions, merge } = matchingInsertFixture(true, true);
+  first(versions[1]).next.block = block('different-live', 5);
+  first(versions[2]).next.block = block('different-draft', 5);
+  conflict(merge);
+});
