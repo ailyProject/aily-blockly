@@ -5,7 +5,7 @@ const os = require('os');
 const path = require('path');
 const { createHash } = require('crypto');
 const { spawn } = require('node:child_process');
-const { EventEmitter } = require('node:events');
+const { EventEmitter, once } = require('node:events');
 const versions = require('../../electron/subapp-version-store');
 const {
   createSubappManager,
@@ -1152,21 +1152,35 @@ test('unconfirmed npm termination retains only its package guard until the proce
   fs.mkdirSync(path.dirname(cli), { recursive: true });
   fs.writeFileSync(path.join(f.temporary, 'node', 'npm.cmd'), '');
   const pidFile = path.join(f.temporary, 'npm-pid');
-  fs.writeFileSync(cli, `require('fs').writeFileSync(process.argv[2],String(process.pid));setInterval(()=>{},1000);`);
+  const ready = Promise.withResolvers();
+  let npmChild;
+  fs.writeFileSync(cli, `require('fs').writeFileSync(process.argv[2],String(process.pid));process.stdout.write('ready');setInterval(()=>{},1000);`);
   f.managerOptions.runNpm = (_args, options) => runNpm([pidFile], {
     ...options, platform: 'win32', env: { AILY_CHILD_PATH: f.temporary }, npmTimeoutMs: 1000,
-    killProcessTree: async () => false,
+    onOutput: (text, stream) => {
+      options.onOutput?.(text, stream);
+      if (stream === 'stdout') ready.resolve();
+    },
+    killProcessTree: async (_pid, _kind, { ownedProcess }) => {
+      npmChild = ownedProcess;
+      return false;
+    },
   });
   f.manager = createSubappManager(f.managerOptions);
   writeRunnablePackage(packagePathFor(f.rootDir, PACKAGE), '0.1.32');
   try {
     await assert.rejects(f.manager.update({ id: ID }), { code: 'SUBAPP_NPM_TIMEOUT' });
-    assert.ok(fs.existsSync(pidFile));
+    // The npm timeout can precede a cold child writing its PID.
+    assert.ok(npmChild?.pid);
+    await waitForBackgroundStep(ready.promise, 'npm fixture readiness');
+    // A Windows job can own a launcher whose PID differs from the CLI's.
+    assert.match(fs.readFileSync(pidFile, 'utf8'), /^[1-9]\d*$/);
+    assert.equal(npmChild.exitCode, null);
     const old = await f.manager.prepareLaunch({ id: ID });
     assert.equal(old.config.version, '0.1.32'); old.release();
     await assert.rejects(f.manager.uninstall({ id: ID }), { code: 'SUBAPP_LOCK_TIMEOUT' });
   } finally {
-    if (fs.existsSync(pidFile)) { try { process.kill(Number(fs.readFileSync(pidFile)), 'SIGKILL'); } catch {} }
+    if (npmChild?.exitCode === null) npmChild.kill('SIGKILL');
   }
   // The process close event releases the deferred guard after staging cleanup.
   const retry = createSubappManager({ ...f.managerOptions, lockTimeoutMs: 3000 });
@@ -1365,6 +1379,20 @@ test('portable install downloads and extracts directly to A without npm or chang
   assert.equal(fs.readFileSync(path.join(f.rootDir, 'package.json'), 'utf8'), rootManifest);
 });
 
+// Some host workers and timers are deliberately unreferenced. Keep the test
+// alive until the expected event arrives and fail if the event never happens.
+async function waitForBackgroundStep(signal, phase = 'cleanup worker exit') {
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`Timed out waiting for ${phase}`)), 5000);
+  });
+  try {
+    return await Promise.race([signal, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 test('cleanup reclaims abandoned staging while Chat runs but respects another installer', async t => {
   const f = fixture(t);
   const candidate = versions.createCandidate(f.rootDir, f.entry);
@@ -1379,15 +1407,36 @@ test('cleanup reclaims abandoned staging while Chat runs but respects another in
 
   const release = acquireInstallLock(path.join(f.rootDir, 'store', '.locks', versions.storeKeyForPackage(f.entry.package)));
   try {
-    await cleanup();
+    await waitForBackgroundStep(cleanup());
     assert.ok(fs.existsSync(candidate.project));
   } finally {
     release();
   }
 
-  await cleanup();
+  await waitForBackgroundStep(cleanup());
   assert.equal(fs.existsSync(candidate.project), false);
   assert.ok(fs.existsSync(unrelated));
+});
+
+test('download preparation reclaims abandoned staging as a process releases its directory handle', { timeout: 5000 }, async t => {
+  const f = fixture(t);
+  const abandoned = versions.createCandidate(f.rootDir, f.entry);
+  const current = versions.createCandidate(f.rootDir, f.entry);
+  // A process working in the directory temporarily prevents rmdir on Windows.
+  const holder = spawn(process.execPath, ['-e', 'process.send("ready"); setTimeout(() => {}, 150);'], {
+    cwd: abandoned.project, windowsHide: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+  });
+  const exited = once(holder, 'exit');
+  try {
+    const [message] = await Promise.race([once(holder, 'message'), exited]);
+    assert.equal(message, 'ready');
+    await versions.prepareDownload(current, f.entry, f.entry.dist.integrity);
+  } finally {
+    const [code] = await exited;
+    assert.equal(code, 0);
+  }
+  assert.equal(fs.existsSync(abandoned.project), false);
+  assert.ok(fs.existsSync(current.source));
 });
 
 test('only the same subapp version and integrity can reuse a partial download', async t => {
@@ -1543,7 +1592,7 @@ test('stalled cleanup inventory times out without blocking either foreground ses
 
   try {
     await f.manager.list({ strategy: 'cache-only' });
-    const oldest = await cleanupStarted.promise;
+    const oldest = await waitForBackgroundStep(cleanupStarted.promise, 'inventory start');
     const lockRoot = path.join(f.rootDir, 'store', '.locks');
     for (const directory of [lockRoot, path.join(lockRoot, versions.storeKeyForPackage(PACKAGE))]) {
       const release = acquireInstallLock(directory);
@@ -1560,7 +1609,7 @@ test('stalled cleanup inventory times out without blocking either foreground ses
     assert.ok(progress.every(event => event.action === 'update' && event.phase !== 'error'));
     assert.equal(checks, 1, 'foreground operations should complete before cleanup retries');
 
-    await cleanupRetried.promise;
+    await waitForBackgroundStep(cleanupRetried.promise, 'inventory retry');
     assert.ok(fs.existsSync(oldest), 'unverified inventory must leave the obsolete release intact');
   } finally {
     stalled.resolve(true);
@@ -2260,23 +2309,28 @@ for (const persistent of [false, true]) {
     let entered, resume;
     const retrying = new Promise(resolve => { entered = resolve; });
     const resumed = new Promise(resolve => { resume = resolve; });
-    const f = fixture(t, { managerOptions: { renameAttempts: 1, sleep: async () => { entered(); await resumed; } } });
+    const f = fixture(t, { managerOptions: {
+      listBusyHolders: async () => [],
+      renameAttempts: 1, sleep: async () => { entered(); await resumed; },
+    } });
     await f.manager.install({ id: ID });
     const originalState = readInstalledState(f.rootDir, f.entry);
     fs.writeFileSync(path.join(originalState.packagePath, 'old-marker.txt'), 'original');
     const rename = fs.renameSync;
     let attempts = 0;
-    fs.renameSync = (from, to, ...args) => {
+    const publication = t.mock.method(fs, 'renameSync', (from, to, ...args) => {
       if (path.basename(String(from)).startsWith('.staging-') && path.basename(String(to)) === f.entry.version
         && (++attempts === 1 || persistent)) {
         throw Object.assign(new Error('EPERM rename staging fixture'), { code: 'EPERM' });
       }
       return rename(from, to, ...args);
-    };
+    });
     const outcome = f.manager.reinstall({ id: ID }).then(() => null, error => error);
     let launch;
     try {
-      await retrying;
+      await Promise.race([retrying, outcome.then(error => {
+        throw error || new Error('Reinstall completed without entering the publication retry');
+      })]);
       let settled = false;
       launch = createSubappManager(f.managerOptions).prepareLaunch({ id: ID }).then(
         value => { settled = true; return value; }, error => { settled = true; throw error; });
@@ -2287,7 +2341,7 @@ for (const persistent of [false, true]) {
     } finally {
       resume();
       const error = await outcome;
-      fs.renameSync = rename;
+      publication.mock.restore();
       const started = await launch?.catch(() => null);
       if (launch) assert.ok(started, 'launch must succeed after the critical section ends');
       if (started) {
@@ -2485,6 +2539,40 @@ test('an interrupted uninstall can replace a malformed marker and finish explici
   assert.equal(versions.isManuallyUninstalled(f.rootDir, f.entry), true);
 });
 
+for (const expires of [false, true]) {
+  test(`busy version-store detach ${expires ? 'does not retry after timeout' : 'recovers from a transient handle'}`,
+    { timeout: 5000 }, async t => {
+      const f = fixture(t, { managerOptions: {
+        listBusyHolders: async () => [],
+        uninstallCleanupTimeoutMs: expires ? 50 : 2000,
+      } });
+      await f.manager.install({ id: ID });
+      const store = path.join(f.rootDir, 'store', versions.storeKeyForPackage(PACKAGE));
+      const rename = fs.promises.rename;
+      let attempts = 0;
+      const mock = t.mock.method(fs.promises, 'rename', async (source, destination) => {
+        if (source === store && ++attempts === 1) {
+          throw Object.assign(new Error('EPERM rename during staging cleanup'), { code: 'EPERM' });
+        }
+        return rename(source, destination);
+      });
+      if (expires) {
+        await assert.rejects(f.manager.uninstall({ id: ID }), { code: 'SUBAPP_UNINSTALL_CLEANUP_TIMEOUT' });
+        // Cross the first retry interval to detect a late move.
+        await new Promise(resolve => setTimeout(resolve, 150));
+        assert.equal(attempts, 1);
+        assert.ok(fs.existsSync(store));
+        mock.mock.restore();
+        await createSubappManager({ ...f.managerOptions, uninstallCleanupTimeoutMs: 2000 }).uninstall({ id: ID });
+      } else {
+        await f.manager.uninstall({ id: ID });
+        assert.equal(attempts, 2);
+      }
+      assert.equal(fs.existsSync(store), false);
+      assert.equal(versions.isUninstalling(f.rootDir, f.entry), false);
+    });
+}
+
 test('a timed-out uninstall keeps its write guard until the late detach has completed', { timeout: 5000 }, async t => {
   const f = fixture(t, { managerOptions: {
     lockTimeoutMs: 60, uninstallCleanupTimeoutMs: 60, listBusyHolders: async () => [],
@@ -2536,7 +2624,9 @@ test('partial detach can resume and a new cleanup worker removes the detached tr
   const findDetached = target => fs.readdirSync(path.dirname(target)).filter(name => isRetiredUninstallName(target, name));
   assert.ok(targets.every(target => !fs.existsSync(target) && findDetached(target).length === 1));
   assert.equal(versions.isUninstalling(f.rootDir, f.entry), false);
-  const retry = await runSubappVersionCleanup(f.rootDir, f.entry, { updateRootDir: f.updateRootDir, isBusy: () => false });
+  const retry = await waitForBackgroundStep(runSubappVersionCleanup(f.rootDir, f.entry, {
+    updateRootDir: f.updateRootDir, isBusy: () => false,
+  }));
   assert.equal(retry, false);
   assert.ok(targets.every(target => findDetached(target).length === 0));
 });

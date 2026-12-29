@@ -5,6 +5,7 @@ const path = require('path');
 const { createHash, randomUUID } = require('crypto');
 const { isDeepStrictEqual } = require('node:util');
 const { performance } = require('node:perf_hooks');
+const { setTimeout: delay } = require('node:timers/promises');
 const { execFile } = require('child_process');
 const { spawn } = require('./owned-process');
 const semver = require('semver');
@@ -2260,7 +2261,8 @@ async function renameWithBusyRetry(src, dest, options = {}) {
   let lastError;
   for (let attempt = 1; attempt <= retries + 1; attempt++) {
     try {
-      fs.renameSync(src, dest);
+      if (options.renameAsync) await options.renameAsync(src, dest);
+      else fs.renameSync(src, dest);
       return;
     } catch (error) {
       lastError = error;
@@ -2458,15 +2460,24 @@ async function uninstallSubappVersions(rootDir, updateRootDir, entry, options = 
     // detach each tree atomically. A cleanup worker removes the detached trees.
     for (const target of [versionStoreRoot, updateCachePath, legacyPath]) {
       const retired = path.join(path.dirname(target), `${retiredUninstallPrefix(target)}${randomUUID()}`);
-      const removal = fs.promises.rename(target, retired).then(() => true, error => {
+      // A cancelled download may still be removing its private staging tree.
+      // Only the version store shares that tree. Never retry after the deadline.
+      const retry = new AbortController();
+      const removal = renameWithBusyRetry(target, retired, {
+        renameAsync: fs.promises.rename,
+        retries: target === versionStoreRoot ? 3 : 0,
+        baseDelayMs: 100,
+        sleep: ms => delay(ms, undefined, { signal: retry.signal }),
+      }).then(() => true, error => {
         if (error.code === 'ENOENT') return false;
-        throw isBusyRenameError(error) ? formatBusyRenameError(target, error) : error;
+        throw error;
       });
       try {
         if (await bounded(removal, duration(options.uninstallCleanupTimeoutMs, 30000),
           'SUBAPP_UNINSTALL_CLEANUP_TIMEOUT', `Timed out moving subapp files: ${entry.id}`)) cleanupStarted = true;
       } catch (error) {
         if (error.code === 'SUBAPP_UNINSTALL_CLEANUP_TIMEOUT') {
+          retry.abort();
           // Only this already-issued rename can still finish. Retain its guard
           // until completion so it cannot move a later installation.
           cleanupStarted = true;

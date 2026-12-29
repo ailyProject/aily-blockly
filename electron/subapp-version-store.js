@@ -236,7 +236,11 @@ async function prepareDownload(candidate, entry, integrity) {
     const interrupted = item.isDirectory() && isStagingDirectory(item.name) && item.name !== candidate.token;
 
     if (obsolete || interrupted) {
-      await fs.promises.rm(path.join(parent, item.name), { recursive: interrupted, force: true });
+      // A failed preparation can still be disposing its private tree after
+      // releasing the install lock. Allow transient handle contention to clear.
+      await fs.promises.rm(path.join(parent, item.name), {
+        recursive: interrupted, force: true, maxRetries: 3, retryDelay: 100,
+      });
     }
   }
 
