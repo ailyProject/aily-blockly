@@ -23,7 +23,7 @@ async function declaredBoardPackages(projectService: ProjectService, packageJson
   return names;
 }
 
-async function readCoderPlatformRoots(appDataPath: string) {
+async function readPlatformRoots(appDataPath: string) {
   const keys = ['AILY_SDK_PATH', 'AILY_COMPILERS_PATH', 'AILY_TOOLS_PATH'];
   const overrides = Object.fromEntries(await Promise.all(keys.map(async key => [key, await window['env'].get(key)])));
   return platformResourceRoots(appDataPath, overrides, window['path']);
@@ -54,7 +54,7 @@ export async function getBoardConfig(projectService: ProjectService, section: un
     const appDataPath = window['path'].getAppDataPath();
     const [dependencies, platformRoots] = await Promise.all([
       projectService.getBoardDependencies(),
-      coder ? readCoderPlatformRoots(appDataPath) : undefined,
+      readPlatformRoots(appDataPath),
     ]);
     const fs = window['fs'];
     buildEnvironment = describeBuildEnvironment({
