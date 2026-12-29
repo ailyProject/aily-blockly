@@ -2249,7 +2249,7 @@ export class AbsWorkspaceSyncService {
       if (rebuild) {
         const aligned = !reconcileOptions.variableCreation && !preparedModels.length && reconcileOptions.declaration
           ? readDefinitions(() => reconcileRebuiltDeclarations(baseline, candidate, reconcileOptions.declaration!)) : undefined;
-        instances = preserveRebuiltState(baseline.workspace, candidate, source, instances, aligned);
+        instances = preserveRebuiltState(baseline.workspace, candidate, source, instances, aligned, compact);
       }
       await check.stage('merge', assertScope);
       // A probe has no deletion intent, even if its source has a tracked edit.

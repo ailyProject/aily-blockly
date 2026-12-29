@@ -473,6 +473,31 @@ function manualToggle(original: Node, current: Node) {
     : undefined;
 }
 
+/** An in-place edit retains the statement ID. Only review a complete, missing
+ * statement with the same owner, inputs, next edge and scalar field schema.
+ * A disconnect, block move or implicit deletion is never a replacement. */
+function editedStatement(before: Graph, live: Graph, desired: Graph, anchor: string, tail?: string) {
+  let changed = false;
+  const removed = branch(before, anchor, tail, (id, node) => {
+    const proposal = desired.nodes.get(id);
+    if (!proposal || live.nodes.has(id) || node.value.editable === false || node.value.movable === false ||
+        !equal(node.owner, proposal.owner)) return false;
+    const { fields, ...rest } = node.value;
+    const { fields: target, ...next } = proposal.value;
+    if (!equal(rest, next)) return false;
+    if (equal(fields, target)) return true;
+    if (!object(fields) || !object(target) || Object.keys(fields).length !== Object.keys(target).length) return false;
+    for (const [name, value] of Object.entries(fields)) {
+      if (!Object.hasOwn(target, name)) return false;
+      if (equal(value, target[name])) continue;
+      if (!['string', 'number', 'boolean'].includes(typeof value) || typeof target[name] !== typeof value) return false;
+      changed = true;
+    }
+    return true;
+  });
+  return changed ? removed : undefined;
+}
+
 /** Review a deleted segment as one edge. Both sides must agree where its
  * continuation begins. A moved ID, edited child or protected block precludes
  * dropping the segment, even if the parent slot looks empty. */
@@ -490,11 +515,35 @@ function reviewRemoval(
   const slot = ({ value }: Node) => input === undefined ? value.next : own(value.inputs ?? {}, input);
   const base = slot(parent), now = slot(current), next = slot(target);
   const anchor = base?.block, a = now?.block, b = next?.block;
-  if (!anchor || a === b || desired.nodes.has(anchor) || (a && !before.nodes.has(a))) return;
+  if (!anchor || a === b || (a && !before.nodes.has(a))) return;
   const metadata = ({ block, ...rest }: RecordValue = {}) => rest;
   if (!equal(parent.owner, current.owner) || !equal(parent.owner, target.owner) ||
       !equal(metadata(base), metadata(now)) || !equal(metadata(base), metadata(next))) return;
 
+  const edge = input === undefined ? 'next' : 'inputs/' + key(input);
+  const path = `/nodes/${key(parentId)}/value/${edge}/block`;
+  const restore = (dropped: Graph, ids: string[], tail?: string) => {
+    for (const id of ids) dropped.nodes.set(id, copy(before.nodes.get(id)!));
+    const owner = dropped.nodes.get(parentId)!.value;
+    if (input === undefined) owner.next = copy(base);
+    else define(owner.inputs ??= {}, input, copy(base));
+    if (tail) dropped.nodes.get(tail)!.owner = copy(before.nodes.get(tail)!.owner);
+  };
+  if (b === anchor) {
+    const tail = before.nodes.get(anchor)!.value.next?.block;
+    if (a !== tail) return;
+    const removed = editedStatement(before, live, desired, anchor, tail);
+    if (!removed) return;
+    const side = choices.choose(
+      path, 'different-value-or-delete-edit', { block: anchor }, undefined,
+      { block: anchor, editedFields: true }, true,
+    );
+    // On the target side the statement already occupies its original slot.
+    // Neutralize only the discarded delta; keep the live suffix intact.
+    restore(side === 'current' ? desired : live, removed.ids, tail);
+    return true;
+  }
+  if (desired.nodes.has(anchor)) return;
   const toggle = a === anchor ? manualToggle(before.nodes.get(anchor)!, live.nodes.get(a)!) : undefined;
   if (!toggle && live.nodes.has(anchor)) return;
   // Only a next chain may converge. An input of a new block may not steal
@@ -514,9 +563,8 @@ function reviewRemoval(
   const added = b && b !== tail ? branch(desired, b, tail, (id, node) =>
     unprotected(node) && (retained.has(id) || (!live.nodes.has(id) && !before.nodes.has(id)))) : undefined;
   if (b !== tail && !added) return;
-  const path = input === undefined ? 'next' : 'inputs/' + key(input);
   const side = choices.choose(
-    `/nodes/${key(parentId)}/value/${path}/block`,
+    path,
     'different-value-or-delete-edit',
     toggle ? { block: anchor, manualDisabled: toggle.before } : { block: anchor },
     toggle ? { block: anchor, manualDisabled: toggle.now } : undefined,
@@ -529,11 +577,7 @@ function reviewRemoval(
   const dropped = side === 'current' ? desired : live;
   if (dropped === desired && added)
     for (const id of added.ids) dropped.nodes.delete(id);
-  for (const id of removed.ids) dropped.nodes.set(id, copy(before.nodes.get(id)!));
-  const owner = dropped.nodes.get(parentId)!.value;
-  if (input === undefined) owner.next = copy(base);
-  else define(owner.inputs ??= {}, input, copy(base));
-  if (tail) dropped.nodes.get(tail)!.owner = copy(before.nodes.get(tail)!.owner);
+  restore(dropped, removed.ids, tail);
   return true;
 }
 

@@ -1,4 +1,5 @@
-import { replaceBlocklyPageWorkspace, type BlocklyProjectDocument } from '../../../editors/blockly-editor/services/blockly-project-model';
+import { composeBlocklyPage, replaceBlocklyPageWorkspace, type BlocklyProjectDocument } from '../../../editors/blockly-editor/services/blockly-project-model';
+import { collectProjectBlockLocations } from '@domain/project/project-document/public-api';
 import { createAbsProjection } from './abs-identity-map';
 import { assertAbsProtectedBlocks } from './abs-import-policy';
 import { AbsSyncError, type AbsAbiWorkspace, type AbsProjection, type AbsProjectionContracts } from './abs-state';
@@ -40,9 +41,10 @@ export async function rebuildProjection(base: AbsProjection) {
 export function preserveRebuiltState(before: AbsAbiWorkspace,
   candidate: Awaited<ReturnType<typeof prepareAbsReconciledResources>>, source: string,
   instances?: ReadonlyMap<string, AbsNativeInstance>,
-  alignedDeclarations?: Map<string, string>): ReadonlyMap<string, AbsNativeInstance> | undefined {
+  alignedDeclarations?: Map<string, string>, working?: BlocklyProjectDocument): ReadonlyMap<string, AbsNativeInstance> | undefined {
   const after = candidate.workspace;
-  const matches = alignedDeclarations ?? matchRebuiltBlocks(before, after);
+  const matches = alignedDeclarations ?? matchRebuiltBlocks(before, after,
+    working && composeBlocklyPage(working, working.activePageId));
   const targets = indexAbsAbi(after);
   const original = indexAbsAbi(before);
   // A dormant default is not a call in the readable program. Reattach it
@@ -66,7 +68,7 @@ export function preserveRebuiltState(before: AbsAbiWorkspace,
   const starts = new Map(candidate.identities.map(({ id, start }) => [id, start]));
   const roots = new Set(after.blocks.blocks);
   const retained = new Map<string, string>();
-  const unresolved: string[] = [];
+  let unresolved: string[] = [];
   for (const [id, block] of original) {
     const target = targets.get(matches.get(id)!);
     if (!target) {
@@ -86,6 +88,18 @@ export function preserveRebuiltState(before: AbsAbiWorkspace,
     }
     const edit = edits.get(starts.get(target.id)!);
     if (edit) applyAbsCommentEdit(target, edit);
+  }
+  if (unresolved.length && working) {
+    // A manually removed block has no state left to transfer. Only the full,
+    // version-checked host document can prove absence; a move to another page,
+    // a shared procedure or a covered shadow keeps the protection in force.
+    const ids = new Set(collectProjectBlockLocations(working).map(entry => entry.state['id']));
+    if (!ids.has(undefined)) {
+      unresolved = unresolved.filter(id => {
+        const block = original.get(id)!;
+        return ids.has(id) || block['editable'] === false || block['movable'] === false || block['deletable'] === false;
+      });
+    }
   }
   if (unresolved.length) throw new AbsSyncError('ABS_REBUILD_STATE_UNRESOLVED',
     'Some annotated or manually configured blocks have no unique destination. Both versions were retained.',

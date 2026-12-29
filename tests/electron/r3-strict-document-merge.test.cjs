@@ -1286,3 +1286,78 @@ test('own prototype-like field keys are data and absent keys never read an inher
   assert.equal(fields.CURRENT, 2);
   assert.equal(Object.getPrototypeOf(fields), Object.prototype);
 });
+
+function fieldEditFixture(input = false, tail = true) {
+  const fixture = removalFixture({ input, tail });
+  const { branch, versions: [base, , target] } = fixture;
+  const old = branch(base), edited = branch(target);
+  edited.id = old.id;
+  edited.inputs = clone(old.inputs);
+  edited.inputs.TEXT.block.fields.VALUE = 88;
+  return fixture;
+}
+
+for (const input of [false, true]) {
+  for (const tail of [false, true]) {
+    test((input ? 'input' : 'next') + (tail ? ' before tail' : ' at end') +
+      ' permits a reviewed field-only edit of one removed statement, keeping live neighbors', async () => {
+      const { inspect, run, versions, branch, head } = fieldEditFixture(input, tail);
+      const original = clone(versions);
+      conflict(() => kernel.mergeAbsStrictDocument(...versions));
+      const info = await inspect();
+      assert.equal(info.choiceAvailable, true);
+      assert.equal(info.field, '/nodes/parent/value/' + (input ? 'inputs/DO~1~0' : 'next') + '/block');
+      assert.deepEqual(info.conflictValues, {
+        base: present({ block: 'old' }),
+        current: { present: false },
+        target: present({ block: 'old', editedFields: true }),
+      });
+      for (const side of ['current', 'target']) {
+        const merged = await run([decision(info, side)]);
+        assert.equal(head(merged).fields.VALUE, 12);
+        assert.equal(head(merged).comment, 'other edit');
+        const kept = branch(merged);
+        if (side === 'target') {
+          assert.equal(kept.id, 'old');
+          assert.equal(kept.inputs.TEXT.block.id, 'old-text');
+          assert.equal(kept.inputs.TEXT.block.fields.VALUE, 88);
+        }
+        assert.deepEqual(side === 'target' ? kept.next?.block : kept,
+          tail ? block('tail', 45, { comment: 'retain' }) : undefined);
+      }
+      await assert.rejects(run([decision(info)], { version: 'sha256:' + '7'.repeat(64) }), { code: 'ABS_MERGE_RESOLUTION_STALE' });
+      assert.deepEqual(versions, original);
+    });
+  }
+}
+
+test('review excludes moved children, protected or structurally modified statements, opaque state and mismatched tails', async () => {
+  for (const change of [
+    (old, next) => { old.deletable = next.deletable = false; },
+    (old, next) => { old.inputs.TEXT.block.editable = next.inputs.TEXT.block.editable = false; },
+    (old, next) => { old.inputs.TEXT.block.movable = next.inputs.TEXT.block.movable = false; },
+    (_, next) => { next.comment = 'additional state'; },
+    (_, next) => { next.extraState = { other: true }; },
+    (_, next) => { next.type = 'other'; },
+    (_, next) => { next.disabledReasons = ['MANUALLY_DISABLED']; },
+    (_, next) => { next.inputs.TEXT.block.fields.VALUE = { id: 'unknown' }; },
+    (_, next) => { next.inputs.TEXT.block.fields.NEW = 99; },
+    (_, next) => { next.next = { block: block('insert', 0, { next: next.next }) }; },
+    (_, next) => { next.inputs.MOVED = next.inputs.TEXT; delete next.inputs.TEXT; },
+    (old, next, head) => { head.next.block = block('manual', 3, { next: head.next }); },
+  ]) {
+    const { inspect, branch, head, versions: [base, current, target] } = fieldEditFixture();
+    change(branch(base), branch(target), head(current));
+    const info = await inspect();
+    assert.notEqual(info.choiceAvailable, true, String(change));
+  }
+});
+
+test('an unchanged removed branch stays removed and only the deliberate scalar delta may return', async () => {
+  const { run, inspect, branch, versions: [, , target] } = fieldEditFixture();
+  branch(target).inputs.TEXT.block.fields.VALUE = 1;
+  assert.equal(branch(await run()).id, 'tail');
+  branch(target).fields.VALUE = 55;
+  const info = await inspect();
+  assert.equal(branch(await run([decision(info)])).fields.VALUE, 55);
+});

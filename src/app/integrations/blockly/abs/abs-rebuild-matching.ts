@@ -67,7 +67,7 @@ function describe(workspace: AbsAbiWorkspace, blocks: Map<string, Block>, intern
 
 /** Correspondence for restoring presentation on a rebuilt page, never
  * authority to change a protected identity. Unproven pairs stay unmatched. */
-export function matchRebuiltBlocks(before: AbsAbiWorkspace, after: AbsAbiWorkspace): Map<string, string> {
+export function matchRebuiltBlocks(before: AbsAbiWorkspace, after: AbsAbiWorkspace, working?: AbsAbiWorkspace): Map<string, string> {
   const left = indexAbsAbi(before), right = indexAbsAbi(after);
   const table = new Map<string, number>();
   const intern = (data: unknown) => {
@@ -76,6 +76,8 @@ export function matchRebuiltBlocks(before: AbsAbiWorkspace, after: AbsAbiWorkspa
     return table.get(key)!;
   };
   const previous = describe(before, left, intern), current = describe(after, right, intern);
+  const live = working && indexAbsAbi(working);
+  const observed = working && live && describe(working, live, intern);
   const pairs: [Block, Block][] = [];
   const forward = new Map<string, string>(), reverse = new Map<string, string>();
   const bind = (a: Block, b: Block) => {
@@ -98,7 +100,7 @@ export function matchRebuiltBlocks(before: AbsAbiWorkspace, after: AbsAbiWorkspa
     }
     return result;
   }
-  function match(a: Block[], b: Block[], roots = false) {
+  function match(a: Block[], b: Block[], roots = false, liveHead?: Block) {
     if (!a.length || !b.length) return;
     const by = (field: keyof Key, from = a, to = b) => {
       const old = unique(from, previous, field, forward, roots), fresh = unique(to, current, field, reverse, roots);
@@ -108,6 +110,18 @@ export function matchRebuiltBlocks(before: AbsAbiWorkspace, after: AbsAbiWorkspa
       }
     };
     by(roots ? 'stack' : 'exact');
+    // A full rewrite can already contain a manual field edit. Match only
+    // exact, unique subtrees still under the same parent and slot. Include
+    // new live siblings when checking ambiguity, never grant them old IDs.
+    if (liveHead && observed) {
+      const original = new Map(a.map(block => [block.id, block]));
+      const latest = unique(chain(liveHead), observed, 'exact', forward, false);
+      const fresh = unique(b, current, 'exact', reverse, false);
+      for (const [key, actual] of latest) {
+        const first = actual && original.get(actual.id), second = fresh.get(key);
+        if (first && second) bind(first, second);
+      }
+    }
     by('owner');
     // Root order is layout, not a way to tell identical events apart.
     if (roots) return;
@@ -148,11 +162,13 @@ export function matchRebuiltBlocks(before: AbsAbiWorkspace, after: AbsAbiWorkspa
   // Newly bound parent pairs extend this queue. Do not match descendants
   // globally: two otherwise identical handlers may have different meanings.
   for (const [a, b] of pairs) {
-    if (oldHeads.has(a) && newHeads.has(b)) match(chain(a.next?.block), chain(b.next?.block));
+    const owner = live?.get(a.id);
+    const actual = owner?.type === a.type ? owner : undefined;
+    if (oldHeads.has(a) && newHeads.has(b)) match(chain(a.next?.block), chain(b.next?.block), false, actual?.next?.block);
     for (const [name, from] of Object.entries(a.inputs ?? {})) {
       const to = b.inputs?.[name];
-      if (from.block && to?.block) match(chain(from.block), chain(to.block));
-      if (from.shadow && to?.shadow) match(chain(from.shadow), chain(to.shadow));
+      if (from.block && to?.block) match(chain(from.block), chain(to.block), false, actual?.inputs?.[name]?.block);
+      if (from.shadow && to?.shadow) match(chain(from.shadow), chain(to.shadow), false, actual?.inputs?.[name]?.shadow);
     }
   }
   return forward;

@@ -13,6 +13,19 @@ describe('matching rebuilt blocks to preserved state', () => {
     ({ id, type: 'event', fields: { EVENT: event }, inputs: { DO: body(...list) } });
   const pairs = (a: AbsAbiWorkspace, b: AbsAbiWorkspace) => Object.fromEntries(matchRebuiltBlocks(a, b));
 
+  it('anchors a manually edited sibling by its exact current value without granting a new live identity', () => {
+    const base = workspace(handler('entry', 'open', call('gone', 'first'), call('kept', 'second'), call('removed', 'third'), call('silent', 'end')));
+    const live = workspace(handler('entry', 'open', call('kept', 'latest'), call('silent', 'end')));
+    const after = workspace(handler('entry', 'open', call('a', 'replacement'), call('b', 'latest'), call('z', 'end')));
+    const align = (working: AbsAbiWorkspace) => Object.fromEntries(matchRebuiltBlocks(base, after, working));
+    expect(align(live)).toEqual({ entry: 'entry', kept: 'b', silent: 'z' });
+    expect(align(workspace(handler('entry', 'open', call('fresh', 'latest'))))['kept']).toBeUndefined();
+    expect(align(workspace(handler('entry', 'open', call('kept', 'latest'), call('gone', 'latest'))))['kept']).toBeUndefined();
+    expect(align(workspace(handler('entry', 'open', call('kept', 'other'))))['kept']).toBeUndefined();
+    expect(align(workspace(handler('entry', 'open', call('kept', 'latest'), call('added', 'latest'))))['kept']).toBeUndefined();
+    expect(align(workspace(handler('elsewhere', 'other', call('kept', 'latest'))))['kept']).toBeUndefined();
+  });
+
   it('reserves surviving IDs even when the contents move, never reusing a changed type', () => {
     const before = workspace(call('a', 'A'), call('b', 'B'), call('c'));
     const after = workspace(call('a', 'B'), call('b', 'A'), { id: 'c', type: 'other' });
@@ -112,6 +125,28 @@ describe('preserving rebuilt state', () => {
     expect(result.retained).toEqual(['old']);
     expect(result.added).toEqual([]);
     expect(result.contracts.fields).toEqual({ old: {} });
+  });
+
+  it('requires a destination for a manually configured block only while its ID survives anywhere on the live document', () => {
+    const removed = { ...block('manual'), type: 'debug', disabledReasons: ['MANUALLY_DISABLED'] };
+    const before = { blocks: { blocks: [previous(), removed] } };
+    const current = (other: AbsAbiBlock[] = [], shared: AbsAbiBlock[] = []) => ({
+      schemaVersion: 3, activePageId: 'one', openedPageIds: ['one'],
+      pages: [
+        { id: 'one', title: 'One', content: { blocks: { blocks: [previous()] } } },
+        { id: 'two', title: 'Two', content: { blocks: { blocks: other } } },
+      ],
+      sharedModel: { variables: [], procedureBlocks: shared },
+    } as NonNullable<Parameters<typeof preserveRebuiltState>[5]>);
+    const result = candidate();
+    preserveRebuiltState(before, result, source, undefined, undefined, current());
+    expect(result.removed).toEqual(['manual']);
+    expect(result.workspace.blocks.blocks[0]).toEqual(previous());
+    const hidden = { ...block('host'), inputs: { IN: { block: block('shown'), shadow: removed } } };
+    for (const doc of [undefined, current([removed]), current([], [removed]), current([hidden])]) {
+      expect(() => preserveRebuiltState(before, candidate(), source, undefined, undefined, doc))
+        .toThrowMatching(error => error.code === 'ABS_REBUILD_STATE_UNRESOLVED');
+    }
   });
 
   it('refuses to place a note by guessing between identical root events', () => {
