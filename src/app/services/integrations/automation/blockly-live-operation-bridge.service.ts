@@ -97,7 +97,7 @@ type BlocklyLiveOperationPayload = {
 };
 
 const programWorkspace = { versions: [1], resources: {
-  'blockly.program': { formats: ['abs/2'], actions: ['read', 'check', 'commit', 'status', 'withdrawIfUnstarted'], checkMode: 'staged-v1', importMode: 'native-v1' },
+  'blockly.program': { formats: ['abs/2'], actions: ['read', 'check', 'commit', 'status', 'withdrawIfUnstarted'], checkMode: 'staged-v1', importMode: 'native-v1', splitDeletes: true },
 } };
 
 const PROJECT_MUTATIONS = new Set([

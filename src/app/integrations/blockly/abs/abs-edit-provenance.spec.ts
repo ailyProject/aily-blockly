@@ -165,6 +165,28 @@ describe('batch ABS text-edit identity', () => {
     expect(inspect(0, end).size).toBe(0);
   });
 
+  for (const eol of ['\n', '\r\n']) it('recognizes a complete run of deleted statements on one chain with ' + JSON.stringify(eol), () => {
+    const header = ['# ABS Schema: 2', 'owner()', '    @DO:', ''].join(eol);
+    const group = ['        first()', '        style(SIZE=num(NUM=2))', '        emit(X=num(NUM=10))', ''].join(eol);
+    const source = header + group + '        tail()' + eol;
+    const original = parseAbsSyntax(source);
+    const first = original[0].inputs['DO']!, style = first.next!, emit = style.next!;
+    const inspect = (start: number, end: number, text = '') => {
+      const batches = [[{ start, end, text }]];
+      return [...inspectAbsSourceEdits(source, apply(source, batches), original, [], batches).deleted];
+    };
+    const start = header.length, end = start + group.length;
+    expect(inspect(start, end)).toEqual([first, style, emit]);
+    expect(inspect(start, end + 1)).toEqual([]);
+    expect(inspect(start + 1, end)).toEqual([]);
+    expect(inspect(start, end - 1)).toEqual([]);
+    expect(inspect(start, end, '        changed()' + eol)).toEqual([]);
+    expect(inspect(source.indexOf('    @DO:'), end)).toEqual([]);
+    const roots = '# ABS Schema: 2' + eol + 'a()' + eol + 'b()' + eol;
+    const remove = [[{ start: roots.indexOf('a()'), end: roots.length, text: '' }]];
+    expect(inspectAbsSourceEdits(roots, apply(roots, remove), parseAbsSyntax(roots), [], remove).deleted.size).toBe(0);
+  });
+
   it('retains an exact moved call across a tracked line deletion and insertion', async () => {
     const base = await project({ blocks: { blocks: [
       { type: 'thing', id: 'moved', fields: { VALUE: 'move' }, data: 'retained metadata' },

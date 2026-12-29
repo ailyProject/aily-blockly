@@ -311,6 +311,225 @@ function reviewFixture(count) {
 
 const decision = ({ field, reason, resolutionKey }, choice = 'target') => ({ field, reason, resolutionKey, choice });
 
+function removalFixture({ input, tail, disabled, replace = true }) {
+  const fixture = reviewFixture(0);
+  const make = (side) => {
+    const continuation = tail ? block('tail', side === 'live' ? 45 : 1,
+      side === 'target' ? { comment: 'retain' } : {}) : undefined;
+    const id = side === 'target' ? (replace ? 'new' : undefined)
+      : side === 'live' && !disabled ? undefined : 'old';
+    const child = id ? block(id, 1, {
+      inputs: { TEXT: { block: block(id + '-text') } },
+      ...(side === 'live' && { disabledReasons: ['MANUALLY_DISABLED'] }),
+      ...(continuation && { next: { block: continuation } }),
+    }) : continuation;
+    const slot = child ? { block: child } : undefined;
+    return document(workspace(block('parent', side === 'live' ? 12 : 1, {
+      ...(side === 'target' && { comment: 'other edit' }),
+      ...(slot && (input ? { inputs: { 'DO/~': slot } } : { next: slot })),
+    })));
+  };
+  fixture.versions.splice(0, 3, ...['base', 'live', 'target'].map(make));
+  const head = doc => root(doc.pages[0].content, 'parent');
+  const branch = doc => (input ? head(doc).inputs?.['DO/~'] : head(doc).next)?.block;
+  return { ...fixture, head, branch };
+}
+
+for (const input of [false, true]) {
+  for (const tail of [false, true]) {
+    const label = (input ? 'input' : 'next') + (tail ? ' with a shared continuation' : ' at end');
+    for (const disabled of [false, true]) {
+      test(label + (disabled ? ' reviews a replacement after a manual disable' : ' reviews an insertion after removal'), async () => {
+        const { inspect, run, versions, head, branch } = removalFixture({ input, tail, disabled });
+        const original = clone(versions);
+        const review = await inspect();
+        assert.equal(review.field, '/nodes/parent/value/' + (input ? 'inputs/DO~1~0' : 'next') + '/block');
+        assert.equal(review.choiceAvailable, true);
+        assert.deepEqual(review.conflictValues, {
+          base: present(disabled ? { block: 'old', manualDisabled: false } : { block: 'old' }),
+          current: disabled ? present({ block: 'old', manualDisabled: true }) : { present: false },
+          target: present({ block: 'new' }),
+        });
+        for (const side of ['current', 'target']) {
+          const result = await run([decision(review, side)]);
+          assert.equal(head(result).fields.VALUE, 12);
+          assert.equal(head(result).comment, 'other edit');
+          const kept = branch(result);
+          const id = side === 'target' ? 'new' : disabled ? 'old' : undefined;
+          if (id) {
+            assert.equal(kept.id, id);
+            assert.equal(kept.inputs.TEXT.block.id, id + '-text');
+            assert.deepEqual(kept.disabledReasons, id === 'old' ? ['MANUALLY_DISABLED'] : undefined);
+          }
+          assert.deepEqual(id ? kept.next?.block : kept, tail ? block('tail', 45, { comment: 'retain' }) : undefined);
+        }
+        await assert.rejects(run([decision(review)], { version: 'sha256:' + '9'.repeat(64) }), { code: 'ABS_MERGE_RESOLUTION_STALE' });
+        assert.deepEqual(versions, original);
+      });
+    }
+
+    test(label + ' keeps or removes only the toggled segment on a pure deletion', async () => {
+      const { inspect, run, branch } = removalFixture({ input, tail, disabled: true, replace: false });
+      const review = await inspect();
+      assert.deepEqual(review.conflictValues.target, { present: false });
+      const live = branch(await run([decision(review, 'current')]));
+      assert.equal(live.id, 'old');
+      assert.deepEqual(live.disabledReasons, ['MANUALLY_DISABLED']);
+      const removed = branch(await run([decision(review)]));
+      assert.deepEqual(removed, tail ? block('tail', 45, { comment: 'retain' }) : undefined);
+    });
+  }
+}
+
+for (const disabled of [false, true]) {
+  test('an unchanged input subtree follows only its selected parent after ' + (disabled ? 'disable' : 'removal'), async () => {
+    for (const prefix of [false, true]) {
+      const { inspect, run, head, branch, versions } = removalFixture({ input: prefix, tail: prefix, disabled });
+      const shared = {
+        X: { block: block('x', 16) },
+        Y: { block: block('expression', 1, { inputs: { N: { block: block('n', 232) } } }), shadow: block('default') },
+      };
+      for (const doc of versions) {
+        const child = branch(doc);
+        if (child && child.id !== 'tail') Object.assign(child.inputs, clone(shared));
+      }
+      if (prefix) head(versions[2]).inputs['DO/~'].block =
+        block('style', 1, { type: 'other_type', next: { block: branch(versions[2]) } });
+      const original = clone(versions);
+      const review = await inspect();
+      assert.equal(review.choiceAvailable, true);
+      assert.equal(review.conflictValues.target.value.block, prefix ? 'style' : 'new');
+      for (const side of ['current', 'target']) {
+        const merged = await run([decision(review, side)]);
+        const expected = clone(versions[side === 'current' ? 1 : 2]);
+        head(expected).fields.VALUE = 12;
+        head(expected).comment = 'other edit';
+        if (prefix) {
+          let end = branch(expected);
+          while (end.next) end = end.next.block;
+          assert.equal(end.id, 'tail');
+          end.fields.VALUE = 45;
+          end.comment = 'retain';
+        }
+        assert.deepEqual(merged, expected);
+      }
+      assert.deepEqual(versions, original);
+    }
+  });
+}
+
+function removalWithStyles() {
+  const f = removalFixture({ tail: true });
+  const [base, , target] = f.versions;
+  const old = f.branch(base), proposed = f.branch(target);
+  for (const owner of [old, proposed]) owner.inputs.X = { block: block('x', 10) };
+  const style = block('style', 1, { type: 'style', next: { block: old }, inputs: { SIZE: { block: block('size', 2) } } });
+  f.head(base).next.block = block('font', 1, { type: 'font', next: { block: style } });
+  return { ...f, old, style, proposed };
+}
+
+test('an unchanged input of the third deleted statement is retained only by its unique replacement before the common tail', async () => {
+  const { inspect, run, branch, proposed } = removalWithStyles();
+  const review = await inspect();
+  assert.deepEqual(review.conflictValues.base, present({ block: 'font' }));
+  assert.deepEqual(review.conflictValues.target, present({ block: 'new' }));
+  const tail = block('tail', 45, { comment: 'retain' });
+  assert.deepEqual(branch(await run([decision(review, 'current')])), tail);
+  assert.deepEqual(branch(await run([decision(review, 'target')])), { ...proposed, next: { block: tail } });
+});
+
+test('ambiguous old owners, a moved statement and reused inputs beyond the shared tail never receive a removal choice', async () => {
+  for (const modify of [
+    ({ style, old }) => { style.type = old.type; },
+    ({ old, proposed }) => { proposed.id = old.id; },
+    ({ proposed }) => { proposed.next.block.next = { block: block('other', 1, { inputs: proposed.inputs }) }; delete proposed.inputs; },
+    ({ old, versions }) => { versions[2].pages[1].content.blocks.blocks.push(block(old.id)); },
+  ]) {
+    const f = removalWithStyles();
+    modify(f);
+    assert.equal((await f.inspect()).choiceAvailable, undefined, modify.toString());
+  }
+});
+
+test('input identity reuse requires a unique same-type replacement, the same slot and an intact unprotected tree', async () => {
+  for (const change of [
+    (owner, input) => { input.block.fields.VALUE++; },
+    (owner, input) => { input.block.inputs.N.block.fields.VALUE++; },
+    (owner, input) => { input.block.inputs.N.block.id = 'new-number'; },
+    (owner, input) => { input.extraState = 'moved'; },
+    (owner, input) => { owner.inputs.Z = input; delete owner.inputs.Y; },
+    (owner, input) => { input.shadow = input.block; delete input.block; },
+    owner => { owner.type = 'other_type'; },
+    owner => { owner.next = { block: block('other') }; },
+    (owner, input, docs) => { docs[1].pages[1].content.blocks.blocks.push(clone(input.block)); },
+    ...['deletable', 'movable', 'editable'].map(flag => (owner, input, docs, branch) => {
+      for (const doc of [docs[0], docs[2]]) branch(doc).inputs.Y.block.inputs.N.block[flag] = false;
+    }),
+  ]) {
+    const { inspect, branch, versions } = removalFixture({});
+    for (const doc of [versions[0], versions[2]])
+      branch(doc).inputs.Y = { block: block('expression', 1, { inputs: { N: { block: block('number') } } }) };
+    const owner = branch(versions[2]);
+    change(owner, owner.inputs.Y, versions, branch);
+    assert.equal((await inspect()).choiceAvailable, undefined, change.toString());
+  }
+});
+
+test('only a deletable branch with an isolated toggle can receive a removal choice', async () => {
+  for (const change of [
+    old => { old.fields.VALUE = 234; },
+    old => { old.inputs.TEXT.block.fields.VALUE = 'user'; },
+    old => { old.disabledReasons.push('LIBRARY_REASON'); },
+    old => { old.deletable = false; },
+    (old, proposed) => { proposed.inputs.TEXT.block.deletable = false; },
+    (old, proposed) => { proposed.inputs.TEXT.block = block('old-text', 99); },
+    (old, proposed) => { proposed.inputs.TEXT.block = proposed.next.block; delete proposed.next; },
+    (old, proposed, parent) => { parent.next.extraState = 'changed'; },
+  ]) {
+    const { inspect, run, head, branch, versions } = removalFixture({ disabled: true, tail: true });
+    const reviewed = decision(await inspect());
+    change(branch(versions[1]), branch(versions[2]), head(versions[1]));
+    const conflict = await inspect();
+    assert.equal(conflict.choiceAvailable, undefined);
+    await assert.rejects(run([reviewed]), { code: 'ABS_MERGE_RESOLUTION_STALE' });
+  }
+});
+
+test('a manually disconnected branch retained elsewhere does not count as a deletion', async () => {
+  const { inspect, branch, versions } = removalFixture({ input: true });
+  versions[1].pages[1].content.blocks.blocks.push(clone(branch(versions[0])));
+  assert.equal((await inspect()).choiceAvailable, undefined);
+});
+
+test('the removal choice distinguishes a manual re-enable from an untouched branch and preserves the input shadow', async () => {
+  const { inspect, run, head, branch, versions } = removalFixture({ input: true, disabled: true });
+  for (const doc of versions) head(doc).inputs['DO/~'].shadow = block('fallback');
+  branch(versions[0]).enabled = false;
+  delete branch(versions[1]).disabledReasons;
+  const reviewed = await inspect();
+  assert.deepEqual(reviewed.conflictValues.current, present({ block: 'old', manualDisabled: false }));
+  for (const side of ['target', 'current']) {
+    const selected = await run([decision(reviewed, side)]);
+    assert.equal(branch(selected).id, side === 'target' ? 'new' : 'old');
+    assert.deepEqual(head(selected).inputs['DO/~'].shadow, block('fallback'));
+  }
+  delete branch(versions[0]).enabled;
+  assert.equal(branch(await run()).id, 'new');
+});
+
+test('an independent conflict on a shared continuation stays reviewable after selecting a replacement', async () => {
+  const { inspect, run, branch, versions } = removalFixture({ tail: true });
+  branch(versions[2]).next.block.fields.VALUE = 223;
+  const first = await inspect();
+  assert.equal(first.conflicts.length, 2);
+  const insert = decision(first, 'target');
+  const other = await inspect([insert]);
+  assert.equal(other.field, '/nodes/tail/value/fields/VALUE');
+  const result = await run([insert, decision(other, 'current')]);
+  assert.equal(branch(result).id, 'new');
+  assert.equal(branch(result).next.block.fields.VALUE, 45);
+});
+
 test('native review collects independent connections in bounded batches and keeps shared continuations', async () => {
   const { versions, version, run, inspect } = reviewFixture(21);
   const original = clone(versions);
