@@ -4,6 +4,7 @@ import { releaseChunkedBlocklyRender } from './blockly-chunk-render';
 import { loadAbsWorkspaceInChunks, withPreviousAbsViewport } from '../../../integrations/blockly/abs/abs-chunk-loader';
 import { loadBlocklyWorkspace } from './blockly-performance';
 import { primeBlocklyTextWidths } from './blockly-text-measurement';
+import { blocklyOverviewPath } from './blockly-viewport-rows';
 
 describe('batched Blockly text measurement', () => {
   let host: HTMLDivElement;
@@ -108,14 +109,14 @@ describe('cooperative ABS drawing', () => {
     (window as any).__ailyBlockDefinitionsMap = previousIcons;
   });
 
-  function state(rows: number, stacks: number) {
+  function state(rows: number, stacks: number, repeatValues = false) {
     return {variables: [{name: '温度', id: 'temperature'}], blocks: {languageVersion: 0, blocks:
       Array.from({length: stacks}, (_, stack) => {
         let next: Blockly.serialization.blocks.ConnectionState | undefined;
         for (let i = rows - 1; i >= 0; i--) {
           next = {block: {
             type: 'variables_set', id: 'set-' + stack + '-' + i, fields: {VAR: {id: 'temperature'}},
-            inputs: {VALUE: {block: {type: 'math_number', id: 'value-' + stack + '-' + i, fields: {NUM: i + stack / 100}}}},
+            inputs: {VALUE: {block: {type: 'math_number', id: 'value-' + stack + '-' + i, fields: {NUM: repeatValues ? i : i + stack / 100}}}},
             ...(next ? {next} : {}),
           }};
         }
@@ -133,25 +134,267 @@ describe('cooperative ABS drawing', () => {
     ]);
   }
 
+  it('keeps enclosing disabled state, variable identity, labels and connection tracking after deferred drawing', async () => {
+    workspace = Blockly.inject(host, {renderer: 'aily-thrasos', sounds: false, scrollbars: true});
+    workspace.setViewportRendering(true);
+    const input = state(13, 38, true);
+    input.variables.push({name: '湿度', id: 'humidity'});
+    Object.assign(input.blocks.blocks[37], {disabledReasons: ['MANUALLY_DISABLED']});
+    const check = jasmine.createSpy('definition');
+    await loadAbsWorkspaceInChunks(input, workspace, undefined, undefined, undefined, undefined, true, check);
+    await Blockly.renderManagement.finishQueuedRenders();
+    expect(check).toHaveBeenCalledWith('variables_set');
+    expect(check).toHaveBeenCalledWith('math_number');
+    const container = workspace.getBlockById('container-37')!;
+    const row = workspace.getBlockById('set-37-12')!;
+    const value = workspace.getBlockById('value-37-12')!;
+    expect(row.getFieldValue('VAR')).toBe('temperature');
+    const field = row.getField('VAR') as Blockly.FieldVariable;
+    expect(Object.hasOwn(field, 'getOptions')).toBeFalse();
+    expect(field.getOptions(true)).toContain(['湿度', 'humidity']);
+    expect(row.getInheritedDisabled()).toBeTrue();
+    expect(value.getInheritedDisabled()).toBeTrue();
+    const inputConnection = row.getInput('VALUE')!.connection as Blockly.RenderedConnection;
+    expect(inputConnection.neighbours(3)).toContain(value.outputConnection!);
+    for (const block of [row, value]) {
+      for (const key of ['setParent', 'setShadow', 'setConnectionTracking', 'updateDisabled']) {
+        expect(Object.hasOwn(block, key)).withContext(key).toBeFalse();
+      }
+    }
+    workspace.getViewportRenderer()!.ensureElement(row.getSvgRoot());
+    expect(row.getSvgRoot().textContent).toContain('温度');
+    expect(row.getFocusableElement().getAttribute('aria-label')).toBeTruthy();
+    container.setDisabledReason(false, 'MANUALLY_DISABLED');
+    expect(row.getInheritedDisabled()).toBeFalse();
+    expect(value.getInheritedDisabled()).toBeFalse();
+    expect(row.getFieldValue('VAR')).toBe('temperature');
+  });
+
+  // Reading a field's SVG can itself materialize a deferred row.
+  function modelGeometry() {
+    return workspace.getAllBlocks(false).map(block => [
+      block.id, block.width, block.height, block.childlessWidth, block.getRelativeToSurfaceXY(),
+      ...[block.nextConnection, block.previousConnection, block.outputConnection,
+        ...block.inputList.map(input => input.connection)].map(c => c && [c.x, c.y, c.targetBlock()?.id]),
+    ]);
+  }
+
+  function hasNoView(block: Blockly.BlockSvg) {
+    return !block.getSvgRoot().isConnected && !block.pathObject.svgPath.getAttribute('d') &&
+      !block.getSvgRoot().querySelector('text, .blocklyField, .blocklyEditableField');
+  }
+
+  for (const renderer of ['thrasos', 'aily-thrasos']) it(`keeps complete layout while creating ${renderer} views on demand`, async () => {
+    workspace = Blockly.inject(host, {renderer, sounds: false, scrollbars: true});
+    workspace.setViewportRendering(true);
+    const viewport = workspace.getViewportRenderer()!;
+    const input = state(13, 38, true);
+    loadBlocklyWorkspace(workspace, input);
+    const layout = modelGeometry(), rendered = geometry();
+    const outlines = workspace.getAllBlocks(false).map(block => block.pathObject.svgPath.getAttribute('d') || '');
+    const saved = Blockly.serialization.workspaces.save(workspace);
+
+    await loadAbsWorkspaceInChunks(input, workspace, undefined, undefined, undefined, undefined, true);
+    await Blockly.renderManagement.finishQueuedRenders();
+    const blocks = workspace.getAllBlocks(false);
+    const nextNumber = () => blocks.find(block => hasNoView(block) && block.getField('NUM'))!;
+    expect(blocks.map(blocklyOverviewPath)).toEqual(outlines);
+    expect(blocks.filter(hasNoView).length).toBeGreaterThan(blocks.length / 2);
+    expect(modelGeometry()).toEqual(layout);
+    expect(Blockly.serialization.workspaces.save(workspace)).toEqual(saved);
+
+    const measured = nextNumber();
+    expect(measured.getField('NUM')!.getSize().width).toBeGreaterThan(0);
+    expect(measured.getSvgRoot().isConnected).toBeFalse();
+
+    const scrolled = nextNumber();
+    workspace.centerOnBlock(scrolled.id, true);
+    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+    expect(scrolled.getSvgRoot().isConnected).toBeTrue();
+    expect(scrolled.pathObject.svgPath.getAttribute('d')).toBeTruthy();
+    expect(scrolled.getSvgRoot().querySelector('text')).not.toBeNull();
+
+    const revealed = nextNumber();
+    viewport.ensureElement(revealed.getSvgRoot());
+    expect(revealed.getSvgRoot().isConnected).toBeTrue();
+    expect(revealed.pathObject.svgPath.getAttribute('d')).toBeTruthy();
+    if (renderer === 'aily-thrasos') expect(revealed.getSvgRoot().querySelector('foreignObject i')).not.toBeNull();
+    viewport.refresh();
+    expect(revealed.getSvgRoot().isConnected).toBeFalse();
+
+    const field = nextNumber().getField('NUM')!;
+    Blockly.getFocusManager().focusNode(field);
+    expect(document.activeElement).toBe(field.getFocusableElement());
+    Blockly.getFocusManager().focusNode(workspace.getRootFocusableNode());
+    viewport.refresh();
+
+    const edited = nextNumber();
+    const width = edited.width, value = edited.getFieldValue('NUM');
+    edited.setFieldValue(1234567890, 'NUM');
+    await Blockly.renderManagement.finishQueuedRenders();
+    expect(edited.width).toBeGreaterThan(width);
+    edited.setFieldValue(value, 'NUM');
+    await Blockly.renderManagement.finishQueuedRenders();
+    expect(modelGeometry()).toEqual(layout);
+    expect(blocks.some(hasNoView)).toBeTrue();
+    viewport.withAllBlocksRendered(() => {
+      expect(blocks.every(block => block.getSvgRoot().isConnected && !!block.pathObject.svgPath.getAttribute('d'))).toBeTrue();
+      expect(geometry()).toEqual(rendered);
+    });
+    expect(viewport.getStats().mounted).toBeLessThan(blocks.length);
+    expect(Blockly.serialization.workspaces.save(workspace)).toEqual(saved);
+  }, 30000);
+
+  for (const rtl of [false, true]) it(`lays out mixed native fields and nested statements before first paint (RTL=${rtl})`, async () => {
+    const labels = ['ii', 'WW', '测量 Ω', 'é 🧭'];
+    const image = 'data:image/svg+xml,%3Csvg xmlns="http://www.w3.org/2000/svg"/%3E';
+    const type = 'viewport_statement_probe';
+    Blockly.Blocks[type] = {
+      init() {
+        this.setPreviousStatement(true);
+        this.setNextStatement(true);
+        this.appendDummyInput('TITLE').appendField(new Blockly.FieldImage(image, 18, 12, '*', undefined, true));
+        this.appendStatementInput('BODY');
+      },
+      loadExtraState({dropdown}: {dropdown: boolean}) {
+        const field = dropdown ? new Blockly.FieldDropdown(labels.map(text => [text, text])) : new Blockly.FieldTextInput('');
+        this.getInput('TITLE').appendField(field, 'LABEL');
+      },
+    };
+    try {
+      workspace = Blockly.inject(host, {renderer: 'aily-thrasos', rtl, sounds: false});
+      workspace.setViewportRendering(true);
+      const input = state(13, 38, true);
+      for (const [stack, root] of input.blocks.blocks.entries()) {
+        root.x = stack * 500;
+        let index = stack;
+        for (let row = root.inputs.DO0.block; row; row = row.next?.block) {
+          row.type = type;
+          row.extraState = {dropdown: stack % 2 === 0};
+          row.fields = {LABEL: labels[index++ % labels.length]};
+          row.inputs = {BODY: {block: {type: 'text_print', id: 'print-' + row.id,
+            next: index % 3 ? undefined : {block: {type: 'text_print', id: 'second-' + row.id}}}}};
+        }
+      }
+      const transforms = () => workspace.getAllBlocks(false).flatMap(block =>
+        block.inputList.flatMap(input => input.fieldRow.map(field => field.getSvgRoot()?.getAttribute('transform'))));
+      loadBlocklyWorkspace(workspace, input);
+      const layout = modelGeometry(), rendered = geometry(), positions = transforms();
+      const outlines = workspace.getAllBlocks(false).map(block => block.pathObject.svgPath.getAttribute('d') || '');
+      await loadAbsWorkspaceInChunks(input, workspace, undefined, undefined, undefined, undefined, true);
+      const blocks = workspace.getAllBlocks(false);
+      expect(modelGeometry()).toEqual(layout);
+      expect(blocks.map(blocklyOverviewPath)).toEqual(outlines);
+      const waiting = blocks.filter(block => block.type === type && hasNoView(block));
+      expect(waiting.some(block => block.getField('LABEL') instanceof Blockly.FieldTextInput)).toBeTrue();
+      expect(waiting.some(block => block.getField('LABEL') instanceof Blockly.FieldDropdown)).toBeTrue();
+      expect(waiting.some(block => block.getSvgRoot().querySelector('image'))).toBeFalse();
+      workspace.getViewportRenderer()!.withAllBlocksRendered(() => {
+        expect(waiting.every(block => !!block.getSvgRoot().querySelector('image'))).toBeTrue();
+        expect(geometry()).toEqual(rendered);
+        expect(transforms()).toEqual(positions);
+      });
+    } finally { delete Blockly.Blocks[type]; }
+  }, 30000);
+
+  it('restores pending field views when cancelled after lazy layout has started', async () => {
+    workspace = Blockly.inject(host, {renderer: 'thrasos', sounds: false});
+    workspace.setViewportRendering(true);
+    const canvas = workspace.getCanvas();
+    const cancelled = loadAbsWorkspaceInChunks(state(13, 38, true), workspace, undefined, () => {
+      const block = workspace.getBlockById('value-37-12');
+      if (canvas.style.display === 'none' && block?.width && hasNoView(block)) throw new Error('cancel drawing');
+    }, undefined, undefined, true);
+    await expectAsync(cancelled).toBeRejectedWithError('cancel drawing');
+    await Blockly.renderManagement.finishQueuedRenders();
+    expect(canvas.isConnected).toBeTrue();
+    expect(canvas.style.display).toBe('');
+    expect(workspace.getAllBlocks(false).every(block => block.pathObject.svgPath.getAttribute('d') &&
+      block.inputList.every(input => input.fieldRow.every(field => !!field.getSvgRoot())))).toBeTrue();
+  }, 30000);
+
+  it('recovers after cancelling a lazy load and materializes unseen rows when virtualization is disabled', async () => {
+    workspace = Blockly.inject(host, {renderer: 'aily-thrasos', sounds: false});
+    workspace.setViewportRendering(true);
+    const input = state(13, 38, true);
+    const cancelled = loadAbsWorkspaceInChunks(input, workspace, count => {
+      if (count >= 256) throw new Error('cancel views');
+    }, undefined, undefined, undefined, true);
+    await expectAsync(cancelled).toBeRejectedWithError('cancel views');
+    await Blockly.renderManagement.finishQueuedRenders();
+    expect(workspace.getCanvas().isConnected).toBeTrue();
+    expect(workspace.getCanvas().style.display).toBe('');
+    loadBlocklyWorkspace(workspace, input);
+    const expected = geometry();
+    await loadAbsWorkspaceInChunks(input, workspace, undefined, undefined, undefined, undefined, true);
+    expect(workspace.getAllBlocks(false).some(hasNoView)).toBeTrue();
+    workspace.setViewportRendering(false);
+    expect(workspace.getAllBlocks(false).every(block => block.getSvgRoot().isConnected)).toBeTrue();
+    expect(geometry()).toEqual(expected);
+  }, 30000);
+
   for (const [renderer, rtl, viewport] of [
-    ['aily-thrasos', false, true], ['aily-zelos', true, false],
-  ] as const) it('matches the original stack and connection geometry with ' + renderer, async () => {
+    ['aily-thrasos', false, true], ['aily-zelos', true, false], ['aily-zelos', true, true],
+  ] as const) it(`matches stack and connection geometry with ${renderer}, viewport=${viewport}`, async () => {
     workspace = Blockly.inject(host, {renderer, rtl, sounds: false});
     workspace.setViewportRendering(viewport);
-    const input = state(13, 38);
+    const input = state(13, 38, viewport);
     loadBlocklyWorkspace(workspace, input);
     const original = geometry();
     const saved = Blockly.serialization.workspaces.save(workspace);
-    let during = 0;
+    let during = 0, drawnOffline = false;
     await loadAbsWorkspaceInChunks(input, workspace, undefined, () => {
-      if (workspace.getCanvas().style.display === 'none' && workspace.getBlockById('value-37-12')?.width) during++;
+      if (workspace.getCanvas().style.display !== 'none') return;
+      const block = workspace.getBlockById('value-37-12');
+      if (!block?.width) return;
+      during++;
+      drawnOffline ||= block.getSvgRoot().parentNode instanceof DocumentFragment;
     });
     await Blockly.renderManagement.finishQueuedRenders();
     expect(during).toBeGreaterThan(1);
+    expect(drawnOffline).toBe(viewport);
+    if (viewport) {
+      const renderer = workspace.getViewportRenderer()!;
+      const svg = workspace.getBlockById('value-37-12')!.getSvgRoot();
+      expect(svg.isConnected).toBeFalse();
+      renderer.ensureElement(svg);
+      expect(svg.isConnected).toBeTrue();
+      renderer.refresh();
+      expect(svg.isConnected).toBeFalse();
+    }
     expect(geometry()).toEqual(original);
     expect(Blockly.serialization.workspaces.save(workspace)).toEqual(saved);
     expect(workspace.getAllBlocks(false).some(block => Object.hasOwn(block, 'queueRender') ||
       Object.hasOwn(block, 'renderEfficiently'))).toBeFalse();
+  }, 30000);
+
+  for (const phase of ['collect', 'draw', 'redraw']) it(`restores staged rows on ${phase} interruption`, async () => {
+    workspace = Blockly.inject(host, {renderer: 'thrasos', sounds: false});
+    workspace.setViewportRendering(true);
+    const canvas = workspace.getCanvas();
+    let interrupted = false;
+    const result = loadAbsWorkspaceInChunks(state(13, 38, true), workspace, undefined, () => {
+      if (interrupted) return;
+      const block = workspace.getBlockById('value-1-0');
+      if (!block || !(block.getSvgRoot().parentNode instanceof DocumentFragment)) return;
+      if (phase === 'collect' ? canvas.isConnected : !block.width) return;
+      interrupted = true;
+      if (phase !== 'redraw') throw new Error('cancel staging');
+      const before = block.width;
+      block.setFieldValue(1234567890, 'NUM');
+      block.renderEfficiently();
+      expect(block.getSvgRoot().isConnected).toBeTrue();
+      expect(block.width).toBeGreaterThan(before);
+    });
+    if (phase === 'redraw') await result;
+    else await expectAsync(result).toBeRejectedWithError('cancel staging');
+    await Blockly.renderManagement.finishQueuedRenders();
+    expect(interrupted).toBeTrue();
+    expect(canvas.isConnected).toBeTrue();
+    expect(canvas.style.display).toBe('');
+    const after = geometry();
+    loadBlocklyWorkspace(workspace, Blockly.serialization.workspaces.save(workspace));
+    expect(geometry()).toEqual(after);
   }, 30000);
 
   for (const cancel of [false, true]) it('keeps only a non-interactive viewport while replacing a large page, cancel=' + cancel, async () => {

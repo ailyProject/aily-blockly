@@ -29,7 +29,7 @@ describe('journal recovery complete read-only canvas snapshot', () => {
     service.documentMetadata = { extensionMetadata: { retained: true } };
     service.projectDocumentSchemaVersion = 3;
     service.activePageIdSubject = new BehaviorSubject('main');
-    service.openedPageIdsSubject = new BehaviorSubject(['main', 'other']);
+    service.documentMetadata.openedPageIds = ['main', 'other'];
     service.pagesSubject = new BehaviorSubject([
       { id: 'main', title: 'Main', content: { blocks: { blocks: [] } } },
       { id: 'other', title: 'Other', custom: 'retained', content: { blocks: { blocks: [{ type: local, id: 'other-id', fields: { TEXT: 'other page' } }] } } },

@@ -1,6 +1,6 @@
 const { randomUUID } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
-const { librarySubmission } = require('./library-environment-journal');
+const { isCoderHistoryRequest, librarySubmission } = require('./library-environment-journal');
 const { rootAttachment, storageExecutor } = require('./project-file-lock-owner');
 const stableRequest = value => Array.isArray(value) ? value.map(stableRequest) : value && typeof value === 'object'
   ? Object.fromEntries(Object.keys(value).sort().map(key => [key, stableRequest(value[key])])) : value;
@@ -78,9 +78,9 @@ class LibraryDependencySessions {
     }
     if (operation === 'begin') {
       const originalRequest = request?.originalRequest;
-      const tracked = originalRequest?.historyTracking === 'coder-install';
+      const tracked = isCoderHistoryRequest(originalRequest);
       if (tracked && (!isRequestId(originalRequest.requestId) || request.requireClean !== true
-        || Object.keys(originalRequest).length !== 2)) throw notStarted('LIBRARY_OPERATION_INVALID', 'Invalid Coder install history request.');
+        || Object.keys(originalRequest).length !== 2)) throw notStarted('LIBRARY_OPERATION_INVALID', 'Invalid Coder dependency history request.');
       while (this.sessions.has(root)) await this.sessions.get(root).done;
       if (request?.requireClean && this.libraries.status(root).dirty) {
         throw notStarted('LIBRARY_CHANGES_UNSAVED', '请先保存或放弃手动库变更。');
@@ -97,7 +97,7 @@ class LibraryDependencySessions {
         session.snapshot = JSON.parse(JSON.stringify({ manifest: this.libraries.effective(root), state: this.libraries.states.get(root) }));
         session.snapshot.locals = this.libraries.locals.snapshot(root);
         session.snapshot.environmentAttempt = await this.libraries.beginEnvironmentAttempt(root, originalRequest, control);
-        if (tracked) session.coderInstallRequestId = originalRequest.requestId;
+        if (tracked) session.coderHistoryRequestId = originalRequest.requestId;
         this.expire(root, session);
         return { transaction: session.token };
       } catch (error) { this.finish(root, session); throw error; }
@@ -130,8 +130,8 @@ class LibraryDependencySessions {
       }
       let dependencyEnvironment;
       try {
-        if (operation === 'end' && session.coderInstallRequestId) {
-          const { environment } = await this.libraries.observeEnvironment(root, { requestId: session.coderInstallRequestId });
+        if (operation === 'end' && session.coderHistoryRequestId) {
+          const { environment } = await this.libraries.observeEnvironment(root, { requestId: session.coderHistoryRequestId });
           if (environment.status === 'completed' && environment.current === true && environment.beforeHashes)
             dependencyEnvironment = environment;
         }

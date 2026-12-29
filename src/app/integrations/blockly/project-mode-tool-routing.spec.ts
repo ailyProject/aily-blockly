@@ -138,7 +138,7 @@ describe('shared project tools route by project mode', () => {
     const result = await f.execute('board_switch', { boardName: target, developmentMode: 'coder' });
     expect(result.ok).toBeTrue(); expect(result.developmentMode).toBe('coder');
     expect(result.boardPackage).toBe(target);
-    expect(f.service.projectService.changeBoard).toHaveBeenCalledOnceWith({ name: target, version: '2' });
+    expect(f.service.projectService.changeBoard).toHaveBeenCalledOnceWith({ name: target, version: '2' }, undefined);
     expect(f.session.project.syncCurrentBoardConfig).toHaveBeenCalledTimes(1);
     expect(f.service.blocklyEditor.setAiWritingActive).not.toHaveBeenCalled();
     expect(f.manifest().entry).toBe('firmware/app.cpp');

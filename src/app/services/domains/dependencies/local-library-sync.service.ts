@@ -20,6 +20,7 @@ export class LocalLibrarySyncService {
   private generation = 0;
   private syncing = new Map<string, Promise<void>>();
   private importing = new Set<string>();
+  private hooks?: { validate: (path: string, name: string) => void; refresh: () => Promise<void> };
   private pendingSync = new Set<string>();
 
   constructor(
@@ -37,6 +38,7 @@ export class LocalLibrarySyncService {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
+    this.hooks = undefined;
     this.projectPath = null;
     this.fingerprints.clear();
     this.pendingSync.clear();
@@ -45,6 +47,7 @@ export class LocalLibrarySyncService {
   /** 手动导入要独占副本，直到依赖写入及积木运行时重建完成。 */
   async withManualImport(projectPath: string, sourcePath: string, current: () => boolean, run: () => Promise<void>): Promise<void> {
     if (this.importing.has(projectPath)) throw new Error('请等待当前本地库导入完成。');
+    const hooks = this.hooks;
     this.importing.add(projectPath);
     this.stop();
     const generation = this.generation;
@@ -58,15 +61,17 @@ export class LocalLibrarySyncService {
       imported = { path: sourcePath, fingerprint };
     } finally {
       this.importing.delete(projectPath);
-      if (generation === this.generation && current()) this.start(projectPath, undefined, imported);
+      if (generation === this.generation && current()) await this.start(projectPath, undefined, imported, hooks);
     }
   }
 
   /**
-   * 在项目加载后调用：先比对原库与副本指纹，不一致则覆盖副本；再轮询原库变化。不自动刷新 Blockly。
+   * 在加载积木定义前等待首次比对，之后轮询有变化时同步重建运行时。
    */
-  start(projectPath: string, packageJson?: any, imported?: ImportedSource): void {
+  async start(projectPath: string, packageJson?: any, imported?: ImportedSource,
+    hooks?: LocalLibrarySyncService['hooks']): Promise<void> {
     this.stop();
+    this.hooks = hooks;
     if (!projectPath || !this.electronService.exists(projectPath)) {
       return;
     }
@@ -103,7 +108,7 @@ export class LocalLibrarySyncService {
     this.projectPath = projectPath;
 
     // 异步：先比对原库与 local-libraries 副本，不一致则覆盖（解决关项目期间原库已改、重开未同步的问题）
-    void this.runInitialSyncThenPoll(entries, projectPath, this.generation, imported);
+    await this.runInitialSyncThenPoll(entries, projectPath, this.generation, imported);
   }
 
   /**
@@ -119,7 +124,7 @@ export class LocalLibrarySyncService {
       }
       const destPath = this.resolveImportedLibraryPath(projectPath, packageName);
       if (!this.electronService.exists(destPath)) {
-        await this.syncOne(packageName, sourcePath);
+        await this.syncOne(packageName, sourcePath, false);
         continue;
       }
       const fpSrc = this.dirFingerprint(sourcePath);
@@ -130,7 +135,7 @@ export class LocalLibrarySyncService {
       }
       const fpDest = this.dirFingerprint(destPath);
       if (fpSrc !== fpDest) {
-        await this.syncOne(packageName, sourcePath);
+        await this.syncOne(packageName, sourcePath, false);
       } else {
         this.fingerprints.set(packageName, fpSrc);
       }
@@ -158,14 +163,10 @@ export class LocalLibrarySyncService {
       if (!this.electronService.exists(sourcePath)) {
         continue;
       }
-      const next = this.dirFingerprint(sourcePath);
+      let next: string;
+      try { next = this.dirFingerprint(sourcePath); } catch { continue; }
       const prev = this.fingerprints.get(packageName);
-      if (prev === undefined) {
-        this.fingerprints.set(packageName, next);
-        continue;
-      }
       if (next !== prev) {
-        this.fingerprints.set(packageName, next);
         this.pendingSync.add(packageName);
       }
     }
@@ -177,20 +178,22 @@ export class LocalLibrarySyncService {
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
     }
-    this.debounceTimer = setTimeout(() => {
+    const generation = this.generation;
+    this.debounceTimer = setTimeout(async () => {
       const toRun = Array.from(this.pendingSync);
       this.pendingSync.clear();
       this.debounceTimer = null;
       for (const packageName of toRun) {
         const entry = entries.find(([n]) => n === packageName);
         if (entry) {
-          void this.syncOne(entry[0], entry[1]);
+          if (generation !== this.generation) return;
+          await this.syncOne(entry[0], entry[1]);
         }
       }
     }, SYNC_DEBOUNCE_MS);
   }
 
-  private async syncOne(packageName: string, sourcePath: string): Promise<void> {
+  private async syncOne(packageName: string, sourcePath: string, refresh = true): Promise<void> {
     const projectPath = this.projectPath;
     if (!projectPath || !this.electronService.exists(sourcePath)) return;
     const destPath = this.resolveImportedLibraryPath(projectPath, packageName);
@@ -198,27 +201,63 @@ export class LocalLibrarySyncService {
     const running = this.syncing.get(destPath);
     if (running) return running;
     const generation = this.generation;
-    const copy = this.copySource(sourcePath, destPath).then(() => {
+    const hooks = this.hooks;
+    const current = () => generation === this.generation && projectPath === this.projectPath;
+    const copy = this.replaceSource(sourcePath, destPath, current,
+      stage => hooks?.validate(stage, packageName), async () => {
+        if (refresh && current()) await hooks?.refresh();
+      }).then(() => {
       if (generation === this.generation && this.electronService.exists(sourcePath)) {
-        this.fingerprints.set(packageName, this.dirFingerprint(sourcePath));
+        this.fingerprints.set(packageName, this.dirFingerprint(destPath));
       }
-    }).catch(e => {
+    }).catch(async e => {
       console.error('[LocalLibrarySync] sync failed', packageName, e);
+      if (current() && refresh) await hooks?.refresh().catch(error =>
+        console.error('[LocalLibrarySync] recovery failed', packageName, error));
     }).finally(() => this.syncing.delete(destPath));
     this.syncing.set(destPath, copy);
     return copy;
   }
 
-  private async copySource(sourcePath: string, destPath: string): Promise<void> {
-    if (this.electronService.exists(destPath)) {
-      await this.crossPlatformCmdService.removeItem(destPath, true, true);
-    }
-    const parent = this.electronService.pathJoin(destPath, '..');
+  async replaceSource(source: string, target: string, current: () => boolean,
+    validate: (folder: string) => void, apply: () => Promise<void>): Promise<void> {
+    if (source === target) { validate(target); await apply(); return; }
+    const fs = window['fs'];
+    const id = crypto.randomUUID();
+    const stage = target + '.incoming-' + id;
+    const retained = target + '.previous-' + id;
+    const original = this.electronService.exists(target) ? this.dirFingerprint(target) : undefined;
+    const expected = this.dirFingerprint(source);
+    const parent = this.electronService.pathJoin(target, '..');
     await this.crossPlatformCmdService.createDirectory(parent, true);
-    await this.crossPlatformCmdService.copyItem(sourcePath, destPath, true, true);
+    let previous = false;
+    let published = false;
+    try {
+      await this.crossPlatformCmdService.copyItem(source, stage, true, true);
+      validate(stage);
+      if (!current() || this.dirFingerprint(stage) !== expected || this.dirFingerprint(source) !== expected ||
+        (this.electronService.exists(target) ? this.dirFingerprint(target) : undefined) !== original) {
+        throw new Error('导入期间项目或库内容已改变，请重新选择库。');
+      }
+      if (original !== undefined) { fs.renameSync(target, retained); previous = true; }
+      fs.renameSync(stage, target);
+      published = true;
+      await apply();
+    } catch (error) {
+      if (published && this.dirFingerprint(target) === expected) fs.renameSync(target, stage);
+      if (previous && !this.electronService.exists(target)) fs.renameSync(retained, target);
+      throw error;
+    } finally {
+      if (this.electronService.exists(stage)) fs.rmSync(stage, { recursive: true, force: true });
+    }
+    if (previous) fs.rmSync(retained, { recursive: true, force: true });
   }
 
-  /** 目录内容指纹：相对路径 + 大小 + mtime，跳过 node_modules / .git */
+  sameContent(left: string, right: string): boolean {
+    return this.dirFingerprint(left) === this.dirFingerprint(right);
+  }
+
+  /** 目录内容指纹：相对路径 + 内容，跳过 node_modules / .git */
   private dirFingerprint(root: string): string {
     const fs = window['fs'];
     const path = window['path'];
@@ -241,14 +280,15 @@ export class LocalLibrarySyncService {
         const r = rel ? path.join(rel, name) : name;
         let st: { size: number; mtime: string; _isDirectory?: boolean };
         try {
-          st = fs.statSync(full);
+          st = fs.lstatSync(full);
         } catch {
           continue;
         }
         if (st._isDirectory) {
           walk(full, r);
         } else {
-          parts.push(`${r}:${st.size}:${st.mtime}`);
+          if ((st as any)._isSymbolicLink || !(st as any)._isFile) throw new Error('本地库包含不支持的链接或特殊文件。');
+          parts.push(JSON.stringify([r, fs.fileContentDigestSync(full)]));
         }
       }
     };

@@ -13,7 +13,8 @@ describe('Coder iframe project-save command', () => {
     const project = '/work/shortcut-project', frame = {};
     const bridge = { saveAll: jasmine.createSpy('save buffers').and.resolveTo({ ok: true }),
       hasUnsavedChanges: async () => false };
-    const files = { saveLibraryChanges: jasmine.createSpy('save libraries').and.resolveTo(), isAilyCodeProject: () => true };
+    const files = { assertActiveProjectDirectory: jasmine.createSpy('assert directory'),
+      saveLibraryChanges: jasmine.createSpy('save libraries').and.resolveTo(), isAilyCodeProject: () => true };
     const build = { updateCodeHash: jasmine.createSpy('update code hash').and.resolveTo('hash') };
     const persistence = new CodeEditorProProjectService({} as any, files as any, build as any);
     persistence.registerPersistenceBridge(project, bridge);
@@ -144,7 +145,7 @@ describe('Coder iframe project-save command', () => {
       h.bridge.saveAll.and.callFake(async () => { frameGate.begin(); await frameGate.completed; return { ok: true }; });
       const path = new BehaviorSubject(h.project);
       const project: any = Object.assign(Object.create(ProjectService.prototype), { currentProjectPathSubject: path,
-        currentProjectPath$: path.asObservable(), stateSubject: new BehaviorSubject('default'),
+        currentProjectPath$: path.asObservable(), projectSaveCompleted$: new Subject(), stateSubject: new BehaviorSubject('default'),
         getProjectMode: () => 'coder', prepareResolvedLibraryChangesForSave: async () => false, getPackageJson: async () => ({}) });
       const dispatch = jasmine.createSpy('menu save').and.callFake(async () => {
         menuGate.begin(); await menuGate.completed; return { success: true };
@@ -246,6 +247,49 @@ describe('Coder retained project workspaces', () => {
     service.currentProjectPath = '/work/device-a';
   });
   afterEach(() => Object.assign(window, originals));
+
+  it('keeps the original directory for retained and inactive tabs and releases it on tab close', async () => {
+    const root = '/work/device-b';
+    let ino = '1';
+    const proof = () => ({ version: 1, root, identity: { dev: '1', ino, birthtimeNs: '4' } });
+    service.translate = { instant: () => 'replaced' };
+    service.backfillProjectCloudIgnore = jasmine.createSpy('backfill');
+    window['projectLock'].tryAcquire.and.callFake(async () => ({ ok: true, attachment: proof() }));
+    window['fs'].captureProjectAttachment = proof;
+    await service.addCoderProject(root);
+    const context = service.getCoderProjectContext(root);
+    ino = '2';
+    expect(() => service.assertActiveProjectDirectory(root)).toThrowError('replaced');
+    expect(() => context.assertActiveProjectDirectory()).toThrowError('replaced');
+    service.currentProjectPath = root;
+    expect(service.captureCurrentProjectGuard()()).toBeFalse();
+    expect(() => service.assertActiveProjectDirectory()).toThrowError('replaced');
+    ino = '1';
+    expect(() => service.assertActiveProjectDirectory()).not.toThrow();
+    service.currentProjectPath = '/work/device-a';
+    await service.removeCoderProject(root);
+    ino = '2';
+    await service.addCoderProject(root);
+    expect(() => service.assertActiveProjectDirectory(root)).not.toThrow();
+  });
+
+  it('denies native mutations before touching a replacement folder, including direct auto-save', async () => {
+    const view: any = Object.create(CodeEditorFrameComponent.prototype), frame = {};
+    const write = jasmine.createSpy('write');
+    Object.assign(window['fs'], { writeBase64File: write, mkdirSync: write, unlinkSync: write, renameSync: write });
+    Object.assign(view, { projectPath: '/work/device-a', coderEmbedWorkspaceRoot: '/work/device-a',
+      coderEmbedFrame: { nativeElement: { contentWindow: frame } }, projectService: service,
+      codeSuggestionHostBridge: { handleMessage: () => false },
+      replyCoderNativeFs: jasmine.createSpy('reply') });
+    const guard = spyOn(service, 'assertActiveProjectDirectory').and.throwError('replaced');
+    for (const op of ['nativeFsWriteBinary', 'nativeFsMkdir', 'nativeFsDelete', 'nativeFsRename']) {
+      await view.onCoderNativeFsMessage({ source: frame, data: { channel: 'aily-coder-editor-native-fs', id: 1, op,
+        payload: { path: '/work/device-a/file.cpp' } } });
+      expect(view.replyCoderNativeFs.calls.mostRecent().args).toEqual([frame, 1, undefined, 'replaced']);
+    }
+    expect(guard).toHaveBeenCalledTimes(4);
+    expect(write).not.toHaveBeenCalled();
+  });
 
   it('adds projects without activating them and rejects non-Coder directories', async () => {
     await service.addCoderProject('/work/device-b');
@@ -533,6 +577,7 @@ describe('Coder retained project workspaces', () => {
     const hashSaved = new Promise<string>(resolve => finishHash = resolve);
     const project = {
       currentProjectPath: '/work/device-a',
+      assertActiveProjectDirectory: jasmine.createSpy('assert directory'),
       isAilyCodeProject: () => true,
       saveLibraryChanges: jasmine.createSpy('saveLibraryChanges').and.resolveTo(),
     };

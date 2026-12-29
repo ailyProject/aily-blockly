@@ -26,6 +26,16 @@ describe('Coder copy persistence', () => {
     expect(bridge.saveAll).not.toHaveBeenCalled(); expect(bridge.completeCopy).not.toHaveBeenCalled();
     await snapshot.complete!(); expect(bridge.completeCopy).toHaveBeenCalledOnceWith('one');
   });
+  it('hands only the root manifest to Save As and never publishes its raw bytes', async () => {
+    const bytes = new TextEncoder().encode('{"name":"编辑中"}');
+    bridge.captureCopy = async () => ({ token: 'one', files: [
+      { path: '/A/package.json', bytes }, { path: '/A/sub/package.json', bytes },
+    ] });
+    const snapshot = await service.prepareCopy('/A');
+    expect(snapshot.coderManifestText).toBe('{"name":"编辑中"}');
+    await snapshot.write('/B');
+    expect(writes).toEqual([['/B/sub/package.json', bytes]]);
+  });
   it('rejects symlinks leading back into A before writing', async () => {
     window['fs'].realpathAsync = async value => value === '/B/main.cpp' ? '/A/main.cpp' : value;
     const snapshot = await service.prepareCopy('/A');
@@ -33,8 +43,7 @@ describe('Coder copy persistence', () => {
   });
   it('rejects dirty files outside the selected source project', async () => {
     bridge.captureCopy = async () => ({ token: 'one', files: [{ path: '/other/file.cpp', bytes: new Uint8Array() }] });
-    const snapshot = await service.prepareCopy('/A');
-    await expectAsync(snapshot.write('/B')).toBeRejectedWithError(/不在当前项目/); expect(writes).toEqual([]);
+    await expectAsync(service.prepareCopy('/A')).toBeRejectedWithError(/不在当前项目/); expect(writes).toEqual([]);
   });
   it('refuses changed or unmounted editors without clearing their dirty state', async () => {
     const snapshot = await service.prepareCopy('/A');

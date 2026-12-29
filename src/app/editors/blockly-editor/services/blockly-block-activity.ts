@@ -42,14 +42,20 @@ export function createBlocklyBlockActivity(): (block: Blockly.Block) => boolean 
  * live parents once, without building a bulk lookup that cannot be reused. */
 export function isBlocklyBlockActive(block: Blockly.Block): boolean {
   if (!block.isEnabled()) return false;
-  const seen = new Set<Blockly.Block>();
+  // Brent's cycle detection keeps a single ancestor at doubling intervals.
+  // Long stacks need no per-field Set, and each edge is read once on a tree.
+  let anchor = block, interval = 1, steps = 0;
   let current = block;
   while (true) {
     const parent = current.getParent?.();
     if (!parent) return true;
-    if (seen.has(current)) throw new Error('Blockly activity requires acyclic block connections.');
-    seen.add(current);
     if (parent.getNextBlock?.() !== current && !parent.isEnabled()) return false;
+    if (parent === anchor) throw new Error('Blockly activity requires acyclic block connections.');
+    if (++steps === interval) {
+      anchor = parent;
+      interval *= 2;
+      steps = 0;
+    }
     current = parent;
   }
 }

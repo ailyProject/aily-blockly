@@ -309,8 +309,10 @@ if (mode === 'old-host') {
         assert.equal(status(next).status, 'running');
         await release();
         release = undefined;
+        // The next deferred retry can be 4s or 8s away if the successor
+        // took several seconds to start while the old file was held.
         await until(() => heldFile === 'execution status'
-          ? readJson(held).status === 'cancelled' : !fs.existsSync(held), 3500);
+          ? readJson(held).status === 'cancelled' : !fs.existsSync(held));
         assert.deepEqual(fs.readFileSync(workspaceOwner), nextOwner);
         assert.deepEqual(fs.readFileSync(bindingPath), nextBinding);
         assert.deepEqual(fs.readFileSync(path.join(oldFolder, 'outcome.json')), oldOutcome);

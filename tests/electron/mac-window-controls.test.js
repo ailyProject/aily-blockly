@@ -25,6 +25,24 @@ test('routes a native macOS close request through the renderer', () => {
     assert.equal(prevented, 1);
 });
 
+test('a child can close immediately, then honors the renderer guard after host registration', () => {
+    const win = new EventEmitter();
+    let requests = 0;
+    let prevented = 0;
+    const event = { preventDefault: () => prevented += 1 };
+    attachMacWindowCloseBridge(win, () => requests += 1, { platform: 'darwin', waitForChildHost: true });
+    win.emit('close', event);
+    assert.equal(prevented, 0);
+    assert.equal(requests, 0);
+    win.emit('child-app-host-ready', 'sample');
+    win.emit('close', event);
+    assert.equal(prevented, 1);
+    assert.equal(requests, 1);
+    authorizeRendererWindowClose(win);
+    win.emit('close', event);
+    assert.equal(prevented, 1);
+});
+
 test('allows one renderer-confirmed close without requesting again', () => {
     const win = new EventEmitter();
     win.isDestroyed = () => false;

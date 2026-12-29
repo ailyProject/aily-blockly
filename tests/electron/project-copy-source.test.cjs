@@ -65,6 +65,34 @@ test('a real child writer is retained and rejected before callback execution', a
     assert.equal(JSON.parse(before).pid, child.pid);
   } finally { await child.close(); }
 });
+test('a v2 marker from an exited writer is retained only for the exact physical project', async t => {
+  const f = fixture(t), child = await heldWriter(f.project);
+  const original = fs.readFileSync(f.owner, 'utf8');
+  await child.close();
+  fs.writeFileSync(f.owner, original);
+  const before = fs.statSync(f.owner);
+  const result = await withProjectCopySource(f.project, () => {}, (guard, settle) => {
+    done(settle, async () => {
+      guard();
+      await assert.rejects(acquireProjectFileLock(createProjectFileAccess(f.project, f.project), () => {}, 0), { code: 'PROJECT_FILE_BUSY' });
+    });
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.source.mode, 'retained-dead-owner');
+  assert.equal(fs.statSync(f.owner).ino, before.ino);
+  assert.equal(fs.readFileSync(f.owner, 'utf8'), original);
+  const marker = JSON.parse(original);
+  for (const change of [{ attachment: { ...marker.attachment, root: f.target } }, { version: 3 },
+    { instanceId: 'unknown' }, { unknown: true }, { processIdentity: 'invalid' }, { bootId: 'invalid' }]) {
+    const bytes = JSON.stringify({ ...marker, ...change });
+    fs.writeFileSync(f.owner, bytes);
+    const denied = await withProjectCopySource(f.project, () => {}, () => assert.fail('unexpected copy'));
+    assert.equal(denied.error.code, 'PROJECT_RECOVERY_SOURCE_UNVERIFIED');
+    assert.equal(denied.error.callbackStarted, false);
+    assert.equal(fs.readFileSync(f.owner, 'utf8'), bytes);
+  }
+});
+
 test('an intact exited marker admits only an independent read scope and still blocks ordinary source writers', async t => {
   const f = fixture(t), before = retain(f); let calls = 0;
   const result = await withProjectCopySource(f.project, () => {}, (guard, settle) => {
@@ -90,7 +118,7 @@ test('an unqueryable PID is not treated as exited', async t => {
 for (const value of ['{incomplete', JSON.stringify({ pid: 1.5, token: randomUUID() }), JSON.stringify({ pid: 100, token: 'not-a-token' }),
   JSON.stringify({ pid: 100, token: randomUUID(), foreignProtocol: true })]) test('an invalid retained file owner fails closed without starting publication', async t => {
   const f = fixture(t); fs.writeFileSync(f.owner, value); let calls = 0;
-  const result = await withProjectCopySource(f.project, () => {}, () => { calls++; });
+  const result = await withProjectCopySource(f.project, () => {}, (_guard, settle) => { calls++; settle({ ok: true }); });
   assert.equal(result.ok, false); assert.equal(result.error.code, 'PROJECT_RECOVERY_SOURCE_UNVERIFIED'); assert.equal(calls, 0);
   assert.equal(fs.readFileSync(f.owner, 'utf8'), value);
 });

@@ -1,7 +1,7 @@
 {
   "name": "aily-blockly",
   "productName": "aily blockly",
-  "version": "0.9.126",
+  "version": "0.9.127",
   "author": "coloz",
   "description": "aily blockly",
   "main": "electron/main.js",
@@ -160,6 +160,7 @@
     "rebuild:windows-process": "node scripts/build-windows-process-runtime.cjs --rebuild",
     "ng": "node scripts/run-angular.cjs",
     "start": "node scripts/run-angular.cjs serve",
+    "start:beta-server": "node scripts/beta-server.cjs",
     "watch": "node scripts/run-angular.cjs build --watch --configuration development",
     "prepare:blockly-native": "node scripts/blockly-native-bundle.cjs",
     "electron": "concurrently \"npm start\" \"wait-on tcp:4200 && node ./scripts/run-electron-dev.js --serve\"",

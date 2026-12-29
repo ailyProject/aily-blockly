@@ -8,7 +8,9 @@
   (buttonClick)="onButtonClick($event)">
 
   @if(mode === 'available'){
-  <div #markdown class="markdown-container sscroll"></div>
+  @if (!data.beta) {
+    <div #markdown class="markdown-container sscroll"></div>
+  }
   <div class="text" [innerHTML]="text"></div>
   }
 

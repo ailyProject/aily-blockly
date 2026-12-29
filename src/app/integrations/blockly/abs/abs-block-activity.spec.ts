@@ -62,6 +62,32 @@ describe('Blockly executable block activity', () => {
     expect(() => createBlocklyBlockActivity()(first)).toThrowError(/acyclic/);
     expect(() => isBlocklyBlockActive(first)).toThrowError(/acyclic/);
   });
+
+  it('reads each live edge once and follows changes made between native field callbacks', () => {
+    let reads = 0, enabled = true;
+    const blocks: any[] = [];
+    for (let i = 0; i < 6000; i++) {
+      blocks.push({
+        getParent: () => { reads++; return blocks[i - 1] ?? null; },
+        getNextBlock: () => i === 0 ? null : blocks[i + 1],
+        isEnabled: () => i !== 0 || enabled,
+      });
+    }
+    expect(isBlocklyBlockActive(blocks[5999])).toBeTrue();
+    expect(reads).toBe(blocks.length);
+    enabled = false;
+    expect(isBlocklyBlockActive(blocks[5999])).toBeFalse();
+    blocks[1].getParent = () => null;
+    expect(isBlocklyBlockActive(blocks[5999])).toBeTrue();
+  });
+
+  it('detects a cycle reached after a long acyclic prefix', () => {
+    const blocks: any[] = [];
+    for (let i = 0; i < 103; i++) {
+      blocks.push({ isEnabled: () => true, getParent: () => blocks[i + 1] ?? blocks[96], getNextBlock: () => null });
+    }
+    expect(() => isBlocklyBlockActive(blocks[0])).toThrowError(/acyclic/);
+  });
 });
 
 describe('serialized ABI executable block activity', () => {

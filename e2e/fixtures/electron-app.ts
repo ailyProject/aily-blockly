@@ -5,6 +5,7 @@ import { constants, existsSync } from 'node:fs';
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+export type { ElectronApplication, Page } from '@playwright/test';
 
 /**
  * Electron 启动夹具（fixture）。
@@ -70,13 +71,30 @@ export async function launchAilyElectron(options: {
         if (!existsSync(source)) continue;
         const destination = path.join(userDataDir, relative);
         await mkdir(path.dirname(destination), {recursive: true});
-        await cp(source, destination, {recursive: true, mode: constants.COPYFILE_FICLONE});
+        await cp(source, destination, { recursive: true, mode: constants.COPYFILE_FICLONE,
+          verbatimSymlinks: relative === 'npm-global/bin' });
       }
     }
     // Seed before Electron starts: copying over an active subapp installation
     // races its startup/update publication and can invalidate both versions.
     const coderStoreSeed = options.environment?.['AILY_E2E_CODER_STORE_SEED'];
-    if (coderStoreSeed) {
+    const coderRoot = coderStoreSeed && process.env['AILY_E2E_CODER_ROOT'];
+    if (coderRoot) {
+      // Activate only the built runtime in the test profile. Copying the source
+      // server would make index.js pick the development entry over runtime/.
+      const store = require('../../electron/subapp-version-store');
+      const packages = path.join(userDataDir, 'npm-global/app');
+      const manifest = JSON.parse(await readFile(path.join(coderRoot, 'package.json'), 'utf8'));
+      const entry = { id: 'aily-coder-editor', package: manifest.name, version: manifest.version };
+      const candidate = store.createCandidate(packages, entry);
+      for (const name of ['package.json', 'index.js', 'runtime', 'ui', 'i18n', 'agent', 'skill/aily-coder-library']) {
+        await cp(path.join(coderRoot, name), path.join(candidate.source, name),
+          { recursive: true, mode: constants.COPYFILE_FICLONE });
+      }
+      const prepared = await store.publishCandidate(packages, entry, candidate, { installMode: 'development' });
+      store.activate(packages, entry, prepared, { mode: 'pinned' });
+      console.log(`[e2e] Activated built Coder runtime ${entry.version} in the isolated profile.`);
+    } else if (coderStoreSeed) {
       await cp(coderStoreSeed, path.join(userDataDir, 'npm-global/app/store/subapp-aily-coder-editor'),
         {recursive: true, verbatimSymlinks: true, mode: constants.COPYFILE_FICLONE});
     }
@@ -160,13 +178,17 @@ export async function closeAilyElectronApp(app: ElectronApplication, timeoutMs =
     }
     throw error;
   }
+  const started = Date.now();
   let didExit = processRef.exitCode !== null || processRef.signalCode !== null;
-  processRef.once('exit', () => {
+  processRef.once('exit', (code, signal) => {
     didExit = true;
+    console.log('[e2e] Electron exit', { pid: processRef.pid, code, signal, durationMs: Date.now() - started });
   });
 
   await app
-    .evaluate(({ app }) => {
+    .evaluate(({ app, ipcMain }) => {
+      ipcMain.once('window-close-checking', () => console.info('[e2e] Window close check started'));
+      ipcMain.once('window-close-confirmed', (_event, reply) => console.info('[e2e] Window close permitted:', reply?.allowed === true));
       // app.exit() 会绕过 before-quit / will-quit，导致编译、终端等子进程
       // 来不及执行主进程里注册的清理逻辑。
       app.quit();
@@ -179,6 +201,24 @@ export async function closeAilyElectronApp(app: ElectronApplication, timeoutMs =
     return;
   }
 
+  // Counts only. Never dump editor contents, command lines or application URLs.
+  const diagnostic = Promise.all([
+    app.evaluate(({ BrowserWindow, app }) => ({
+      windows: BrowserWindow.getAllWindows().length,
+      processes: app.getAppMetrics().map(({ pid, type }) => ({ pid, type })),
+      handles: process.getActiveResourcesInfo?.().reduce((counts: Record<string, number>, type: string) => {
+        counts[type] = (counts[type] || 0) + 1;
+        return counts;
+      }, {}),
+    })).catch(() => null),
+    ...app.windows().map(page => page.evaluate(() => ({
+      unsaved: !!document.querySelector('app-unsave-dialog'),
+      modals: document.querySelectorAll('.ant-modal-content').length,
+      runningOrStopping: document.querySelectorAll('app-header app-act-btn .fa-stop').length,
+    })).catch(() => null)),
+  ]);
+  const state = await Promise.race([diagnostic, new Promise(resolve => setTimeout(() => resolve(null), 1000))]);
+  console.warn('[e2e] Electron still open', { pid: processRef.pid, durationMs: Date.now() - started, state });
   await Promise.race([app.close(), waitForElectronExit(processRef, timeoutMs)]).catch(() => {});
 
   if (didExit || processRef.exitCode !== null || processRef.signalCode !== null) {
@@ -350,8 +390,10 @@ export async function readAilyHostOperation(
   projectPath: string,
   params: Record<string, unknown> = {},
   timeoutMs = 12_000,
-): Promise<Record<string, any>> {
-  const discoveryPath = path.join(os.homedir(), '.aily-blockly', 'cli-bridge', `${app.process().pid}.json`);
+): Promise<Record<string, any> & { ready?: boolean; phase?: string; code?: string }> {
+  // The product fixtures launch Electron with a private home directory.
+  const home = await app.evaluate(() => process.platform === 'win32' ? process.env['USERPROFILE'] : process.env['HOME']);
+  const discoveryPath = path.join(home || os.homedir(), '.aily-blockly', 'cli-bridge', `${app.process().pid}.json`);
   const connection = JSON.parse(await readFile(discoveryPath, 'utf8'));
   const response = await app.context().request.post(`http://127.0.0.1:${connection.port}/command`, {
     data: {

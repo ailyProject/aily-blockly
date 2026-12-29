@@ -20,6 +20,7 @@ function runSubappVersionCleanup(rootDir, entry, options) {
         platform: options.platform || process.platform,
         profiles: options.versionCleanupProfiles || [],
         hostPid: process.pid,
+        stagingOnly: options.isRunning?.() === true,
         customProcessInventory: Boolean(options.hasProcessesUsingPath),
       },
       stdout: true,
@@ -46,7 +47,7 @@ function runSubappVersionCleanup(rootDir, entry, options) {
     };
     worker.on('message', message => {
       if (stopping) return;
-      if (message.type === 'ready') reply('decision', options.isBusy);
+      if (message.type === 'ready') reply('decision', () => options.isBusy() || options.isRunning?.());
       if (message.type === 'process-query') {
         reply('process-result', () => options.hasProcessesUsingPath(message.directory, options.platform));
       }

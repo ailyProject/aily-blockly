@@ -4,9 +4,10 @@ import { materializeGenericProjectDataValues } from './project-data-generic-valu
 import { AilyDataRef } from './project-data.types';
 import { migrateLegacyShadowIdentities, ProjectBlockIdentityError } from '../legacy-shadow-identities';
 import { ProjectBlockFieldUpdates, updateProjectBlockFields } from '../project-block-field-updates';
-import { migrateLegacyBlockFieldValues } from '../legacy-block-field-values';
-import { migrateLegacyBlockShapeValues } from '../legacy-block-shape-values';
-import { migrateLegacyBlockTypes } from '../legacy-block-types';
+import { applyLegacyBlockFieldValues } from '../legacy-block-field-values';
+import { applyLegacyBlockShapeValues } from '../legacy-block-shape-values';
+import { applyLegacyBlockTypes } from '../legacy-block-types';
+import { cloneProjectDataJson, collectProjectBlocks } from './project-data-payloads';
 import { canonicalProjectJsonStringify } from '../project-document-json';
 
 export interface ProjectDataNormalizationStore extends ProjectDataImportStore {
@@ -34,26 +35,51 @@ function hasAbsIdentityContext(projectPath: string, files: ProjectFilePublicatio
   return ['project.abs.map.json', '.aily/abs-sync'].some(name => exists.call(files, `${projectPath}/${name}`));
 }
 
+/** Keep the original migration order and repeat complexity/structure checks
+ * after any change. An unchanged snapshot needs just one copy and traversal. */
+function migrateBlockValues(document: unknown, owned: boolean) {
+  const snapshot = () => {
+    if (!document || typeof document !== 'object' || Array.isArray(document)) return [];
+    document = cloneProjectDataJson(document);
+    return collectProjectBlocks(document);
+  };
+  let blocks = owned ? collectProjectBlocks(document) : snapshot();
+  const fields = applyLegacyBlockFieldValues(blocks);
+  if (fields.length) blocks = snapshot();
+  const shapes = applyLegacyBlockShapeValues(blocks);
+  if (shapes.length) blocks = snapshot();
+  const types = applyLegacyBlockTypes(blocks);
+  return { document, fields, shapes, types };
+}
+
 /** Prepare and validate before publication. Never changes the active runtime or workspace. */
 export async function normalizeProjectDataDocument(
-  input: { projectPath: string; document: unknown; originalContent?: string; materialize: boolean; fieldUpdates?: ProjectBlockFieldUpdates },
+  input: { projectPath: string; document: unknown; originalContent?: string; materialize: boolean;
+    fieldUpdates?: ProjectBlockFieldUpdates; checkpoint?: () => Promise<void> },
   store: ProjectDataNormalizationStore, assertCurrent: () => void,
   files: ProjectFilePublicationPort = window['fs'],
 ) {
   assertCurrent();
-  // Snapshot options now; ensureExternalProjectDataDocument clones the document before awaiting.
-  const { projectPath, originalContent, materialize, fieldUpdates } = input;
+  // Own the options and migrated snapshot before yielding to input or navigation.
+  const { projectPath, originalContent, materialize, fieldUpdates, checkpoint } = input;
   const loadOnly = originalContent !== undefined && materialize && fieldUpdates === undefined
     && canonicalProjectJsonStringify(input.document) === canonicalProjectJsonStringify(JSON.parse(originalContent));
-  const identities = migrateLegacyShadowIdentities(input.document);
-  const legacyFields = migrateLegacyBlockFieldValues(identities.document);
-  const legacyShapes = migrateLegacyBlockShapeValues(legacyFields.document);
-  const legacyTypes = migrateLegacyBlockTypes(legacyShapes.document);
+  // A validated load without field edits can yield once its input is owned.
+  // Reuse that copy for the legacy checks unless identity migration changed it.
+  let source = input.document;
+  const detached = loadOnly && !!checkpoint;
+  if (detached) {
+    source = cloneProjectDataJson(source);
+    await checkpoint();
+    assertCurrent();
+  }
+  const identities = migrateLegacyShadowIdentities(source);
+  const legacy = migrateBlockValues(identities.document, detached && identities.document === source);
   for (const change of identities.changes) if (fieldUpdates && Object.hasOwn(fieldUpdates, change.oldId)) {
     throw new ProjectBlockIdentityError('BLOCKLY_IDENTITY_REFERENCE_AMBIGUOUS', 'A field update targets a duplicated legacy identity.', { blockId: change.oldId });
   }
-  const updated = fieldUpdates === undefined ? { document: legacyTypes.document, changed: false }
-    : updateProjectBlockFields(legacyTypes.document, fieldUpdates);
+  const updated = fieldUpdates === undefined ? { document: legacy.document, changed: false }
+    : updateProjectBlockFields(legacy.document, fieldUpdates);
   const document = updated.document;
   const check = () => {
     assertCurrent();
@@ -79,13 +105,18 @@ export async function normalizeProjectDataDocument(
     check();
     return value;
   };
+  if (checkpoint) await checked(checkpoint);
   const migration = await ensureExternalProjectDataDocument(document, {
     put: request => checked(() => store.put(request)),
-    flushPending: () => checked(() => store.flushPending()),
+    flushPending: async () => {
+      if (checkpoint) await checked(checkpoint);
+      await checked(() => store.flushPending());
+    },
     collectReferences: value => { check(); return store.collectReferences(value); },
     validateReferences: refs => checked(() => store.validateReferences(refs)),
   });
   assertCurrent();
+  if (checkpoint) await checked(checkpoint);
   // A resource/codec failure must not leave a newly committed but unloadable ABI.
   const restored = materialize ? await materializeGenericProjectDataValues(migration.document, {
     resolve: <T>(ref: AilyDataRef) => checked(() => store.resolve<T>(ref)),
@@ -95,7 +126,7 @@ export async function normalizeProjectDataDocument(
   let deferredNormalization: DeferredProjectDataNormalization | undefined;
   // Candidate field edits also need publication, even when the schema/payloads are already normalized.
   const changed = updated.changed || migration.documentChanged || identities.changes.length > 0
-    || legacyFields.changes.length > 0 || legacyShapes.changes.length > 0 || legacyTypes.changes.length > 0;
+    || legacy.fields.length > 0 || legacy.shapes.length > 0 || legacy.types.length > 0;
   let persistedText = originalContent === undefined ? undefined : changed ? JSON.stringify(migration.document) : originalContent;
   if (originalContent !== undefined) {
     // Even an unchanged document must still match the bytes read for this load.
@@ -132,6 +163,5 @@ export async function normalizeProjectDataDocument(
   // A confirmed old-context commit stays committed, but its load result is not reusable.
   assertCurrent();
   return { document: restored, persistedText, migration, publication, deferredNormalization, identityMigration: identities.changes,
-    legacyFieldMigration: legacyFields.changes, legacyShapeMigration: legacyShapes.changes,
-    legacyTypeMigration: legacyTypes.changes };
+    legacyFieldMigration: legacy.fields, legacyShapeMigration: legacy.shapes, legacyTypeMigration: legacy.types };
 }

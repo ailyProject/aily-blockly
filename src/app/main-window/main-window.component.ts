@@ -277,7 +277,10 @@ export class MainWindowComponent implements OnDestroy {
       this.cd.detectChanges();
     });
 
-    this.settingChangedListener = window['ipcRenderer']?.on?.('setting-changed', async () => {
+    this.settingChangedListener = window['ipcRenderer']?.on?.('setting-changed', async (_event, message) => {
+      // ConfigService already applies individual product preferences in place.
+      if (message?.action === 'blockly-preference-changed' || message?.action === 'coder-preference-changed') return;
+
       await this.configService.load();
     }) ?? null;
   }

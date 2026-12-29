@@ -48,6 +48,34 @@ describe('native dynamic field loading without declaration JSON', () => {
   });
   afterEach(() => { workspace.dispose(); delete Blockly.Blocks[type]; delete Blockly.Blocks[parentType]; });
 
+  it('restores a single native field once while still calling the live definition check', () => {
+    Blockly.Blocks[type] = { init() { this.appendDummyInput().appendField(new Blockly.FieldNumber(3), 'N'); } };
+    const state = { type, id: 'single', fields: { N: -37.5 } };
+    const definition = jasmine.createSpy('definition');
+    const order = jasmine.createSpy('order');
+    const block = withNativeStateLoading(Blockly, workspace, state,
+      () => Blockly.serialization.blocks.appendInternal(state, workspace), order, definition);
+    expect(order).not.toHaveBeenCalled();
+    expect(definition).toHaveBeenCalledOnceWith(type);
+    expect(block.getFieldValue('N')).toBe(-37.5);
+    expect(Object.getOwnPropertyDescriptor(state, 'fields')!.value).toEqual({ N: -37.5 });
+    expect(Object.hasOwn(workspace, 'newBlock')).toBeFalse();
+  });
+
+  it('retains the dynamic restoration path for a validator even with one saved value', () => {
+    Blockly.Blocks[type] = { init() {
+      this.appendDummyInput().appendField(new Blockly.FieldTextInput('', text => text.toUpperCase()), 'TEXT');
+    } };
+    const state = { type, id: 'dynamic', fields: { TEXT: 'abc' } };
+    const definition = jasmine.createSpy('definition');
+    const order = jasmine.createSpy('order').and.returnValue(['TEXT']);
+    const block = withNativeStateLoading(Blockly, workspace, state,
+      () => Blockly.serialization.blocks.appendInternal(state, workspace), order, definition);
+    expect(order).toHaveBeenCalled();
+    expect(definition).not.toHaveBeenCalled();
+    expect(block.getFieldValue('TEXT')).toBe('ABC');
+  });
+
   it('retains legacy dynamic-input metadata without inventing ports, through edits, save and reopen', () => {
     const name = 'legacy_dynamic_inputs_probe';
     Blockly.Blocks[name] = { init() { this.jsonInit({ message0: '%1',

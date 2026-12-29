@@ -7,8 +7,9 @@ import { NzInputModule } from 'ng-zorro-antd/input';
 import { NzSelectModule } from 'ng-zorro-antd/select';
 import { NzMessageService } from 'ng-zorro-antd/message';
 import { BaseDialogComponent, DialogButton } from '../base-dialog/base-dialog.component';
+import { SubWindowComponent } from '../sub-window/sub-window.component';
 import { FeedbackService, ImageUploadResponse } from './feedback.service';
-import { ElectronService, LogService } from '@core/platform/public-api';
+import { ElectronService, LogService, PlatformService } from '@core/platform/public-api';
 import { NzRadioModule } from 'ng-zorro-antd/radio';
 import { ProjectService } from '@domain/project/public-api';
 import { SerialService } from '@domain/device/public-api';
@@ -90,7 +91,8 @@ const UPLOAD_LOG_CORRELATION_TOLERANCE_MS = 250;
     NzSelectModule,
     NzRadioModule,
     TranslateModule,
-    BaseDialogComponent
+    BaseDialogComponent,
+    SubWindowComponent
   ],
   templateUrl: './feedback-dialog.component.html',
   styleUrl: './feedback-dialog.component.scss',
@@ -100,6 +102,7 @@ const UPLOAD_LOG_CORRELATION_TOLERANCE_MS = 250;
 export class FeedbackDialogComponent implements OnDestroy {
   readonly modal = inject(NzModalRef, { optional: true });
   readonly standalone = !this.modal;
+  readonly useMacWindow = this.standalone && inject(PlatformService).isMac();
   private readonly zone = inject(NgZone);
   private hostContext: FeedbackHostContext | null = null;
   private stopInitData?: () => void;

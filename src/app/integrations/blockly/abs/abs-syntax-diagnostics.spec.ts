@@ -1,6 +1,6 @@
+import { failedCurrentPreparation } from './testing/failed-current-preparation';
 import { readAbsSyntax } from './abs-syntax';
 import { serializeAbsFailure } from './abs-diagnostics';
-import { AbsGenerationToolsService } from './abs-generation-tools.service';
 
 describe('ABS argument boundary diagnostics', () => {
   const header = '# ABS Schema: 2\n';
@@ -44,10 +44,7 @@ describe('ABS argument boundary diagnostics', () => {
 
   it('returns line, column, context and recovery through the tool boundary without a success receipt', async () => {
     const source = header + 'device(\n  1 2\n)';
-    const sync = { exportGeneration: async () => readAbsSyntax(source) };
-    const result: any = await new AbsGenerationToolsService(sync as any).execute('abs_projection', {
-      version: 2, requestId: 'syntax-diagnostic', expectedAbiHash: 'sha256:' + 'a'.repeat(64),
-    }, source);
+    const result = await failedCurrentPreparation('syntax-diagnostic', async () => readAbsSyntax(source), source);
     expect(result.ok).toBeFalse();
     expect(result.location).toEqual({ line: 3, column: 5 });
     expect(result.diagnostic.received).toContain('1 2');

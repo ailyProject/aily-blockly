@@ -3,6 +3,7 @@ import { Injectable, NgZone } from '@angular/core';
 import { BehaviorSubject, Subject, debounceTime, filter, firstValueFrom, fromEvent, map, switchMap, take, takeUntil, timer } from 'rxjs';
 import * as Blockly from 'blockly';
 import { loadBlocklyWorkspace, isBlocklyWorkspaceInteracting } from '../utils/blockly-performance';
+import { navigateBlocklyCanvas } from './blockly-canvas-navigation';
 import { BlocklyFunctionView, emptyBlocklyFunctionView, isBlocklyFunctionViewBlockVisible } from '../utils/blockly-function-view';
 import { installBlocklyVariableComparator } from '../utils/blockly-variable-order';
 import { shouldRetainBlocklySelection, type BlocklySelectionChange } from '../utils/blockly-selection-focus';
@@ -48,7 +49,7 @@ import { SerialOperationQueue } from '@shared/public-api';
 import {
   BlocklyWorkspaceViewState, BlocklySharedModel, BlocklyPageSnapshot, BlocklyProjectDocument,
   captureBlocklyIdentityRecoveryDocument, composeBlocklyPage, normalizeBlocklyOwnership, normalizeBlocklyWorkspace,
-  normalizeBlocklyViewState, replaceBlocklyPageWorkspace,
+  BlocklyProjectModelError, normalizeBlocklyViewState, replaceBlocklyPageWorkspace,
 } from './blockly-project-model';
 import { planBlocklyIdentityRecovery } from './blockly-identity-recovery';
 import { captureBlocklyRootClassifier } from './blockly-root-role';
@@ -214,6 +215,21 @@ export class BlocklyService {
   private functionView: BlocklyFunctionView | null = null;
   readonly functionViewSubject = new BehaviorSubject(emptyBlocklyFunctionView());
 
+  navigateCanvas(params: Record<string, unknown>): Record<string, unknown> {
+    this.assertWorkspaceEditAvailable();
+    return navigateBlocklyCanvas({
+      workspace: this.workspace,
+      view: () => this.functionViewSubject.value,
+      selectView: id => this.setFunctionView(id),
+      search: query => this.searchWorkspaceBlocks(query),
+      selectBlock: block => {
+        block.select();
+        this.selectedBlockSubject.next(block.id);
+        this.selectedBlockIdsSubject.next([block.id]);
+      },
+    }, params);
+  }
+
   setFunctionView(scopeId: string): void {
     this.assertWorkspaceEditAvailable();
     this.hideChaff(true);
@@ -333,6 +349,9 @@ export class BlocklyService {
   dependencySubject = new BehaviorSubject<string>('');
   private workspaceCodeRevision = 0;
   private generatedCodeRevision = -1;
+  private generatedPageId?: string;
+  private generatedWorkspace?: Blockly.WorkspaceSvg;
+  private generatedRuntime?: ReturnType<typeof getActiveProjectGeneratorRevision>;
   private latestGeneratedCode = '';
   private codeViewerRefreshRequestSubject = new Subject<boolean>();
   private workspaceVisualRefreshRequestSubject = new Subject<Blockly.WorkspaceSvg>();
@@ -353,7 +372,6 @@ export class BlocklyService {
   codeViewerRefreshRequested$ = this.codeViewerRefreshRequestSubject.asObservable();
   pagesSubject = new BehaviorSubject<BlocklyPageSnapshot[]>([]);
   activePageIdSubject = new BehaviorSubject<string>('');
-  openedPageIdsSubject = new BehaviorSubject<string[]>([]);
   sharedModelSubject = new BehaviorSubject<BlocklySharedModel>({ procedureBlocks: [] });
   toolboxFacadeItemsSubject = new BehaviorSubject<BlocklyToolboxFacadeItem[]>([]);
   toolboxSelectedKeySubject = new BehaviorSubject<string | null>(null);
@@ -497,6 +515,9 @@ export class BlocklyService {
     const normalizedCode = normalizeArduinoGeneratedCode(code);
     this.latestGeneratedCode = normalizedCode;
     this.generatedCodeRevision = this.workspaceCodeRevision;
+    this.generatedPageId = this.activePageIdSubject?.value;
+    this.generatedWorkspace = this.workspace;
+    this.generatedRuntime = getActiveProjectGeneratorRevision();
     this.codeSubject.next(normalizedCode);
   }
 
@@ -525,7 +546,9 @@ export class BlocklyService {
   }
 
   getReusableGeneratedCode(): string | null {
-    if (this.workspaceEditGate.blocked || this.generatedCodeRevision !== this.workspaceCodeRevision) {
+    if (this.workspaceEditGate.blocked || this.generatedCodeRevision !== this.workspaceCodeRevision
+      || this.generatedPageId !== this.activePageIdSubject?.value || this.generatedWorkspace !== this.workspace
+      || this.generatedRuntime !== getActiveProjectGeneratorRevision()) {
       return null;
     }
 
@@ -546,7 +569,7 @@ export class BlocklyService {
   private codeViewerPublisher: CodeViewerPublisher | null = null;
 
   private flushCodeViewer(): void {
-    if (!this.codeViewerPublisher || this.generatedCodeRevision !== this.workspaceCodeRevision) return;
+    if (!this.codeViewerPublisher || this.getReusableGeneratedCode() === null) return;
     this.codeViewerPublisher.publishCodeState(
       this.latestGeneratedCode,
       this.blockCodeMapSubject.value,
@@ -694,28 +717,6 @@ export class BlocklyService {
 
   isExternalToolboxEnabled(): boolean {
     return !!this.externalToolboxHost;
-  }
-
-  getPages(): BlocklyPageSnapshot[] {
-    return this.getOpenPages();
-  }
-
-  getAllPages(): BlocklyPageSnapshot[] {
-    return this.pagesSubject.value;
-  }
-
-  getOpenPages(): BlocklyPageSnapshot[] {
-    const openedPageIds = new Set(this.openedPageIdsSubject.value);
-    return this.pagesSubject.value.filter((page) => openedPageIds.has(page.id));
-  }
-
-  getClosedPages(): BlocklyPageSnapshot[] {
-    const openedPageIds = new Set(this.openedPageIdsSubject.value);
-    return this.pagesSubject.value.filter((page) => !openedPageIds.has(page.id));
-  }
-
-  getOpenedPageIds(): string[] {
-    return [...this.openedPageIdsSubject.value];
   }
 
   getToolboxFacadeItems(): BlocklyToolboxFacadeItem[] {
@@ -1081,22 +1082,22 @@ export class BlocklyService {
   /** Initial opens can yield while the existing edit lease fences incomplete
    * topology. Publish readiness only after complete native readback. */
   async loadProjectDocumentForOpen(document: BlocklyProjectDocument, owner: BlocklyWorkspaceEditLease,
-    assertCurrent: () => void, preserveBoardSelections = false): Promise<void> {
+    assertCurrent: () => void, preserveBoardSelections = false, onLayout?: () => void): Promise<void> {
     if (preserveBoardSelections) rememberSavedBoardSelections(this.workspace, document);
     else forgetSavedBoardSelections(this.workspace);
-    return this.loadProjectDocumentSettled(document, owner, assertCurrent);
+    return this.loadProjectDocumentSettled(document, owner, assertCurrent, undefined, undefined, onLayout);
   }
 
   /** Open/rebuild/recovery share one completion boundary; no partial native
    * projection is persisted or announced while core comments are settling. */
   async loadProjectDocumentSettled(document: BlocklyProjectDocument, owner: BlocklyWorkspaceEditLease,
-    assertCurrent: () => void, rootOrder?: readonly string[], previous?: BlocklyProjectDocument): Promise<void> {
+    assertCurrent: () => void, rootOrder?: readonly string[], previous?: BlocklyProjectDocument, onLayout?: () => void): Promise<void> {
     const workspace = this.workspace;
     const check = () => { assertCurrent(); owner.assertCurrent(); };
     check();
     const normalized = normalizeBlocklyOwnership(document, captureBlocklyRootClassifier(null, Blockly.Blocks));
     // Only the same-workspace ABS writer supplies a checkpoint. Ordinary open,
-    // restore, library replay and page navigation must recreate native instances.
+    // restore and library replay must recreate native instances.
     const largeEdit = previous && workspace.getAllBlocks(false).length >= 1000;
     const insert = largeEdit && !rootOrder ? prepareBlocklyStatementInsertion(workspace, previous, normalized) : undefined;
     const update = previous && !rootOrder && !insert ? prepareBlocklyLiteralUpdate(workspace, previous, normalized) : undefined;
@@ -1149,11 +1150,14 @@ export class BlocklyService {
         check();
         const load = () => loadAbsWorkspaceInChunks(workspaceJson, workspace, undefined, check,
           block => nativeFieldOrder(block, definitions), fragment => comments.run(() =>
-            definitions.withSynchronousLoad ? definitions.withSynchronousLoad(fragment) : fragment()));
+            definitions.withSynchronousLoad ? definitions.withSynchronousLoad(fragment) : fragment()), !previous, type => definitions.get(type));
         if (previous) await withPreviousAbsViewport(workspace, load);
         else await load();
         check();
-        fields.finish();
+        // The graph is complete. Drain pending library initialization in
+        // slices, keeping the edit lease until the final field readback.
+        await fields.finishCooperatively(yieldToBrowser, check);
+        check();
         captureCustomFunctionRegistration(Blockly.Blocks)?.prepareSerialization(workspace, true);
         this.functionView?.loaded();
         await comments.finish(check);
@@ -1161,6 +1165,9 @@ export class BlocklyService {
       // The canvas is mounted again now. Restore the saved zoom/pan before
       // yielding a paint; otherwise large projects flash at the default scale.
       this.restoreWorkspaceViewState(this.getActivePage()?.viewState);
+      // Reveal the laid-out page under the existing edit lease. The remaining
+      // reference and readback checks still own the readiness decision.
+      if (onLayout) { check(); onLayout(); }
       // Yield after complete geometry, before collecting the page's
       // reference contracts. The caller still holds the input/transaction lease.
       await yieldToBrowser();
@@ -1169,7 +1176,7 @@ export class BlocklyService {
     check();
   }
 
-  /** ABS mutates the composed active workspace, not titles/tabs or another page's content. */
+  /** Restore only the canvas and preserve the rest of the native document. */
   restoreProjectWorkspaceSnapshot(snapshot: BlocklyProjectDocument, owner?: BlocklyWorkspaceEditLease, rootOrder?: readonly string[]): void {
     this.assertWorkspaceEditAvailable(owner);
     const current = this.getStoredProjectDocument();
@@ -1218,120 +1225,6 @@ export class BlocklyService {
     return this.normalizeProjectDocument(jsonData);
   }
 
-  private activatePage(pageId: string): void {
-    // One native workspace hosts multiple pages. Replaying a cut from a
-    // previous page can resurrect a block already pasted on another page.
-    if (pageId !== this.activePageIdSubject.value) this.workspace?.clearUndo();
-    this.activePageIdSubject.next(pageId);
-    this.loadActivePageIntoWorkspace();
-  }
-
-  switchPage(pageId: string): boolean {
-    this.assertWorkspaceEditAvailable();
-    if (!pageId || pageId === this.activePageIdSubject.value || !this.pagesSubject.value.some(page => page.id === pageId)) {
-      return false;
-    }
-
-    this.persistActiveWorkspaceToState();
-    this.activatePage(pageId);
-    return true;
-  }
-
-  createPage(title?: string): BlocklyPageSnapshot {
-    this.assertWorkspaceEditAvailable();
-    this.persistActiveWorkspaceToState();
-
-    const pages = [...this.pagesSubject.value];
-    const openedPageIds = [...this.openedPageIdsSubject.value];
-    const page = this.createEmptyPageSnapshot(
-      this.generatePageId(),
-      title || this.buildDefaultPageTitle(pages.length + 1),
-    );
-
-    pages.push(page);
-    this.pagesSubject.next(pages);
-    this.openedPageIdsSubject.next([...openedPageIds, page.id]);
-    this.activatePage(page.id);
-    return page;
-  }
-
-  openPage(pageId: string, activate = true): boolean {
-    this.assertWorkspaceEditAvailable();
-    const page = this.pagesSubject.value.find((item) => item.id === pageId);
-    if (!page) {
-      return false;
-    }
-
-    const currentActivePageId = this.activePageIdSubject.value;
-    const isAlreadyOpened = this.openedPageIdsSubject.value.includes(pageId);
-
-    if (isAlreadyOpened && (!activate || currentActivePageId === pageId)) {
-      return false;
-    }
-
-    this.persistActiveWorkspaceToState();
-
-    if (!isAlreadyOpened) {
-      const nextOpenedPageIds = this.pagesSubject.value
-        .map((item) => item.id)
-        .filter((id) => id === pageId || this.openedPageIdsSubject.value.includes(id));
-      this.openedPageIdsSubject.next(nextOpenedPageIds);
-    }
-
-    if (activate) {
-      this.activatePage(pageId);
-    }
-
-    return true;
-  }
-
-  closePage(pageId: string): string {
-    this.assertWorkspaceEditAvailable();
-    const currentOpenedPageIds = this.openedPageIdsSubject.value;
-    if (currentOpenedPageIds.length <= 1) {
-      return this.activePageIdSubject.value;
-    }
-
-    if (!currentOpenedPageIds.includes(pageId)) {
-      return this.activePageIdSubject.value;
-    }
-
-    this.persistActiveWorkspaceToState();
-
-    const closeIndex = currentOpenedPageIds.findIndex((openedPageId) => openedPageId === pageId);
-    if (closeIndex === -1) {
-      return this.activePageIdSubject.value;
-    }
-
-    const nextOpenedPageIds = currentOpenedPageIds.filter((openedPageId) => openedPageId !== pageId);
-    const currentActivePageId = this.activePageIdSubject.value;
-    let nextActivePageId = currentActivePageId;
-
-    if (pageId === currentActivePageId) {
-      const fallbackIndex = closeIndex >= nextOpenedPageIds.length ? nextOpenedPageIds.length - 1 : closeIndex;
-      nextActivePageId = nextOpenedPageIds[Math.max(fallbackIndex, 0)] || nextOpenedPageIds[0];
-    }
-
-    this.openedPageIdsSubject.next(nextOpenedPageIds);
-    if (pageId === currentActivePageId) this.activatePage(nextActivePageId);
-
-    return nextActivePageId;
-  }
-
-  renamePage(pageId: string, title: string) {
-    this.assertWorkspaceEditAvailable();
-    const nextTitle = (title || '').trim();
-    if (!nextTitle) {
-      return;
-    }
-
-    this.pagesSubject.next(
-      this.pagesSubject.value.map((page) =>
-        page.id === pageId ? { ...page, title: nextTitle } : page,
-      ),
-    );
-  }
-
   getProjectDocument(owner?: BlocklyWorkspaceEditLease): BlocklyProjectDocument {
     this.assertWorkspaceEditAvailable(owner);
     return this.readProjectDocumentSnapshot(this.workspace ? this.getWorkspaceJson() : undefined);
@@ -1375,8 +1268,25 @@ export class BlocklyService {
   }
 
   captureBuildSnapshot(owner?: BlocklyWorkspaceEditLease) {
-    const document = this.getProjectDocument(owner);
-    return this.buildRevision.observeBuild(document, this.workspace?.getTopBlocks?.(true).map(block => block.id));
+    const workspace = this.workspace;
+    let document: BlocklyProjectDocument;
+    try {
+      document = this.getProjectDocument(owner);
+    } catch (error) {
+      if (!workspace || !(error instanceof BlocklyProjectModelError) || error.code !== 'BLOCKLY_DUPLICATE_ID') throw error;
+      // Compile and upload may precede the next native save. Only project a
+      // proven dormant default into the detached build input. The live cache,
+      // undo stack and persisted IDs remain exclusively owned by native save.
+      const state = Blockly.serialization.workspaces.save(workspace);
+      const candidate = captureBlocklyIdentityRecoveryDocument(this.readStoredProjectDocument(), state,
+        captureBlocklyRootClassifier(workspace, Blockly.Blocks), this.captureWorkspaceViewState());
+      // Repeated captures must agree throughout preparation and upload checks.
+      let serial = 0;
+      const { repair } = planBlocklyIdentityRecovery(candidate, workspace, () => 'build-shadow-' + ++serial);
+      if (!repair) throw error;
+      document = repair.document;
+    }
+    return this.buildRevision.observeBuild(document, workspace?.getTopBlocks?.(true).map(block => block.id));
   }
 
   /** Inspect the latest native canvas without admitting an invalid document
@@ -1641,7 +1551,9 @@ export class BlocklyService {
       ...this.documentMetadata,
       schemaVersion: this.projectDocumentSchemaVersion,
       activePageId: this.activePageIdSubject.value,
-      openedPageIds: this.openedPageIdsSubject.value,
+      // Tab metadata only round-trips with legacy ABI files. The editor has one canvas.
+      openedPageIds: Array.isArray(this.documentMetadata?.['openedPageIds'])
+        ? this.documentMetadata['openedPageIds'] : [this.activePageIdSubject.value],
       pages: this.pagesSubject.value,
       sharedModel: this.sharedModelSubject.value,
     };
@@ -2123,6 +2035,20 @@ export class BlocklyService {
     this.loadFailedLibraryToolbox(snapshot, snapshot.ref.name, libraryPath, !!localPath);
   }
 
+  validateLocalLibraryImport(folder: string, expectedName?: string): string {
+    const { name, types } = this.blocklyLibraryPackageService.validateLocalImport(folder, expectedName);
+    const generators = getActiveProjectGenerator()?.forBlock;
+    for (const type of types) {
+      const owner = this.blockTypeToLibMap.get(type)?.name;
+      if (owner === name) continue;
+      if (owner || Object.hasOwn(Blockly.Blocks, type) || (generators && Object.hasOwn(generators, type))) {
+        throw Object.assign(new Error(`积木类型 ${type} 已由 ${owner || 'Blockly'} 注册，无法导入 ${name}。`),
+          { code: 'BLOCKLY_LIBRARY_TYPE_CONFLICT' });
+      }
+    }
+    return name;
+  }
+
   private checkLibraryIntegrity(
     snapshot: BlocklyLibraryPackageSnapshot,
     expectedPackageName?: string,
@@ -2355,6 +2281,13 @@ export class BlocklyService {
     const projectDocument = retainedDocument ?? snapshot.document;
     this.hideChaff(true);
     this.rebuildingLibraryRuntime = true;
+    const retained = new Map([...this.blockTypeToLibMap.keys()].map(type => [type, Blockly.Blocks[type]]));
+    const releaseRetained = () => {
+      for (const [type, definition] of retained) {
+        if (definition && Blockly.Blocks[type] === definition && !this.blockTypeToLibMap.has(type)) delete Blockly.Blocks[type];
+      }
+      retained.clear();
+    };
 
     try {
       // Replacing the iframe restores the host Blockly checkpoint first. The
@@ -2372,6 +2305,11 @@ export class BlocklyService {
           || !Object.hasOwn(declared, failure.installation.packageName)) this.failedLibraryLoads.delete(libraryPath);
       }
       this.clearLoadedLibraryStateForRuntimeRebuild();
+      // The workspace lease prevents execution. Keep mounted blocks readable
+      // during async loads, then discard only definitions not registered again.
+      for (const [type, definition] of retained) {
+        if (definition && !Blockly.Blocks[type]) Blockly.Blocks[type] = definition;
+      }
 
       const assertRuntimeCurrent = () => {
         assertCurrent(); owner.assertCurrent();
@@ -2385,6 +2323,7 @@ export class BlocklyService {
         assertRuntimeCurrent();
       }
 
+      releaseRetained();
       for (const libraryPath of this.failedLibraryLoads.keys()) this.restoreFailedLibraryDisplay(libraryPath);
 
       assertRuntimeCurrent();
@@ -2412,6 +2351,7 @@ export class BlocklyService {
       this.generatorRuntime.markReady(options.projectPath);
       this.requestCodeViewerRefresh(true);
     } finally {
+      releaseRetained();
       this.rebuildingLibraryRuntime = false;
     }
   }
@@ -2950,10 +2890,9 @@ export class BlocklyService {
   private resetDocumentState() {
     this.clearPreparedCode();
     this.documentMetadata = {};
-    const initialPage = this.createEmptyPageSnapshot('page-1', this.buildDefaultPageTitle(1));
+    const initialPage = this.createEmptyPageSnapshot();
     this.pagesSubject.next([initialPage]);
     this.activePageIdSubject.next(initialPage.id);
-    this.openedPageIdsSubject.next([initialPage.id]);
     this.sharedModelSubject.next({ procedureBlocks: [] });
   }
 
@@ -3303,10 +3242,10 @@ export class BlocklyService {
     }
   }
 
-  private createEmptyPageSnapshot(id = this.generatePageId(), title = this.buildDefaultPageTitle(1)): BlocklyPageSnapshot {
+  private createEmptyPageSnapshot(): BlocklyPageSnapshot {
     return {
-      id,
-      title,
+      id: 'page-1',
+      title: this.buildDefaultPageTitle(1),
       content: this.createEmptyWorkspaceContent(),
       viewState: this.createDefaultViewState(),
     };
@@ -3338,7 +3277,7 @@ export class BlocklyService {
     if (Array.isArray(jsonData?.pages)) {
       const pages = jsonData.pages.length
         ? jsonData.pages.map((page, index) => this.normalizePageSnapshot(page, index))
-        : [this.createEmptyPageSnapshot('page-1', this.buildDefaultPageTitle(1))];
+        : [this.createEmptyPageSnapshot()];
       const activePageId = pages.some(page => page.id === jsonData.activePageId) ? jsonData.activePageId : pages[0].id;
       return normalizeBlocklyOwnership({
         ...jsonData,
@@ -3349,7 +3288,7 @@ export class BlocklyService {
         sharedModel: { ...jsonData.sharedModel, procedureBlocks: jsonData.sharedModel?.procedureBlocks ?? [] },
       }, role);
     }
-    const page = this.createEmptyPageSnapshot('page-1', this.buildDefaultPageTitle(1));
+    const page = this.createEmptyPageSnapshot();
     page.content = normalizeBlocklyWorkspace(jsonData);
     // The schema marker belongs to the document, not a workspace serializer.
     delete page.content.$ailyProjectData;
@@ -3384,11 +3323,10 @@ export class BlocklyService {
   }
 
   private applyProjectDocument(document: BlocklyProjectDocument, clone = true) {
-    const { pages, activePageId, openedPageIds, sharedModel, schemaVersion, ...metadata } = document;
+    const { pages, activePageId, sharedModel, schemaVersion, ...metadata } = document;
     this.documentMetadata = this.cloneJson(metadata);
     this.pagesSubject.next(clone ? this.cloneJson(pages) : pages);
     this.activePageIdSubject.next(activePageId);
-    this.openedPageIdsSubject.next(clone ? this.cloneJson(openedPageIds) : openedPageIds);
     this.sharedModelSubject.next(clone ? this.cloneJson(sharedModel) : sharedModel);
   }
 
@@ -3441,7 +3379,15 @@ export class BlocklyService {
     };
     if (staged) return (async () => {
       try {
-        const contract = await captureAbsPageReferenceContractSettled(workspace, composeBlocklyPage(document, pageId),
+        // Only non-active pages consume cached reference contracts. A
+        // single-page load has none. Leaving or adding a page still captures
+        // the outgoing workspace, and the full load checks below still run.
+        if (document.pages.length === 1) return;
+        const serialized = composeBlocklyPage(document, pageId);
+        // A non-cacheable page still goes through both full native readbacks.
+        // Leave the existing page-exit capture and shared-edit guards intact.
+        if (!this.pageReferenceContracts.canRetainCapture(serialized)) return;
+        const contract = await captureAbsPageReferenceContractSettled(workspace, serialized,
           assertCurrent, this.captureDeclarativeBlockDefinitions(), staged.pause);
         await staged.pause();
         remember(contract);

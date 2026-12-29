@@ -3,6 +3,7 @@ const path = require("path");
 const os = require("os");
 const fs = require("fs");
 const { spawn } = require("child_process");
+const semver = require('semver');
 const WinState = require('electron-win-state').default;
 const {
   app,
@@ -60,7 +61,7 @@ const {
   markToolRefreshedForAppVersion,
   shouldRefreshToolForAppVersion,
 } = require("./tools/aily-tools-install-state");
-const { mergeConfigChanges } = require("./config-persistence");
+const { loadProductConfig, saveProductConfig } = require("./config-persistence");
 const { resolveAilyAppDataPath } = require("./appdata-path");
 const { registerSafeStorageIpc } = require("./safe-storage-ipc");
 const { refreshApplicationMenu } = require('./application-menu');
@@ -112,6 +113,10 @@ function getPackagedMetadata() {
 
 function getPackagedBuildProduct() {
   return getPackagedMetadata()?.ailyBuildProduct;
+}
+
+function isBetaHost() {
+  return getPackagedMetadata()?.ailyBuildChannel === 'beta' || semver.prerelease(app.getVersion())?.[0] === 'beta';
 }
 
 function getBuildProduct() {
@@ -959,6 +964,8 @@ const { registerBleHandlers, registerWebBluetoothChooser } = require("./ble");
 const {
   buildSubappIndexUrl,
   registerSubappManagerHandlers,
+  prepareStableSubapps,
+  setChatBetaAccess,
   resolveSubappRoot,
 } = require("./subapp-manager");
 const { shouldBeginRendererGeneration, createRendererCommandGate } = require("./renderer-lifecycle");
@@ -975,6 +982,7 @@ let projectContextState = {
   version: 0,
 };
 let readHostAccessToken;
+let revokeBetaAccess;
 let hostAuthState = {
   authenticated: false,
   version: 0,
@@ -2705,7 +2713,7 @@ function applyChildToolEnv(childPath) {
 
 function runInstallEnv(childPath) {
   try {
-    if (isDarwin) {
+    if (isDarwin && !app.isPackaged) {
       macosInstallEnv(childPath);
     } else if (isWin32) {
       windowsInstallEnv(childPath);
@@ -2789,16 +2797,6 @@ function loadEnv() {
   // 检测并读取appdata_path目录下是否有config.json文件
   const userConfigPath = path.join(process.env.AILY_APPDATA_PATH, "config.json");
 
-  // 如果用户配置文件不存在，则复制默认配置文件
-  if (!fs.existsSync(userConfigPath)) {
-    try {
-      fs.copyFileSync(configPath, userConfigPath);
-      console.log("已将默认配置文件复制到用户目录:", userConfigPath);
-    } catch (error) {
-      console.error("复制配置文件失败:", error);
-    }
-  }
-
   const cnRegionUrlKeys = [
     "api_server",
     "web",
@@ -2830,9 +2828,8 @@ function loadEnv() {
 
   // 读取用户配置文件
   try {
-    userConf = JSON.parse(fs.readFileSync(userConfigPath));
-
-    // TODO: 下一版删除，统一修正 regions.cn 下所有地址为标准地址
+    userConf = loadProductConfig(userConfigPath, conf, buildProduct, app.isPackaged ? isBetaHost() : null);
+    const initialConfig = structuredClone(userConf);
     let needSave = false;
     if (userConf.regions && userConf.regions.cn) {
       for (const key of cnRegionUrlKeys) {
@@ -2890,7 +2887,7 @@ function loadEnv() {
     // 如果配置被修改，保存回文件
     if (needSave) {
       try {
-        fs.writeFileSync(userConfigPath, JSON.stringify(userConf, null, 2));
+        userConf = saveProductConfig(userConfigPath, buildProduct, initialConfig, userConf);
         console.log("用户配置文件已更新并保存:", userConfigPath);
       } catch (error) {
         console.error("保存用户配置文件失败:", error);
@@ -3294,7 +3291,10 @@ function createWindow() {
   });
 
   // 注册ipc handlers
-  registerUpdaterHandlers(mainWindow);
+  revokeBetaAccess = registerUpdaterHandlers(mainWindow, async () => ({
+    email: hostAuthState.user?.email,
+    token: await readHostAccessToken(),
+  }), setChatBetaAccess, isBetaHost(), prepareStableSubapps);
   registerTerminalHandlers(mainWindow);
   windowController = registerWindowHandlers(mainWindow, {
     readAccessToken: readHostAccessToken,
@@ -3408,6 +3408,9 @@ function createWindow() {
   registerProbeRsHandlers(mainWindow);
   registerBleHandlers();
   registerSubappManagerHandlers(() => mainWindow, {
+    buildProduct: getBuildProduct(),
+    betaHost: isBetaHost(),
+    canMutateSharedTree: () => !hasOtherRunningInstances(),
     requireBlocklyChatCompatibility: getBuildProduct() !== 'coder',
     allowBlocklyChatDevelopment: serve && !app.isPackaged,
     isCoderProjectOpen: () => getBuildProduct() === 'coder'
@@ -4331,11 +4334,7 @@ ipcMain.handle("config-save-merged", (_event, payload = {}) => {
     }
 
     const configPath = path.join(process.env.AILY_APPDATA_PATH, 'config.json');
-    const latest = fs.existsSync(configPath)
-      ? JSON.parse(fs.readFileSync(configPath, 'utf8'))
-      : {};
-    const merged = mergeConfigChanges(payload.base || {}, payload.next || {}, latest);
-    fs.writeFileSync(configPath, JSON.stringify(merged, null, 2));
+    const merged = saveProductConfig(configPath, getBuildProduct(), payload.base || {}, payload.next || {});
     userConf = merged;
     // 控制器同步切换后端、拒绝迟到请求，再等待旧任务及烧录释放；不在保存配置时安装工具。
     await cloudBuildController?.setBackend(merged.compile?.backend);
@@ -4444,6 +4443,9 @@ ipcMain.handle("open-new-instance", async (event, data) => {
 
 // settingChanged
 ipcMain.on("setting-changed", (event, data) => {
+  if (data?.action === getBuildProduct() + '-preference-changed' && data.data?.key === 'betaUpdates'
+    && data.data.value === false) revokeBetaAccess?.();
+
   BrowserWindow.getAllWindows().forEach((win) => {
     try {
       if (win && !win.isDestroyed() && win.webContents && !win.webContents.isDestroyed()) {
@@ -4515,6 +4517,9 @@ ipcMain.on("host-auth-state-changed", (event, data = {}) => {
   if (!mainWindow || senderWindow !== mainWindow || typeof data.authenticated !== "boolean") {
     return;
   }
+
+  if (hostAuthState.authenticated && (!data.authenticated || hostAuthState.user?.id !== data.user?.id
+    || hostAuthState.user?.email !== data.user?.email)) revokeBetaAccess?.();
 
   const previousUserId = hostAuthState.authenticated ? hostAuthState.user?.id : undefined;
   hostAuthState = {

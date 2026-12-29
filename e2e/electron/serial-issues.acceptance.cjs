@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { _electron, expect } = require('@playwright/test');
 const root = path.resolve(__dirname, '../..');
-const output = path.join(root, 'e2e/.results/serial-issues');
+const output = path.join(process.env.AILY_TEST_RUN || path.join(root, 'e2e/.results'), 'serial-issues');
 const build = path.resolve(process.env.AILY_SERIAL_ISSUES_BUILD || path.join(root, 'e2e/.results/serial-issues-build/browser'));
 fs.mkdirSync(output, { recursive: true });
 const profile = fs.mkdtempSync(path.join(output, 'profile-'));
@@ -54,7 +54,8 @@ async function main() {
       return false;
     }, { timeout: 60000 }).toBe(true);
     const dismiss = mainPage.getByText('稍后登录', {exact:true});
-    if (await dismiss.count()) await dismiss.click();
+    await dismiss.waitFor({ state: 'visible', timeout: 8000 }).catch(() => {});
+    if (await dismiss.isVisible()) await dismiss.click();
     await expect.poll(() => mainPage.evaluate(() => window.ng.getComponent(document.querySelector('app-header')).uiService.openFeedback.toString().includes('aily Feedback'))).toBe(true);
     await mainPage.evaluate(() => {
       const header = window.ng.getComponent(document.querySelector('app-header'));
@@ -72,6 +73,17 @@ async function main() {
     })).toEqual({ loading: false, error: '', port: 'COM999' });
     const native = await app.browserWindow(feedback);
     assert.equal(await native.evaluate(win => win.isModal()), false);
+    const header = feedback.locator('app-feedback-dialog .header');
+    await expect(header).toHaveCount(1);
+    if (process.platform === 'darwin') {
+      await expect(header.locator('.title-text')).toBeVisible();
+      await expect(header).toHaveCSS('padding-left', '80px');
+      await expect(header.locator('.minimize, .close')).toHaveCount(0);
+    } else {
+      await expect(header.locator('.minimize')).toBeVisible();
+      await expect(header.locator('.close')).toBeVisible();
+    }
+    await expect(feedback.locator('.footer button')).toBeInViewport({ ratio: 1 });
     await feedback.locator('input.form-control').first().fill('独立反馈窗验收');
     await feedback.locator('textarea').fill('保留草稿，并能返回主窗口继续操作。');
     await mainPage.evaluate(async () => {
@@ -87,7 +99,11 @@ async function main() {
     await expect.poll(() => native.evaluate(win => win.isMinimized())).toBe(true);
     await mainPage.evaluate(() => window.ng.getComponent(document.querySelector('app-header')).uiService.openFeedback());
     await expect.poll(() => native.evaluate(win => win.isMinimized())).toBe(false);
-    await feedback.evaluate(() => window.ng.getComponent(document.querySelector('app-feedback-dialog')).onCloseDialog());
+    if (process.platform === 'darwin') {
+      await native.evaluate(win => win.close());
+    } else {
+      await header.locator('.close').click();
+    }
     await expect.poll(() => feedback.isClosed()).toBe(true);
     await mainPage.evaluate(() => window.ng.getComponent(document.querySelector('app-header')).uiService.openFeedback());
     await expect.poll(async () => {
@@ -97,7 +113,7 @@ async function main() {
     await expect(feedback.locator('textarea')).toHaveValue('保留草稿，并能返回主窗口继续操作。');
     assert.deepEqual(errors, []);
     assert.equal(requests.length, 0, 'No external submission is expected');
-    const result = { passed: true, checks: ['real independent nonmodal feedback window', 'host serial metadata through real IPC',
+    const result = { passed: true, checks: ['real independent nonmodal feedback window', 'platform window controls', 'host serial metadata through real IPC',
       'main window remains usable', 'reuse/focus/minimize', 'draft survives closing and reopening', 'no external POST'] };
     fs.writeFileSync(path.join(output, 'results.json'), JSON.stringify(result, null, 2)); console.log(JSON.stringify(result));
   } catch (error) {

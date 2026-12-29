@@ -646,29 +646,11 @@ export class LibManagerComponent implements AfterViewInit, OnDestroy {
     return this.electronService.pathJoin(this.getImportedLibraryBasePath(), ...packageName.split('/'));
   }
 
-  private async copyLibraryToProject(folderPath: string): Promise<{ importedLibraryPath: string; packageName: string }> {
-    const packageJsonPath = this.electronService.pathJoin(folderPath, 'package.json');
-    const packageJson = JSON.parse(this.electronService.readFile(packageJsonPath));
-    const packageName = packageJson?.name;
-
-    if (!packageName) {
-      throw new Error('package.json 缺少 name 字段');
-    }
-
-    const importedLibraryPath = this.resolveImportedLibraryPath(packageName);
-    const importedLibraryParentPath = this.electronService.pathJoin(importedLibraryPath, '..');
-
-    await this.crossPlatformCmdService.createDirectory(importedLibraryParentPath, true);
-
-    if (folderPath !== importedLibraryPath && this.electronService.exists(importedLibraryPath)) {
-      await this.crossPlatformCmdService.removeItem(importedLibraryPath, true, true);
-    }
-
-    if (folderPath !== importedLibraryPath) {
-      await this.crossPlatformCmdService.copyItem(folderPath, importedLibraryPath, true, true);
-    }
-
-    return { importedLibraryPath, packageName };
+  private async copyLibraryToProject(folder: string, packageName: string, current: () => boolean,
+    install: (target: string) => Promise<void>): Promise<void> {
+    const target = this.resolveImportedLibraryPath(packageName);
+    await this.localLibrarySyncService.replaceSource(folder, target, current,
+      path => this.blocklyService.validateLocalLibraryImport(path, packageName), () => install(target));
   }
 
   /** 将绝对路径转为 npm file: 用的 POSIX 相对路径（相对项目根） */
@@ -698,31 +680,51 @@ export class LibManagerComponent implements AfterViewInit, OnDestroy {
 
       // console.log('选择的文件夹路径：', folderPath);
 
-      // 检查选择的路径下是否有package.json、block.json、generator.js文件
       stage = 'library-validation';
-      const hasPackageJson = await this.electronService.exists(this.electronService.pathJoin(folderPath, 'package.json'));
-      const hasBlockJson = await this.electronService.exists(this.electronService.pathJoin(folderPath, 'block.json'));
-      const hasGeneratorJs = await this.electronService.exists(this.electronService.pathJoin(folderPath, 'generator.js'));
-
-      if (!hasPackageJson || !hasBlockJson || !hasGeneratorJs) {
-        throw Object.assign(new Error('该路径下不是 Aily Blockly 库'), { code: 'BLOCKLY_LIBRARY_IMPORT_INVALID' });
-      }
+      const validatedName = this.blocklyService.validateLocalLibraryImport(folderPath);
 
       if (!current()) return;
       this.message.loading(`${this.translate.instant('LIB_MANAGER.IMPORTING')}...`);
 
       // 先复制库到当前项目目录下，再从项目内的副本执行安装（file: 相对路径，便于整项目拷贝/压缩）
       stage = 'copy-source';
-      await this.localLibrarySyncService.withManualImport(projectPath, folderPath, current, async () => {
-        const { importedLibraryPath, packageName } = await this.copyLibraryToProject(folderPath);
+      const target = this.resolveImportedLibraryPath(validatedName);
+      if (target !== folderPath && this.electronService.exists(target)) {
+        const previous = (await this.projectService.getPackageJson(projectPath))?.ailyLocalLibrarySources?.[validatedName];
         if (!current()) return;
+        const same = this.localLibrarySyncService.sameContent(folderPath, target);
+        if (previous === folderPath && same && this.blocklyService.getLibraryRuntimeSnapshot().loadedLibraries.includes(validatedName)) {
+          this.message.success('本地库已是当前版本，无需重复导入。');
+          return;
+        }
+        const confirmed = await new Promise<boolean>(resolve => {
+          const modal = this.modal.confirm({
+            nzTitle: '替换同名本地库？', nzContent: validatedName + ' 已有项目副本。继续会替换副本并更新同步来源。',
+            nzOnOk: () => { resolve(true); }, nzOnCancel: () => { resolve(false); },
+          });
+          modal.afterClose.subscribe(() => resolve(false));
+        });
+        if (!confirmed || !current()) return;
+      }
+      await this.localLibrarySyncService.withManualImport(projectPath, folderPath, current, async () => {
+        const packageName = validatedName;
+        await this.copyLibraryToProject(folderPath, validatedName, current, async importedLibraryPath => {
+        if (!current()) return;
+        // The selected directory can change during an asynchronous copy.
+        this.blocklyService.validateLocalLibraryImport(importedLibraryPath, validatedName);
         const fileDep = this.fileDependencyFromProject(importedLibraryPath);
         packageSpec = `${packageName}@file:${fileDep}`;
         stage = 'dependency-change';
         await this.projectService.changeLibraries('install', [packageSpec], { [packageName]: folderPath });
         if (!current()) return;
+        // changeLibraries already reloads changed runtime files inside its
+        // rollback scope. A second execution here could fail outside that scope.
         stage = 'runtime-rebuild';
-        await this.projectService.rebuildBlocklyRuntimeAfterLibraryChange(projectPath);
+        const runtime = this.blocklyService.getLibraryRuntimeSnapshot();
+        if (!runtime.active || !runtime.loadedLibraries.includes(packageName) || runtime.failedLibraries.includes(packageName)) {
+          throw new Error(`库 ${packageName} 未能加载，请检查库文件并重试。`);
+        }
+        });
       });
       if (!current()) return;
 
@@ -739,6 +741,14 @@ export class LibManagerComponent implements AfterViewInit, OnDestroy {
       if (current()) this.operationFailures.report({
         operation: 'blockly-library-import', title: this.translate.instant('LIB_MANAGER.IMPORT_FAILED'), error,
         projectPath, stage, target: packageSpec ? { packageSpec } : undefined,
+        ...(this.projectService.hasBlocklyRuntimeRecovery?.(projectPath) ? {
+          exposeRetry: true,
+          retry: async () => {
+            if (!current()) throw new Error('工程已切换，请回到原工程检查恢复状态。');
+            const restored = await this.projectService.recoverBlocklyRuntimeInPlace(projectPath);
+            if (!restored.ready || !current()) throw new Error(restored.message || '原画布尚未恢复，请检查库文件。');
+          },
+        } : {}),
       });
     }
   }

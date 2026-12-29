@@ -174,6 +174,20 @@ describe('page reference evidence lifetime', () => {
     pages: [{ id: 'one', title: 'One', content: { blocks: { blocks: [{ type: 'text', id: 't', fields: { TEXT: 'same' } }] } } }],
   });
   const contract = () => ({ complete: true as const, blockTypes: { t: 'text' }, serializers: [], contracts: { fields: { t: { TEXT: { type: 'field_input' } } } } });
+  it('rejects only provably oversized link evidence without granting coverage or evicting other pages', () => {
+    const source = document();
+    const small = composeBlocklyPage(source, 'one');
+    const captured = { ...contract(), blockStates: { t: absJson(small.blocks.blocks[0]) }, blockStateFormat: 'links-v1' as const };
+    const cache = new AbsReferenceContractCache(absJson(small).length + absJson(captured).length);
+    expect(cache.canRetainCapture(small)).toBeTrue();
+    expect(cache.matching(source)['one']).toBeUndefined();
+    cache.remember(source, 'one', captured);
+    const large = composeBlocklyPage(source, 'one');
+    large.blocks.blocks = Array.from({ length: 20 }, (_, i) => ({ type: 'text', id: 'x' + i }));
+    expect(cache.canRetainCapture(large)).toBeFalse();
+    expect(new AbsReferenceContractCache(absJson(large).length + 5).canRetainCapture(large)).toBeFalse();
+    expect(cache.matching(source)['one']).toEqual(captured);
+  });
   it('binds exact block/shared-model content but not page titles or tabs', () => {
     const cache = new AbsReferenceContractCache(); const source = document();
     cache.remember(source, 'one', contract());

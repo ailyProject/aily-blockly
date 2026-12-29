@@ -98,7 +98,7 @@ import {
 } from './theme.config';
 import { applyWindowsBlocklyScrollbarThickness } from '../../utils/apply-windows-blockly-scrollbar-thickness';
 import { BlocklyToolboxPaneComponent } from './components/blockly-toolbox-pane/blockly-toolbox-pane.component';
-import { BlocklyWorkspacePagesComponent } from './components/blockly-workspace-pages/blockly-workspace-pages.component';
+import { BlocklyWorkspaceComponent } from './components/blockly-workspace/blockly-workspace.component';
 import { BlocklyConfirmDialogComponent } from './components/confirm-dialog/confirm-dialog.component';
 import { CodeViewerIpcService } from '../../services/code-viewer-ipc.service';
 import { canDeferGeneratedArtifactRecovery, isBuildWorkspaceBusyError, writePreparedArduinoGeneratedArtifacts } from '../../services/generated-code-artifacts';
@@ -276,7 +276,7 @@ installBlocklyWorkspaceDelete();
     NzResizableModule,
     CommonModule,
     BlocklyToolboxPaneComponent,
-    BlocklyWorkspacePagesComponent,
+    BlocklyWorkspaceComponent,
   ],
   templateUrl: './blockly.component.html',
   styleUrl: './blockly.component.scss',
@@ -286,7 +286,7 @@ export class BlocklyComponent implements OnInit, AfterViewInit, OnDestroy {
   private releaseFlyoutBlockIds?: () => void;
   private releaseDragRenderBatch?: () => void;
   private releasePointerBoundary?: () => void;
-  @ViewChild(BlocklyWorkspacePagesComponent, { static: true }) workspacePaneComponent!: BlocklyWorkspacePagesComponent;
+  @ViewChild(BlocklyWorkspaceComponent, { static: true }) workspacePaneComponent!: BlocklyWorkspaceComponent;
   @ViewChild('workspaceSearchInput') private workspaceSearchInputRef?: ElementRef<HTMLInputElement>;
   @ViewChild('layoutElement', { static: true }) private layoutElementRef!: ElementRef<HTMLDivElement>;
   @ViewChild('toolboxPane', { static: true }) private toolboxPaneRef!: ElementRef<HTMLDivElement>;
@@ -391,10 +391,6 @@ export class BlocklyComponent implements OnInit, AfterViewInit, OnDestroy {
     return this.blocklyService.offsetY;
   }
 
-  get pages() {
-    return this.blocklyService.getPages();
-  }
-
   private restorePasteLibraries(missingLibraries: MissingLibInfo[]): Promise<void> {
     const libraries = missingLibraries.filter(library => library.name);
     if (!libraries.length) return Promise.resolve();
@@ -446,18 +442,10 @@ export class BlocklyComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   get functionViewState() { return this.blocklyService.functionViewSubject.value; }
-  get functionViewDisabled() { return this.aiWriting || this.blocklyService.isWorkspaceEditBlocked(); }
+  get functionViewDisabled() { return this.aiWriting || this.projectService.isProjectOpening || this.blocklyService.isWorkspaceEditBlocked(); }
 
   onFunctionViewSelected(scopeId: string): void {
     this.blocklyService.setFunctionView(scopeId);
-  }
-
-  get activePageId() {
-    return this.blocklyService.getActivePageId();
-  }
-
-  get closedPages() {
-    return this.blocklyService.getClosedPages();
   }
 
   get workspaceSearchHasResults(): boolean {
@@ -649,44 +637,6 @@ export class BlocklyComponent implements OnInit, AfterViewInit, OnDestroy {
     // 清理 RxJS 订阅
     this.destroy$.next();
     this.destroy$.complete();
-  }
-
-  onPageSelected(pageId: string) {
-    if (!pageId || !this.workspace) {
-      return;
-    }
-
-    this.workspace.hideChaff();
-    if (this.blocklyService.switchPage(pageId)) {
-      this.syncWorkspaceAfterPageChange();
-    }
-  }
-
-  onPageAdded() {
-    this.workspace?.hideChaff();
-    this.blocklyService.createPage();
-    this.syncWorkspaceAfterPageChange();
-  }
-
-  onPageClosed(pageId: string) {
-    if (!pageId) {
-      return;
-    }
-
-    this.workspace?.hideChaff();
-    this.blocklyService.closePage(pageId);
-    this.syncWorkspaceAfterPageChange();
-  }
-
-  onPageReopened(pageId: string) {
-    if (!pageId) {
-      return;
-    }
-
-    this.workspace?.hideChaff();
-    if (this.blocklyService.openPage(pageId, true)) {
-      this.syncWorkspaceAfterPageChange();
-    }
   }
 
   onToolboxResizeStart(): void {
@@ -1008,23 +958,6 @@ export class BlocklyComponent implements OnInit, AfterViewInit, OnDestroy {
       this.queueDebugExecutionMarkerSync();
       this.initLanguage();
     }, 100);
-  }
-
-  private syncWorkspaceAfterPageChange() {
-    if (!this.workspace) {
-      return;
-    }
-
-    this.closeWorkspaceBlockSearch();
-
-    setTimeout(() => {
-      Blockly.svgResize(this.workspace);
-      this.queueProjectBreakpointMarkerSync();
-      this.queueDebugExecutionMarkerSync();
-      this.blocklyService.syncToolboxFacadeWithWorkspace();
-      this.requestMinimapSync();
-      this.requestCodeGeneration();
-    }, 0);
   }
 
   onWorkspaceSearchQueryChange(query: string): void {
@@ -2326,7 +2259,7 @@ export class BlocklyComponent implements OnInit, AfterViewInit, OnDestroy {
             this.previousDependencies = currentDependencies;
           }
         }, () => this.destroy$.isStopped || workspace !== this.workspace
-          || isBlocklyWorkspaceInteracting(workspace), force);
+          || isBlocklyWorkspaceInteracting(workspace), force, 'build');
         if (published && current()) this.projectFailureNotice?.clearWorkspaceFailure('generation');
         if (!published && current()) {
           this.forceNextCodeGeneration ||= force;

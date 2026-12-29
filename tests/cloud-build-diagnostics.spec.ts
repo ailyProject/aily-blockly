@@ -104,11 +104,11 @@ describe('cloud compiler diagnostic handoff', () => {
     expect(result.is_error).toBeTrue();
     expect(result.metadata?.['buildResult']).toEqual(buildResult);
     const summary = JSON.parse(result.content as string);
-    expect(summary.errors).toContain('other.cpp:9:2: error:');
-    expect(summary.errors.length).toBe(3000);
-    expect(summary.errors).not.toContain('missing_symbol');
+    expect(summary.success).toBeFalse();
+    expect(summary.message).toContain(buildResult.text);
+    expect((result.metadata?.['buildResult'] as typeof buildResult).fullStdErr).toContain('missing_symbol');
     const bridge = Object.create(BlocklyLiveOperationBridgeService.prototype) as any;
-    bridge.projectService = { currentProjectPath: '/project', ensureBlocklyLibraryRuntimeReady: async () => {} };
+    bridge.projectService = { captureCurrentProjectGuard: () => () => true, currentProjectPath: '/project', ensureBlocklyLibraryRuntimeReady: async () => {} };
     bridge.builderService = service;
     const response = await bridge.executeProjectBuild({});
     expect(response.ok).toBeFalse();

@@ -20,10 +20,10 @@ const fixtures = path.join(
 const output = path.join(
   ROOT,
   'e2e/.artifacts/blockly-causal-2026-10-09',
-  process.env.BLOCKLY_CAUSAL_LABEL || '',
+  process.env['BLOCKLY_CAUSAL_LABEL'] || '',
 );
 const cases = (
-  process.env.BLOCKLY_CAUSAL_CASES ||
+  process.env['BLOCKLY_CAUSAL_CASES'] ||
   'aily-ui:baseline,aily-ui:no-effects,aily-ui:no-foreign-object,aily-ui:inplace,aily-ui:no-drag-class,aily-ui:light,aily:baseline,official:baseline,aily-ui:split-stacks,aily-ui:host-loader'
 ).split(',');
 for (const item of cases)
@@ -41,16 +41,16 @@ for (const item of cases)
       });
       // Test a freshly packed serial library only in the disposable project.
       // The captured real project and its installed dependencies stay intact.
-      if (process.env.BLOCKLY_CAUSAL_SERIAL_PACKAGE) {
+      if (process.env['BLOCKLY_CAUSAL_SERIAL_PACKAGE']) {
         execFileSync('tar', [
           '-xzf',
-          process.env.BLOCKLY_CAUSAL_SERIAL_PACKAGE,
+          process.env['BLOCKLY_CAUSAL_SERIAL_PACKAGE'],
           '--strip-components=1',
           '-C',
           path.join(project, 'node_modules/@aily-project/lib-core-serial'),
         ]);
         report.serialPackage = path.basename(
-          process.env.BLOCKLY_CAUSAL_SERIAL_PACKAGE,
+          process.env['BLOCKLY_CAUSAL_SERIAL_PACKAGE'],
         );
       }
       execFileSync(process.execPath, [
@@ -82,11 +82,11 @@ for (const item of cases)
         BLOCKLY_PERF_URL: `http://127.0.0.1:${server.address().port}/${variant}.html?topology=expanded&diagnostic=${diagnostic}`,
       },
     });
-    if (host && process.env.BLOCKLY_CAUSAL_HOST_URL) {
+    if (host && process.env['BLOCKLY_CAUSAL_HOST_URL']) {
       await app.context().route('http://localhost:4200/**', (route) =>
         route.fulfill({
           status: 302,
-          headers: { location: process.env.BLOCKLY_CAUSAL_HOST_URL! },
+          headers: { location: process.env['BLOCKLY_CAUSAL_HOST_URL']! },
         }),
       );
     }
@@ -180,8 +180,7 @@ for (const item of cases)
           nativeLoads: (window as any).nativeLoads,
           url: location.href,
           minimapShapes: Number(
-            (document.querySelector('.blockly-minimap') as HTMLElement)?.dataset
-              .minimapShapes,
+            (document.querySelector('.blockly-minimap') as HTMLElement)?.dataset['minimapShapes'],
           ),
         }));
         if (diagnostic !== 'no-minimap')
@@ -215,9 +214,9 @@ for (const item of cases)
           typeof (window as any).Blockly.Field.prototype
             .canMeasureWithoutDom === 'function',
       );
-      if (process.env.BLOCKLY_CAUSAL_LINK_PROBE)
+      if (process.env['BLOCKLY_CAUSAL_LINK_PROBE'])
         expect(report.sourceLinkProbe).toBe(
-          process.env.BLOCKLY_CAUSAL_LINK_PROBE,
+          process.env['BLOCKLY_CAUSAL_LINK_PROBE'],
         );
       report.runtime = await app.evaluate(({ app }) => ({
         versions: process.versions,
@@ -321,7 +320,7 @@ for (const item of cases)
             requestAnimationFrame(() => requestAnimationFrame(r)),
           ),
       );
-      if (process.env.BLOCKLY_VISUAL_CHECK === '1')
+      if (process.env['BLOCKLY_VISUAL_CHECK'] === '1')
         await win.screenshot({
           path: path.join(output, `${variant}-${diagnostic}-before-drag.png`),
         });
@@ -451,7 +450,7 @@ for (const item of cases)
         path.join(output, `${variant}-${diagnostic}.png`),
         Buffer.from(shot, 'base64'),
       );
-      if (process.env.BLOCKLY_VISUAL_CHECK === '1') {
+      if (process.env['BLOCKLY_VISUAL_CHECK'] === '1') {
         // The faster load can leave the success toast and async title-bar
         // buttons visible during the first shot. Wait for the toast naturally
         // and compare the complete editor SVG, excluding unrelated app chrome.
@@ -515,15 +514,15 @@ for (const item of cases)
           (window as any).blocklyWorkspace.setViewportRendering(true),
         );
       }
-      if (process.env.BLOCKLY_VIEWPORT_INTERACTIONS === '1')
+      if (process.env['BLOCKLY_VIEWPORT_INTERACTIONS'] === '1')
         report.interactions = await exerciseViewport(win);
-      if (process.env.BLOCKLY_EDIT_LATENCY === '1')
+      if (process.env['BLOCKLY_EDIT_LATENCY'] === '1')
         report.editing = await exerciseEditingLatency(
           win,
           output,
-          process.env.BLOCKLY_EDIT_PROFILE === '1',
+          process.env['BLOCKLY_EDIT_PROFILE'] === '1',
         );
-      if (process.env.BLOCKLY_CAUSAL_SERIAL_PACKAGE)
+      if (process.env['BLOCKLY_CAUSAL_SERIAL_PACKAGE'])
         report.serialRefresh = await exerciseSerialRefresh(win);
       expect(errors).toEqual([]);
       report.passed = true;

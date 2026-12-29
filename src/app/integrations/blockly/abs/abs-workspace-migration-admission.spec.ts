@@ -5,7 +5,7 @@ describe('S4 workspace preparation admission', () => {
     const original = window['fs'];
     const bridge: any = Object.create(BlocklyLiveOperationBridgeService.prototype);
     let busy = false;
-    bridge.projectService = { currentProjectPath: 'D:/project', getProjectMode: () => 'blockly',
+    bridge.projectService = { getBlocklyProjectLoadStatus: () => ({ state: 'loaded', ready: true }), currentProjectPath: 'D:/project', getProjectMode: () => 'blockly',
       isProjectTransitionInProgress: () => busy, isLibraryMutationInProgress: () => false };
     bridge.aiOperations = { setActive: jasmine.createSpy('setActive') }; bridge.mutationSequence = 0;
     bridge.executeOperation = jasmine.createSpy('execute').and.resolveTo({ ok: true });

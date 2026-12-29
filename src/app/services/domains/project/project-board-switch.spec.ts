@@ -473,6 +473,8 @@ describe('board switch project persistence', () => {
   function coderRouteFixture(routeActive: boolean, navigated = true) {
     const context = { currentPackageData: { name: 'fixture' }, syncCurrentBoardConfig: jasmine.createSpy('sync').and.resolveTo() };
     const service: any = {
+      setActiveProjectPath(path: string) { this.currentProjectPath = path; },
+      assertActiveProjectDirectory: jasmine.createSpy('assertActiveProjectDirectory'),
       currentProjectPath: '/project', coderProjects: [{ path: '/project' }],
       dependencyLifecycle: new ProjectDependencyLifecycle(path => path),
       stopProjectCommands: jasmine.createSpy('stopProjectCommands').and.resolveTo(),

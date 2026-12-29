@@ -10,7 +10,7 @@ const { AppUpdater } = electronRequire('electron-updater/out/AppUpdater');
 const { CancellationToken } = electronRequire('builder-util-runtime');
 const { createBuildPlan, createBuilderConfig } = require('../../scripts/build-electron');
 
-function fixture({ packaged = true, platform = 'win32', flavor = 'global', product = 'coder', region = flavor === 'cn' ? 'cn' : 'eu', userConfig } = {}) {
+function fixture({ packaged = true, platform = 'win32', flavor = 'global', product = 'coder', installerProduct = product, region = flavor === 'cn' ? 'cn' : 'eu', userConfig, beta, betaHost = false, prepareStableSubapps } = {}) {
   const config = structuredClone(require('../../electron/config/config.json'));
   config.lang = 'en';
   const userConfigPath = path.resolve(__dirname, 'fixtures/updater-user/config.json');
@@ -42,8 +42,8 @@ function fixture({ packaged = true, platform = 'win32', flavor = 'global', produ
         // Domestic sync publishes the CN manifest under the common channel name.
         const targetFlavor = url.hostname === 'dl.yiyu.pro' ? 'CN-' : '';
         const file = platform === 'darwin'
-          ? `aily-${product}-${targetFlavor}macos-${offeredVersion}-arm64.zip`
-          : `aily-${product}-${targetFlavor}Setup-${offeredVersion}.exe`;
+          ? `aily-${installerProduct}-${targetFlavor}macos-${offeredVersion}-arm64.zip`
+          : `aily-${installerProduct}-${targetFlavor}Setup-${offeredVersion}.exe`;
         return JSON.stringify({ version: offeredVersion, files: [{ url: file, sha512, size: payload.length }] });
       }
       if (failingDownloadHosts.has(url.hostname)) throw new Error('mirror unavailable');
@@ -68,12 +68,13 @@ function fixture({ packaged = true, platform = 'win32', flavor = 'global', produ
     process: { platform, execPath: `G:\\Program Files\\aily ${product}\\aily ${product}.exe`, arch: platform === 'darwin' ? 'arm64' : 'x64', env },
     Intl: { DateTimeFormat: () => ({ resolvedOptions: () => ({ timeZone: 'Asia/Shanghai' }) }) },
     console: { log() {}, warn() {}, error() {} },
-    setTimeout, clearTimeout,
+    setTimeout, clearTimeout, AbortSignal, AbortController,
     require(id) {
       if (id === 'electron') return {
         app: { isPackaged: packaged, getLocale: () => config.lang },
         ipcMain: { handle: (name, handler) => handlers.set(name, handler), on() {} },
       };
+      if (id === './beta-update' && beta) return beta;
       if (id === 'electron-updater') return { autoUpdater: updater, CancellationToken };
       if (id === 'electron-log') return logger;
       if (id === 'fs') return {
@@ -85,9 +86,22 @@ function fixture({ packaged = true, platform = 'win32', flavor = 'global', produ
       return electronRequire(id);
     },
   }, { filename: path.join(__dirname, '../../electron/updater.js') });
-  module.exports.registerUpdaterHandlers({ webContents: { send() {} } });
+  const statuses = [];
+  const permissions = [];
+  const sender = { send: (_channel, status) => statuses.push(status) };
+  const revoke = module.exports.registerUpdaterHandlers(
+    { webContents: sender, show() {}, focus() {} }, undefined, value => permissions.push(value), betaHost, prepareStableSubapps,
+  );
+
   return {
-    config, env, updater, requests, logs,
+    config, env, updater, requests, logs, statuses, permissions, revoke,
+    prepareSubapps: () => handlers.get('prepare-stable-subapps')({ sender }),
+    install: () => handlers.get('quit-and-install')({ sender }),
+    rollbackCheck: (source = sender) => handlers.get('check-stable-rollback')({ sender: source }),
+    rollbackDownload: version => handlers.get('start-download')({ sender }, undefined, version),
+    betaCheck: (source = sender) => handlers.get('check-for-beta-updates')({ sender: source }),
+    isBetaHost: () => handlers.get('is-beta-host')(),
+    betaDownload: version => handlers.get('start-download')({ sender }, version),
     check: () => handlers.get('check-for-updates')(),
     download: () => handlers.get('start-download')(),
     cancel: () => handlers.get('cancel-download')(),
@@ -290,3 +304,211 @@ test('Blockly retains its original feed and source switch behavior', async () =>
   ]);
   assert.equal(app.updater.allowDowngrade, false);
 });
+
+function betaFixture(overrides = {}) {
+  return fixture({
+    product: 'blockly',
+    userConfig: { blockly: { betaUpdates: true } },
+    beta: {
+      authorizeBeta: async () => ({ email: 'approved@example.invalid' }),
+      checkBetaUpdate: async () => ({ status: 'available', info: { version: '0.1.7' } }),
+      ...overrides,
+    },
+  });
+}
+
+test('an eligible account may update Chat even without a Blockly release', async () => {
+  const app = betaFixture({ checkBetaUpdate: async () => ({ status: 'current' }) });
+  assert.equal((await app.betaCheck()).status, 'current');
+  assert.deepEqual(app.permissions, [true]);
+});
+
+test('denied, signed out and offline checks cannot offer an update or enable Chat Beta', async () => {
+  for (const status of ['denied', 'login', 'error']) {
+    const app = betaFixture({
+      authorizeBeta: async () => {
+        if (status === 'error') throw new Error('offline');
+        return { status };
+      },
+    });
+
+    assert.equal((await app.betaCheck()).status, status);
+    assert.deepEqual(app.permissions, [false]);
+    assert.equal(app.statuses.at(-1).status, 'beta-revoked');
+    assert.deepEqual(app.requests, []);
+  }
+});
+
+test('turning off Beta or switching accounts invalidates pending checks at either network step', async () => {
+  for (const phase of ['authorizeBeta', 'checkBetaUpdate']) {
+    const { promise: pending, resolve } = Promise.withResolvers();
+    const { promise: entered, resolve: started } = Promise.withResolvers();
+    const app = betaFixture({ [phase]: () => { started(); return pending; } });
+    const checking = app.betaCheck();
+    await entered;
+    app.revoke();
+    resolve(phase === 'authorizeBeta' ? { email: 'old@example.invalid' }
+      : { status: 'available', info: { version: '0.1.7' } });
+
+    assert.equal((await checking).status, 'disabled');
+    assert.equal(app.permissions.at(-1), false);
+    assert.equal(app.statuses.at(-1).status, 'beta-revoked');
+  }
+});
+
+test('revoking permission between confirmation and download never contacts an installer mirror', async () => {
+  const app = betaFixture({
+    authorizeBetaDownload: async () => {
+      throw Object.assign(new Error('Access denied'), { code: 'BETA_ACCESS_REVOKED', reason: 'denied' });
+    },
+  });
+
+  const available = await app.betaCheck();
+  await app.betaDownload(available.version);
+  assert.equal(app.statuses.at(-1).status, 'beta-revoked');
+  assert.equal(app.statuses.at(-1).reason, 'denied');
+  assert.deepEqual(app.permissions, [true, false]);
+  assert.deepEqual(app.requests, []);
+});
+
+test('explicit Beta exit uses only the checked stable installer without enabling normal downgrades', async () => {
+  for (const platform of ['darwin', 'win32']) {
+    const app = fixture({ platform, product: 'blockly', betaHost: true });
+    app.offerVersion('0.1.4');
+    await app.check();
+    assert.equal(app.statuses.at(-1).status, 'not-available');
+
+    const result = await app.rollbackCheck();
+    assert.equal(result.status, 'available');
+    assert.equal(result.version, '0.1.4');
+    await app.rollbackDownload('0.1.3');
+    assert.equal(app.statuses.at(-1).status, 'error');
+    assert.equal(app.requests.length, 2);
+
+    const [url] = await app.rollbackDownload(result.version);
+    assert.equal(new URL(url).origin, new URL(app.requests[0]).origin);
+    assert.ok(url.includes(result.version));
+    assert.equal(app.updater.autoInstallOnAppQuit, false);
+    assert.equal(app.updater.allowDowngrade, false);
+    await app.check();
+    assert.equal(app.statuses.at(-1).status, 'not-available');
+  }
+});
+
+test('rollback rejects other windows, stable hosts, opted-in users and invalid releases', async () => {
+  const opts = { product: 'blockly', betaHost: true };
+  for (const overrides of [{ betaHost: false }, { packaged: false }, { userConfig: { blockly: { betaUpdates: true } } }]) {
+    const app = fixture({ ...opts, ...overrides });
+    assert.equal((await app.rollbackCheck()).status, 'disabled');
+    assert.equal(app.requests.length, 0);
+  }
+
+  const app = fixture(opts);
+  assert.equal((await app.rollbackCheck({})).status, 'disabled');
+  for (const version of ['0.1.5-beta.1', '0.1.8-rc.1', 'invalid']) {
+    app.offerVersion(version);
+    assert.equal((await app.rollbackCheck()).status, 'error');
+  }
+
+  app.offerVersion('0.1.6');
+  assert.equal((await app.rollbackCheck()).status, 'available');
+  app.updater.isUpdateSupported = () => false;
+  assert.equal((await app.rollbackCheck()).status, 'error');
+  await app.rollbackDownload('0.1.6');
+  assert.equal(app.statuses.at(-1).status, 'error');
+  assert.ok(app.requests.every(url => url.endsWith('.yml')));
+});
+
+test('legacy rollback requires successful subapp preparation and activation before handing off to the installer', async () => {
+  const calls = [];
+  let ready = false;
+  const app = fixture({
+    product: 'blockly',
+    betaHost: true,
+    prepareStableSubapps: async () => {
+      calls.push('prepare');
+      return async () => {
+        calls.push('activate');
+        if (!ready) throw new Error('selection changed');
+      };
+    },
+  });
+  app.updater.quitAndInstall = () => calls.push('install');
+  app.updater.doDownloadUpdate = async ({ updateInfoAndProvider }) => {
+    app.updater.emit('update-downloaded', updateInfoAndProvider.info);
+  };
+
+  await assert.rejects(app.prepareSubapps(), /No stable rollback/);
+  app.offerVersion('0.1.5');
+  const result = await app.rollbackCheck();
+  await app.rollbackDownload(result.version);
+  assert.equal(app.statuses.at(-1).rollback, true);
+  await assert.rejects(app.install(), /not ready/);
+  await app.prepareSubapps();
+  assert.deepEqual(calls, ['prepare']);
+  await assert.rejects(app.install(), /selection changed/);
+  await assert.rejects(app.install(), /not ready/);
+
+  ready = true;
+  await app.prepareSubapps();
+  await app.install();
+  assert.deepEqual(calls, ['prepare', 'activate', 'prepare', 'activate', 'install']);
+});
+
+for (const product of ['coder', 'blockly']) {
+  const other = product === 'coder' ? 'blockly' : 'coder';
+  test(`${product} only checks and downloads a Beta enabled by this product`, async () => {
+    const userConfig = { [product]: { betaUpdates: false }, [other]: { betaUpdates: true } };
+    const calls = [];
+    const app = fixture({ product, userConfig, beta: {
+      authorizeBeta: async (_read, _signal, id) => { calls.push(id); return { product: id }; },
+      checkBetaUpdate: async (_updater, _flavor, { product: id }) => ({
+        status: 'available', product: id, info: { version: '1.0.0-beta.1' },
+        provider: { resolveFiles: () => [] },
+      }),
+      authorizeBetaDownload: async update => { calls.push(update.product); },
+    } });
+    app.updater.doDownloadUpdate = async () => ['verified'];
+    assert.equal(app.isBetaHost(), false);
+    assert.notEqual((await app.betaCheck()).status, 'available');
+    userConfig[product].betaUpdates = true;
+    assert.equal((await app.betaCheck({})).status, 'denied');
+    assert.deepEqual(calls, []);
+    const result = await app.betaCheck();
+    assert.equal(result.status, 'available');
+    userConfig[other].betaUpdates = false;
+    assert.deepEqual(await app.betaDownload(result.version), ['verified']);
+    assert.deepEqual(calls, [product, product]);
+    userConfig[product].betaUpdates = false;
+    await app.betaDownload(result.version);
+    assert.equal(app.statuses.at(-1).status, 'error');
+    assert.deepEqual(calls, [product, product]);
+  });
+
+  test(`${product} rolls back only its own package, independently of ${other}`, async () => {
+    for (const platform of ['win32', 'darwin']) {
+      for (const flavor of ['cn', 'global']) {
+        const userConfig = { [product]: { betaUpdates: false }, [other]: { betaUpdates: true } };
+        const opts = { platform, flavor, userConfig, product, betaHost: true };
+        const app = fixture(opts);
+        assert.equal(app.isBetaHost(), true);
+        app.offerVersion('0.1.5');
+        const result = await app.rollbackCheck();
+        assert.equal(result.status, 'available');
+        const manifest = (product === 'coder' ? 'latest-coder' : 'latest') + (platform === 'darwin' ? '-mac' : '') + '.yml';
+        assert.equal(path.basename(app.requests[0]), manifest);
+        const [url] = await app.rollbackDownload(result.version);
+        assert.ok(path.basename(url).startsWith('aily-' + product + '-'));
+        assert.equal(app.updater.allowDowngrade, false);
+        const wrong = fixture({ ...opts, installerProduct: other });
+        assert.equal((await wrong.rollbackCheck()).status, 'error');
+        userConfig[product].betaUpdates = true;
+        userConfig[other].betaUpdates = false;
+        assert.equal((await app.rollbackCheck()).status, 'disabled');
+        await app.rollbackDownload(result.version);
+        assert.equal(app.statuses.at(-1).status, 'error');
+        assert.equal(app.requests.length, 2);
+      }
+    }
+  });
+}

@@ -39,11 +39,17 @@ export function createNativeCandidateRecovery(
     // Large complete workspaces need the existing recovery allowance up front.
     // Avoid discarding a healthy 10s run and repeating its full preparation.
     // A timeout in either large tier must end preparation without a second run.
-    const timeoutMs = workspaceBudget(snapshot);
-    if (timeoutMs) recovered = true;
+    const allowance = workspaceBudget(snapshot);
+    if (allowance) recovered = true;
+    // A deferred UI verification must replay the complete workspace in a
+    // fresh realm. Reserve one bounded pass for it only if it is needed.
+    // Binding and a single verification still get only the original budget.
+    const budget = snapshot.verify && allowance
+      ? { perPassTimeoutMs: allowance, timeoutMs: Math.min(allowance * 2, 60000) }
+      : { timeoutMs: allowance };
     try {
       // No spare copy is needed once the retry allowance is consumed.
-      return await execute(recovered ? snapshot : cloneNativeCandidateRequest(snapshot), { assertCurrent, ...(timeoutMs ? { timeoutMs } : {}) });
+      return await execute(recovered ? snapshot : cloneNativeCandidateRequest(snapshot), { assertCurrent, ...budget });
     } catch (error) {
       if (error?.code !== 'ABS_NATIVE_TIMEOUT' || recovered) throw error;
       // A stale project, cancellation or changed program must not get another run.

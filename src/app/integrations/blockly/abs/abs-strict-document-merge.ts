@@ -34,6 +34,7 @@ type Role =
   | 'blocks'
   | 'node'
   | 'payload'
+  | 'icons'
   | 'fields'
   | 'field'
   | 'inputs'
@@ -48,6 +49,8 @@ type Role =
 export interface AbsStrictDocumentMergeOptions {
   /** Only native import review can return a batch of independent choices. */
   collectConflicts?: boolean;
+  /** Native tracked edits may already include the same canvas insertion. */
+  reuseMatchingInsertions?: boolean;
   /** Host-captured schema only. Opaque payloads never imply model references.
    * Complete-page coverage for shared changes remains a host admission. */
   referenceContracts?: Readonly<Record<string, AbsProjectionContracts>>;
@@ -181,6 +184,11 @@ function mergeChoices(
       pending.delete(path);
       return selected.choice;
     },
+    opaque(path: string): never {
+      if (pending.size) staleResolution();
+      refuseUnresolved();
+      return conflict(path, 'different-value-or-delete-edit');
+    },
     done() {
       if (pending.size) staleResolution();
       refuseUnresolved();
@@ -196,6 +204,62 @@ const define = (target: RecordValue, name: string, value: any) => {
       configurable: true,
     });
 };
+/** Only a native comment's text is an editable alternative. Preserve unrelated
+ * icon data as one opaque value, without putting it in conflict diagnostics. */
+function mergeCommentIcons(
+  old: any,
+  now: any,
+  next: any,
+  path: string,
+  choices: ReturnType<typeof mergeChoices>,
+) {
+  const reject = () => choices.opaque(path);
+  const pick = (a: any, b: any, c: any, overlap: () => any = reject) => {
+    if (equal(a, c)) return b;
+    if (equal(a, b) || equal(b, c)) return c;
+    return overlap();
+  };
+  const icons = [old, now, next].map(value => {
+    if (value !== undefined && !object(value)) return reject();
+    const { comment, ...other } = value ?? {};
+    return { comment, other };
+  });
+  const result = pick(icons[0].other, icons[1].other, icons[2].other);
+  const [base, current, target] = icons.map(item => item.comment);
+  const comment = pick(base, current, target, () => {
+    const metadata = ['x', 'y', 'width', 'height', 'pinned'];
+    for (const state of [base, current, target]) {
+      if (state === undefined) continue;
+      if (!object(state) || typeof state.text !== 'string' || !state.text) return reject();
+      for (const name of Object.keys(state)) {
+        if (name === 'text') continue;
+        if (!metadata.includes(name) ||
+          (name === 'pinned' ? typeof state[name] !== 'boolean' : !Number.isFinite(state[name]))) return reject();
+      }
+    }
+    const bubble: RecordValue = {};
+    if (!current || !target) {
+      // A deletion overlapping only a move/resize is not a text decision.
+      const kept = current ?? target;
+      if (kept.text === base.text) return reject();
+      for (const name of metadata) define(bubble, name, kept[name]);
+    } else {
+      for (const name of metadata)
+        define(bubble, name, pick(base?.[name], current[name], target[name]));
+    }
+    const text = pick(base?.text, current?.text, target?.text, () => {
+      const side = choices.choose(
+        `${path}/comment/text`, 'different-value-or-delete-edit',
+        base?.text, current?.text, target?.text, true,
+      );
+      return side === 'current' ? current?.text : target?.text;
+    });
+    return text === undefined ? undefined : { ...bubble, text };
+  });
+  define(result, 'comment', comment);
+  return Object.keys(result).length ? result : undefined;
+}
+
 function identities(items: any, path: string): Map<string, any> {
   if (!Array.isArray(items)) return conflict(path, 'invalid-identity-table');
   const result = new Map<string, any>();
@@ -324,15 +388,12 @@ function graph(source: any): Graph {
   return { value, kind, nodes };
 }
 
-/** A branch can be discarded only when it is entirely new, independently
- * owned and deletable. A shared continuation is a boundary, not part of the
- * branch. In particular, never prune a moved block or one side of a shared ID. */
-function exclusiveBranch(
+/** A shared continuation is a boundary, never part of the discarded branch. */
+function branch(
   graph: Graph,
   start: string,
-  other: Graph,
-  prior: Graph,
-  stop?: string,
+  stop: string | undefined,
+  accept: (id: string, node: Node) => boolean,
 ) {
   const ids: string[] = [],
     pending = [start];
@@ -344,13 +405,7 @@ function exclusiveBranch(
       continue;
     }
     const node = graph.nodes.get(id);
-    if (
-      !node ||
-      other.nodes.has(id) ||
-      prior.nodes.has(id) ||
-      node.value.deletable === false
-    )
-      return;
+    if (!node || node.value.deletable === false || !accept(id, node)) return;
     ids.push(id);
     if (node.value.next?.block) pending.push(node.value.next.block);
     for (const input of Object.values(node.value.inputs ?? {}) as any[]) {
@@ -361,6 +416,206 @@ function exclusiveBranch(
   return { ids, reachesStop };
 }
 
+/** Competing inserts must be independently owned and entirely new. */
+function exclusiveBranch(graph: Graph, start: string, other: Graph, prior?: Graph, stop?: string) {
+  return branch(graph, start, stop, id => !other.nodes.has(id) && !prior?.nodes.has(id));
+}
+
+/** Only an unambiguous call within each changed segment can retain an input.
+ * Never match beyond the shared continuation or across statement stacks. */
+function uniqueStatements(graph: Graph, start?: string, stop?: string) {
+  const calls = new Map<string, Node | undefined>();
+  for (let id = start; id && id !== stop;) {
+    const node = graph.nodes.get(id)!;
+    calls.set(node.value.type, calls.has(node.value.type) ? undefined : node);
+    id = node.value.next?.block;
+  }
+  return calls;
+}
+
+/** Equal slots and flattened values prove every descendant has the same
+ * owner except for the root's new parent ID. */
+function retainedInputs(before: Graph, anchor: string, desired: Graph, start?: string, stop?: string) {
+  const retained = new Set<string>();
+  if (!start || start === stop) return retained;
+  const replacements = uniqueStatements(desired, start, stop);
+  for (const [type, original] of uniqueStatements(before, anchor, stop)) {
+    const replacement = replacements.get(type);
+    if (!original || !replacement) continue;
+    for (const [name, slot] of Object.entries<{ block?: string; shadow?: string }>(original.value.inputs ?? {})) {
+      if (!equal(slot, own(replacement.value.inputs ?? {}, name))) continue;
+      for (const child of [slot.block, slot.shadow]) {
+        if (!child) continue;
+        const subtree = branch(before, child, undefined, (id, node) =>
+          equal(node.value, desired.nodes.get(id)?.value));
+        if (subtree) for (const id of subtree.ids) retained.add(id);
+      }
+    }
+  }
+  return retained;
+}
+
+function manualToggle(original: Node, current: Node) {
+  const state = ({ value, owner }: Node) => {
+    const { enabled, disabled, disabledReasons = [], ...rest } = value;
+    if (
+      (enabled !== undefined && typeof enabled !== 'boolean') ||
+      (disabled !== undefined && typeof disabled !== 'boolean') ||
+      !Array.isArray(disabledReasons) ||
+      disabledReasons.some(reason => typeof reason !== 'string')
+    ) return;
+    return {
+      manualDisabled: enabled === false || disabled === true || disabledReasons.includes('MANUALLY_DISABLED'),
+      retained: { owner, rest, reasons: disabledReasons.filter(reason => reason !== 'MANUALLY_DISABLED') },
+    };
+  };
+  const a = state(original), b = state(current);
+  return a && b && a.manualDisabled !== b.manualDisabled && equal(a.retained, b.retained)
+    ? { before: a.manualDisabled, now: b.manualDisabled }
+    : undefined;
+}
+
+/** An in-place edit retains the statement ID. Only review a complete, missing
+ * statement with the same owner, inputs, next edge and scalar field schema.
+ * A disconnect, block move or implicit deletion is never a replacement. */
+function editedStatement(before: Graph, live: Graph, desired: Graph, anchor: string, tail?: string) {
+  let changed = false;
+  const removed = branch(before, anchor, tail, (id, node) => {
+    const proposal = desired.nodes.get(id);
+    if (!proposal || live.nodes.has(id) || node.value.editable === false || node.value.movable === false ||
+        !equal(node.owner, proposal.owner)) return false;
+    const { fields, ...rest } = node.value;
+    const { fields: target, ...next } = proposal.value;
+    if (!equal(rest, next)) return false;
+    if (equal(fields, target)) return true;
+    if (!object(fields) || !object(target) || Object.keys(fields).length !== Object.keys(target).length) return false;
+    for (const [name, value] of Object.entries(fields)) {
+      if (!Object.hasOwn(target, name)) return false;
+      if (equal(value, target[name])) continue;
+      if (!['string', 'number', 'boolean'].includes(typeof value) || typeof target[name] !== typeof value) return false;
+      changed = true;
+    }
+    return true;
+  });
+  return changed ? removed : undefined;
+}
+
+/** Review a deleted segment as one edge. Both sides must agree where its
+ * continuation begins. A moved ID, edited child or protected block precludes
+ * dropping the segment, even if the parent slot looks empty. */
+function reviewRemoval(
+  before: Graph,
+  live: Graph,
+  desired: Graph,
+  parentId: string,
+  input: string | undefined,
+  choices: ReturnType<typeof mergeChoices>,
+) {
+  const parent = before.nodes.get(parentId)!;
+  const current = live.nodes.get(parentId)!;
+  const target = desired.nodes.get(parentId)!;
+  const slot = ({ value }: Node) => input === undefined ? value.next : own(value.inputs ?? {}, input);
+  const base = slot(parent), now = slot(current), next = slot(target);
+  const anchor = base?.block, a = now?.block, b = next?.block;
+  if (!anchor || a === b || (a && !before.nodes.has(a))) return;
+  const metadata = ({ block, ...rest }: RecordValue = {}) => rest;
+  if (!equal(parent.owner, current.owner) || !equal(parent.owner, target.owner) ||
+      !equal(metadata(base), metadata(now)) || !equal(metadata(base), metadata(next))) return;
+
+  const edge = input === undefined ? 'next' : 'inputs/' + key(input);
+  const path = `/nodes/${key(parentId)}/value/${edge}/block`;
+  const restore = (dropped: Graph, ids: string[], tail?: string) => {
+    for (const id of ids) dropped.nodes.set(id, copy(before.nodes.get(id)!));
+    const owner = dropped.nodes.get(parentId)!.value;
+    if (input === undefined) owner.next = copy(base);
+    else define(owner.inputs ??= {}, input, copy(base));
+    if (tail) dropped.nodes.get(tail)!.owner = copy(before.nodes.get(tail)!.owner);
+  };
+  if (b === anchor) {
+    const tail = before.nodes.get(anchor)!.value.next?.block;
+    if (a !== tail) return;
+    const removed = editedStatement(before, live, desired, anchor, tail);
+    if (!removed) return;
+    const side = choices.choose(
+      path, 'different-value-or-delete-edit', { block: anchor }, undefined,
+      { block: anchor, editedFields: true }, true,
+    );
+    // On the target side the statement already occupies its original slot.
+    // Neutralize only the discarded delta; keep the live suffix intact.
+    restore(side === 'current' ? desired : live, removed.ids, tail);
+    return true;
+  }
+  if (desired.nodes.has(anchor)) return;
+  const toggle = a === anchor ? manualToggle(before.nodes.get(anchor)!, live.nodes.get(a)!) : undefined;
+  if (!toggle && live.nodes.has(anchor)) return;
+  // Only a next chain may converge. An input of a new block may not steal
+  // the old continuation, even when it has the expected ID.
+  let tail = anchor;
+  while (tail && !desired.nodes.has(tail)) tail = before.nodes.get(tail)!.value.next?.block;
+  let end = b;
+  while (end && !before.nodes.has(end)) end = desired.nodes.get(end)!.value.next?.block;
+  if (tail !== end || (!toggle && a !== tail)) return;
+
+  const retained = retainedInputs(before, anchor, desired, b, tail);
+  const unprotected = ({ value }: Node) => value.editable !== false && value.movable !== false;
+  const removed = branch(before, anchor, tail, (id, node) =>
+    unprotected(node) && (!desired.nodes.has(id) || retained.has(id)) &&
+    (toggle ? id === anchor || equal(node, live.nodes.get(id)) : !live.nodes.has(id)));
+  if (!removed) return;
+  const added = b && b !== tail ? branch(desired, b, tail, (id, node) =>
+    unprotected(node) && (retained.has(id) || (!live.nodes.has(id) && !before.nodes.has(id)))) : undefined;
+  if (b !== tail && !added) return;
+  const side = choices.choose(
+    path,
+    'different-value-or-delete-edit',
+    toggle ? { block: anchor, manualDisabled: toggle.before } : { block: anchor },
+    toggle ? { block: anchor, manualDisabled: toggle.now } : undefined,
+    added ? { block: b } : undefined,
+    true,
+  );
+
+  // Restore only the losing edge to its base on the detached copy. Ordinary
+  // three-way merging then preserves independent parent and tail edits.
+  const dropped = side === 'current' ? desired : live;
+  if (dropped === desired && added)
+    for (const id of added.ids) dropped.nodes.delete(id);
+  restore(dropped, removed.ids, tail);
+  return true;
+}
+
+/** Both branches are exclusive and newly allocated. Compare their exact
+ * payloads and named edges, normalizing only structural IDs. A common tail
+ * is a boundary: its concurrent edits still go through the ordinary merge.
+ * Do not match calls across slots or collapse duplicates within a branch. */
+function matchingInsertion(
+  live: Graph, desired: Graph, a: string, b: string, tail?: string,
+) {
+  const pending: [string, string][] = [[a, b]];
+  while (pending.length) {
+    const [left, right] = pending.pop()!;
+    if (left === tail || right === tail) {
+      if (left !== right) return false;
+      continue;
+    }
+    const current = live.nodes.get(left)!.value;
+    const target = copy(desired.nodes.get(right)!.value);
+    target.id = left;
+    const pair = (x: any, y: any, edge: 'block' | 'shadow') => {
+      if (!x?.[edge] || !y?.[edge]) return;
+      pending.push([x[edge], y[edge]]);
+      y[edge] = x[edge];
+    };
+    pair(current.next, target.next, 'block');
+    for (const [name, slot] of Object.entries(target.inputs ?? {})) {
+      const input = own(current.inputs ?? {}, name);
+      pair(input, slot, 'block');
+      pair(input, slot, 'shadow');
+    }
+    if (!equal(current, target)) return false;
+  }
+  return true;
+}
+
 /** Resolve competing inserts before merging nodes. Otherwise the new blocks
  * from the discarded edge would survive as orphans, or their common tail
  * would have two parents. Only detached graph copies are touched here. */
@@ -369,13 +624,17 @@ function resolveInsertions(
   live: Graph,
   desired: Graph,
   choices: ReturnType<typeof mergeChoices>,
+  reuseMatchingInsertions: boolean,
 ) {
   for (const [id, original] of before.nodes) {
     const old = original.value,
       now = live.nodes.get(id)?.value,
       next = desired.nodes.get(id)?.value;
     if (old.type !== now?.type || old.type !== next?.type) continue;
-    const edge = (path: string, base: any, current: any, target: any) => {
+    const edge = (input?: string) => {
+      if (reviewRemoval(before, live, desired, id, input, choices)) return;
+      const slot = (node: any) => input === undefined ? node.next : own(node.inputs ?? {}, input);
+      const base = slot(old), current = slot(now), target = slot(next);
       const anchor = base?.block,
         a = current?.block,
         b = target?.block;
@@ -391,7 +650,10 @@ function resolveInsertions(
         !exclusiveBranch(before, anchor, live, desired)
       )
         return;
-      const side = choices.choose(
+      const path = input === undefined ? 'next' : 'inputs/' + key(input);
+      const reuse = reuseMatchingInsertions && (!anchor || left.reachesStop)
+        && matchingInsertion(live, desired, a, b, anchor);
+      const side = reuse ? 'current' : choices.choose(
         `/nodes/${key(id)}/value/${path}/block`,
         'different-value-or-delete-edit',
         anchor,
@@ -408,16 +670,9 @@ function resolveInsertions(
       if (branch.reachesStop)
         dropped.nodes.get(anchor)!.owner = copy(kept.nodes.get(anchor)!.owner);
     };
-    edge('next', old.next, now.next, next.next);
-    for (const name of Object.keys(now.inputs ?? {})) {
-      if (next.inputs && Object.hasOwn(next.inputs, name))
-        edge(
-          'inputs/' + key(name),
-          own(old.inputs ?? {}, name),
-          now.inputs[name],
-          next.inputs[name],
-        );
-    }
+    edge();
+    for (const name of new Set([...Object.keys(now.inputs ?? {}), ...Object.keys(next.inputs ?? {})]))
+      edge(name);
   }
 }
 
@@ -549,7 +804,7 @@ export function mergeAbsStrictDocument<T>(
   if (before.kind !== live.kind || before.kind !== desired.kind)
     return conflict('', 'different-document-kind');
   const choices = mergeChoices(options.resolutions, [before, live, desired], options.collectConflicts === true);
-  resolveInsertions(before, live, desired, choices);
+  resolveInsertions(before, live, desired, choices, options.reuseMatchingInsertions === true);
   const nodes = new Map<string, Node>(),
     rootIds = new Map<string, Set<string>>();
   const childRole = (role: Role, property: string): Role => {
@@ -575,6 +830,7 @@ export function mergeAbsStrictDocument<T>(
           : 'atom';
     if (role === 'blocks') return property === 'blocks' ? 'order' : 'atom';
     if (role === 'node') return property === 'value' ? 'payload' : 'atom';
+    if (role === 'payload' && property === 'icons') return 'icons';
     if (role === 'payload')
       return property === 'fields'
         ? 'fields'
@@ -642,6 +898,7 @@ export function mergeAbsStrictDocument<T>(
     }
     if (equal(old, next)) return copy(now);
     if (equal(old, now) || equal(now, next)) return copy(next);
+    if (role === 'icons') return mergeCommentIcons(old, now, next, path, choices);
     // These two schema dictionaries may be omitted when empty. Their entries,
     // not the existence of the container, are independent editable locations.
     if (

@@ -19,7 +19,7 @@ describe('build environment facts', () => {
     expect(result.status).toBe('available');
     expect(result.artifacts.map(item => item.root)).toEqual([
       '/app/sdk/esp32_3.3.1', '/app/compiler/xtensa@14.2.0',
-      '/app/tools/esp32-arduino-libs@5.5.1', '/app/tools/other@2.0',
+      '/app/tools/esp32-arduino-libs@5.5.1/esp32s3', '/app/tools/other@2.0',
     ]);
     expect(result.target).toBe('esp32:esp32:demo');
     expect(result.searchRoots).not.toContain('/app/compiler/xtensa@14.2.0');

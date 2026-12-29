@@ -42,7 +42,7 @@ test('TFT automatic persistence: cancelled navigation, discarded canvas, reopen 
   const win = await getMainWindow(launched.app);
   await win.addLocatorHandler(win.locator('app-login .login-close'), button => button.click());
   const errors: string[] = [], snapshots: any[] = [];
-  win.on('pageerror', error => errors.push(error.message));
+  win.on('pageerror', error => errors.push(error.stack || error.message));
   const installed = () => existsSync(path.join(project, 'node_modules', tft, 'package.json'));
   const status = () => win.evaluate(project => (window as any).libraryDependencies.status(project), project);
   const ready = (directory = project) => expect.poll(async () => {
@@ -121,7 +121,8 @@ test('TFT automatic persistence: cancelled navigation, discarded canvas, reopen 
     baseline[0] = await readFile(path.join(project, 'package.json'), 'utf8');
     baseline[1] = await readFile(path.join(project, 'package-lock.json'), 'utf8');
     await record('01-auto-saved-library-unsaved-canvas');
-    // A cancelled native file picker is a real post-confirmation cancellation.
+    // Folder selection precedes unsaved-change confirmation. Cancelling the
+    // picker must leave the original canvas dirty and must never ask to discard.
     await launched.app.evaluate(({ dialog }) => {
       const original = dialog.showOpenDialog;
       dialog.showOpenDialog = async (...args: any[]) => {
@@ -129,7 +130,11 @@ test('TFT automatic persistence: cancelled navigation, discarded canvas, reopen 
         return { canceled: true, filePaths: [] };
       };
     });
-    await action('project-open'); await skip();
+    await action('project-open');
+    await win.evaluate(() => (window as any).__libraryDisposalAction);
+    await expect(win.locator('app-unsave-dialog')).toHaveCount(0);
+    await expect(win.locator('app-header .project-box')).toHaveAttribute('data-unsaved', 'true');
+    await unchangedDisk();
     await expect.poll(async () => (await runtime()).project).toBe(project);
     expect((await status()).dirty).toBe(false); expect(installed()).toBe(true);
     expect((await runtime()).blocked).toBe(false); await record('02-picker-cancel-preserves-edits');
@@ -171,8 +176,8 @@ test('TFT automatic persistence: cancelled navigation, discarded canvas, reopen 
     expect(recoveries).toEqual([]);
 
     // A genuinely incomplete installed library must still quarantine the
-    // runtime and retain the unsaved recovery snapshot. Closing that already
-    // damaged editor must work without attempting another in-place rebuild.
+    // runtime and retain the unsaved recovery snapshot. After repairing the
+    // dependency, the normal close flow must restore the draft before discard.
     const blockFile = path.join(project, 'node_modules', tft, 'block.json');
     const originalBlocks = await readFile(blockFile, 'utf8');
     const savedAbi = await readFile(path.join(project, 'project.abi'), 'utf8');
@@ -193,6 +198,15 @@ test('TFT automatic persistence: cancelled navigation, discarded canvas, reopen 
     } finally { await writeFile(blockFile, originalBlocks); }
     expect((await readdir(temp)).filter(file => /^library-runtime-.*\.recovery\.json$/.test(file)).length).toBe(1);
     expect(errors).toEqual([]); await record('10-protected-canvas-retains-recovery');
+    await action('project-close');
+    await expect(win.locator('app-unsave-dialog')).toBeVisible();
+    expect((await runtime()).blocked).toBe(false);
+    expect(await win.evaluate(() => (window as any).blocklyWorkspace.getBlockById('tft-setup').getFieldValue('WIDTH'))).toBe('241');
+    await skip(); await win.evaluate(() => (window as any).__libraryDisposalAction);
+    expect((await runtime()).mounted).toBe(false);
+    expect(await readFile(path.join(project, 'project.abi'), 'utf8')).toBe(savedAbi);
+    expect(errors).toEqual([]);
+    await record('11-repaired-draft-discarded');
   } finally {
     await writeFile(info.outputPath('evidence.json'), JSON.stringify({ root, project, target, errors, snapshots }, null, 2));
     await launched.close();

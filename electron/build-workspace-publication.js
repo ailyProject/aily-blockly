@@ -29,7 +29,9 @@ function runExecutionWorker(request, signal) {
       else reject(Object.assign(new Error(value.error), { code: value.code }));
     });
     worker.on('error', reject);
-    worker.once('exit', code => { if (!settled) reject(new Error(`Build execution worker exited before its receipt (${code}).`)); });
+    // The process can exit while its final IPC message is still in transit.
+    // Only close confirms that the parent's IPC channel has drained.
+    worker.once('close', code => { if (!settled) reject(new Error(`Build execution worker exited before its receipt (${code}).`)); });
     // An unserializable request must not leave an idle worker waiting for IPC.
     try { worker.send(request, error => { if (error) { worker.kill(); reject(error); } }); }
     catch (error) { worker.kill(); reject(error); }

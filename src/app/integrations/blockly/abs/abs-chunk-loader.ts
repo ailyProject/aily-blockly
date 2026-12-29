@@ -2,6 +2,8 @@ import * as Blockly from 'blockly';
 import { createBrowserFrameBudget } from '@shared/public-api';
 import { withNativeStateLoading } from '../../../editors/blockly-editor/services/blockly-native-state-loading';
 import { releaseChunkedBlocklyRender } from '../../../editors/blockly-editor/utils/blockly-chunk-render';
+import { BlocklyLoadConnections } from '../../../editors/blockly-editor/utils/blockly-load-connections';
+import { BlocklyViewportRows } from '../../../editors/blockly-editor/utils/blockly-viewport-rows';
 import { withNativeFragmentRenders } from '../../../editors/blockly-editor/utils/blockly-native-render-batch';
 
 type BlockState = Blockly.serialization.blocks.State;
@@ -84,6 +86,8 @@ export async function loadAbsWorkspaceInChunks(
   assertCurrent: () => void = () => undefined,
   fieldOrder?: (block: Blockly.Block) => readonly string[] | undefined,
   withFragment: <T>(load: () => T) => T = load => load(),
+  lazyViews = false,
+  singleField?: (type: string) => void,
 ): Promise<{ blockCount: number; batchCount: number }> {
   // appendInternal is exported by the bundled Blockly runtime. It preserves
   // parent-before-field loading and queues rendering instead of forcing it.
@@ -119,8 +123,12 @@ export async function loadAbsWorkspaceInChunks(
   const placeholder = canvas?.parentNode ? document.createComment('blockly-loading') : null;
   if (placeholder) canvas!.replaceWith(placeholder);
   const budget = createBrowserFrameBudget({ budgetMs: 16 });
+  let rows: BlocklyViewportRows | undefined;
+  let connections: BlocklyLoadConnections | undefined;
   let complete = false;
   try {
+    if (lazyViews && placeholder && beginBatch) rows = BlocklyViewportRows.create(workspace);
+    if (rows && !Blockly.Events.isEnabled()) connections = new BlocklyLoadConnections();
     Blockly.serialization.workspaces.load({
       ...abi,
       blocks: { ...abi['blocks'], blocks: [] },
@@ -149,10 +157,12 @@ export async function loadAbsWorkspaceInChunks(
         const group = Blockly.Events.getGroup(), recordUndo = Blockly.Events.getRecordUndo();
         const fragmentStarted = performance.now();
         try {
-          withFragment(() => withNativeFragmentRenders(workspace, () => withNativeStateLoading(Blockly, workspace, fragment.state, () => Blockly.serialization.blocks.appendInternal(fragment.state, workspace, {
-            parentConnection: parentConnection || undefined,
-            recordUndo: false,
-          }), fieldOrder)));
+          const append = () => Blockly.serialization.blocks.appendInternal(fragment.state, workspace, {
+            parentConnection: parentConnection || undefined, recordUndo: false,
+          });
+          const root = withFragment(() => withNativeFragmentRenders(workspace, () =>
+            withNativeStateLoading(Blockly, workspace, fragment.state, append, fieldOrder, rows ? singleField : undefined), rows));
+          connections?.afterAppend(root);
         } finally {
           // Native appendInternal restores these only on success. A rejected
           // library field/type must not change the next project's undo policy.
@@ -177,15 +187,25 @@ export async function loadAbsWorkspaceInChunks(
     assertCurrent();
     complete = true;
   } finally {
-    if (placeholder) placeholder.replaceWith(canvas!);
-    const blocks = complete && beginBatch && canvas?.isConnected ? workspace.getAllBlocks(false) : [];
-    if (blocks.length >= 1000) {
-      await releaseChunkedBlocklyRender(workspace, blocks, release, async () => {
-        await budget.checkpoint('abs.native-draw');
-        assertCurrent();
-      });
-    } else {
-      release();
+    // The sliced draw mounts its CSS samples before releasing the native
+    // queue. Restore both even if collecting the block list fails first.
+    let released = false;
+    const finish = () => {
+      if (released) return;
+      released = true;
+      try { placeholder?.replaceWith(canvas!); }
+      finally { try { release(); } finally { connections?.finish(); } }
+    };
+    try {
+      const blocks = complete && beginBatch && placeholder?.isConnected ? workspace.getAllBlocks(false) : [];
+      if (blocks.length >= 1000) {
+        await releaseChunkedBlocklyRender(workspace, blocks, finish, async () => {
+          await budget.checkpoint('abs.native-draw');
+          assertCurrent();
+        }, placeholder!, rows);
+      }
+    } finally {
+      try { rows?.restoreAll(); } finally { finish(); }
     }
   }
   assertCurrent();

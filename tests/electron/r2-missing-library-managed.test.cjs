@@ -203,7 +203,18 @@ test('abort reaches actual Main before mutate admission and the same env1 can ne
   assert.ok(cancelled && mutation); assert.equal(cancelled.request.requestId, mutation.request.requestId);
   assert.ok(f.calls.indexOf(cancelled) < f.calls.indexOf(mutation));
   assert.deepEqual(f.checkpoints, []); assert.equal(fs.existsSync(path.join(f.root, 'node_modules')), false);
-  assert.equal(f.manager.environment.find(f.root, mutation.request.requestId), null);
+  // A durable refusal prevents a late delivery from re-admitting the same
+  // request, even after the in-memory cancellation is gone.
+  const restarted = new LibraryDependencySessions(new LibraryDependencies({
+    run: () => assert.fail('The cancelled dependency worker must not start'),
+  }));
+  const { environment } = await restarted.run('observeEnvironment', f.root, { requestId: mutation.request.requestId });
+  assert.equal(environment.status, 'not-started');
+  assert.equal(environment.code, 'LIBRARY_OPERATION_CANCELLED');
+  assert.equal(environment.current, false);
+  assert.equal(environment.admission.operation, 'mutate');
+  assert.deepEqual((await restarted.run('mutate', f.root, mutation.request)).environment, environment);
+  assert.equal(fs.existsSync(path.join(f.root, 'node_modules')), false);
   for (const [file, bytes] of f.programs) assert.ok(fs.readFileSync(path.join(f.root, file)).equals(bytes));
 });
 

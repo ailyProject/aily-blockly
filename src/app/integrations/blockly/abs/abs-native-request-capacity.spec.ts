@@ -1,3 +1,4 @@
+import { failedCurrentPreparation } from './testing/failed-current-preparation';
 import { assertSynchronousNativeCandidate } from '../../../editors/blockly-editor/services/blockly-native-candidate-policy';
 import { NATIVE_CANDIDATE_LIMITS } from '../../../editors/blockly-editor/services/blockly-native-budget';
 import { assertNativeRequestCapacity, nativeRequestPayload } from '../../../editors/blockly-editor/services/blockly-native-request-capacity';
@@ -6,7 +7,6 @@ import type { NativeCandidateRequest } from '../../../editors/blockly-editor/ser
 import { cloneNativeCandidateRequest, encodeNativeCandidateRequest, decodeNativeCandidateRequest } from '../../../editors/blockly-editor/services/blockly-native-transfer';
 import { restoreAbsFailure, serializeAbsFailure } from './abs-diagnostics';
 import { canRediscoverNativeBindings } from './abs-native-reconciliation';
-import { AbsGenerationToolsService } from './abs-generation-tools.service';
 
 describe('native request capacity accounting', () => {
   const limit = NATIVE_CANDIDATE_LIMITS.requestCharacters;
@@ -139,10 +139,7 @@ describe('native request capacity accounting', () => {
 
   it('preserves the numeric profile through the real ABS tool failure boundary', async () => {
     const input = oversizedRuntime();
-    const sync = { exportGeneration: async () => assertNativeRequestCapacity(input) };
-    const result: any = await new AbsGenerationToolsService(sync as any).execute('abs_projection', {
-      version: 2, requestId: 'native-payload-diagnostic-request', expectedAbiHash: 'sha256:' + 'a'.repeat(64),
-    });
+    const result = await failedCurrentPreparation('native-payload-diagnostic-request', async () => assertNativeRequestCapacity(input));
     expect(result.ok).toBeFalse(); expect(result.code).toBe('ABS_LIMIT'); expect(result.receipt).toBeUndefined();
     expect(result.diagnostic.requestPayload.replay.context).toBeGreaterThan(limit);
     expect(result.recovery).toContain('Host runtime replay');

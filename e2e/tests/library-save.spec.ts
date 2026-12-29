@@ -10,7 +10,7 @@ const platform = process.env['AILY_E2E_PLATFORM_SEED'];
 const { runDependencyWorker } = require('../../electron/library-dependencies');
 const packageName = (name: string) => `@aily-project/lib-save-${name}`;
 
-test('automatic library save and archive extraction preserve canvas edits across refreshes', async ({}, info) => {
+async function openLibraryFixture() {
   test.skip(!libraries || !platform, 'Set library source and installed platform roots.');
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'aily-library-e2e-')));
   const project = path.join(root, 'project');
@@ -41,6 +41,11 @@ test('automatic library save and archive extraction preserve canvas edits across
   const launched = await launchAilyElectron({environment:{AILY_E2E_TOOLCHAIN_SEED:process.env['AILY_E2E_TOOLCHAIN_SEED'] || platform!,AILY_E2E_TOOLCHAIN_PROJECT:project},config:{lang:'zh_CN',blocklyOnboardingCompleted:true,blockly:{autoSave:false,minimap:false}}});
   const win = await getMainWindow(launched.app);
   await win.addLocatorHandler(win.locator('app-login .login-close'), async button => { await button.click(); });
+  return { root, project, win, launched };
+}
+
+test('automatic library save and archive extraction preserve canvas edits across refreshes', async ({}, info) => {
+  const { root, project, win, launched } = await openLibraryFixture();
   const errors: string[] = [];
   win.on('pageerror', e => errors.push(e.message));
   const snapshots: any[] = [];
@@ -97,6 +102,13 @@ test('automatic library save and archive extraction preserve canvas edits across
     await expectDirtyTitle(canvasDirty);
     expect((await status()).dirty).toBe(false);
   };
+  const confirmLibraryHistory = async (name: string, action: '撤销' | '重做') => {
+    const modal = win.locator('.ant-modal-content').filter({ hasText: `${action}库变更` });
+    await expect(modal).toContainText(packageName(name));
+    await modal.getByText(`恢复依赖并${action}`, { exact: true }).click();
+    await expect(modal).toBeHidden({ timeout: 45_000 });
+    await libraryIdle();
+  };
   const removeFromToolbox = async (name: string) => {
     if (await win.locator('app-lib-manager').count()) await win.locator('app-lib-manager .header .btn').click();
     await win.locator('app-blockly-toolbox-pane .toolbox-item').filter({hasText:`Save test ${name}`}).click({button:'right'});
@@ -115,12 +127,12 @@ test('automatic library save and archive extraction preserve canvas edits across
     await win.evaluate(() => (window as any).blocklyWorkspace.getBlockById('global').moveBy(40, 0));
     await expectDirtyTitle(true);
     for (const name of ['c','d']) {
-      await change(name,'install',false);
+      await change(name,'install',true);
       expect(existsSync(path.join(project,'node_modules',packageName(name),'src/Save.h'))).toBe(true);
       const disk=JSON.parse(await manifest());
       expect(disk.dependencies[packageName(name)]).toBeTruthy();
       expect(JSON.parse(await readFile(path.join(project,'package-lock.json'),'utf8')).packages[''].dependencies).toEqual(disk.dependencies);
-      expect(await readFile(path.join(project,'project.abi'),'utf8')).not.toBe(baselineAbi);
+      expect(await readFile(path.join(project,'project.abi'),'utf8')).toBe(baselineAbi);
       await record(`auto-install-${name}-canvas-retained`);
     }
     // Native Ctrl+Z restores one library transaction, retaining edits made before installation.
@@ -128,16 +140,24 @@ test('automatic library save and archive extraction preserve canvas edits across
     if(await win.locator('app-lib-manager').count())await win.locator('app-lib-manager .header .btn').click();
     await win.locator('blockly-main .blocklySvg').first().click({position:{x:500,y:400}});
     await win.keyboard.press(process.platform==='darwin'?'Meta+z':'Control+z');
+    await confirmLibraryHistory('d', '撤销');
     await expect.poll(() => installed()).toEqual(['c']);
     await expect.poll(async () => (await runtime()).libraries.includes(packageName('d'))).toBe(false);
     await libraryIdle();
     expect((await runtime()).blocks).toEqual(beforeUndo.blocks);
-    await expectDirtyTitle(false);
+    await expectDirtyTitle(true);
+    expect(await readFile(path.join(project,'project.abi'),'utf8')).toBe(baselineAbi);
     await win.keyboard.press(process.platform==='darwin'?'Meta+Shift+z':'Control+Shift+z');
+    await confirmLibraryHistory('d', '重做');
     await expect.poll(() => installed()).toEqual(['c','d']);
     await expect.poll(async () => (await runtime()).libraries.includes(packageName('d'))).toBe(true);
     await libraryIdle();
+    await expectDirtyTitle(true);
+    expect((await runtime()).blocks).toEqual(beforeUndo.blocks);
+    expect(await readFile(path.join(project,'project.abi'),'utf8')).toBe(baselineAbi);
+    await saveProject();
     await expectDirtyTitle(false);
+    expect(await readFile(path.join(project,'project.abi'),'utf8')).not.toBe(baselineAbi);
     // Removing a library is a native undo step too. Undo it before undoing a
     // deleted block from that library, so Blockly can recreate its definition.
     await win.evaluate(() => {
@@ -150,7 +170,8 @@ test('automatic library save and archive extraction preserve canvas edits across
     await recordUndo('before-remove-d');
     await change('d','remove');
     await recordUndo('after-remove-d');
-    await win.evaluate(() => (window as any).blocklyWorkspace.undo(false));
+    await win.evaluate(() => { (window as any).blocklyWorkspace.undo(false); });
+    await confirmLibraryHistory('d', '撤销');
     await expect.poll(() => installed()).toEqual(['c','d']);
     await expect.poll(async () => (await runtime()).libraries.includes(packageName('d'))).toBe(true);
     await libraryIdle();
@@ -208,6 +229,10 @@ test('automatic library save and archive extraction preserve canvas edits across
       await ready();
       const report = JSON.parse(await readFile(agentReport,'utf8'));
       expect(report.error).toBeUndefined();
+      expect(report.result).toMatchObject({
+        ok: true, filesRemoved: true, dependencyRemoved: true, removalVerified: true,
+        modules: [{ name: packageName('c'), declared: false, exists: false, shared: false, localSourcePresent: true }],
+      });
       expect(report.undo.dependencies[packageName('c')]).toBeTruthy();
       expect(report.redo.dependencies[packageName('c')]).toBeUndefined();
       for(const state of ['undo','redo','installUndo','installRedo'])expect(report[state].abi.pages[0].content).toEqual(userCanvas);
@@ -217,11 +242,124 @@ test('automatic library save and archive extraction preserve canvas edits across
       expect(installed()).toEqual(['b','d']);
       await expectDirtyTitle(false);
       await record('agent-remove-undo-redo-preserves-user-edit');
+      await win.reload(); await ready();
+      expect((await runtime()).blocks).toEqual(userCanvas);
+      expect((await runtime()).libraries).not.toContain(packageName('c'));
+      expect(installed()).toEqual(['b','d']);
+      expect(existsSync(path.join(project, 'local-libraries/c/generator.js'))).toBe(true);
+      await record('agent-cold-reload-retains-source-without-removed-library');
     }
     expect(errors.filter(e=>/library|generator|circular dependency/i.test(e))).toEqual([]);
   } finally {
     await writeFile(info.outputPath('evidence.json'),JSON.stringify({root,project,snapshots,errors,body:await win.locator('body').innerText()},null,2));
     await win.screenshot({path:info.outputPath('final.png')}).catch(()=>{});
+    await launched.close();
+  }
+});
+
+test('local imports validate before copy and recover a failed generator without losing the canvas', async ({}, info) => {
+  const { root, project, win, launched } = await openLibraryFixture();
+  const external = path.join(root, 'selected'), name = packageName('candidate');
+  const copy = path.join(project, 'local-libraries', name);
+  const module = path.join(project, 'node_modules', name);
+  const readProject = (file: string) => readFile(path.join(project, file), 'utf8');
+  const state = () => win.evaluate(() => {
+    const w = window as any, main = w.ng.getComponent(document.querySelector('blockly-main'));
+    const service = main.blocklyService;
+    const generator = service.generatorRuntime.getActiveGenerator();
+    return {
+      canvas: w.Blockly.serialization.workspaces.save(w.blocklyWorkspace),
+      owner: service.blockTypeToLibMap.get('arduino_loop')?.name,
+      loop: generator?.forBlock.arduino_loop?.toString(),
+      loaded: service.getLibraryRuntimeSnapshot().loadedLibraries,
+      recovery: main.projectService.hasBlocklyRuntimeRecovery(),
+    };
+  });
+  const records: unknown[] = [];
+  try {
+    await openBlocklyProject(win, project);
+    await expect.poll(async () => (await readAilyHostOperation(launched.app, 'project_load_status', project)).ready).toBe(true);
+    await win.evaluate(() => (window as any).blocklyWorkspace.getBlockById('global').moveBy(42, 0));
+    const title = win.locator('app-header .project-box');
+    await expect(title).toHaveAttribute('data-unsaved', 'true');
+    const before = await state(), abi = await readProject('project.abi'), manifest = await readProject('package.json');
+    const lock = await readProject('package-lock.json');
+    expect(before.loop).toBeTruthy();
+    expect(before.owner).toBeTruthy();
+    await mkdir(external);
+    const put = (file: string, text: string) => writeFile(path.join(external, file), text);
+    await put('package.json', JSON.stringify({ name, version: '1.0.0', nickname: 'Local candidate' }));
+    const block = JSON.stringify([{ type: 'local_candidate', message0: 'Local candidate', colour: 160 }]);
+    const generator = "Arduino.forBlock['local_candidate'] = function() { return ''; };";
+    await put('block.json', block);
+    await put('generator.js', generator);
+    // Only the native directory selection is supplied by the fixture.
+    await launched.app.evaluate(({ dialog }, folder) => {
+      dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [folder] });
+    }, external);
+    const select = async (scenario: string) => {
+      if (!await win.locator('app-lib-manager').count()) await win.locator('.toolbox-footer__button').click();
+      const result = await win.evaluate(async () => {
+        const w = window as any, manager = w.ng.getComponent(document.querySelector('app-lib-manager'));
+        const notices = manager.operationFailures, report = notices.report;
+        let failure: { stage: string; code?: string; message?: string } | null = null;
+        notices.report = function (value: any) {
+          failure = { stage: value.stage, code: value.error?.code, message: value.error?.message };
+          report.call(this, value);
+        };
+        try { await manager.importLib(); } finally { notices.report = report; }
+        return failure;
+      });
+      records.push({ scenario, result, copied: existsSync(copy), installed: existsSync(module) });
+      return result as { stage: string; code?: string; message?: string } | null;
+    };
+    const invalid = async (scenario: string) => {
+      expect(await select(scenario)).toMatchObject({ stage: 'library-validation' });
+      expect(existsSync(copy)).toBe(false); expect(existsSync(module)).toBe(false);
+      expect(await state()).toEqual(before);
+      expect(await readProject('package.json')).toBe(manifest);
+      expect(await readProject('package-lock.json')).toBe(lock);
+    };
+    await invalid('missing-toolbox');
+    await put('toolbox.json', 'null');
+    await invalid('null-toolbox');
+    await put('toolbox.json', JSON.stringify({ kind: 'category', name: 'Candidate', contents: [{kind:'block', type:'local_candidate'}] }));
+    await put('generator.js', 'function () {');
+    await invalid('syntax');
+    await put('generator.js', "Arduino.forBlock['arduino_loop'] = function() { return 'replaced'; };");
+    await invalid('generator-owner');
+    await put('generator.js', generator);
+    await put('block.json', block.replace('local_candidate', 'arduino_loop'));
+    await invalid('block-owner');
+    await put('block.json', block);
+    await put('generator.js', "throw new Error('controlled generator startup failure');");
+    const failure = await select('runtime');
+    expect(failure, JSON.stringify(records)).toMatchObject({ code: 'BLOCKLY_LIBRARY_IMPORT_REVERTED' });
+    expect((await state()).recovery).toBe(false);
+    expect((await state()).canvas).toEqual(before.canvas);
+    expect(JSON.parse(await readProject('package.json'))).toEqual(JSON.parse(manifest));
+    expect(await readProject('package-lock.json')).toBe(lock);
+    expect(existsSync(module)).toBe(false);
+    expect(await readFile(path.join(external, 'generator.js'), 'utf8')).toContain('controlled generator startup failure');
+    await put('generator.js', generator);
+    expect(await select('corrected'), JSON.stringify(records)).toBeNull();
+    expect((await state()).loaded).toContain(name);
+    expect((await state()).loop).toBe(before.loop);
+    expect((await state()).owner).toBe(before.owner);
+    expect((await state()).canvas).toEqual(before.canvas);
+    await expect(title).toHaveAttribute('data-unsaved', 'true');
+    expect(await readProject('project.abi')).toBe(abi);
+    await win.screenshot({ path: info.outputPath('corrected.png') });
+    const saved = await win.evaluate(async () => (window as any).ng.getComponent(document.querySelector('app-header')).projectService.save());
+    expect(saved.success).toBe(true);
+    await win.reload();
+    await expect.poll(async () => (await readAilyHostOperation(launched.app, 'project_load_status', project)).ready).toBe(true);
+    expect((await state()).loop).toBe(before.loop);
+    expect((await state()).owner).toBe(before.owner);
+    expect((await state()).loaded).toContain(name);
+    expect((await state()).canvas).toEqual(before.canvas);
+  } finally {
+    await writeFile(info.outputPath('admission.json'), JSON.stringify(records, null, 2));
     await launched.close();
   }
 });

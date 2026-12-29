@@ -1,48 +1,10 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
-const { createProjectFileAccess, acquireProjectFileLock, projectFileGuard } = require('./project-file-access');
-const { childScriptPath } = require('./child-script-path');
-const { getProcessState } = require(childScriptPath('process-state.js'));
+const { createProjectFileAccess, acquireCopySourceLock, projectFileGuard } = require('./project-file-access');
 const { inspectProjectCopyBuild } = require('./project-copy-admission');
 
 const fail = (code, message) => Object.assign(new Error(message), { code });
-const sameFile = (a, b) => a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs;
-
-function readOwner(access) {
-  access.checkRoot(); access.checkDirectory(path.join(access.root, '.aily'));
-  const filename = path.join(access.root, '.aily/project-files.write.lock'), before = fs.lstatSync(filename);
-  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || before.size > 64 * 1024)
-    throw fail('PROJECT_RECOVERY_SOURCE_UNVERIFIED', 'The retained source-file owner record is unsafe.');
-  const bytes = access.readRegular(filename), after = fs.lstatSync(filename);
-  if (!bytes || !sameFile(before, after)) throw fail('PROJECT_RECOVERY_SOURCE_CHANGED', 'The source-file owner record changed while reading.');
-  let owner;
-  try { owner = JSON.parse(bytes.toString('utf8')); }
-  catch { throw fail('PROJECT_RECOVERY_SOURCE_UNVERIFIED', 'The retained source-file owner record is incomplete.'); }
-  if (!owner || typeof owner !== 'object' || Array.isArray(owner)
-    || Object.keys(owner).some(name => !['pid', 'token'].includes(name))
-    || !Number.isSafeInteger(owner.pid) || owner.pid < 1 || typeof owner.token !== 'string'
-    || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(owner.token))
-    throw fail('PROJECT_RECOVERY_SOURCE_UNVERIFIED', 'The retained source-file owner format is unsupported.');
-  return { bytes, identity: after, owner };
-}
-
-function retainedDeadOwner(access) {
-  let captured;
-  try { captured = readOwner(access); }
-  catch (error) { throw error.code ? error : fail('PROJECT_RECOVERY_SOURCE_UNVERIFIED', 'Source-file ownership could not be inspected safely.'); }
-  const state = getProcessState(captured.owner.pid);
-  if (state !== false) throw fail('PROJECT_RECOVERY_SOURCE_BUSY',
-    'The source-file writer is alive or unconfirmed. Its record was retained; no copy was started.');
-  return () => {
-    let actual;
-    try { actual = readOwner(access); }
-    catch { throw fail('PROJECT_RECOVERY_SOURCE_CHANGED', 'The retained source-file owner changed during the copy.'); }
-    if (!sameFile(captured.identity, actual.identity) || !captured.bytes.equals(actual.bytes)
-      || getProcessState(actual.owner.pid) !== false)
-      throw fail('PROJECT_RECOVERY_SOURCE_CHANGED', 'The exact exited source-file owner is no longer confirmed.');
-  };
-}
 
 function runCallback(callback, guard) {
   return new Promise((resolve, reject) => {
@@ -71,7 +33,7 @@ function runCallback(callback, guard) {
 }
 
 /** Copy-only coordination. No write/replace/release capability crosses to the
- * renderer. A conclusively exited legacy marker stays intact and continues to
+ * renderer. A conclusively exited writer marker stays intact and continues to
  * block source publications; only a stable read-only copy may use that scope. */
 async function withProjectCopySource(project, assertCurrent, callback) {
   let lock, active = true, callbackStarted = false, callbackCompleted = false, result;
@@ -82,17 +44,15 @@ async function withProjectCopySource(project, assertCurrent, callback) {
     context();
     const root = await fs.promises.realpath(project); context();
     const access = createProjectFileAccess(root, project);
-    let physical, mode = 'exclusive';
-    try { lock = await acquireProjectFileLock(access, context, 0); physical = lock.assertOwned; }
+    try { lock = await acquireCopySourceLock(access, context); }
     catch (error) {
-      // This fallback is restricted to acquisition itself. Callback errors can
-      // never be mistaken for a reason to replay publication without a lock.
       if (error.code !== 'PROJECT_FILE_BUSY') throw error;
-      physical = retainedDeadOwner(access); mode = 'retained-dead-owner';
+      throw fail('PROJECT_RECOVERY_SOURCE_BUSY', 'A writer is active or its exit is unconfirmed. No copy was started.');
     }
+    const mode = lock.retained ? 'retained-dead-owner' : 'exclusive';
     const guard = () => {
       if (!active) throw fail('PROJECT_RECOVERY_COPY_CLOSED', 'The source-copy read scope has ended.');
-      physical();
+      lock.assertOwned();
     };
     const check = () => { context(); guard(); };
     const build = () => {

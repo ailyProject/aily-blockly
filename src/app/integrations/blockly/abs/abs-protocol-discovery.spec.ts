@@ -25,7 +25,7 @@ describe('static original-project protocol discovery', () => {
       version: 1, generation: 2, absSchema: 2, legacyAbiWrites: false, workingCandidateVersion: 1, fullReplacementVersion: 1,
       workspaceMode: 'overlay-v1', supportedWorkspaceModes: ['overlay-v1', 'project-v1'] },
       capabilities: { workspace: { versions: [1], resources: {
-        'blockly.program': { formats: ['abs/2'], actions: ['read', 'check', 'commit', 'status', 'withdrawIfUnstarted'] },
+        'blockly.program': { checkMode: 'staged-v1', importMode: 'native-v1', splitDeletes: true, formats: ['abs/2'], actions: ['read', 'check', 'commit', 'status', 'withdrawIfUnstarted'] },
       } } },
     });
     expect(service.projectService.getBlocklyProjectLoadStatus).not.toHaveBeenCalled();

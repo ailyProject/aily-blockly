@@ -104,9 +104,10 @@ test('profiles real idle autosave and renderer responsiveness on a large project
       await win.bringToFront(); await win.waitForTimeout(1200);
       await cdp.send('Profiler.start');
       await win.evaluate(({ kind, round }) => {
-        const w = window as any, p = w.autosavePerf.current = { kind, round, calls: {}, tasks: [], frames: [], saveCalls: 0,
-          started: performance.now(), previous: performance.now(), done: false, active: true };
-        p.observer = new PerformanceObserver(list => p.tasks.push(...list.getEntries().map(e => ({ start: e.startTime, ms: e.duration }))));
+        const tasks: { start: number; ms: number }[] = [];
+        const observer = new PerformanceObserver(list => tasks.push(...list.getEntries().map(e => ({ start: e.startTime, ms: e.duration }))));
+        const w = window as any, p = w.autosavePerf.current = { kind, round, calls: {}, tasks, observer, frames: [] as number[], saveCalls: 0,
+          editedBlock: undefined as string | undefined, started: performance.now(), previous: performance.now(), done: false, active: true };
         p.observer.observe({ entryTypes: ['longtask'] });
         const frame = (now: number) => { p.frames.push(now - p.previous); p.previous = now; if (p.active) requestAnimationFrame(frame); };
         requestAnimationFrame(frame);
@@ -119,7 +120,7 @@ test('profiles real idle autosave and renderer responsiveness on a large project
       }, { kind, round });
       await win.waitForFunction(() => (window as any).autosavePerf.current.done, null, { timeout: 240_000 });
       await win.waitForTimeout(300);
-      const measured = await win.evaluate(() => {
+      const sample = await win.evaluate(() => {
         const p = (window as any).autosavePerf.current; p.active = false;
         p.tasks.push(...p.observer.takeRecords().map((e: any) => ({ start: e.startTime, ms: e.duration }))); p.observer.disconnect();
         const percentile = (xs: number[], q: number) => [...xs].sort((a, b) => a - b)[Math.min(xs.length - 1, Math.floor(xs.length * q))] || 0;
@@ -131,8 +132,9 @@ test('profiles real idle autosave and renderer responsiveness on a large project
       });
       const { profile } = await cdp.send('Profiler.stop');
       await writeFile(path.join(output, `${kind}-${round}.cpuprofile`), JSON.stringify(profile));
-      measured.fileBytes = Object.fromEntries(await Promise.all(['project.abi', 'project.abs', 'project.abs.map.json'].map(async name => [name, await stat(path.join(project, name)).then(s => s.size).catch(() => 0)])));
-      measured.abiSha256 = createHash('sha256').update(await readFile(path.join(project, 'project.abi'))).digest('hex');
+      const fileBytes = Object.fromEntries(await Promise.all(['project.abi', 'project.abs', 'project.abs.map.json'].map(async name => [name, await stat(path.join(project, name)).then(s => s.size).catch(() => 0)])));
+      const abiSha256 = createHash('sha256').update(await readFile(path.join(project, 'project.abi'))).digest('hex');
+      const measured = { ...sample, fileBytes, abiSha256 };
       report.rounds.push(measured); await persist();
       console.log('[autosave-perf]', JSON.stringify({ kind, round, blocks: report.initial.blocks,
         saveMs: measured.saveMs, maxFrameGapMs: measured.maxFrameGapMs, blockingMs: measured.blockingMs, result: measured.result }));

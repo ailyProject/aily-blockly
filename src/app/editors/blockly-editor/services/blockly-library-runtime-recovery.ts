@@ -24,6 +24,7 @@ export interface RuntimeRecoveryRecord {
   sourceFiles: ProjectRecoveryFiles;
   scope: readonly unknown[];
   options: BlocklyLibraryRuntimeRebuildOptions;
+  loadedBefore?: string[];
   restoreCheckpoint(): void;
   operation?: { id: string };
   grant?: BlocklyWorkspaceRecoveryGrant;

@@ -31,8 +31,14 @@ export function migrateLegacyBlockFieldValues<T>(source: T): {
   }
 
   const document = cloneProjectDataJson(source);
+  const changes = applyLegacyBlockFieldValues(collectProjectBlocks(document));
+  return changes.length ? { document, changes } : { document: source, changes };
+}
+
+/** Apply to a private normalization snapshot in document order. */
+export function applyLegacyBlockFieldValues(blocks: ReturnType<typeof collectProjectBlocks>): LegacyBlockFieldValueChange[] {
   const changes: LegacyBlockFieldValueChange[] = [];
-  for (const { state, jsonPointer } of collectProjectBlocks(document)) {
+  for (const { state, jsonPointer } of blocks) {
     const blockType = state['type'];
     const fields = state['fields'];
     if (typeof blockType !== 'string' || !fields || typeof fields !== 'object' || Array.isArray(fields)) continue;
@@ -68,5 +74,5 @@ export function migrateLegacyBlockFieldValues<T>(source: T): {
     }
   }
 
-  return changes.length ? { document, changes } : { document: source, changes };
+  return changes;
 }

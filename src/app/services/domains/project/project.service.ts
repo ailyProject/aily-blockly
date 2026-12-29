@@ -1,3 +1,4 @@
+import { BoardAuthPromptService } from './board-auth-prompt.service';
 import { ensureProjectPartitionFile } from './project-partitions';
 import { ensureAilyCloudIgnoreFile } from './aily-cloud-ignore-file';
 import { normalizeProjectOpenPath, findArduinoSketchEntry, prepareArduinoSketchProject, ensureCoderProjectFile, CODER_BOARD_REQUIRED_MESSAGE } from './coder/arduino-sketch';
@@ -44,6 +45,7 @@ import {
   isAilyCoreLibraryPackageName,
   isAilyLibraryPackageName,
   isAilyScopedPackageName,
+  createBrowserFrameBudget,
   requireProjectProgramPublication,
   type ProjectStorageAttachment,
 } from '@shared/public-api';
@@ -95,6 +97,12 @@ import {
   type CloudBoardProfile,
 } from '../../../utils/cloud-build-settings.utils';
 import { isUnsupportedCloudBuild } from '../../../utils/cloud-build-progress.utils';
+
+interface BuildBackendOperation {
+  local: boolean;
+  owners: number;
+  support?: { key: string; promise: Promise<{ supported: boolean; reason?: string }> };
+}
 
 interface ProjectPackageData {
   name: string;
@@ -236,6 +244,8 @@ export class ProjectService {
   readonly coderOperationsSubject = new BehaviorSubject<ReadonlyMap<string, CoderProjectOperation>>(new Map());
   readonly isCoderProjectContext = false;
   private readonly coderProjectContexts = new Map<string, ProjectService>();
+  // Shared by the host and the per-tab service contexts. Never persist an open directory's identity.
+  private coderDirectories = new Map<string, ProjectStorageAttachment>();
 
   private readonly libraryChanges = new Map<string, any>();
   readonly libraryChangesChanged = new Subject<void>();
@@ -320,7 +330,7 @@ export class ProjectService {
   private activeBlocklyLibraryRepair?: { projectPath: string };
   private libraryMutation?: {
     projectPath: string; token: string; before: unknown;
-    packages: string[]; removedPackages: string[];
+    packages: string[]; removedPackages: string[]; localImport?: boolean;
     edit: Awaited<ReturnType<NonNullable<ProjectApplicationPort['prepareBlocklyLibraryEdit']>>>;
     lease: ProjectLifecycleLease;
     timer?: ReturnType<typeof setTimeout>;
@@ -509,12 +519,24 @@ export class ProjectService {
           await window['libraryDependencies'].discard(mutation.projectPath, {reconcile:true,historyRestored:true}));
         await window['libraryDependencies'].prepare(mutation.projectPath);
       }
-      await this.ensureBlocklyLibraryRuntimeReady(mutation.projectPath, assertCurrent);
+      // For a local import, bind the exact post-install tree *before* executing
+      // library code. A subsequent external edit must cause a restore conflict.
+      const installed = mutation.localImport ? await window['libraryDependencies'].historyCommit(mutation.projectPath, { token }) : undefined;
+      assertCurrent();
+      try {
+        await this.ensureBlocklyLibraryRuntimeReady(mutation.projectPath, assertCurrent);
+      } catch (error) {
+        if (installed?.changed && (error as { code?: string })?.code === 'BLOCKLY_RUNTIME_RECOVERY_REQUIRED'
+          && this.hasBlocklyRuntimeRecovery(mutation.projectPath)) {
+          await this.revertFailedLibraryImport(mutation, error, assertCurrent);
+        }
+        throw error;
+      }
       assertCurrent();
       if (managedEnvironment) await readManagedLibraryEnvironment(mutation.projectPath, managedEnvironment, mutation, assertCurrent);
       const after = await this.application.captureBlocklyLibraryDocument!();
       assertCurrent();
-      const committed = await window['libraryDependencies'].historyCommit(mutation.projectPath, { token });
+      const committed = installed ?? await window['libraryDependencies'].historyCommit(mutation.projectPath, { token });
       assertCurrent();
       if (committed.changed) {
         const documents = { before: mutation.before, after };
@@ -522,12 +544,36 @@ export class ProjectService {
       }
       else this.discardLibraryMutationHistory(mutation.projectPath, token);
     } catch (error) {
-      // Keep the installed files and native recovery evidence; never hide a partial outcome.
+      // Do not change files in the generic failure path. The local import
+      // rollback above is conditional on the exact committed tree.
       if (this.libraryMutation === mutation) this.discardLibraryMutationHistory(mutation.projectPath, token);
       throw error;
     } finally {
       this.releaseLibraryMutation(mutation);
     }
+  }
+
+  private async revertFailedLibraryImport(mutation: NonNullable<ProjectService['libraryMutation']>, cause: unknown,
+    assertCurrent: () => void): Promise<never> {
+    const { projectPath, token } = mutation;
+    assertCurrent();
+    try {
+      // Main compares the whole dependency checkpoint, including lock files and
+      // links. Never remove a directory by name or replay an install on conflict.
+      const status = await window['libraryDependencies'].historyRestore(projectPath, { token, forward: false });
+      assertCurrent();
+      this.acceptLibraryStatus(projectPath, status);
+      const result = await this.recoverBlocklyRuntimeInPlace(projectPath, undefined, 'dependencies-restored');
+      assertCurrent();
+      if (!result.ready || this.hasBlocklyRuntimeRecovery(projectPath)) {
+        throw new Error(result.message || '原画布尚未通过恢复检查。');
+      }
+    } catch (error) {
+      throw Object.assign(new AggregateError([cause, error], '库导入失败，自动恢复未完成。请保留当前工程并检查恢复状态。'),
+        { code: 'BLOCKLY_RUNTIME_RECOVERY_REQUIRED', cause: error });
+    }
+    throw Object.assign(new Error(`库 ${mutation.packages.join('、')} 加载失败，已恢复原有依赖和画布。请检查库文件后重新导入。`),
+      { code: 'BLOCKLY_LIBRARY_IMPORT_REVERTED', cause });
   }
 
   private async restoreLibraryMutation(mutation: NonNullable<ProjectService['libraryMutation']>, forward: boolean,
@@ -657,6 +703,9 @@ export class ProjectService {
       return;
     }
     const { token } = await this.beginLibraryMutation(packages, undefined, action === 'remove' ? packages : []);
+    if (this.libraryMutation?.token === token && action === 'install' && localSources && Object.keys(localSources).length) {
+      this.libraryMutation.localImport = true;
+    }
     try {
       this.acceptLibraryStatus(projectPath, await window['libraryDependencies'].mutate(projectPath, { action, packages, options, localSources }));
       await this.finishLibraryMutation(token);
@@ -665,6 +714,7 @@ export class ProjectService {
 
   async saveLibraryChanges(projectPath = this.currentProjectPath): Promise<void> {
     if (!projectPath || !window['libraryDependencies']) return;
+    this.assertActiveProjectDirectory(projectPath);
     this.acceptLibraryStatus(projectPath, await window['libraryDependencies'].save(projectPath));
     this.libraryChangesChanged?.next();
   }
@@ -750,6 +800,7 @@ export class ProjectService {
     const context: ProjectService = Object.assign(Object.create(ProjectService.prototype), this);
     Object.assign(context, {
       isCoderProjectContext: true,
+      activeProjectDirectory: this.coderDirectories?.get(key),
       boardMenuSnapshots: undefined,
       disposeLibraryChanges: undefined,
       currentProjectPathSubject: new BehaviorSubject(path),
@@ -848,9 +899,15 @@ export class ProjectService {
     return this.coderWorkspaceSubject.value;
   }
 
-  private registerCoderProject(path: string, explicitlyAdded = false): void {
+  private appendCoderTab(path: string, attachment?: ProjectStorageAttachment): void {
+    const original = attachment ?? window['fs']?.captureProjectAttachment?.(path);
+    if (original) (this.coderDirectories ??= new Map()).set(this.normalizeProjectPath(path), original);
+    this.coderProjectsSubject.next([...this.coderProjects, this.coderProjectTab(path)]);
+  }
+
+  private registerCoderProject(path: string, explicitlyAdded = false, attachment?: ProjectStorageAttachment): void {
     if (!this.coderProjects.some(folder => this.isSameProjectPath(folder.path, path))) {
-      this.coderProjectsSubject.next([...this.coderProjects, this.coderProjectTab(path)]);
+      this.appendCoderTab(path, attachment);
       this.publishCoderProjects();
     }
     if (!this.isCoderProjectContext) this.associateCoderProject(path, explicitlyAdded);
@@ -869,12 +926,14 @@ export class ProjectService {
       }
       return;
     }
+    let attachment: ProjectStorageAttachment | undefined;
     if (window['projectLock']) {
       const result = await window['projectLock'].tryAcquire(path, { auxiliary: true });
       if (!result.ok) throw new Error(`工程已被其他窗口占用: ${path}`);
-      if (result.attachment) this.backfillProjectCloudIgnore(path, result.attachment);
+      attachment = result.attachment;
+      if (attachment) this.backfillProjectCloudIgnore(path, attachment);
     }
-    this.registerCoderProject(path, true);
+    this.registerCoderProject(path, true, attachment);
     await this.restoreCoderWorkspaceTabs(path);
   }
 
@@ -1134,12 +1193,14 @@ export class ProjectService {
       if (this.isSameProjectPath(project.path, projectPath)) continue;
       if (this.coderProjects.some(open => this.isSameProjectPath(open.path, project.path))) continue;
       if (!window['fs'].isDirectory(project.path) || this.getProjectMode(project.path) !== 'coder') continue;
+      let attachment: ProjectStorageAttachment | undefined;
       if (window['projectLock']) {
         const lock = await window['projectLock'].tryAcquire(project.path, { auxiliary: true });
         if (!lock.ok) continue;
-        if (lock.attachment) this.backfillProjectCloudIgnore(project.path, lock.attachment);
+        attachment = lock.attachment;
+        if (attachment) this.backfillProjectCloudIgnore(project.path, attachment);
       }
-      this.coderProjectsSubject.next([...this.coderProjects, this.coderProjectTab(project.path)]);
+      this.appendCoderTab(project.path, attachment);
     }
     this.publishCoderProjects();
   }
@@ -1158,6 +1219,7 @@ export class ProjectService {
       await window['projectLock']?.release(folder.path);
       this.coderProjectsSubject.next(this.coderProjects.filter(item => item !== folder));
       this.coderProjectContexts.delete(this.normalizeProjectPath(path));
+      this.coderDirectories?.delete(this.normalizeProjectPath(path));
       this.publishCoderProjects();
       if (group) this.detachCoderProjectFromWorkspace(group, folder.path);
       else this.publishCoderWorkspaceContext();
@@ -1222,7 +1284,8 @@ export class ProjectService {
       this.boardSwitchNotice = undefined;
     }
     if (path && this.getProjectMode(path) === 'coder') {
-      this.registerCoderProject(path);
+      this.registerCoderProject(path, false, attachment);
+      this.activeProjectDirectory = this.coderDirectories?.get(this.normalizeProjectPath(path)) ?? attachment;
     }
     if (this.recoveredCreateSession && !this.isSameProjectPath(path, this.recoveredCreateSession.project)) {
       this.recoveredCreateSession = undefined;
@@ -1510,7 +1573,9 @@ export class ProjectService {
   }
 
   assertActiveProjectDirectory(path = this.currentProjectPath): void {
-    if (path === this.currentProjectPath) this.assertProjectDirectory(path, this.activeProjectDirectory);
+    const directory = this.coderDirectories?.get(this.normalizeProjectPath(path))
+      ?? (path === this.currentProjectPath ? this.activeProjectDirectory : undefined);
+    this.assertProjectDirectory(path, directory);
   }
 
   assertProjectDependencySession(session: ProjectDependencySession): void {
@@ -2114,7 +2179,9 @@ export class ProjectService {
     };
     check();
     // Bind one independent store to this path. Never reselect the global runtime after await.
-    const result = await normalizeProjectDataDocument({ projectPath, document, originalContent, materialize: true },
+    const budget = createBrowserFrameBudget({ budgetMs: 16 });
+    const result = await normalizeProjectDataDocument({ projectPath, document, originalContent, materialize: true,
+      checkpoint: () => budget.checkpoint('project.open.normalize') },
       this.createProjectDataStore(projectPath), check);
     this.reportProjectDataNormalization(projectPath, result);
     const repair = this.independentRepairNormalization;
@@ -2566,7 +2633,7 @@ export class ProjectService {
     return !!projectPath && this.application?.hasBlocklyRuntimeRecovery?.(projectPath) === true;
   }
 
-  async recoverBlocklyRuntimeInPlace(projectPath = this.currentProjectPath, signal?: AbortSignal): Promise<{
+  async recoverBlocklyRuntimeInPlace(projectPath = this.currentProjectPath, signal?: AbortSignal, restoration?: 'dependencies-restored'): Promise<{
     ready: boolean; cancelled?: boolean; code?: string; message?: string;
   }> {
     const unchanged = this.captureCurrentProjectGuard();
@@ -2576,7 +2643,7 @@ export class ProjectService {
     }
     if (!this.hasBlocklyRuntimeRecovery(projectPath)) return { ready: this.getBlocklyProjectLoadStatus(projectPath).ready };
     const acknowledge = await this.captureBlocklyRuntimeRecoveryAcknowledgement(projectPath);
-    const result = await this.application.recoverBlocklyRuntimeInPlace?.(projectPath, signal)
+    const result = await this.application.recoverBlocklyRuntimeInPlace?.(projectPath, signal, restoration)
       ?? { ready: false, code: 'PROJECT_RECOVERY_HOST_UNAVAILABLE', message: 'The host cannot restore this retained runtime.' };
     if (signal?.aborted) return { ready: false, cancelled: true, code: 'PROJECT_RECOVERY_CANCELLED' };
     if (!unchanged()) return { ready: false, code: 'PROJECT_RECOVERY_CONTEXT_STALE' };
@@ -2765,6 +2832,7 @@ export class ProjectService {
       if (startup) return false;
       const reload = activationReason === 'reload' || activationReason === 'chat-tool-reload';
       const retained = this.coderProjects.some(project => this.isSameProjectPath(project.path, projectPath));
+      if (retained) this.assertActiveProjectDirectory(projectPath);
       if (reload && retained) {
         if (this.getCoderOperation(projectPath)) throw new Error('工程正在编译或上传，请等待完成后重新加载');
         if (activationReason !== 'chat-tool-reload' && options.saveBeforeReload !== false) {
@@ -2806,7 +2874,8 @@ export class ProjectService {
         options.assertCopyCurrent?.();
         const activeView = view ? await view.tryAcquire(projectPath) : undefined;
         if (activeView && !activeView.ok) throw projectViewOpenError(projectPath, activeView);
-        attachment = activeView?.attachment;
+        attachment = activeView?.attachment ?? pending?.attachment;
+        if (retained) this.assertActiveProjectDirectory(projectPath);
         selected = true;
         if (leavingBlockly) await this.releaseProjectViewLock(previousProjectPath, previousReservation);
       } finally {
@@ -2817,7 +2886,7 @@ export class ProjectService {
       }
       options.assertCopyCurrent?.();
       if (!retained) {
-        this.registerCoderProject(projectPath);
+        this.registerCoderProject(projectPath, false, attachment);
         await this.restoreCoderWorkspaceTabs(projectPath);
       }
       options.assertCopyCurrent?.();
@@ -2827,7 +2896,7 @@ export class ProjectService {
       if (session && (!retained || reload)) onPreparation?.(session);
       const context = this.getCoderProjectContext(projectPath);
       creation?.markActivated();
-      this.currentProjectPath = projectPath;
+      this.setActiveProjectPath(projectPath, attachment);
       this.publishCoderProjectContext(context);
       void window['ipcRenderer']?.invoke?.('logger-set-project-path', projectPath).catch(() => undefined);
       this.electronService.setTitle(`${this.configService.getApplicationName()} - ${context.currentPackageData.name}`);
@@ -3356,6 +3425,8 @@ export class ProjectService {
     let outcome: Partial<ProjectSaveOutcome> = {};
     let stage = 'prepare-save';
     let coderSave: ProjectSaveDispatchResult['coderSave'];
+    const resolveAttachment = this.getProjectMode(path) === 'coder'
+      ? this.operationFailures?.captureProjectResolution?.('project_save', 'project-attachment', path) : undefined;
     try {
       this.assertActiveProjectDirectory(path);
       if (await this.prepareResolvedLibraryChangesForSave(path) && this.getProjectMode(path) !== 'coder') await this.ensureBlocklyLibraryRuntimeReady(path);
@@ -3378,6 +3449,7 @@ export class ProjectService {
           if (!background) this.stateSubject.next('saved');
         }
       }
+      if (result.partial !== true) resolveAttachment?.();
       return { ...outcome, success: true, path };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -3946,6 +4018,33 @@ export class ProjectService {
       const pendingLibraries = this.hasCachedLibraryChanges(source) ? JSON.parse(manifest) : null;
       const diskManifest = window['fs'].readFileSync(window['path'].join(source, 'package.json'), 'utf8');
       snapshot = await this.application.prepareProjectCopy(source);
+      // Validate the same editor snapshot we will publish. Never write a raw dirty
+      // manifest (including the original cloud identity) over the independent copy.
+      let packageJson: Record<string, unknown>;
+      try { packageJson = JSON.parse(snapshot.coderManifestText ?? manifest); }
+      catch { throw new Error('项目 package.json 不是有效的 JSON，请修正后再另存为。'); }
+      if (!packageJson || typeof packageJson !== 'object' || Array.isArray(packageJson)
+        || (packageJson['type'] !== undefined && packageJson['type'] !== 'coder')) {
+        throw new Error('项目 package.json 必须是 Coder 工程的配置对象。');
+      }
+      const dependencyFields = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'];
+      if (pendingLibraries) for (const field of [...dependencyFields, 'ailyLocalLibrarySources']) {
+        if (pendingLibraries[field] === undefined) delete packageJson[field];
+        else packageJson[field] = pendingLibraries[field];
+      }
+      for (const field of dependencyFields) {
+        const deps = packageJson[field];
+        if (deps !== undefined && (!deps || typeof deps !== 'object' || Array.isArray(deps)
+          || Object.entries(deps).some(([key, spec]) => !key.trim() || typeof spec !== 'string'))) {
+          throw new Error(`项目 package.json 中的 ${field} 必须是依赖名称与版本字符串的映射。`);
+        }
+      }
+      const name = window['path'].basename(target);
+      delete packageJson['cloudId'];
+      packageJson['name'] = deriveProjectPackageName(name);
+      if (!packageJson['name']) throw new Error('请选择有效的项目文件夹名称。');
+      packageJson['nickname'] = name;
+      if (Object.hasOwn(packageJson, 'path')) packageJson['path'] = target;
       const assertSnapshot = async () => {
         assertSource();
         await snapshot!.assertCurrent();
@@ -3963,28 +4062,10 @@ export class ProjectService {
         await assertSnapshot();
         window['fs'].copyProjectDirectory(source, target, true);
         ensureCoderProjectFile(target);
-        const packageJson = JSON.parse(manifest);
-        const name = window['path'].basename(target);
-        delete packageJson.cloudId;
-        packageJson.name = deriveProjectPackageName(name);
-        packageJson.nickname = name;
-        if (Object.hasOwn(packageJson, 'path')) packageJson.path = target;
         window['fs'].writeFileSync(window['path'].join(target, 'package.json'), JSON.stringify(packageJson, null, 2));
-        snapshotWriteStarted = true;
         this.clearPriorCoderWorkspaceMembership(target);
+        snapshotWriteStarted = true;
         await snapshot.write(target);
-        // The editor may include a dirty package buffer; preserve its content,
-        // overlay pending managed dependencies, and always retain B's identity.
-        const copiedManifest = JSON.parse(window['fs'].readFileSync(window['path'].join(target, 'package.json'), 'utf8'));
-        if (pendingLibraries) for (const field of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies', 'ailyLocalLibrarySources']) {
-          if (pendingLibraries[field] === undefined) delete copiedManifest[field];
-          else copiedManifest[field] = pendingLibraries[field];
-        }
-        delete copiedManifest.cloudId;
-        copiedManifest.name = deriveProjectPackageName(name);
-        copiedManifest.nickname = name;
-        if (Object.hasOwn(copiedManifest, 'path')) copiedManifest.path = target;
-        window['fs'].writeFileSync(window['path'].join(target, 'package.json'), JSON.stringify(copiedManifest, null, 2));
         await assertSnapshot();
       } catch (error) {
         if (snapshotWriteStarted) {
@@ -4226,6 +4307,7 @@ export class ProjectService {
     this.coderProjectsSubject.next([]);
     this.coderWorkspaceSubject.next(null);
     this.coderProjectContexts.clear();
+    this.coderDirectories?.clear();
     this.publishCoderProjects();
     this.closedRestartSession = closedRestartSession;
     this.currentProjectPath = '';
@@ -4909,7 +4991,7 @@ export class ProjectService {
   }
 
   private boardCompileBackends?: Map<string, { settingsKey: string; boardModule: string; boardVersion: string; cloud: boolean }>;
-  private localBuildOperations?: Map<ProjectDependencySession, { local: boolean; owners: number }>;
+  private localBuildOperations?: Map<ProjectDependencySession, BuildBackendOperation>;
 
   /** 编译和它的外层上传共享一次后端选择，最后一个调用退出后恢复用户偏好。 */
   beginBuildBackendOperation(projectPath = this.currentProjectPath) {
@@ -4945,6 +5027,18 @@ export class ProjectService {
     const session = this.dependencyLifecycle.get(projectPath);
     return !!session && !session.signal.aborted && this.dependencyBackendKeys?.get(session) === this.getCompileBackendKey()
       && !!this.localBuildOperations?.get(session)?.local;
+  }
+
+  getPreferredCompileBackend(): 'cloud' | 'local' {
+    return this.configService.data?.compile?.backend === 'cloud' ? 'cloud' : 'local';
+  }
+
+  async requireBoardBuildAccess(root: string, current: () => boolean, moduleName?: string): Promise<void> {
+    const board = moduleName ?? await this.getBoardModule();
+    if (!current() || !board) throw Object.assign(new Error('开发板不可用，请重新选择开发板。'), { buildOutcome: 'not-started' });
+    const file = this.electronService.pathJoin(root, 'node_modules', board, 'package.json');
+    const pkg = JSON.parse(this.electronService.readFile(file));
+    await this.injector.get(BoardAuthPromptService).requireForBuild(pkg, current);
   }
 
   isCloudBuild(projectPath = this.currentProjectPath): boolean {
@@ -4997,13 +5091,23 @@ export class ProjectService {
     const restartRequired = () => Object.assign(new Error(this.translate.instant('PROJECT.CLOUD_BRIDGE_RESTART_REQUIRED')),
       { code: 'CLOUD_BRIDGE_UNAVAILABLE' });
     if (typeof bridge?.boardSupport !== 'function') throw restartRequired();
-    const support = await bridge.boardSupport({ ...getCloudBuildSettings(this.configService.data), boardModule, boardVersion })
-      .catch(error => {
-        guard();
-        // 开发时刷新页面会重载 preload，但不会更新已运行的主进程 IPC。
-        if (error?.code === 'CLOUD_BUILD_ERROR' && error?.message === 'Unknown cloud build operation.') throw restartRequired();
-        throw error;
-      });
+    // The dependency preflight and compile admission may ask about the same
+    // board. Only a live build owns a shared request. Its last owner drops it,
+    // so a later user action always gets a fresh check, including after failure.
+    const operation = session && this.localBuildOperations?.get(session);
+    const key = JSON.stringify([projectPath, settingsKey, boardModule, boardVersion]);
+    const lookup = operation?.support?.key === key ? operation.support : {
+      key, promise: bridge.boardSupport({ ...getCloudBuildSettings(this.configService.data), boardModule, boardVersion }),
+    };
+    if (operation) operation.support = lookup;
+    const forget = () => { if (operation && operation.support === lookup) delete operation.support; };
+    const support = await lookup.promise.catch(error => {
+      forget();
+      guard();
+      // 开发时刷新页面会重载 preload，但不会更新已运行的主进程 IPC。
+      if (error?.code === 'CLOUD_BUILD_ERROR' && error?.message === 'Unknown cloud build operation.') throw restartRequired();
+      throw error;
+    });
     guard();
     const currentModule = await this.getBoardModule();
     guard();
@@ -5018,6 +5122,7 @@ export class ProjectService {
     // 以接口支持字段为准；HTTP、超时和协议错误由主进程保留，不作为不支持。
     const unsupported = support.supported === false;
     if (unsupported && support.reason === 'offline') {
+      forget();
       this.boardCompileBackends?.delete(projectPath);
       throw Object.assign(new Error(`${this.translate.instant('PROJECT.CLOUD_BOARD_OFFLINE')} (${boardModule}@${boardVersion})`),
         { code: 'CLOUD_BOARD_OFFLINE' });
@@ -5492,12 +5597,14 @@ export class ProjectService {
   }
 
   /** Load the optional menu and translations shipped by the current board package. */
-  async loadBoardMenuConfig(): Promise<IMenuItem[]> {
+  async loadBoardMenuConfig(assertCurrent: () => void = () => {}): Promise<IMenuItem[]> {
+    assertCurrent();
     this.currentBoardMenuConfig = [];
     this.currentBoardMenuI18nDir = '';
 
     try {
       const boardPackagePath = await this.getBoardPackagePath();
+      assertCurrent();
       const menuPath = this.electronService.pathJoin(boardPackagePath, 'menu.json');
       if (!this.electronService.exists(menuPath)) {
         return [];
@@ -5511,8 +5618,10 @@ export class ProjectService {
       this.currentBoardMenuConfig = menuConfig as IMenuItem[];
       this.currentBoardMenuI18nDir = this.electronService.pathJoin(boardPackagePath, 'i18n');
       await this.loadCurrentBoardMenuTranslations();
+      assertCurrent();
       return this.cloneCurrentBoardMenuConfig();
     } catch (error) {
+      assertCurrent();
       console.warn('[ProjectService] failed to load board menu config:', error);
       this.currentBoardMenuConfig = [];
       this.currentBoardMenuI18nDir = '';

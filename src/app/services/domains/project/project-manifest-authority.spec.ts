@@ -22,7 +22,19 @@ describe('ProjectService root manifest authority', () => {
       }),
       writeFileSync: jasmine.createSpy('write').and.callFake((path: string, content: string) => files.set(path, content)),
     };
-    Object.assign(window, { fs, path: { join: (...parts: string[]) => parts.join('/') }, libraryDependencies: undefined });
+    Object.assign(window, { fs, path: { join: (...parts: string[]) => parts.join('/') }, libraryDependencies: {
+      environmentVersion: 2,
+      status: async (project: string) => ({
+        dirty: false, manifest: JSON.parse(fs.readFileSync(project + '/package.json')),
+      }),
+      configure: async (project: string, request: any) => {
+        expect(project).toBe(root);
+        expect(request.operation).toBe('project-config');
+        expect(request.files['package.json'].expectedHash).toMatch(/^sha256:[a-f0-9]{64}$/);
+        fs.writeFileSync(manifestPath, request.files['package.json'].content);
+        return { projectPath: project, dirty: false, manifest: JSON.parse(request.files['package.json'].content), environment: { status: 'completed', current: true }, candidateApplied: false };
+      },
+    } });
     service = Object.create(ProjectService.prototype);
     service.currentProjectPathSubject = new BehaviorSubject(root);
     service.libraryChanges = new Map();

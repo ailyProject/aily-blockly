@@ -75,7 +75,8 @@ describe('1243-node native preparation acceptance', () => {
       });
       const result = await createNativeCandidateRecovery(execute, () => {})(input);
       const elapsedMs = performance.now() - start;
-      expect(execute).toHaveBeenCalledTimes(1); expect(budgets).toEqual([30000]);
+      expect(execute).toHaveBeenCalledTimes(1); expect(budgets).toEqual([60000]);
+      expect(execute.calls.first().args[1].perPassTimeoutMs).toBe(30000);
       createAbsReadbackVerifier(input.verify!.state)(result.state as any);
       const expected = indexAbsAbi(input.verify!.state), actual = indexAbsAbi(result.state as any);
       expect(actual.size).toBe(size);
@@ -115,7 +116,8 @@ describe('1243-node native preparation acceptance', () => {
     try { await createNativeCandidateRecovery(execute, check)(request()); } catch (error) { failure = error; }
     expect(failure).toBe(cancelled);
     expect(observed.partial).toBeTrue(); expect(execute).toHaveBeenCalledTimes(1);
-    expect(execute.calls.first().args[1].timeoutMs).toBe(30000);
+    expect(execute.calls.first().args[1].perPassTimeoutMs).toBe(30000);
+    expect(execute.calls.first().args[1].timeoutMs).toBe(60000);
     report({ run: `cancel-${mode}`, elapsedMs: performance.now() - start,
       cancellationResponseMs: cancelledAt ? performance.now() - cancelledAt : null, cancelled: failure === cancelled,
       executions: execute.calls.count(), realms: observed.realms,

@@ -293,12 +293,45 @@ function orderShadowDefaults(blocks: Iterable<Blockly.Block>, orders: ReadonlyMa
  * All accessors and the workspace method are restored in finally, including errors.
  */
 export function withNativeStateLoading<T>(native: typeof Blockly, workspace: Blockly.Workspace,
-  state: unknown, load: () => T, order?: FieldOrder): T {
-  return withNativeFieldDependencies(native, workspace, () => loadNativeState(native, workspace, state, load, order));
+  state: unknown, load: () => T, order?: FieldOrder, single?: (type: string) => void): T {
+  return withNativeFieldDependencies(native, workspace, () => loadNativeState(native, workspace, state, load, order, single));
+}
+
+/** A native variable validates against the live variable map, then its dropdown
+ * asks for all menu entries just to look up the selected label. Supply only
+ * that lookup during the synchronous restore. Never cache a partial menu. */
+function loadSingleField(native: typeof Blockly, block: Blockly.Block, field: Blockly.Field, state: any): void {
+  if (!(field instanceof native.FieldVariable) || field.constructor !== native.FieldVariable ||
+      !state || typeof state.id !== 'string' || block.workspace.isFlyout || !Object.isExtensible(field) ||
+      Object.hasOwn(field, 'getOptions') || field.getOptions !== native.FieldDropdown.prototype.getOptions ||
+      field.getVariable !== native.FieldVariable.prototype.getVariable ||
+      (field as any).menuGenerator_ !== native.FieldVariable.dropdownCreate || (field as any).generatedOptions) {
+    field.loadState(state);
+    return;
+  }
+  const variable = block.workspace.getVariableMap().getVariableById(state.id);
+  if (!variable || field.getSourceBlock() !== block) {
+    field.loadState(state);
+    return;
+  }
+  const options = field.getOptions;
+  const selected: typeof options = function(this: Blockly.FieldVariable, useCache) {
+    if (this === field && useCache === true && this.getVariable() === variable &&
+        (this as any).menuGenerator_ === native.FieldVariable.dropdownCreate) {
+      return [[variable.getName(), variable.getId()]];
+    }
+    return options.call(this, useCache);
+  };
+  field.getOptions = selected;
+  try { field.loadState(state); }
+  finally {
+    if (Object.getOwnPropertyDescriptor(field, 'getOptions')?.value === selected) Reflect.deleteProperty(field, 'getOptions');
+  }
 }
 
 function loadNativeState<T>(native: typeof Blockly, workspace: Blockly.Workspace,
-  state: unknown, load: () => T, order?: FieldOrder): T {
+  state: unknown, load: () => T, order?: FieldOrder, single?: (type: string) => void): T {
+  const simple = new Set<Function>([native.FieldNumber, native.FieldTextInput, native.FieldVariable]);
   const entries = collectProjectBlocks(state).map(({ state }) => state);
   const ids = new Set<string>();
   for (const entry of entries) {
@@ -312,6 +345,8 @@ function loadNativeState<T>(native: typeof Blockly, workspace: Blockly.Workspace
   const created = new Map<string, Blockly.Block>();
   const createdBy = new Map<Blockly.Block, string | undefined>();
   const claimed = new WeakSet<Blockly.Block>();
+  const prepared = new WeakSet<Blockly.Block>();
+  const loaded = new WeakSet<Blockly.Block>();
   const orders = new Map<string, readonly string[]>();
   let owned: NativeOwnedOperation;
   let loading = true;
@@ -351,7 +386,6 @@ function loadNativeState<T>(native: typeof Blockly, workspace: Blockly.Workspace
         savedInputs && typeof savedInputs === 'object' && !Array.isArray(savedInputs) ? savedInputs : {});
       // An ABI is complete topology, not a new-block template: an absent slot is
       // empty. Discard only new, unclaimed defaults before native child loading.
-      const prepared = new WeakSet<Blockly.Block>();
       for (const key of ['inputs', 'next']) {
         const descriptor = Object.getOwnPropertyDescriptor(entry, key), value = entry[key];
         Object.defineProperty(entry, key, { configurable: true, enumerable: !!descriptor?.enumerable, get() {
@@ -372,7 +406,8 @@ function loadNativeState<T>(native: typeof Blockly, workspace: Blockly.Workspace
       }
       if (!fields || typeof fields !== 'object' || Array.isArray(fields) || !Object.keys(fields).length) continue;
       const descriptor = Object.getOwnPropertyDescriptor(entry, 'fields')!;
-      const loaded = new WeakSet<Blockly.Block>();
+      const keys = single ? Object.keys(fields) : [];
+      const only = keys.length === 1 ? keys[0] : undefined;
       let loading = false;
       Object.defineProperty(entry, 'fields', { configurable: true, enumerable: true, get() {
         const block = current();
@@ -383,10 +418,33 @@ function loadNativeState<T>(native: typeof Blockly, workspace: Blockly.Workspace
           loading = true;
           try {
             // Contract/saveState getters do not gain creation ownership.
-            orders.set(block.id, restoreNativeFields(block,
-              entry['type'] === 'tftespi_setup' ? loadingView(block).fields : fields as Record<string, any>, order,
-              (field, value) => owned(entry['id'] as string, () => field.loadState(value)),
-              { preserveDropdownValue: activity.get(entry['id'] as string) === false || !isBlocklyBlockActive(block) }));
+            // A standard number, text or variable field has no selector
+            // order to resolve and no dormant dropdown domain. Still run its
+            // actual validator, require the same field and stable readback,
+            // and use the normal dependency path for any dynamic replacement.
+            const values = entry['type'] === 'tftespi_setup' ? loadingView(block).fields : fields as Record<string, any>;
+            const field = only !== undefined && values === fields ? block.getField(only) : null;
+            if (single && only !== undefined && field &&
+                simple.has(field.constructor) && field.loadState === field.constructor.prototype.loadState &&
+                field.saveState === field.constructor.prototype.saveState && field.setValue === field.constructor.prototype.setValue &&
+                !Object.hasOwn(field, 'doValueUpdate_') && !Object.hasOwn(field, 'doClassValidation_') &&
+                !Object.hasOwn(field, 'doValueInvalid_') && !field.getValidator()) {
+              single(block.type);
+              owned(entry['id'] as string, () => loadSingleField(native, block, field, structuredClone(values[only])));
+              const result = absJson(field.saveState());
+              if (block.getField(only) === field) {
+                if (result !== absJson(field.saveState())) {
+                  throw new Error(`Native field changed during restoration: ${block.type}/${block.id}/${only}.`);
+                }
+                orders.set(block.id, keys);
+                loaded.add(block);
+              }
+            }
+            if (!loaded.has(block)) {
+              orders.set(block.id, restoreNativeFields(block, values, order,
+                (field, value) => owned(entry['id'] as string, () => field.loadState(value)),
+                { preserveDropdownValue: activity.get(entry['id'] as string) === false || !isBlocklyBlockActive(block) }));
+            }
             loaded.add(block);
           }
           finally { loading = false; }

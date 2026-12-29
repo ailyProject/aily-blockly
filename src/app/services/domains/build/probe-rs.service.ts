@@ -60,6 +60,18 @@ export class ProbeRsService {
     return await this.api.list();
   }
 
+  /** Match the full selector that upload.js will pass to probe-rs, never the menu label. */
+  async isProbeAvailable(vidPid?: string, serial = ''): Promise<boolean> {
+    if (!vidPid || !/^[\da-f]{4}:[\da-f]{4}$/i.test(vidPid)
+      || (serial && !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(serial))) return false;
+    const result = await this.listProbes().catch(() => null);
+    if (!result?.success || !result.probes) return false;
+    const matches = result.probes.filter(probe => probe.vidPid?.toLowerCase() === vidPid.toLowerCase()
+      && (!serial || probe.serial === serial));
+    // With no serial, --probe addresses every device with this VID:PID.
+    return matches.length === 1 && (matches[0].serial || '') === serial;
+  }
+
   async download(options: ProbeRsDownloadOptions): Promise<ProbeRsDownloadResult> {
     if (!this.electronService.isElectron) {
       return { success: false, error: 'Not running in Electron' };

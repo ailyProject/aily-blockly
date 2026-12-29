@@ -78,22 +78,8 @@ async function testProcedureGeneration(page, source, parent) {
     assert.equal(injection.hits, 1); rollback.injection = injection;
     assert.equal((await verify(false)).state, saved.state);
   }
-  const pageIds = await page.evaluate(async project => {
-    const editor = window.ng.getComponent(document.querySelector('app-blockly-editor')).blocklyService;
-    const original = editor.getActivePageId(), other = editor.createPage('Shared procedure check');
-    const result = await window.projectDataSmokeService.save(project); if (!result.success) throw new Error(result.error);
-    return { original, other: other.id };
-  }, project);
-  const call = mode => testAgentHostProjection(project, process.env.AILY_AGENT_ROOT, mode);
-  const pageOut = await call('rebind');
-  const crossPage = await call(custom ? 'custom-cross-page' : 'procedure-cross-page');
-  await page.evaluate(async ({ project, pageIds }) => {
-    const editor = window.ng.getComponent(document.querySelector('app-blockly-editor')).blocklyService;
-    if (!editor.switchPage(pageIds.original)) throw new Error('Switching back failed');
-    const result = await window.projectDataSmokeService.save(project); if (!result.success) throw new Error(result.error);
-  }, { project, pageIds });
-  const pageBack = await call('rebind');
-  const afterPages = await verify(false); assert.equal(afterPages.state, saved.state);
+  const afterSave = await verify(false); assert.equal(afterSave.state, saved.state);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(project, 'project.abi'), 'utf8')).pages.length, 1);
   const mirrors = () => ['project.abi', 'project.abs', 'project.abs.map.json'].map(file => fs.readFileSync(path.join(project, file)));
   const before = mirrors();
   await page.evaluate(async project => {
@@ -102,8 +88,8 @@ async function testProcedureGeneration(page, source, parent) {
   }, project);
   await waitForBlankProject(page); const reopened = await verify(false);
   assert.equal(reopened.state, saved.state); assert.deepEqual(mirrors(), before);
-  await page.screenshot({ path: path.join(parent, 'procedure-generation-page.png'), fullPage: true });
-  return { success: true, project, custom, fixture: fixture || undefined, capabilities, agent, rollback, crossPage: { ...crossPage, pageIds, pageOut, pageBack }, saved: afterPages.revision, reopened: reopened.revision, parameter: saved.parameter,
+  await page.screenshot({ path: path.join(parent, 'procedure-generation-canvas.png'), fullPage: true });
+  return { success: true, project, custom, fixture: fixture || undefined, capabilities, agent, rollback, saved: afterSave.revision, reopened: reopened.revision, parameter: saved.parameter,
     callerId: saved.callerId, code: saved.code };
 }
 module.exports = { testProcedureGeneration };

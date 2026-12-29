@@ -67,7 +67,7 @@ describe('Coder build metadata', () => {
         return [...new Uint8Array(bytes)].map(byte => byte.toString(16).padStart(2, '0')).join('');
       },
     };
-    project = { captureCurrentProjectGuard: () => () => true, beginBuildBackendOperation: () => ({ release() {} }), currentProjectPath: root, isAilyCodeProject: () => true,
+    project = { requireBoardBuildAccess: async () => {}, captureCurrentProjectGuard: () => () => true, beginBuildBackendOperation: () => ({ release() {} }), currentProjectPath: root, isAilyCodeProject: () => true,
       getProjectDependencySession: (projectPath: string) => ({ projectPath, projectSessionId: 'coder-opening', signal: new AbortController().signal }),
       getProjectDependencyStatus: () => 'ready',
       ensureCustomPartitionFile: async (_path: string, assertCurrent: () => void) => { assertCurrent(); return null; },
@@ -162,6 +162,8 @@ describe('Coder build metadata', () => {
   });
 
   function createCompiler(command: (call: number, service: CompileService) => number) {
+    files.set(`${root}/node_modules/@aily-project/board-test/package.json`, '{"name":"@aily-project/board-test","version":"1.0.0"}');
+    files.set(`${root}/node_modules/@aily-project/board-test/board.json`, '{"name":"test"}');
     const service = new CompileService(
       project, {} as any, { createDirectory: async () => {} } as any, electron,
       { startBuild: () => true, finishBuild: () => {}, updateNotice: () => {} } as any,
@@ -724,6 +726,12 @@ describe('Coder build metadata', () => {
       expect(result.result.buildLog).toEqual(jasmine.objectContaining({ requestId: 'owned-round-trip', complete: false }));
       expect(result.result.buildLog.error).toContain('streaming');
       expect(files.get(result.result.buildLog.path)).toContain('compiling locally');
+    }
+    if (ending === 'local' || ending === 'cloud') {
+      expect(result.result.buildProvenance).toEqual(jasmine.objectContaining({
+        version: 1, buildRequestId: 'owned-round-trip', backend: ending,
+        backendSwitch: { from: ending === 'local' ? 'cloud' : 'local', to: ending },
+      }));
     }
     expect(result.result.state).toBe(ending === 'cancel' ? 'warn' : ['unsupported', 'outage'].includes(ending) ? 'error' : 'done');
     expect(compiler.metrics.record.calls.allArgs()).toEqual(['cancel', 'unsupported', 'outage'].includes(ending)
