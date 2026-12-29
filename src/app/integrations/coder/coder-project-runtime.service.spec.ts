@@ -15,6 +15,7 @@ import {
   CoderBuildInfoService,
   CompileService,
   CompileValidationService,
+  ProbeRsService,
 } from '@domain/build/public-api';
 import { SerialService, UploaderService } from '@domain/device/public-api';
 import { CoderProjectRuntimeService } from './coder-project-runtime.service';
@@ -477,6 +478,145 @@ describe('Coder concurrent process integration', () => {
     expect(resolve).not.toHaveBeenCalled();
     expect(commands).toEqual([]);
     expect(runtime.getState('/a').upload).toBe('default');
+  });
+
+  describe('upload target selection', () => {
+    const probe = { name: 'CMSIS-DAP', type: 'debugger', probeVidPid: '0D28:0204', probeSerial: 'probe-first' };
+    const second = { ...probe, probeSerial: 'probe-second' };
+    const live = (serial: string | null) => ({ index: 0, vidPid: '0d28:0204', serial });
+    let list: jasmine.Spy;
+    let ports: jasmine.Spy;
+    function select(info: typeof probe, target = serial) {
+      target.currentPort = info.name;
+      target.currentPortInfo = { ...info };
+    }
+    function intercept(path: string) {
+      const session = runtime.getSession(path);
+      const get = session.injector.get.bind(session.injector);
+      const upload = jasmine.createSpy('upload').and.resolveTo({ state: 'done' });
+      spyOn(session.injector, 'get').and.callFake(((token: any, ...args: any[]) => token === UploaderService
+        ? { requiresLocalPort: () => true, upload } : get(token, ...args)) as any);
+      return upload;
+    }
+
+    beforeEach(() => {
+      select(probe);
+      list = spyOn(TestBed.inject(ProbeRsService), 'listProbes').and.resolveTo({
+        success: true, probes: [live(probe.probeSerial), live(second.probeSerial)],
+      });
+      ports = spyOn(serial, 'getSerialPorts').and.resolveTo([{ name: 'COM15', type: 'serial' }]);
+    });
+
+    it('preserves the probe with and without an explicit name and does not rank it as a serial port', async () => {
+      const upload = intercept('/a');
+      for (const port of [undefined, probe.name]) {
+        await runtime.upload('/a', port);
+        expect(runtime.getSession('/a').serial.currentPortInfo).toEqual(probe);
+        expect(serial.currentPortInfo).toEqual(probe);
+      }
+      expect(upload).toHaveBeenCalledTimes(2);
+      expect(ports).not.toHaveBeenCalled();
+      expect((await runtime.resolvePort('/a')).selection.selected?.name).toBe('COM15');
+      expect(serial.currentPortInfo).toEqual(probe);
+    });
+
+    it('still honors explicit serial requests, automatic serial choice and retry identity checks', async () => {
+      const upload = intercept('/a');
+      await runtime.upload('/a', 'COM15');
+      expect(serial.currentPort).toBe('COM15');
+      serial.currentPort = null;
+      serial.currentPortInfo = null;
+      await runtime.upload('/a');
+      expect(serial.currentPortInfo).toEqual({ name: 'COM15', type: 'serial' });
+      await expectAsync(runtime.upload('/a', 'COM15', undefined, { name: 'COM15', serialNumber: 'previous' }))
+        .toBeRejectedWith(jasmine.objectContaining({ code: 'SERIAL_RETRY_DEVICE_CHANGED' }));
+      expect(upload).toHaveBeenCalledTimes(2);
+      expect(list).not.toHaveBeenCalled();
+    });
+
+    it('keeps the selected BLE and network upload metadata out of serial and probe discovery', async () => {
+      const upload = intercept('/a');
+      for (const type of ['ble', 'network-ota']) {
+        const target = { name: 'device-id', type, extra: { deviceId: 'device-id', target: { host: 'example.test' } } };
+        serial.currentPort = target.name;
+        serial.currentPortInfo = target;
+        await runtime.upload('/a');
+        expect(runtime.getSession('/a').serial.currentPortInfo).toEqual(target);
+      }
+      expect(upload).toHaveBeenCalledTimes(2);
+      expect(ports).not.toHaveBeenCalled();
+      expect(list).not.toHaveBeenCalled();
+    });
+
+    it('refuses missing, replaced, duplicate or unreadable probes without choosing the only serial port', async () => {
+      const upload = intercept('/a');
+      for (const probes of [[], [live(second.probeSerial)], [live(probe.probeSerial), live(probe.probeSerial)]]) {
+        list.and.resolveTo({ success: true, probes });
+        await expectAsync(runtime.upload('/a')).toBeRejectedWith(jasmine.objectContaining({
+          code: 'UPLOAD_PROBE_UNAVAILABLE', uploadStarted: false, uploadOutcome: 'not-started',
+        }));
+      }
+      list.and.rejectWith(new Error('probe list failed'));
+      await expectAsync(runtime.upload('/a', probe.name)).toBeRejectedWith(jasmine.objectContaining({ code: 'UPLOAD_PROBE_UNAVAILABLE' }));
+      expect(upload).not.toHaveBeenCalled();
+      expect(ports).not.toHaveBeenCalled();
+      expect(serial.currentPortInfo).toEqual(probe);
+    });
+
+    it('only accepts an unnumbered probe when the USB selector uniquely identifies it', async () => {
+      const upload = intercept('/a');
+      select({ ...probe, probeSerial: '' });
+      for (const probes of [[live(null), live('other')], [live('other')]]) {
+        list.and.resolveTo({ success: true, probes });
+        await expectAsync(runtime.upload('/a')).toBeRejectedWith(jasmine.objectContaining({ code: 'UPLOAD_PROBE_UNAVAILABLE' }));
+      }
+      list.and.resolveTo({ success: true, probes: [live(null)] });
+      await runtime.upload('/a');
+      expect(upload).toHaveBeenCalledTimes(1);
+    });
+
+    it('rejects a same-name switch during preparation and at final dispatch', async () => {
+      const upload = intercept('/a');
+      const pending = runtime.upload('/a');
+      select(second);
+      await expectAsync(pending).toBeRejectedWith(jasmine.objectContaining({ uploadStarted: false }));
+      expect(upload).not.toHaveBeenCalled();
+      select(probe);
+      upload.and.callFake(async (_path, _port, _firmware, check) => { select(second); check(); });
+      await expectAsync(runtime.upload('/a')).toBeRejectedWith(jasmine.objectContaining({ uploadStarted: false }));
+      expect(serial.currentPortInfo).toEqual(second);
+    });
+
+    it('does not follow a session changed by a concurrent port listing even if the menu switches back', async () => {
+      intercept('/a').and.callFake(async (_path, _port, _firmware, check) => {
+        select(second);
+        await runtime.resolvePort('/a');
+        select(probe);
+        check();
+      });
+      await expectAsync(runtime.upload('/a')).toBeRejectedWith(jasmine.objectContaining({
+        code: 'PROJECT_UPLOAD_CONTEXT_CHANGED', uploadStarted: false,
+      }));
+    });
+
+    it('locks by full probe identity across projects and releases the lock after a failed attempt', async () => {
+      let fail!: (error: Error) => void;
+      intercept('/a').and.returnValue(new Promise((_, reject) => { fail = reject; }));
+      const b = intercept('/b');
+      const background = runtime.getSession('/b').serial;
+      const a = runtime.upload('/a').catch(error => error);
+      await tick();
+      select({ ...probe, name: 'other label', probeVidPid: '0d28:0204' }, background);
+      await expectAsync(runtime.upload('/b')).toBeRejectedWithError(/设备正在被其他工程/);
+      select(second, background);
+      await runtime.upload('/b');
+      fail(new Error('failed'));
+      await a;
+      select(probe, background);
+      await runtime.upload('/b');
+      expect(b).toHaveBeenCalledTimes(2);
+      expect(serial.currentPortInfo).toEqual(probe);
+    });
   });
 
   it('holds a foreground upload to its original activation through the final dispatch check', async () => {

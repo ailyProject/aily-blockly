@@ -1091,6 +1091,7 @@
             "FAST_WRITE_MODE": "Mode d’écriture rapide",
             "INCOMPLETE_CHECK_LOG": "Le téléversement n’est pas terminé. Consultez le journal.",
             "INITIALIZING": "Initialisation...",
+            "DEBUGGER_UNAVAILABLE": "Impossible d’identifier de façon unique la sonde de débogage sélectionnée. Vérifiez la connexion et sélectionnez à nouveau le périphérique.",
             "MISSING_DEBUGGER_UPLOAD_PARAM": "Paramètre de téléversement du débogueur manquant (linkUploadParam). Vérifiez la configuration de la carte.",
             "PLEASE_WAIT": "Veuillez patienter",
             "PREPARING_DATA": "Préparation des données...",

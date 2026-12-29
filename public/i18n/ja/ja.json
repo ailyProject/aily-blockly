@@ -1092,6 +1092,7 @@
             "FAST_WRITE_MODE": "高速書き込みモード",
             "INCOMPLETE_CHECK_LOG": "アップロードが完了していません。ログを確認してください。",
             "INITIALIZING": "初期化中...",
+            "DEBUGGER_UNAVAILABLE": "選択したデバッグプローブを一意に識別できません。接続を確認し、デバイスを選択し直してください。",
             "MISSING_DEBUGGER_UPLOAD_PARAM": "デバッガ用アップロードパラメータ(linkUploadParam)がありません。ボード設定を確認してください。",
             "PLEASE_WAIT": "しばらくお待ちください",
             "PREPARING_DATA": "データを準備中...",

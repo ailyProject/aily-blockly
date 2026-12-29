@@ -1172,6 +1172,7 @@
             "FAST_WRITE_MODE": "快速寫入模式",
             "INCOMPLETE_CHECK_LOG": "上傳未完成，請檢查日誌",
             "INITIALIZING": "正在初始化...",
+            "DEBUGGER_UNAVAILABLE": "無法唯一識別所選的偵錯探針，請檢查連接並重新選擇裝置。",
             "MISSING_DEBUGGER_UPLOAD_PARAM": "缺少調試探針上傳參數(linkUploadParam)，請檢查板子配置",
             "PLEASE_WAIT": "請稍後",
             "PREPARING_DATA": "準備資料...",

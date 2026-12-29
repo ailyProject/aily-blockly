@@ -1,4 +1,23 @@
 import { assertSerialRetryDevice, type SerialUploadDevice } from './serial-upload-conflict';
+import type { PortItem, SerialService } from './serial.service';
+
+export function uploadDeviceKey(port: PortItem): string {
+  if (port.type === 'debugger') return `debugger:${port.probeVidPid?.toLowerCase()}:${port.probeSerial || ''}`;
+  return `${port.type || 'serial'}:${port.name}`;
+}
+
+/** Keep the selection made before asynchronous board checks. A different explicit port requests serial. */
+export function captureNonSerialTarget(source: SerialService | undefined, requested?: string) {
+  const info = source?.currentPortInfo;
+  if (!info?.type || info.type === 'serial' || (requested?.trim() && requested.trim() !== source.currentPort)) return;
+  const port: PortItem = { ...info, name: source.currentPort };
+  const key = uploadDeviceKey(port);
+  return {
+    port,
+    matches: (current: SerialService) => !!port.name && current.currentPort === port.name
+      && !!current.currentPortInfo && uploadDeviceKey(current.currentPortInfo) === key,
+  };
+}
 
 /** Recheck at the last pre-dispatch boundary, after slow validation or tool installation. */
 export interface UploadDispatchGuard {

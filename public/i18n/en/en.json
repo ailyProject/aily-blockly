@@ -1243,6 +1243,7 @@
             "FAST_WRITE_MODE": "Fast write mode",
             "INCOMPLETE_CHECK_LOG": "Upload did not complete. Check the log.",
             "INITIALIZING": "Initializing...",
+            "DEBUGGER_UNAVAILABLE": "Could not uniquely identify the selected debug probe. Check the connection and select the device again.",
             "MISSING_DEBUGGER_UPLOAD_PARAM": "Missing debugger upload parameter (linkUploadParam). Check the board configuration.",
             "PLEASE_WAIT": "Please wait",
             "PREPARING_DATA": "Preparing data...",

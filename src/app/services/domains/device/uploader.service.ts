@@ -7,7 +7,7 @@ import { ConfigService } from '@core/preferences/public-api';
 import { MetricsService } from '@core/metrics/public-api';
 import { SerialService } from './serial.service';
 import { captureSerialUploadDevice, inspectUploadSerialPort, readSerialUploadConflict, serialUploadConflict } from './serial-upload-conflict';
-import { retryFirmwareChanged, SerialUploadRetry, uploadBuildIdentity } from './upload-dispatch';
+import { captureNonSerialTarget, retryFirmwareChanged, SerialUploadRetry, uploadBuildIdentity } from './upload-dispatch';
 import { throwIfUploadCancelled } from './upload-cancellation';
 import type { UploadRecoveryPolicy } from './policies/upload-recovery-policy';
 import { ProjectService, CODER_EXECUTION_PORT, CODER_BOARD_REQUIRED_MESSAGE, type CoderExecutionPort } from '@domain/project/public-api';
@@ -198,6 +198,7 @@ export class UploaderService {
     }
 
     const projectCurrent = this.projectService.captureCurrentProjectGuard();
+    const nonSerial = this.projectService.isAilyCodeProject(project) ? captureNonSerialTarget(this.serialService) : undefined;
     const device = {
       name: port, type: selected?.type, serialNumber: selected?.serialNumber,
       vendorId: selected?.vendorId, productId: selected?.productId, pnpId: selected?.pnpId,
@@ -208,7 +209,9 @@ export class UploaderService {
       : undefined;
     const current = () => {
       const active = this.serialService.currentPortInfo;
-      return projectCurrent() && this.serialService.currentPort === port && active?.serialNumber === device.serialNumber
+      return projectCurrent() && this.serialService.currentPort === port
+        && (!nonSerial || nonSerial.matches(this.serialService))
+        && active?.serialNumber === device.serialNumber
         && active?.vendorId === device.vendorId && active?.productId === device.productId && active?.pnpId === device.pnpId;
     };
     try {
@@ -227,13 +230,15 @@ export class UploaderService {
   async upload(projectPath = this.projectService.currentProjectPath, port?: string, firmware?: FirmwareUploadOptions,
     manualTargetCurrent?: () => boolean, requestSignal?: AbortSignal, serialRetryDevice?: unknown) {
     throwIfUploadCancelled(requestSignal);
+    const initialTarget = !manualTargetCurrent && this.coderExecution && projectPath === this.projectService.currentProjectPath
+      && this.projectService.isAilyCodeProject(projectPath) ? captureNonSerialTarget(this.serialService, port) : undefined;
     if (this.configService.isCoderProduct() && !await this.projectService.ensureCoderBoardSelected(projectPath)) {
       return { state: 'warn', text: CODER_BOARD_REQUIRED_MESSAGE, buildOutcome: 'not-started' };
     }
     const projectCurrent = firmware ? this.projectService.captureCurrentProjectGuard() : undefined;
     const assertUploadCurrent = () => {
       throwIfUploadCancelled(requestSignal);
-      if (manualTargetCurrent && !manualTargetCurrent()) {
+      if ((manualTargetCurrent && !manualTargetCurrent()) || (initialTarget && !initialTarget.matches(this.serialService))) {
         throw Object.assign(new Error(this.translate.instant('SERIAL.SELECT_PORT_FIRST')), { uploadStarted: false, uploadOutcome: 'not-started' });
       }
       if (firmware && (this.projectService.isAilyCodeProject(projectPath) || this.isPythonProject()

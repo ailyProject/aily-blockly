@@ -1091,6 +1091,7 @@
             "FAST_WRITE_MODE": "Modo de gravação rápida",
             "INCOMPLETE_CHECK_LOG": "O upload não foi concluído. Verifique o log.",
             "INITIALIZING": "Inicializando...",
+            "DEBUGGER_UNAVAILABLE": "Não foi possível identificar de forma inequívoca a sonda de depuração selecionada. Verifique a conexão e selecione o dispositivo novamente.",
             "MISSING_DEBUGGER_UPLOAD_PARAM": "Parâmetro de upload do depurador ausente (linkUploadParam). Verifique a configuração da placa.",
             "PLEASE_WAIT": "Aguarde",
             "PREPARING_DATA": "Preparando dados...",

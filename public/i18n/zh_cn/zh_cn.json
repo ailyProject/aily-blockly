@@ -1239,6 +1239,7 @@
             "FAST_WRITE_MODE": "快速写入模式",
             "INCOMPLETE_CHECK_LOG": "上传未完成，请检查日志",
             "INITIALIZING": "正在初始化...",
+            "DEBUGGER_UNAVAILABLE": "无法唯一识别所选调试探针，请检查连接并重新选择设备。",
             "MISSING_DEBUGGER_UPLOAD_PARAM": "缺少调试探针上传参数(linkUploadParam)，请检查板子配置",
             "PLEASE_WAIT": "请稍后",
             "PREPARING_DATA": "准备数据...",

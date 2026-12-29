@@ -1,5 +1,6 @@
 import { fakeAsync, flushMicrotasks, TestBed, tick } from '@angular/core/testing';
 import { TranslateService } from '@ngx-translate/core';
+import { ProbeRsService } from '@domain/build/public-api';
 import { Subject } from 'rxjs';
 import { _UploaderService } from './uploader.service';
 
@@ -23,6 +24,7 @@ describe('Uploader command lifecycle during project close', () => {
     output = new Subject();
     TestBed.configureTestingModule({ providers: [
       { provide: TranslateService, useValue: { instant: (key: string) => key } },
+      { provide: ProbeRsService, useValue: { isProbeAvailable: jasmine.createSpy('probe').and.resolveTo(true) } },
     ] });
     service = TestBed.runInInjectionContext(() => Reflect.construct(_UploaderService, []));
     service.projectService = {
@@ -435,7 +437,67 @@ describe('Uploader command lifecycle during project close', () => {
     expect(service.workflowService.finishUpload).toHaveBeenCalledWith(false, jasmine.any(String));
   }));
 
+  it('stops before spawning the Coder upload command when the probe disappears during build', async () => {
+    service.projectService.isAilyCodeProject = () => true;
+    service.projectService.getBoardJson = async () => ({ name: 'board', linkUploadParam: 'probe-rs download' });
+    service.serialService = { currentPort: 'DAP', currentPortInfo: {
+      type: 'debugger', name: 'DAP', probeVidPid: '1234:5678', probeSerial: 'original',
+    } };
+    service.hostBuilderService = { build: async () => {
+      service.probeRs.isProbeAvailable.and.resolveTo(false);
+      return { state: 'done' };
+    } };
+    await expectAsync(service.upload()).toBeRejectedWith(jasmine.objectContaining({
+      code: 'UPLOAD_PROBE_UNAVAILABLE', uploadStarted: false, uploadOutcome: 'not-started',
+    }));
+    expect(service.probeRs.isProbeAvailable).toHaveBeenCalledOnceWith('1234:5678', 'original');
+    expect(service.cmdService.spawn).not.toHaveBeenCalled();
+    expect(service.uploadInProgress).toBeFalse();
+  });
+
   for (const editor of ['Blockly', 'Coder']) {
+    const probe = { type: 'debugger', name: 'CMSIS-DAP', probeVidPid: '1234:5678', probeSerial: 'probe-02' };
+    for (const type of ['serial', 'debugger']) {
+      it(`${editor} passes the selected ${type} device and its board command to the upload script`, fakeAsync(() => {
+        service.projectService.isAilyCodeProject = () => editor === 'Coder';
+        service.projectService.getBoardJson = async () => ({
+          name: 'board', uploadParam: '[--use_1200bps_touch,--wait_for_upload_port] serial-flash',
+          linkUploadParam: 'probe-rs download',
+        });
+        window['builder'] = { canReuseCoderUpload: async () => true };
+        service.hostBuilderService = { canReuseBuildForUpload: async () => true };
+        const debuggerUpload = type === 'debugger';
+        if (debuggerUpload) service.serialService = { currentPort: probe.name, currentPortInfo: probe };
+        const writeConfig = spyOn(window['fs'], 'writeFileSync');
+        const { outcome } = startProgressUpload();
+        output.complete();
+        flushMicrotasks();
+
+        expect(outcome.result?.state).toBe('done');
+        expect(service.cmdService.spawn).toHaveBeenCalledTimes(1);
+        const [configPath, raw] = writeConfig.calls.mostRecent().args;
+        expect(service.probeRs.isProbeAvailable).toHaveBeenCalledTimes(editor === 'Coder' && debuggerUpload ? 1 : 0);
+        expect(service.cmdService.spawn.calls.mostRecent().args[1]).toEqual(['/child/scripts/upload.js', configPath]);
+        expect(JSON.parse(raw as string)).toEqual(jasmine.objectContaining({
+          portType: type, serialPort: debuggerUpload ? probe.name : 'COM1',
+          probeVidPid: debuggerUpload ? probe.probeVidPid : '', probeSerial: debuggerUpload ? probe.probeSerial : '',
+          uploadParam: debuggerUpload ? 'probe-rs download' : 'serial-flash',
+          use_1200bps_touch: !debuggerUpload, wait_for_upload: !debuggerUpload,
+        }));
+      }));
+    }
+
+    it(`${editor} rejects a probe without a board probe command instead of falling back to serial`, async () => {
+      service.projectService.isAilyCodeProject = () => editor === 'Coder';
+      service.serialService = { currentPort: probe.name, currentPortInfo: probe };
+      const writeConfig = spyOn(window['fs'], 'writeFileSync');
+      await expectAsync(service.upload()).toBeRejectedWith(jasmine.objectContaining({
+        text: 'BLOCKLY_EDITOR.UPLOAD.MISSING_DEBUGGER_UPLOAD_PARAM', uploadStarted: false, uploadOutcome: 'not-started',
+      }));
+      expect(writeConfig).not.toHaveBeenCalled();
+      expect(service.cmdService.spawn).not.toHaveBeenCalled();
+    });
+
     for (const [lastBuild, selected, valid] of [
       ['local', 'cloud', true],
       ['cloud', 'local', true],

@@ -1091,6 +1091,7 @@
             "FAST_WRITE_MODE": "Modo de escritura rápida",
             "INCOMPLETE_CHECK_LOG": "La carga no se completó. Consulta el registro.",
             "INITIALIZING": "Inicializando...",
+            "DEBUGGER_UNAVAILABLE": "No se pudo identificar de forma inequívoca la sonda de depuración seleccionada. Comprueba la conexión y vuelve a seleccionar el dispositivo.",
             "MISSING_DEBUGGER_UPLOAD_PARAM": "Falta el parámetro de carga del depurador (linkUploadParam). Revisa la configuración de la placa.",
             "PLEASE_WAIT": "Espera un momento",
             "PREPARING_DATA": "Preparando datos...",

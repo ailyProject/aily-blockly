@@ -1091,6 +1091,7 @@
             "FAST_WRITE_MODE": "Schneller Schreibmodus",
             "INCOMPLETE_CHECK_LOG": "Upload wurde nicht abgeschlossen. Prüfen Sie das Protokoll.",
             "INITIALIZING": "Initialisierung...",
+            "DEBUGGER_UNAVAILABLE": "Die gewählte Debug-Sonde ist nicht eindeutig erkennbar. Prüfe die Verbindung und wähle das Gerät erneut aus.",
             "MISSING_DEBUGGER_UPLOAD_PARAM": "Debugger-Upload-Parameter fehlt (linkUploadParam). Prüfen Sie die Board-Konfiguration.",
             "PLEASE_WAIT": "Bitte warten",
             "PREPARING_DATA": "Daten werden vorbereitet...",

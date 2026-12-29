@@ -5,8 +5,8 @@ import { TranslateService } from '@ngx-translate/core';
 import { NoticeService, WorkflowService } from '@core/app-shell/public-api';
 import { CmdService, LogService } from '@core/platform/public-api';
 import { ProjectService, CODER_BOARD_REQUIRED_MESSAGE, type CoderExecutionPort } from '@domain/project/public-api';
-import { BuilderService, CompileService, BUILD_APPLICATION_PORT } from '@domain/build/public-api';
-import { SerialService, UploaderService, DEVICE_APPLICATION_PORT, assertSerialRetryDevice,
+import { BuilderService, CompileService, ProbeRsService, BUILD_APPLICATION_PORT } from '@domain/build/public-api';
+import { SerialService, UploaderService, DEVICE_APPLICATION_PORT, captureNonSerialTarget, uploadDeviceKey, assertSerialRetryDevice,
   captureSerialUploadDevice, selectSerialPort, throwIfUploadCancelled, uploadRefused } from '@domain/device/public-api';
 import { NpmService, DEPENDENCY_APPLICATION_PORT } from '@domain/dependencies/public-api';
 import { BuildApplicationAdapter } from '../build/build-application.adapter';
@@ -299,10 +299,17 @@ export class CoderProjectRuntimeService implements CoderExecutionPort {
     // Addressed background sessions remain independent. An upload started
     // from the active project cannot follow a tab switch during preflight.
     const activation = this.isActive(path) ? this.activation : undefined;
-    const assertTarget = () => {
+    const source = activation !== undefined ? this.serial : this.sessions.get(this.key(path))?.serial;
+    const selected = captureNonSerialTarget(source, port);
+    const assertTarget = (bound?: SerialService) => {
       if (activation !== undefined && (this.activation !== activation || !this.isActive(path))) {
         throw uploadRefused('PROJECT_UPLOAD_CONTEXT_CHANGED', this.translate.instant('BLOCKLY_EDITOR.BUILD.SOURCE_STALE.project'));
       }
+      if ((manualTargetCurrent && !manualTargetCurrent())
+        || (selected && (!selected.matches(source) || (bound && !selected.matches(bound))))) {
+        throw uploadRefused('PROJECT_UPLOAD_CONTEXT_CHANGED', this.translate.instant('BLOCKLY_EDITOR.UPLOAD.SERIAL_RETRY_TARGET_CHANGED'));
+      }
+      return true;
     };
     if (!await this.projects.ensureCoderBoardSelected(path)) {
       return { state: 'warn', text: CODER_BOARD_REQUIRED_MESSAGE, buildOutcome: 'not-started' };
@@ -315,25 +322,31 @@ export class CoderProjectRuntimeService implements CoderExecutionPort {
       const uploader = session.injector.get(UploaderService);
       let device = '';
       if (uploader.requiresLocalPort()) {
-        const { selection } = await this.resolvePort(path, port);
+        const serial = selected ? undefined : (await this.resolvePort(path, port)).selection;
+        const probeMissing = selected?.port.type === 'debugger'
+          && !await this.injector.get(ProbeRsService).isProbeAvailable(selected.port.probeVidPid, selected.port.probeSerial);
         throwIfUploadCancelled(signal);
         assertTarget();
-        if (!selection.selected) throw new Error(selection.message);
-        assertSerialRetryDevice(serialRetryDevice, selection.selected);
-        session.serial.currentPort = selection.selected.name;
-        session.serial.currentPortInfo = { ...selection.selected };
-        device = `${selection.selected.type || 'serial'}:${selection.selected.name}`;
-        if (this.uploadDevices.has(device)) throw new Error(`设备正在被其他工程上传占用: ${selection.selected.name}`);
+        if (probeMissing) {
+          const text = this.translate.instant('BLOCKLY_EDITOR.UPLOAD.DEBUGGER_UNAVAILABLE');
+          session.notice.update({ title: this.translate.instant('BLOCKLY_EDITOR.UPLOAD.FAILED_TITLE'), state: 'error', text });
+          throw uploadRefused('UPLOAD_PROBE_UNAVAILABLE', text);
+        }
+        const target = selected?.port ?? serial?.selected;
+        if (!target) throw new Error(serial?.message);
+        assertSerialRetryDevice(serialRetryDevice, target);
+        device = uploadDeviceKey(target);
+        if (this.uploadDevices.has(device)) throw new Error(`设备正在被其他工程上传占用: ${target.name}`);
+        session.serial.currentPort = target.name;
+        session.serial.currentPortInfo = { ...target };
         this.uploadDevices.set(device, path);
-        if (this.isActive(path)) {
+        if (!selected && this.isActive(path)) {
           this.serial.currentPort = session.serial.currentPort;
           this.serial.currentPortInfo = session.serial.currentPortInfo;
         }
       }
-      const targetCurrent = () => {
-        assertTarget();
-        return !manualTargetCurrent || manualTargetCurrent();
-      };
+      // Listing ports may refresh the session independently of the toolbar.
+      const targetCurrent = () => assertTarget(session.serial);
       try {
         enteredUploader = true;
         const selectedPort = device ? captureSerialUploadDevice(session.serial.currentPort, session.serial.currentPortInfo) : undefined;

@@ -12,6 +12,7 @@ import {
   type FirmwareUploadOptions,
   type UploadRecoveryPolicy,
   type UploadDispatchGuard,
+  uploadRefused,
   retryFirmwareChanged,
   assertSerialRetryDevice,
   captureSerialUploadDevice,
@@ -26,7 +27,7 @@ import {
 
 import { NzMessageService } from "ng-zorro-antd/message";
 import { _BuilderService } from "./builder.service";
-import { BuilderService as HostBuilderService, isSharedBuildExecution, requirePreparedBuildExecution, resolveCurrentBuildExecution, type ResolvedBuildExecution, type SharedBuildExecution } from "@domain/build/public-api";
+import { BuilderService as HostBuilderService, ProbeRsService, isSharedBuildExecution, requirePreparedBuildExecution, resolveCurrentBuildExecution, type ResolvedBuildExecution, type SharedBuildExecution } from "@domain/build/public-api";
 import { NoticeService, ActionState, ActionService, WorkflowService, ProcessState } from '@core/app-shell/public-api';
 import { NzModalService } from "ng-zorro-antd/modal";
 import { CmdOutput, CmdService, LogService } from '@core/platform/public-api';
@@ -85,6 +86,7 @@ function mapLogStateToLevel(state?: string): ProjectLogLevel {
 
 export class _UploaderService {
   private translate = inject(TranslateService);
+  private readonly probeRs = inject(ProbeRsService);
 
   constructor(
     private projectService: ProjectService,
@@ -1072,6 +1074,13 @@ export class _UploaderService {
           const uploadCmd = `node "${uploadScriptPath}" "${configFilePath}"`;
 
           console.log("Final upload cmd: ", uploadCmd);
+        }
+
+        // Coder may have built firmware since the session selected and locked the probe.
+        if (isAilyCodeProject && isDebuggerUpload) {
+          const present = await this.probeRs.isProbeAvailable(capturedPortInfo.probeVidPid, capturedPortInfo.probeSerial);
+          await active.assertFirmwareCurrent();
+          if (!present) throw uploadRefused('UPLOAD_PROBE_UNAVAILABLE', this.uploadT('DEBUGGER_UNAVAILABLE'));
         }
 
         const title = this.uploadT('UPLOADING_TITLE');

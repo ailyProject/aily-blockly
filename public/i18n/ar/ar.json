@@ -1091,6 +1091,7 @@
             "FAST_WRITE_MODE": "وضع الكتابة السريعة",
             "INCOMPLETE_CHECK_LOG": "لم يكتمل الرفع. راجع السجل.",
             "INITIALIZING": "جاري التهيئة...",
+            "DEBUGGER_UNAVAILABLE": "تعذّر تحديد مسبار التصحيح المحدد بشكل فريد. تحقّق من الاتصال واختر الجهاز مجددًا.",
             "MISSING_DEBUGGER_UPLOAD_PARAM": "معامل رفع المصحح مفقود (linkUploadParam). تحقق من إعدادات اللوحة.",
             "PLEASE_WAIT": "يرجى الانتظار",
             "PREPARING_DATA": "جاري تجهيز البيانات...",

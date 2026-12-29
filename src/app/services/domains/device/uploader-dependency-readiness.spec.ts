@@ -49,6 +49,17 @@ describe('Coder upload dependency preflight', () => {
     expect(uploader.uploadCurrentProject).not.toHaveBeenCalled();
   });
 
+  it('does not replace an implicit probe with a serial port while awaiting board selection', async () => {
+    uploader.serialService = { currentPort: 'DAP', currentPortInfo: { type: 'debugger', probeVidPid: '0d28:0204' } };
+    uploader.translate = { instant: (key: string) => key };
+    uploader.coderExecution = { upload: jasmine.createSpy('delegate') };
+    const pending = uploader.upload();
+    uploader.serialService.currentPort = 'COM15';
+    uploader.serialService.currentPortInfo = { type: 'serial', name: 'COM15' };
+    await expectAsync(pending).toBeRejectedWith(jasmine.objectContaining({ uploadStarted: false }));
+    expect(uploader.coderExecution.upload).not.toHaveBeenCalled();
+  });
+
   it('blocks flashing on a failed disk check even when build artifacts already exist', async () => {
     uploader.npmService.assertCoderDependenciesReady.and.rejectWith(new Error('SDK incomplete'));
     await expectAsync(uploader.upload()).toBeRejectedWithError('SDK incomplete');
@@ -254,6 +265,19 @@ describe('manual firmware upload receipt', () => {
     expect(manualReceipt.calls.mostRecent().args[0]).toEqual({
       action: 'finish', project: '/project', request, result: { state: 'done', firmwareBuildRequestId: 'build-5' },
     });
+  });
+
+  it('refuses a same-name probe replacement while opening the manual receipt', async () => {
+    const probe = { type: 'debugger', probeVidPid: '1234:abcd', probeSerial: 'first' };
+    uploader.serialService.currentPortInfo = probe;
+    uploader.projectService.isAilyCodeProject = () => true;
+    uploader.coderExecution = { upload: jasmine.createSpy('delegate') };
+    window['uploader'] = { manualReceipt: async (input: any) => {
+      if (input.action === 'begin') uploader.serialService.currentPortInfo = { ...probe, probeSerial: 'second' };
+      return request;
+    } };
+    await expectAsync(uploader.uploadManual()).toBeRejectedWith(jasmine.objectContaining({ uploadStarted: false }));
+    expect(uploader.coderExecution.upload).not.toHaveBeenCalled();
   });
 
   it('does not dispatch when another device with the same port name replaces the selected board', async () => {
