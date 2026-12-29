@@ -15,7 +15,7 @@ const loadNativeRuntimeAsset = createNativeRuntimeAssetLoader();
 export async function evaluateNativeCandidate(request: NativeCandidateRequest, options: NativeCandidateOptions): Promise<NativeCandidateResult> {
   const detached = cloneNativeCandidateRequest(request);
   if (!detached.verify) return evaluateNativeCandidatePass(detached, options);
-  const budget = nativeCandidateBudget(options.timeoutMs, 2);
+  const budget = nativeCandidateBudget(options.timeoutMs, 2, options.perPassTimeoutMs);
   const deadline = Date.now() + budget.totalMs;
   const pass = (uiPhase: 'before-ui' | 'settled') => {
     options.signal?.throwIfAborted(); options.assertCurrent();
@@ -46,7 +46,7 @@ async function evaluateNativeCandidatePass(request: NativeCandidateRequest, opti
   // the data again. The isolated realm never receives these references.
   const detached = request;
   assertSynchronousNativeCandidate(detached, true);
-  const { perPassMs: timeoutMs } = nativeCandidateBudget(options.timeoutMs, 1);
+  const { perPassMs: timeoutMs } = nativeCandidateBudget(options.timeoutMs, 1, options.perPassTimeoutMs);
   const abort = new AbortController();
   let phase: NativeCandidatePhase = 'asset';
   const timing = new NativeCandidateTiming();

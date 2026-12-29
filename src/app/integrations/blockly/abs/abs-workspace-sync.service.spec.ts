@@ -2019,9 +2019,9 @@ describe('v2 actual workspace generation coordinator', () => {
       const originalFiles = [...disk], originalView = absJson(editor.captureProjectSnapshot().document);
       const initialInspection: any = await service.inspectGeneration();
       const tools = new AbsGenerationToolsService(service);
-      const Channel = window.MessageChannel, schedule = window.setTimeout.bind(window);
+      const Channel = window.MessageChannel;
       const timers = spyOn(window, 'setTimeout').and.callThrough();
-      let broken = true, realms = 0;
+      let broken = true, realms = 0, watchdogFired = false;
       spyOn(window, 'MessageChannel').and.callFake(function () {
         const channel = new Channel(); realms++;
         let fired = false;
@@ -2030,7 +2030,9 @@ describe('v2 actual workspace generation coordinator', () => {
           fired = true;
           const timer = timers.calls.allArgs().filter(args => args[1] === 10000 || args[1] === 30000).at(-1)?.[0];
           if (typeof timer !== 'function') throw Error('missing candidate watchdog');
-          schedule(() => timer(), 0);
+          // A zero-delay timer can run after the realm's successful reply.
+          // Expire this pass before the next MessagePort delivery.
+          queueMicrotask(() => { watchdogFired = true; timer(); });
         });
         return channel;
       });
@@ -2040,6 +2042,7 @@ describe('v2 actual workspace generation coordinator', () => {
         admit(); broken = false; runtime.rebuild();
       });
       const failed: any = await tools.execute('abs_validate', request, source, undefined, undefined, scope.projectKey, execution);
+      expect(watchdogFired).toBeTrue();
       expect(failed.code).withContext(JSON.stringify(failed).slice(0, 1024)).toBe('ABS_NATIVE_TIMEOUT');
       expect(failed.nativeCandidateFailure.candidate).toEqual(request.candidate);
       const offer = failed.nativeCandidateFailure.recovery;
