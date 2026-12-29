@@ -142,7 +142,7 @@ test('capabilities queried once; malformed/old versions cannot enable strict del
         sceneGraphProvenance: { schemaVersion: 1, cliOption: '--graph-semantic-revision' },
         verifiedLocalArchiveCache: { schemaVersion: 1, cliOption: '--verified-local-archive-cache' },
         projectLibraryPaths: { schemaVersion: 1, cliOption: '--project-library-path' } } }) }; });
-    assert.deepEqual(current, { artifact: true, graph: true, inputs: true, workspace: true, packages: true, verification: true, verifiedLocalArchiveCache: true, projectLibraryPaths: true }); assert.equal(calls, 1);
+    assert.deepEqual(current, { artifact: true, graph: true, inputs: true, workspace: true, packages: true, verification: true, verifiedLocalArchiveCache: true, projectLibraryPaths: true, esp32BoardPartitions: false, projectSketchSources: false }); assert.equal(calls, 1);
     calls = 0;
     const legacy = readBuilderCapabilities('builder', () => ({ status: 0, stdout: ++calls === 1 ? 'malformed' : '--emit-artifact-manifest --verified-local-archive-cache' }));
     assert.deepEqual(legacy, { artifact: true, graph: false, inputs: false, workspace: false, packages: false, verification: false, verifiedLocalArchiveCache: false }); assert.equal(calls, 2);

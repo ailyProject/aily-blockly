@@ -37,6 +37,41 @@ describe('board config build facts', () => {
     expect(service.getBoardConfigMenu).not.toHaveBeenCalled();
   });
 
+  it('reads Blockly compiler and tool payloads from the same configured roots as Builder', async () => {
+    const service = project();
+    service.getBoardDependencies = async () => ({
+      '@aily-project/sdk-test': '1.0.0',
+      '@aily-project/compiler-demo': '2.3.0',
+      '@aily-project/tool-uploader': '1.0.0',
+    });
+    const overrides = {
+      AILY_SDK_PATH: '/shared/sdk', AILY_COMPILERS_PATH: '/app/tools', AILY_TOOLS_PATH: '/app/tools',
+    };
+    window['env'].get = async (key: string) => overrides[key];
+    const sdk = '/shared/sdk/test_1.0.0';
+    const compiler = '/app/tools/demo@2.3.0';
+    const uploader = '/app/tools/uploader@1.0-arduino2';
+    const program = window['platform']?.isWindows ? 'program.exe' : 'program';
+    const payload = uploader + '/bin/' + program;
+    const files = new Set([sdk + '/boards.txt', sdk + '/platform.txt', payload]);
+    const directories = new Set(['/app/tools', compiler, compiler + '/bin', uploader, uploader + '/bin']);
+    window['fs'].existsSync = (path: string) => files.has(path) || directories.has(path);
+    window['fs'].statSync = (path: string) => ({ _isFile: files.has(path), size: 1 });
+    window['fs'].readDirSync = (path: string) => path === '/app/tools' ? ['uploader@1.0-arduino2']
+      : path === uploader + '/bin' ? [program] : [];
+
+    const inspect = async () => (await getBoardConfig(service as any, 'build'))['buildEnvironment'] as any;
+    const facts = await inspect();
+    expect(facts.artifacts.map(({ root, installed }) => [root, installed])).toEqual([
+      [sdk, true], [compiler, true], [uploader, true],
+    ]);
+    expect(facts.searchRoots).toEqual([sdk, uploader]);
+    directories.delete(compiler + '/bin');
+    files.delete(payload);
+    expect((await inspect()).artifacts.map(item => item.installed)).toEqual([true, false, false]);
+    expect(service.getBoardConfigMenu).not.toHaveBeenCalled();
+  });
+
   it('resolves Coder SDK aliases using Builder markers and current platform overrides', async () => {
     const service = project();
     service.isAilyCodeProject = () => true;
@@ -103,11 +138,12 @@ describe('board config build facts', () => {
     expect(result.targetCompileContext.exists).toBeFalse();
   });
 
-  it('rejects relative Coder resource overrides without changing Blockly build facts', async () => {
+  it('rejects relative platform overrides for both project modes, like preprocessing', async () => {
     const service = project();
     window['env'].get = async (key: string) => key === 'AILY_SDK_PATH' ? 'relative' : undefined;
     const blockly = (await getBoardConfig(service as any, 'build'))['buildEnvironment'] as any;
-    expect(blockly.artifacts[0].root).toBe('/app/sdk/test_1.0.0');
+    expect(blockly.status).toBe('unavailable');
+    expect(blockly.reason).toContain('AILY_SDK_PATH');
     expect(blockly.backend).toBeUndefined();
     service.isAilyCodeProject = () => true;
     const coder = (await getBoardConfig(service as any, 'build'))['buildEnvironment'] as any;

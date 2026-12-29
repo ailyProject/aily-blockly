@@ -805,6 +805,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
     projectCopySourceVersion: 1,
     withProjectCopySource: (projectPath, assertCurrent, action) => require('./project-copy-source').withProjectCopySource(projectPath, assertCurrent, action),
     readCodeDeclaration: (candidate, roots) => require('./code-suggestion-declarations').readCodeDeclaration(candidate, roots),
+    fileContentDigestSync: (path) => require("crypto").createHash("sha256").update(require("fs").readFileSync(path)).digest("hex"),
     readFileSync: (path, encoding = "utf8") => require("fs").readFileSync(path, encoding),
     readFileBufferAsync: async (path) => {
       const buffer = await require("fs").promises.readFile(path);
@@ -1093,9 +1094,13 @@ contextBridge.exposeInMainWorld("electronAPI", {
   },
   updater: {
     checkForUpdates: () => ipcRenderer.invoke('check-for-updates'),
-    downloadUpdate: () => ipcRenderer.invoke('start-download'),
+    checkForBetaUpdates: () => ipcRenderer.invoke('check-for-beta-updates'),
+    isBetaHost: () => ipcRenderer.invoke('is-beta-host'),
+    checkStableRollback: () => ipcRenderer.invoke('check-stable-rollback'),
+    downloadUpdate: (betaVersion, rollbackVersion) => ipcRenderer.invoke('start-download', betaVersion, rollbackVersion),
     cancelDownload: () => ipcRenderer.invoke('cancel-download'),
-    quitAndInstall: () => ipcRenderer.send('quit-and-install'),
+    prepareStableSubapps: () => ipcRenderer.invoke('prepare-stable-subapps'),
+    quitAndInstall: () => ipcRenderer.invoke('quit-and-install'),
     onUpdateStatus: (callback) => {
       ipcRenderer.on('update-status', (_, data) => callback(data));
     }

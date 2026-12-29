@@ -36,26 +36,35 @@ export async function externalizeGenericProjectDataValues<TDocument>(
 ): Promise<ExternalizeGenericProjectDataResult<TDocument>> {
   const candidate = cloneProjectDataJson(document);
   const externalized: GenericProjectDataValueEntry[] = [];
-  for (const { owner, key, jsonPointer, ...context } of collectProjectDataPayloads(candidate)) {
-    const visit = async (value: unknown, pointer: string): Promise<unknown> => {
+  for (const payload of collectProjectDataPayloads(candidate)) {
+    const { owner, key, jsonPointer } = payload;
+    // The candidate already owns every unchanged value. Only resource writes
+    // and mixed containers need asynchronous work, never one task per field.
+    const visit = (value: unknown, pointer: string): Promise<unknown> | undefined => {
       assertProjectDataEnvelope(value, pointer);
-      if (isAilyDataRef(value) || isAilyProjectDataValue(value)) return value;
+      if (isAilyDataRef(value) || isAilyProjectDataValue(value)) return;
       const codec = typeof value === 'string' ? 'utf8-v1' : isJsonContainer(value) ? 'canonical-json-v1' : null;
-      if (!codec) return value;
+      if (!codec) return;
       // Recurse into mixed payloads rather than hiding references in another resource.
-      if (containsProjectDataReference(value)) {
-        for (const [name, member] of Object.entries(value as object)) {
-          setMember(value as object, name, await visit(member, projectDataChildPointer(pointer, name)));
-        }
-        return value;
+      if (codec === 'canonical-json-v1' && containsProjectDataReference(value)) {
+        return (async () => {
+          for (const [name, member] of Object.entries(value as object)) {
+            const next = visit(member, projectDataChildPointer(pointer, name));
+            if (next) setMember(value as object, name, await next);
+          }
+          return value;
+        })();
       }
       const canonicalLength = encoder.encode(codec === 'utf8-v1' ? value as string : canonicalJsonStringify(value)).byteLength;
-      if (canonicalLength <= threshold) return value;
-      const ref = await writer.put({ codec, storage: 'raw-v1', value });
-      externalized.push({ ...context, jsonPointer: pointer, codec, canonicalLength, ref });
-      return createAilyProjectDataValue(ref);
+      if (canonicalLength <= threshold) return;
+      return writer.put({ codec, storage: 'raw-v1', value }).then(ref => {
+        const {owner: _owner, key: _key, ...context} = payload;
+        externalized.push({ ...context, jsonPointer: pointer, codec, canonicalLength, ref });
+        return createAilyProjectDataValue(ref);
+      });
     };
-    setMember(owner, key, await visit(owner[key], jsonPointer));
+    const next = visit(owner[key], jsonPointer);
+    if (next) setMember(owner, key, await next);
   }
   return { document: candidate, externalized };
 }
@@ -66,7 +75,13 @@ export async function materializeGenericProjectDataValues<TDocument>(
 ): Promise<TDocument> {
   const candidate = cloneProjectDataJson(document);
   for (const { owner, key, jsonPointer } of collectProjectDataPayloads(candidate)) {
-    setMember(owner, key, await materializeProjectDataPayload(owner[key], reader, jsonPointer));
+    const value = owner[key];
+    if (!value || typeof value !== 'object') continue;
+    // Scalar records (e.g. a variable ID) cannot contain a nested envelope.
+    // Still validate the record itself, including malformed reserved keys.
+    assertProjectDataEnvelope(value, jsonPointer);
+    if (!isAilyProjectDataValue(value) && !Object.values(value).some(v => v && typeof v === 'object')) continue;
+    setMember(owner, key, await materializeProjectDataPayload(value, reader, jsonPointer));
   }
   return candidate;
 }

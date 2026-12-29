@@ -1504,7 +1504,7 @@ function registerWindowHandlers(mainWindow, options = {}) {
     };
 
     const resolveSubWindowRouteUrl = (routePath) => {
-        if (isDevServeSubWindow()) {
+        if (!resolveRendererUrl && isDevServeSubWindow()) {
             return buildDevSubWindowRouteUrl(routePath);
         }
         if (!resolveRendererUrl) {
@@ -1529,7 +1529,10 @@ function registerWindowHandlers(mainWindow, options = {}) {
                     subWindow.webContents.send('window-close-request');
                 }
             },
-            { isQuitting: () => applicationIsQuitting },
+            {
+                isQuitting: () => applicationIsQuitting,
+                waitForChildHost: normalizeSubWindowRoutePath(windowUrl).startsWith('child-tool/'),
+            },
         );
 
         subWindow.on('enter-full-screen', () => {
@@ -1987,7 +1990,18 @@ function registerWindowHandlers(mainWindow, options = {}) {
         subWindow.webContents.once('did-navigate-in-page', revealAfterRendererPaint);
         revealFallbackTimer = setTimeout(revealAfterRendererPaint, 3000);
 
-        subWindow.loadURL(resolveSubWindowRouteUrl(data.path));
+        // Electron can reject loadURL with ERR_FAILED before a closing window
+        // reports isDestroyed(). Do not issue a second close for that navigation.
+        let closingDuringLoad = false;
+        const onNavigationClose = event => { closingDuringLoad = !event.defaultPrevented; };
+        subWindow.on('close', onNavigationClose);
+        subWindow.loadURL(resolveSubWindowRouteUrl(data.path)).catch(error => {
+            if (closingDuringLoad || subWindow.isDestroyed() || error.code === 'ERR_ABORTED') return;
+            console.error('[SubWindow] Renderer load failed', error.code || error.message);
+            if (!subWindow.__childAppHostToolId && normalizeSubWindowRoutePath(windowUrl).startsWith('child-tool/')) {
+                subWindow.close();
+            }
+        }).finally(() => subWindow.removeListener('close', onNavigationClose));
     });
 
     ipcMain.handle("window-focus-by-url", (_event, windowUrl) => {
@@ -2348,7 +2362,16 @@ function registerWindowHandlers(mainWindow, options = {}) {
         });
     });
 
+    function isSettingsWindowSender(sender) {
+        const win = settingsWarmWindow;
+        if (!win || win.isDestroyed() || win.webContents.isDestroyed()
+            || sender !== win.webContents || sender.isDestroyed()) return false;
+        return isAppSettingsWindowUrl(sender.getURL(), resolveSubWindowRouteUrl('settings'));
+    }
+
     ipcMain.handle("window-send", (event, data) => {
+        if (data?.data?.action === 'start-beta-update' && !isSettingsWindowSender(event.sender)) return 'disabled';
+
         const senderWindow = BrowserWindow.fromWebContents(event.sender);
         if (data.to == 'main') {
             // 创建唯一消息ID
@@ -2449,15 +2472,7 @@ function registerWindowHandlers(mainWindow, options = {}) {
 
     scheduleReplenishSubWindowPool(loadSubWindowBasePage);
 
-    return {
-        isSettingsWindowSender(sender) {
-            // 只有当前设置窗口本人且仍停留在设置路由，才能读取云部署信息和检测连接。
-            const win = settingsWarmWindow;
-            if (!win || win.isDestroyed() || win.webContents.isDestroyed()
-                || sender !== win.webContents || sender.isDestroyed()) return false;
-            return isAppSettingsWindowUrl(sender.getURL(), resolveSubWindowRouteUrl('settings'));
-        },
-    };
+    return { isSettingsWindowSender };
 }
 
 

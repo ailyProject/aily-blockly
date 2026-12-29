@@ -4,6 +4,7 @@ import { ActionService, NoticeService, UiService } from '@core/app-shell/public-
 import {
   DeviceActionFeedback,
   DeviceApplicationPort,
+  type UploadDispatchGuard,
 } from '@domain/device/public-api';
 import { SubappResourceLifecycleService } from '@integration/subapps/public-api';
 import { LinuxBoardConnectorService } from '@integration/device/public-api';
@@ -58,8 +59,8 @@ export class DeviceApplicationAdapter implements DeviceApplicationPort {
     return this.subappResourceLifecycle.handleSignal(signal, payload);
   }
 
-  uploadFromBlocklyEditor(signal?: AbortSignal): Promise<any> {
-    return this.blocklyUploaderService.upload(undefined, signal);
+  uploadFromBlocklyEditor(signal?: AbortSignal, guard?: UploadDispatchGuard): Promise<any> {
+    return this.blocklyUploaderService.upload(undefined, signal, guard);
   }
 
   cancelBlocklyEditorUpload(): void {

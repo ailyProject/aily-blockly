@@ -126,7 +126,7 @@ test('opens the real large project without dropping its program and records nati
     const code = await readFile(path.join(project, '.temp/sketch/sketch.ino'), 'utf8');
     expect(code).toContain('void setup()'); expect(code.length).toBeGreaterThan(100_000);
     await win.evaluate(() => { location.hash = '#/main/guide'; });
-    await expect(select).toHaveCount(0);
+    await expect(win.locator('.function-view__trigger')).toHaveCount(0);
     await openBlocklyProject(win, project);
     await expect(win.locator('iframe[data-runtime-ready="true"]')).toHaveCount(1, { timeout: 90_000 });
     const reopened = await win.evaluate(() => JSON.stringify((window as any).Blockly.serialization.workspaces.save((window as any).blocklyWorkspace)));

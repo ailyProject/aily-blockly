@@ -1,3 +1,6 @@
+const fs = require('node:fs');
+const { randomUUID } = require('node:crypto');
+const { childScriptPath } = require('./child-script-path');
 const { isDeepStrictEqual } = require('node:util');
 
 function isRecord(value) {
@@ -77,6 +80,68 @@ function mergeConfigChanges(base, next, latest) {
   return mergeRecordChanges(base, next, latest);
 }
 
-module.exports = {
-  mergeConfigChanges,
-};
+
+// Both desktop products and the tool refresh callbacks write this same file.
+// Hold the cross-process lock only for the synchronous read/modify/rename.
+function updateConfigFile(filename, change) {
+  const { tryAcquireFileLock } = require(childScriptPath('native-file-lock.js'));
+  const guard = filename + '.guard';
+  const deadline = performance.now() + 500;
+  let lock;
+  while (!(lock = tryAcquireFileLock(guard))) {
+    if (performance.now() >= deadline) throw new Error('Application settings are busy');
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+  }
+  try {
+    const current = fs.existsSync(filename)
+      ? JSON.parse(fs.readFileSync(filename, 'utf8').replace(/^\uFEFF/, '')) : null;
+    const next = change(current);
+    if (next === current) return current;
+    const staging = filename + '.' + randomUUID() + '.tmp';
+    try {
+      fs.writeFileSync(staging, JSON.stringify(next, null, 2), { flag: 'wx', mode: 0o600 });
+      fs.renameSync(staging, filename);
+    } finally {
+      fs.rmSync(staging, { force: true });
+    }
+    return next;
+  } finally {
+    lock.close();
+  }
+}
+
+const betaMarkers = { blockly: 'lastBlocklyBeta', coder: 'lastCoderBeta' };
+
+function loadProductConfig(filename, defaults, product, betaHost) {
+  return updateConfigFile(filename, current => {
+    const config = current ?? structuredClone(defaults);
+    const marker = betaMarkers[product];
+    // Development launches must not consume a packaged rollback.
+    if (betaHost == null || betaHost === (config[marker] === true)) return config;
+    if (betaHost) return { ...config, [marker]: true };
+    const next = { ...config, [product]: { ...config[product], betaUpdates: false } };
+    delete next[marker];
+    return next;
+  });
+}
+
+function saveProductConfig(filename, product, base, next) {
+  return updateConfigFile(filename, current => {
+    const latest = current ?? {};
+    const merged = mergeConfigChanges(base, next, latest);
+    // A renderer can only change its own switch. Host markers belong to startup.
+    for (const [id, marker] of Object.entries(betaMarkers)) {
+      if (Object.hasOwn(latest, marker)) merged[marker] = latest[marker];
+      else delete merged[marker];
+      if (id === product) continue;
+      if (typeof latest[id]?.betaUpdates === 'boolean') {
+        merged[id] = { ...merged[id], betaUpdates: latest[id].betaUpdates };
+      } else if (isRecord(merged[id])) {
+        delete merged[id].betaUpdates;
+      }
+    }
+    return merged;
+  });
+}
+
+module.exports = { mergeConfigChanges, updateConfigFile, loadProductConfig, saveProductConfig };

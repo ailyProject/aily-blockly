@@ -48,9 +48,11 @@ export class UpdateDialogComponent implements OnInit, OnDestroy {
     if (this.mode === 'downloaded') {
       this.title = this.translate.instant('UPDATE_DIALOG.TITLE_READY');
       this.text = this.translate.instant('UPDATE_DIALOG.TEXT_DOWNLOADED', params);
+    } else if (this.data.rollback) {
+      this.title = this.translate.instant('UPDATE_DIALOG.ROLLBACK_TITLE', params);
     } else {
       this.title = this.translate.instant('UPDATE_DIALOG.TITLE_NEW_VERSION', params);
-      this.text = this.translate.instant('UPDATE_DIALOG.TEXT_AVAILABLE', params);
+      this.text = this.translate.instant(this.data.beta ? 'UPDATE_DIALOG.BETA_CONFIRM' : 'UPDATE_DIALOG.TEXT_AVAILABLE', params);
     }
   }
 
@@ -77,7 +79,7 @@ export class UpdateDialogComponent implements OnInit, OnDestroy {
       this.downloadSourceStatus = status;
       this.cd.detectChanges();
     });
-    this.loadChangelog();
+    if (!this.data.beta && !this.data.rollback) this.loadChangelog();
   }
 
   ngOnDestroy() {
@@ -91,7 +93,9 @@ export class UpdateDialogComponent implements OnInit, OnDestroy {
       case 'available':
         return [
           { text: 'UPDATE_DIALOG.REMIND_LATER', type: 'default', action: 'remind' },
-          { text: 'UPDATE_DIALOG.SKIP_VERSION', type: 'default', danger: true, action: 'skip' },
+          ...(this.data.beta ? [] : [
+            { text: 'UPDATE_DIALOG.SKIP_VERSION', type: 'default' as const, danger: true, action: 'skip' },
+          ]),
           { text: 'UPDATE_DIALOG.UPDATE_NOW', type: 'primary', action: 'download' }
         ];
       case 'downloading':

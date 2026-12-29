@@ -33,7 +33,10 @@ function npmIpcFixture({ acquireNpmMutation, native = false } = {}) {
       './owned-process': { spawn,
         getOwnedProcessInfo: native ? owned.getOwnedProcessInfo : () => null,
         stopOwnedProcess: native ? owned.stopOwnedProcess : async () => null },
-      './process-tree': { killRegisteredProcessTree: async pid => { kills.push(pid); return state.kill(pid); } },
+      './process-tree': {
+        captureRegisteredProcessIdentity: async () => null,
+        killRegisteredProcessTree: async pid => { kills.push(pid); return state.kill(pid); },
+      },
       './npm-mutation-queue': { acquireNpmMutation },
     };
     const module = { exports: {} };

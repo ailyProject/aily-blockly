@@ -21,7 +21,7 @@ export interface BuildEnvironmentPaths {
   windows?: boolean;
 }
 
-function describeCoderArtifact(
+function describePlatformArtifact(
   input: BuildEnvironmentInput, paths: BuildEnvironmentPaths, kind: string, name: string, version: string,
 ) {
   const { sdkPath, compilerPath, toolsPath } = input.platformRoots ?? {
@@ -48,16 +48,10 @@ export function describeBuildEnvironment(input: BuildEnvironmentInput, paths: Bu
     const kind = match[1];
     // Dependency ranges are not resolved install versions; never invent an installed path for them.
     const resolved = typeof version === 'string' && /^[A-Za-z0-9][A-Za-z0-9.+_-]*$/.test(version);
-    if (input.coder) {
-      return [{
-        package: name, version, kind,
-        ...(resolved ? describeCoderArtifact(input, paths, kind, match[2], version) : { root: null, installed: false }),
-      }];
-    }
-    const basename = kind === 'tool' && match[2].startsWith('idf_') ? 'esp32-arduino-libs' : match[2];
-    const root = resolved ? paths.join(input.appDataPath, kind === 'tool' ? 'tools' : kind,
-      `${basename}${kind === 'sdk' ? '_' : '@'}${version}`) : null;
-    return [{ package: name, version, kind, root, installed: !!root && paths.exists(root) }];
+    return [{
+      package: name, version, kind,
+      ...(resolved ? describePlatformArtifact(input, paths, kind, match[2], version) : { root: null, installed: false }),
+    }];
   });
   const sketch = input.coder ? null : paths.join(input.project, '.temp', 'sketch', 'sketch.ino');
   const macros = input.packageJson['macros'] ?? input.packageJson['MACROS'] ?? input.packageJson['projectConfig']?.macros ?? [];

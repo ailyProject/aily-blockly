@@ -41,6 +41,11 @@ describe('equal-canvas exact journal reopen', () => {
           if ((files.has(key) ? await hashAbsText(files.get(key)!) : null) !== expected) return false;
           if (value === null) files.delete(key); else files.set(key, value); return true;
         } }) };
+    window['fs'] = { projectProgramPublicationVersion: 1, nativeSaveReceiptVersion: 2, projectSyncStorageVersion: 2,
+      openProjectSyncStorage: async () => ({ read: port.read, withLock: operation => port.withLock(access =>
+        new Promise((resolve, reject) => operation(access, result => result.ok ? resolve(result.value) :
+          reject(Object.assign(new Error(result.error.message), { code: result.error.code }))))) }),
+    } as any;
     const store = new AbsBaselineStore(port, scope);
     const document = { schemaVersion: 3, pages: [{ id: 'main', content: { blocks: { blocks: [
       { type: 'root', id: 'r', disabledReasons: ['MANUALLY_DISABLED'], collapsed: true, inputsInline: false },
@@ -66,7 +71,9 @@ describe('equal-canvas exact journal reopen', () => {
       stale: () => { active = false; } };
   }
 
-  let libraries: unknown;
+  let libraries: unknown, originalFs: any;
+  beforeEach(() => { originalFs = window['fs']; });
+  afterEach(() => { window['fs'] = originalFs; });
   beforeEach(() => { libraries = window['libraryDependencies']; window['libraryDependencies'] = { status: async () => ({ dirty: false, busy: false }) }; });
   afterEach(() => { window['libraryDependencies'] = libraries; });
 
@@ -77,22 +84,26 @@ describe('equal-canvas exact journal reopen', () => {
       expect(offer?.generation).toBe('g1');
       const tools = new AbsGenerationToolsService(f.service);
       let activationCalls = 0;
-      const result = await tools.execute('abs_recovery', { version: 2, requestId: 'reopen-request-00000001', action: 'reopen', ...offer }, undefined, undefined,
-        async (path, guard) => {
-          activationCalls++; guard();
-          const event = new Event('pointerdown', { bubbles: true, cancelable: true }); f.root.dispatchEvent(event);
-          expect(event.defaultPrevented).toBeTrue(); f.activate(); return { project: path, activated: true };
-        });
-      expect(result.ok).toBeTrue(); expect(activationCalls).toBe(1); expect([...f.files]).toEqual(before);
+      const denied: any = await tools.execute('abs_recovery', {
+        version: 2, requestId: 'reopen-request-00000001', action: 'reopen', ...offer });
+      expect(denied.code).toBe('ABS_PROTOCOL_REQUIRED');
+      const activation = await f.service.beginJournalReopen(offer.generation, offer.token);
+      try {
+        activationCalls++; activation.assertCurrent();
+        const event = new Event('pointerdown', { bubbles: true, cancelable: true }); f.root.dispatchEvent(event);
+        expect(event.defaultPrevented).toBeTrue();
+        f.activate();
+        await f.service.verifyJournalReopen(activation);
+      } finally { activation.release(); }
+      expect(activationCalls).toBe(1); expect([...f.files]).toEqual(before);
       const event = new Event('pointerdown', { bubbles: true, cancelable: true }); f.root.dispatchEvent(event);
       expect(event.defaultPrevented).toBeFalse();
       // Treat the first response as lost. Fresh inspection can observe its
       // exact completed activation without another lifecycle operation.
       const observedOffer = (await f.service.inspectGeneration()).diagnostics['reopen'];
       expect(observedOffer.reused).toBeTrue();
-      const observed = await tools.execute('abs_recovery', { version: 2, requestId: 'reopen-request-00000002', action: 'reopen', ...observedOffer }, undefined, undefined,
-        async () => { activationCalls++; return { project: '', activated: false }; });
-      expect(observed.ok).toBeTrue(); expect((observed as any).reused).toBeTrue();
+      const observed = await f.service.observeJournalReopen(observedOffer.generation, observedOffer.token);
+      expect(observed).toBeDefined();
       expect(activationCalls).toBe(1);
       f.mutate();
       expect(await f.service.observeJournalReopen(offer.generation, offer.token)).toBeUndefined();
@@ -124,13 +135,13 @@ describe('equal-canvas exact journal reopen', () => {
     const f = await fixture();
     try {
       const cap = (await f.service.inspectGeneration()).diagnostics['reopen'];
-      const result = await new AbsGenerationToolsService(f.service).execute('abs_recovery', {
-        version: 2, requestId: 'reopen-request-00000003', ...cap,
-      }, undefined, undefined, async (path, guard) => {
-        guard(); f.files.set('project.abs', 'externally changed during lifecycle'); f.activate();
-        return { project: path, activated: true };
-      });
-      expect(result.ok).toBeFalse(); expect((result as any).publication.status).toBe('UNKNOWN');
+      const activation = await f.service.beginJournalReopen(cap.generation, cap.token);
+      try {
+        activation.assertCurrent();
+        f.files.set('project.abs', 'externally changed during lifecycle'); f.activate();
+        await expectAsync(f.service.verifyJournalReopen(activation)).toBeRejectedWith(
+          jasmine.objectContaining({ code: 'ABS_JOURNAL_REOPEN_UNKNOWN' }));
+      } finally { activation.release(); }
       expect(f.files.get('project.abs')).toBe('externally changed during lifecycle');
       expect(await f.service.observeJournalReopen(cap.generation, cap.token)).toBeUndefined();
     } finally { f.root.remove(); }

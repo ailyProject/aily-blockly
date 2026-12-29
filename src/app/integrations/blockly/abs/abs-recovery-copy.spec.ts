@@ -76,7 +76,7 @@ describe('quarantined complete recovery copy', () => {
     editor.workspaceEditGate = new BlocklyWorkspaceEditGate(); editor.projectRevision = new BlocklyProjectRevision();
     editor.projectOperations = new SerialOperationQueue(); editor.projectDocumentSchemaVersion = 3;
     editor.documentMetadata = { retained: { extension: true } };
-    editor.activePageIdSubject = new BehaviorSubject('main'); editor.openedPageIdsSubject = new BehaviorSubject(['main', 'other']);
+    editor.activePageIdSubject = new BehaviorSubject('main'); editor.documentMetadata.openedPageIds = ['main', 'other'];
     editor.pagesSubject = new BehaviorSubject([{ id: 'main', title: 'Main', content: { blocks: { blocks: [] } } },
       { id: 'other', title: 'Other', extraMetadata: true, content: { blocks: { blocks: [
         { type: local, id: 'other-id', extraState: { cachedText: createAilyProjectDataValue(ref) } } ] } } }]);

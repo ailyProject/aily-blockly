@@ -29,7 +29,7 @@ import { readSavedProjectProgram, type SavedProjectProgram } from '../../integra
 import { chooseCloudSyncConflictAction, confirmCloudSyncOverwrite } from './services/cloud-sync-conflict';
 import { listCloudProjectEntries } from './services/cloud-project-entries';
 import {
-  cloudSourceStamp, projectCloudIdentity, readLocalCloudArchive,
+  cloudSourceStamp, cloudContentDigest, legacySyncIntent, projectCloudIdentity, readLocalCloudArchive,
   readCloudSyncConflict, readCloudSyncState, writeCloudSyncState, type CloudSyncState,
 } from './services/cloud-sync-state';
 
@@ -585,6 +585,38 @@ export class CloudSpaceComponent {
       const packagePath = `${projectPath}/package.json`;
       const readManifest = () => JSON.parse(this.electronService.readFile(packagePath));
       const cloudId = String(readManifest().cloudId ?? '');
+      const category = this.projectService.getProjectMode(projectPath) === 'coder' ? 'coder' : 'blockly';
+      const intents = legacySyncIntent(projectPath, identity, scope);
+      const observe = async (intent: NonNullable<ReturnType<typeof intents.read>>) => {
+        assertActive();
+        if (cloudId && cloudId === intent.cloudId) {
+          const remote = await firstValueFrom(this.cloudService.getProject(cloudId)).catch(() => undefined);
+          assertActive();
+          if (remote?.status === 200 && String(remote.data?.id) === cloudId
+            && remote.data?.category === category && remote.data?.archive_sha256 === intent.sha256) {
+            const changed = await cloudContentDigest(projectPath, category) !== intent.before
+              || await this.projectService.hasUnsavedChanges();
+            assertActive();
+            intents.clear(intent.id);
+            if (changed) this.message.warning('上次提交已同步，工程还有新的本地修改，尚未同步');
+            else this.message.success('已核对云端内容，上次同步成功');
+            return;
+          }
+        }
+        this.message.warning('上次同步结果待确认，未重新上传。请先核对云空间中的工程。');
+      };
+      const unresolved = intents.read();
+      if (unresolved) {
+        await observe(unresolved);
+        if (intents.read()) this.modal.confirm({
+          nzTitle: '上次同步结果待确认',
+          nzContent: '请先在云空间核对上次提交。仅在已核对后清除待确认提示，本次不会再次上传。',
+          nzOkText: '已核对，清除提示',
+          nzCancelText: '保留待确认',
+          nzOnOk: () => { assertActive(); intents.clear(unresolved.id); },
+        });
+        return;
+      }
       if (studentProject && (cloudId !== String(studentProject.id) || !this.canEditProject(studentProject))) {
         throw new Error('当前本地项目与学生项目不一致，请重新打开学生项目');
       }
@@ -596,22 +628,44 @@ export class CloudSpaceComponent {
       window['fs'].mkdirSync(directory);
       tempDir = directory;
       const archivePath = window['path'].join(tempDir, 'project.7z');
+      const before = await cloudContentDigest(projectPath, category);
+      assertActive();
       if (!await this.packageProject(projectPath, { archivePath })) return;
+      const archive = await readLocalCloudArchive(archivePath);
+      if (before !== await cloudContentDigest(projectPath, category)) throw new Error('工程在打包期间已变化，请重新同步');
       assertActive();
       const manifest = readManifest();
       if (String(manifest.cloudId ?? '') !== cloudId) throw new Error('当前工程的云端关联已变化');
       delete manifest[AILY_LOCAL_LIBRARY_SOURCES_KEY];
-      const response = await firstValueFrom(this.cloudService.syncProject({
-        pid: manifest.cloudId, projectData: manifest, archive: archivePath,
-        category: this.projectService.getProjectMode(projectPath) === 'coder' ? 'coder' : 'blockly',
-      }));
-      if (response?.status !== 200) throw new Error(response?.errorMessage || response?.messages || '云端拒绝此同步');
+      const intent = intents.begin(cloudId, before, archive.sha256);
+      let response: any;
+      try {
+        response = await firstValueFrom(this.cloudService.syncProject({
+          pid: manifest.cloudId, projectData: manifest, archive: archivePath, archiveContents: archive.contents, category,
+        }));
+      } catch (error: any) {
+        if (error?.status >= 400 && error.status < 500 && error.status !== 408) {
+          assertSource();
+          intents.clear(intent.id);
+          throw error;
+        }
+        await observe(intent);
+        return;
+      }
+      if (response?.status !== 200) {
+        if (response?.status >= 400 && response.status < 500) intents.clear(intent.id);
+        else { await observe(intent); return; }
+        throw new Error(response?.errorMessage || response?.messages || '云端拒绝此同步');
+      }
       synced = true;
       const resultId = response.data?.id;
       if ((typeof resultId !== 'number' && typeof resultId !== 'string') || !String(resultId).trim()) {
         throw new Error('云端未返回项目编号');
       }
 
+      assertSource();
+      const changed = await cloudContentDigest(projectPath, category) !== before ||
+        (this.projectService.currentProjectPath === projectPath && await this.projectService.hasUnsavedChanges());
       assertSource();
       const original = this.electronService.readFile(packagePath);
       const current = JSON.parse(original);
@@ -621,7 +675,9 @@ export class CloudSpaceComponent {
       if (updated !== original) await publishProjectText(projectPath, 'package.json', updated, original, assertSource);
       assertSource();
       if (this.projectService.currentProjectPath === projectPath) this.projectService.currentPackageData = current;
-      this.message.success('同步成功');
+      intents.clear(intent.id);
+      if (changed) this.message.warning('上次提交已同步，工程还有新的本地修改，尚未同步');
+      else this.message.success('同步成功');
       await this.getCloudProjects();
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);

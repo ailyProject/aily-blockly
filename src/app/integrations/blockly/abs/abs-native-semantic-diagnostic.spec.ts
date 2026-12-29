@@ -1,7 +1,7 @@
+import { failedCurrentPreparation } from './testing/failed-current-preparation';
 import { nativeSemanticChange } from '../../../editors/blockly-editor/services/blockly-native-semantic-diagnostic';
 import { NativeUiTasks } from '../../../editors/blockly-editor/services/blockly-native-ui-tasks';
 import { serializeAbsFailure, restoreAbsFailure } from './abs-diagnostics';
-import { AbsGenerationToolsService } from './abs-generation-tools.service';
 
 describe('native semantic failure context', () => {
   const snapshot = (options: string[]) => JSON.stringify({ state: { blocks: { blocks: [] } }, shapes: [
@@ -59,11 +59,7 @@ describe('native semantic failure context', () => {
     const sync = { validateGeneration: async () => tasks.drain(() => snapshot(after ? ['B'] : ['A']), 'initialization'),
       describeNativeCandidateFailure: async () => undefined,
       applyGeneration: async () => { applies++; } };
-    const result: any = await new AbsGenerationToolsService(sync as any).execute('abs_validate', { version: 2,
-      requestId: 'native-contract-diagnostic', base: { generation: 'baseline-generation',
-        scope: { projectKey: 'isolated-project', pageId: 'main' }, abiHash: 'sha256:' + 'a'.repeat(64),
-        absHash: 'sha256:' + 'b'.repeat(64), mapHash: 'sha256:' + 'c'.repeat(64) },
-      candidate: { hash: 'sha256:' + 'd'.repeat(64), bytes: 9 } }, 'candidate');
+    const result = await failedCurrentPreparation('native-contract-diagnostic', sync.validateGeneration, 'candidate');
     expect(result.code).toBe('ABS_NATIVE_UI_CONTRACT_CHANGED');
     expect(result.diagnostic.phase).toBe('initialization');
     expect(result.diagnostic.field).toBe('SERIAL');

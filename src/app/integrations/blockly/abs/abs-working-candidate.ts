@@ -2,7 +2,7 @@ import { decodeAbsMap, absMapJson } from './abs-map-json';
 import { AbsSyncError, type AbsProjection, type AbsIdentityMap } from './abs-state';
 import { absJson, hashAbsText, validateAbsProjection } from './abs-identity-map';
 import type { AbsBaselineStore, AbsProjectAttachment, AbsSyncStoragePort } from './abs-baseline-store';
-import type { AbsChangeEvidence } from './abs-change-evidence';
+import { splitDeletionPatch, type AbsChangeEvidence } from './abs-change-evidence';
 import type { AbsSourceEdit, AbsSourceEditOrigin, AbsSourceEdits } from './abs-edit-provenance';
 import { composeBlocklyPage } from '../../../editors/blockly-editor/services/blockly-project-model';
 import { splitAbsState } from './abs-full-state';
@@ -166,10 +166,18 @@ export async function verifyWorkspaceChanges(evidence: AbsChangeEvidence, attach
   proveAcceptedInput: typeof acceptedInputEditProof = acceptedInputEditProof, validate = validateAbsProjection) {
   if (!attachment || absJson(attachment) !== absJson(evidence.base.attachment))
     throw new AbsSyncError('ABS_CANDIDATE_ATTACHMENT_STALE', 'The candidate belongs to a different physical project.');
-  const steps = evidence.steps.map(step => step.kind !== 'splices' ? step :
+  const split = splitDeletionPatch(evidence);
+  const steps = split ? [{ kind: 'splices' as const, edits: split.net }] : evidence.steps.map(step => step.kind !== 'splices' ? step :
     { ...step, edits: [...step.edits].sort((a, b) => a.start - b.start || a.end - b.end) });
-  return verifyCandidateChanges(evidence.base, scope, source, steps,
+  const verified = await verifyCandidateChanges(evidence.base, scope, source, steps,
     evidence.steps.some(step => step.kind === 'replace'), originStore, proveAcceptedInput, validate);
+  if (!split) return verified;
+  // Keep the original deletion intervals only for a verified base-relative
+  // patch. Never carry them across re-anchoring to a different author input.
+  const net = split.net.filter(edit => edit.text || edit.start !== edit.end);
+  if (verified.sourceEditOrigin || !verified.sourceEdits || absJson(verified.sourceEdits) !== absJson([net]))
+    fail('Split edits lost their original base.');
+  return { ...verified, sourceEdits: split.batches };
 }
 
 function replaySplices(before: string, edits: AbsSourceEdit[]): string {

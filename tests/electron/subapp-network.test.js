@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
+const { createHash } = require('node:crypto');
 const { downloadFileWithProgress, runNpm } = require('../../electron/subapp-manager');
 
 async function serverFixture(t, handler) {
@@ -68,6 +69,49 @@ test('redirects share one deadline and HTTP failures never leave a package', { t
   await assert.rejects(downloadFileWithProgress(f.url.replace('/package', '/error'), f.file), /HTTP 503/);
   assert.equal(fs.existsSync(f.file), false);
 });
+
+test('a restarted subapp download requests only the missing bytes, including after a redirect', async t => {
+  const data = Buffer.from('abcdefghijkl');
+  const resumeIntegrity = 'sha512-' + createHash('sha512').update(data).digest('base64');
+  const requests = [];
+  const f = await serverFixture(t, (request, response) => {
+    requests.push(request.headers.range);
+    if (request.url === '/package') return response.writeHead(302, { location: '/archive' }).end();
+
+    response.writeHead(206, { 'content-range': 'bytes 5-11/12', 'content-length': 7 });
+    response.end(data.subarray(5));
+  });
+
+  fs.writeFileSync(f.file, data.subarray(0, 5));
+  await downloadFileWithProgress(f.url, f.file, null, { resumeIntegrity });
+  assert.deepEqual(fs.readFileSync(f.file), data);
+
+  // A restart during extraction must not fetch the already complete archive.
+  await downloadFileWithProgress(f.url, f.file, null, { resumeIntegrity });
+  assert.deepEqual(requests, ['bytes=5-', 'bytes=5-']);
+});
+
+for (const scenario of ['ignored', 'bad range', 'out of range', 'damaged prefix']) {
+  test(`a full response replaces the partial archive when Range is ${scenario}`, async t => {
+    const data = Buffer.from('abcdefgh');
+    const resumeIntegrity = 'sha512-' + createHash('sha512').update(data).digest('base64');
+    const requests = [];
+    const f = await serverFixture(t, (request, response) => {
+      requests.push(request.headers.range);
+      if (!request.headers.range || scenario === 'ignored') return response.end(data);
+      if (scenario === 'out of range') return response.writeHead(416).end();
+
+      const start = scenario === 'bad range' ? 4 : 3;
+      response.writeHead(206, { 'content-range': `bytes ${start}-7/8` });
+      response.end(data.subarray(start));
+    });
+
+    fs.writeFileSync(f.file, scenario === 'damaged prefix' ? 'bad' : 'abc');
+    await downloadFileWithProgress(f.url, f.file, null, { resumeIntegrity });
+    assert.deepEqual(requests, scenario === 'ignored' ? ['bytes=3-'] : ['bytes=3-', undefined]);
+    assert.deepEqual(fs.readFileSync(f.file), data);
+  });
+}
 
 for (const cancel of [false, true]) {
   test(`npm ${cancel ? 'cancellation' : 'deadline'} terminates its real process before returning`, { timeout: 10000 }, async t => {

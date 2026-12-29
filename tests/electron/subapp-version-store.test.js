@@ -362,3 +362,21 @@ test('does not nominate releases when a selector cannot be verified', async t =>
     else fs.rmSync(file);
   }
 });
+
+test('consecutive Beta updates preserve the last regular release for a stable host', async t => {
+  const { root } = fixture(t);
+  store.activate(root, ENTRY, await prepare(root));
+
+  for (const version of ['0.1.34-beta.1', '0.1.34-beta.2', '0.1.35-beta.1']) {
+    const entry = { ...ENTRY, version };
+    store.activate(root, entry, await prepare(root, entry));
+    assert.equal(store.readSelection(root, entry).version, version);
+    assert.equal(store.readActiveManifest(root, entry).previous.version, ENTRY.version);
+  }
+
+  const stable = { ...ENTRY, version: '0.1.35' };
+  store.activate(root, stable, await prepare(root, stable));
+  const next = { ...ENTRY, version: '0.1.36-beta.1' };
+  store.activate(root, next, await prepare(root, next));
+  assert.equal(store.readActiveManifest(root, next).previous.version, stable.version);
+});

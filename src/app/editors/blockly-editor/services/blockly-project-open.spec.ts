@@ -136,14 +136,54 @@ describe('cooperative project opening', () => {
       loadLibraryFinishedLoadingSubject: { next: published }, requestWorkspaceVisualRefresh() {},
     });
     const project = documentWith(1050);
+    project.pages.push(literalProject().pages[1]);
     project.pages[0].viewState = { scale: 1, scrollX: 0, scrollY: 0 };
     try {
-      const load = service.loadProjectDocumentForOpen(project, lease, () => {});
+      const reveal = jasmine.createSpy('reveal').and.callFake(() => {
+        expect(workspace.getCanvas().isConnected).toBeTrue();
+        expect(workspace.getBlockById('step1049')).toBeTruthy();
+        expect(gate.blocked).toBeTrue();
+        expect(() => gate.acquire()).toThrowError(/正在应用更改/);
+        expect(hydrated).not.toHaveBeenCalled();
+        expect(published).not.toHaveBeenCalled();
+      });
+      const load = service.loadProjectDocumentForOpen(project, lease, () => {}, false, reveal);
       if (change) await expectAsync(load).toBeRejectedWithError(/page changed/);
       else await load;
+      expect(reveal).toHaveBeenCalledTimes(1);
       expect(contracts.remember).toHaveBeenCalledTimes(1);
       expect(hydrated).toHaveBeenCalledTimes(change ? 0 : 1);
       expect(published).toHaveBeenCalledTimes(change ? 0 : 1);
+    } finally { lease.release(); }
+  });
+
+  for (const singlePage of [true, false]) it(`checks the complete live page without caching ${singlePage ? 'single-page' : 'oversized'} references`, async () => {
+    const lease = gate.acquire(), contracts = new AbsReferenceContractCache(singlePage ? undefined : 1);
+    const hydrated = jasmine.createSpy('hydrated');
+    const applied = (service as any).applyProjectDocument;
+    spyOn(contracts, 'remember').and.callThrough();
+    spyOn(contracts, 'canRetainCapture').and.callThrough();
+    let writes = 0;
+    Object.assign(service, {
+      finishActivePageLoad: BlocklyService.prototype['finishActivePageLoad'],
+      selectedBlockSubject: { next() {} }, selectedBlockIdsSubject: { next() {} },
+      closeWorkspaceBlockSearch() {}, getActivePageId: () => 'one', pageReferenceContracts: contracts,
+      projectPageHydrated: { next: hydrated }, mountExternalToolbox() {},
+      loadLibraryFinishedLoadingSubject: { next: published }, requestWorkspaceVisualRefresh() {},
+      applyProjectDocument(value: BlocklyProjectDocument) {
+        applied(value);
+        if (++writes === 2) workspace.getBlockById('step1000')!.setFieldValue('late change', 'TEXT');
+      },
+    });
+    const project = documentWith(1050);
+    if (!singlePage) project.pages.push(literalProject().pages[1]);
+    project.pages[0].viewState = { scale: 1, scrollX: 0, scrollY: 0 };
+    try {
+      await expectAsync(service.loadProjectDocumentForOpen(project, lease, () => {})).toBeRejectedWithError(/page changed/);
+      expect(contracts.remember).not.toHaveBeenCalled();
+      expect(contracts.canRetainCapture).toHaveBeenCalledTimes(singlePage ? 0 : 1);
+      expect(hydrated).not.toHaveBeenCalled();
+      expect(published).not.toHaveBeenCalled();
     } finally { lease.release(); }
   });
 

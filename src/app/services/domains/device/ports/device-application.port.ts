@@ -1,3 +1,4 @@
+import type { UploadDispatchGuard } from '../upload-dispatch';
 import { InjectionToken } from '@angular/core';
 import type { LinuxBoardConnector } from '@shared/public-api';
 
@@ -21,7 +22,7 @@ export interface DeviceApplicationPort {
   dispatchActionWithFeedback(type: string, payload: any, timeoutMs: number): Promise<DeviceActionFeedback>;
   sendToolSignal(signal: string, payload: Record<string, unknown>): void;
   handleSubappSignal(signal: string, payload: Record<string, unknown>): Promise<void> | null;
-  uploadFromBlocklyEditor(signal?: AbortSignal): Promise<any>;
+  uploadFromBlocklyEditor(signal?: AbortSignal, guard?: UploadDispatchGuard): Promise<any>;
   cancelBlocklyEditorUpload(): void;
   getLinuxBoardSelectedTransport(): LinuxBoardConnector | null;
   syncAndRunLinuxBoardSource(

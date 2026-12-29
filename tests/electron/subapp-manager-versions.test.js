@@ -5,7 +5,7 @@ const os = require('os');
 const path = require('path');
 const { createHash } = require('crypto');
 const { spawn } = require('node:child_process');
-const { EventEmitter } = require('node:events');
+const { EventEmitter, once } = require('node:events');
 const versions = require('../../electron/subapp-version-store');
 const {
   createSubappManager,
@@ -1152,21 +1152,35 @@ test('unconfirmed npm termination retains only its package guard until the proce
   fs.mkdirSync(path.dirname(cli), { recursive: true });
   fs.writeFileSync(path.join(f.temporary, 'node', 'npm.cmd'), '');
   const pidFile = path.join(f.temporary, 'npm-pid');
-  fs.writeFileSync(cli, `require('fs').writeFileSync(process.argv[2],String(process.pid));setInterval(()=>{},1000);`);
+  const ready = Promise.withResolvers();
+  let npmChild;
+  fs.writeFileSync(cli, `require('fs').writeFileSync(process.argv[2],String(process.pid));process.stdout.write('ready');setInterval(()=>{},1000);`);
   f.managerOptions.runNpm = (_args, options) => runNpm([pidFile], {
     ...options, platform: 'win32', env: { AILY_CHILD_PATH: f.temporary }, npmTimeoutMs: 1000,
-    killProcessTree: async () => false,
+    onOutput: (text, stream) => {
+      options.onOutput?.(text, stream);
+      if (stream === 'stdout') ready.resolve();
+    },
+    killProcessTree: async (_pid, _kind, { ownedProcess }) => {
+      npmChild = ownedProcess;
+      return false;
+    },
   });
   f.manager = createSubappManager(f.managerOptions);
   writeRunnablePackage(packagePathFor(f.rootDir, PACKAGE), '0.1.32');
   try {
     await assert.rejects(f.manager.update({ id: ID }), { code: 'SUBAPP_NPM_TIMEOUT' });
-    assert.ok(fs.existsSync(pidFile));
+    // The npm timeout can precede a cold child writing its PID.
+    assert.ok(npmChild?.pid);
+    await waitForBackgroundStep(ready.promise, 'npm fixture readiness');
+    // A Windows job can own a launcher whose PID differs from the CLI's.
+    assert.match(fs.readFileSync(pidFile, 'utf8'), /^[1-9]\d*$/);
+    assert.equal(npmChild.exitCode, null);
     const old = await f.manager.prepareLaunch({ id: ID });
     assert.equal(old.config.version, '0.1.32'); old.release();
     await assert.rejects(f.manager.uninstall({ id: ID }), { code: 'SUBAPP_LOCK_TIMEOUT' });
   } finally {
-    if (fs.existsSync(pidFile)) { try { process.kill(Number(fs.readFileSync(pidFile)), 'SIGKILL'); } catch {} }
+    if (npmChild?.exitCode === null) npmChild.kill('SIGKILL');
   }
   // The process close event releases the deferred guard after staging cleanup.
   const retry = createSubappManager({ ...f.managerOptions, lockTimeoutMs: 3000 });
@@ -1365,6 +1379,84 @@ test('portable install downloads and extracts directly to A without npm or chang
   assert.equal(fs.readFileSync(path.join(f.rootDir, 'package.json'), 'utf8'), rootManifest);
 });
 
+// Some host workers and timers are deliberately unreferenced. Keep the test
+// alive until the expected event arrives and fail if the event never happens.
+async function waitForBackgroundStep(signal, phase = 'cleanup worker exit') {
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`Timed out waiting for ${phase}`)), 5000);
+  });
+  try {
+    return await Promise.race([signal, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+test('cleanup reclaims abandoned staging while Chat runs but respects another installer', async t => {
+  const f = fixture(t);
+  const candidate = versions.createCandidate(f.rootDir, f.entry);
+  const parent = path.dirname(candidate.project);
+  const unrelated = path.join(parent, '.staging-not-an-install');
+  fs.mkdirSync(unrelated);
+
+  const cleanup = () => runSubappVersionCleanup(f.rootDir, f.entry, {
+    isBusy: () => false,
+    isRunning: () => true,
+  });
+
+  const release = acquireInstallLock(path.join(f.rootDir, 'store', '.locks', versions.storeKeyForPackage(f.entry.package)));
+  try {
+    await waitForBackgroundStep(cleanup());
+    assert.ok(fs.existsSync(candidate.project));
+  } finally {
+    release();
+  }
+
+  await waitForBackgroundStep(cleanup());
+  assert.equal(fs.existsSync(candidate.project), false);
+  assert.ok(fs.existsSync(unrelated));
+});
+
+test('download preparation reclaims abandoned staging as a process releases its directory handle', { timeout: 5000 }, async t => {
+  const f = fixture(t);
+  const abandoned = versions.createCandidate(f.rootDir, f.entry);
+  const current = versions.createCandidate(f.rootDir, f.entry);
+  // A process working in the directory temporarily prevents rmdir on Windows.
+  const holder = spawn(process.execPath, ['-e', 'process.send("ready"); setTimeout(() => {}, 150);'], {
+    cwd: abandoned.project, windowsHide: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+  });
+  const exited = once(holder, 'exit');
+  try {
+    const [message] = await Promise.race([once(holder, 'message'), exited]);
+    assert.equal(message, 'ready');
+    await versions.prepareDownload(current, f.entry, f.entry.dist.integrity);
+  } finally {
+    const [code] = await exited;
+    assert.equal(code, 0);
+  }
+  assert.equal(fs.existsSync(abandoned.project), false);
+  assert.ok(fs.existsSync(current.source));
+});
+
+test('only the same subapp version and integrity can reuse a partial download', async t => {
+  const f = fixture(t);
+  const prepare = async (entry, integrity) => {
+    const candidate = versions.createCandidate(f.rootDir, entry);
+    return versions.prepareDownload(candidate, entry, integrity);
+  };
+
+  const partial = await prepare(f.entry, f.entry.dist.integrity);
+  fs.writeFileSync(partial, 'prefix');
+  assert.equal(await prepare(f.entry, f.entry.dist.integrity), partial);
+  assert.equal(fs.readFileSync(partial, 'utf8'), 'prefix');
+
+  const changed = await prepare(f.entry, 'sha512-bmV3');
+  assert.notEqual(changed, partial);
+  assert.equal(fs.existsSync(partial), false);
+  assert.notEqual(await prepare({ ...f.entry, version: '1.1.0' }, 'sha512-bmV3'), changed);
+});
+
 test('background cleanup waits for process inventory and releases obsolete versions silently', async t => {
   const id = 'fixture-tool';
   const entry = catalogEntry('0.1.33', Buffer.from('fixture-tool'), {
@@ -1500,7 +1592,7 @@ test('stalled cleanup inventory times out without blocking either foreground ses
 
   try {
     await f.manager.list({ strategy: 'cache-only' });
-    const oldest = await cleanupStarted.promise;
+    const oldest = await waitForBackgroundStep(cleanupStarted.promise, 'inventory start');
     const lockRoot = path.join(f.rootDir, 'store', '.locks');
     for (const directory of [lockRoot, path.join(lockRoot, versions.storeKeyForPackage(PACKAGE))]) {
       const release = acquireInstallLock(directory);
@@ -1517,7 +1609,7 @@ test('stalled cleanup inventory times out without blocking either foreground ses
     assert.ok(progress.every(event => event.action === 'update' && event.phase !== 'error'));
     assert.equal(checks, 1, 'foreground operations should complete before cleanup retries');
 
-    await cleanupRetried.promise;
+    await waitForBackgroundStep(cleanupRetried.promise, 'inventory retry');
     assert.ok(fs.existsSync(oldest), 'unverified inventory must leave the obsolete release intact');
   } finally {
     stalled.resolve(true);
@@ -2217,23 +2309,28 @@ for (const persistent of [false, true]) {
     let entered, resume;
     const retrying = new Promise(resolve => { entered = resolve; });
     const resumed = new Promise(resolve => { resume = resolve; });
-    const f = fixture(t, { managerOptions: { renameAttempts: 1, sleep: async () => { entered(); await resumed; } } });
+    const f = fixture(t, { managerOptions: {
+      listBusyHolders: async () => [],
+      renameAttempts: 1, sleep: async () => { entered(); await resumed; },
+    } });
     await f.manager.install({ id: ID });
     const originalState = readInstalledState(f.rootDir, f.entry);
     fs.writeFileSync(path.join(originalState.packagePath, 'old-marker.txt'), 'original');
     const rename = fs.renameSync;
     let attempts = 0;
-    fs.renameSync = (from, to, ...args) => {
+    const publication = t.mock.method(fs, 'renameSync', (from, to, ...args) => {
       if (path.basename(String(from)).startsWith('.staging-') && path.basename(String(to)) === f.entry.version
         && (++attempts === 1 || persistent)) {
         throw Object.assign(new Error('EPERM rename staging fixture'), { code: 'EPERM' });
       }
       return rename(from, to, ...args);
-    };
+    });
     const outcome = f.manager.reinstall({ id: ID }).then(() => null, error => error);
     let launch;
     try {
-      await retrying;
+      await Promise.race([retrying, outcome.then(error => {
+        throw error || new Error('Reinstall completed without entering the publication retry');
+      })]);
       let settled = false;
       launch = createSubappManager(f.managerOptions).prepareLaunch({ id: ID }).then(
         value => { settled = true; return value; }, error => { settled = true; throw error; });
@@ -2244,7 +2341,7 @@ for (const persistent of [false, true]) {
     } finally {
       resume();
       const error = await outcome;
-      fs.renameSync = rename;
+      publication.mock.restore();
       const started = await launch?.catch(() => null);
       if (launch) assert.ok(started, 'launch must succeed after the critical section ends');
       if (started) {
@@ -2442,6 +2539,40 @@ test('an interrupted uninstall can replace a malformed marker and finish explici
   assert.equal(versions.isManuallyUninstalled(f.rootDir, f.entry), true);
 });
 
+for (const expires of [false, true]) {
+  test(`busy version-store detach ${expires ? 'does not retry after timeout' : 'recovers from a transient handle'}`,
+    { timeout: 5000 }, async t => {
+      const f = fixture(t, { managerOptions: {
+        listBusyHolders: async () => [],
+        uninstallCleanupTimeoutMs: expires ? 50 : 2000,
+      } });
+      await f.manager.install({ id: ID });
+      const store = path.join(f.rootDir, 'store', versions.storeKeyForPackage(PACKAGE));
+      const rename = fs.promises.rename;
+      let attempts = 0;
+      const mock = t.mock.method(fs.promises, 'rename', async (source, destination) => {
+        if (source === store && ++attempts === 1) {
+          throw Object.assign(new Error('EPERM rename during staging cleanup'), { code: 'EPERM' });
+        }
+        return rename(source, destination);
+      });
+      if (expires) {
+        await assert.rejects(f.manager.uninstall({ id: ID }), { code: 'SUBAPP_UNINSTALL_CLEANUP_TIMEOUT' });
+        // Cross the first retry interval to detect a late move.
+        await new Promise(resolve => setTimeout(resolve, 150));
+        assert.equal(attempts, 1);
+        assert.ok(fs.existsSync(store));
+        mock.mock.restore();
+        await createSubappManager({ ...f.managerOptions, uninstallCleanupTimeoutMs: 2000 }).uninstall({ id: ID });
+      } else {
+        await f.manager.uninstall({ id: ID });
+        assert.equal(attempts, 2);
+      }
+      assert.equal(fs.existsSync(store), false);
+      assert.equal(versions.isUninstalling(f.rootDir, f.entry), false);
+    });
+}
+
 test('a timed-out uninstall keeps its write guard until the late detach has completed', { timeout: 5000 }, async t => {
   const f = fixture(t, { managerOptions: {
     lockTimeoutMs: 60, uninstallCleanupTimeoutMs: 60, listBusyHolders: async () => [],
@@ -2493,7 +2624,9 @@ test('partial detach can resume and a new cleanup worker removes the detached tr
   const findDetached = target => fs.readdirSync(path.dirname(target)).filter(name => isRetiredUninstallName(target, name));
   assert.ok(targets.every(target => !fs.existsSync(target) && findDetached(target).length === 1));
   assert.equal(versions.isUninstalling(f.rootDir, f.entry), false);
-  const retry = await runSubappVersionCleanup(f.rootDir, f.entry, { updateRootDir: f.updateRootDir, isBusy: () => false });
+  const retry = await waitForBackgroundStep(runSubappVersionCleanup(f.rootDir, f.entry, {
+    updateRootDir: f.updateRootDir, isBusy: () => false,
+  }));
   assert.equal(retry, false);
   assert.ok(targets.every(target => findDetached(target).length === 0));
 });
@@ -2510,4 +2643,460 @@ test('explicit reinstall completes an interrupted uninstall before selecting the
   assert.equal(versions.isManuallyUninstalled(f.rootDir, f.entry), false);
   const launch = await f.manager.prepareLaunch({ id: ID });
   assert.equal(launch.config.version, f.entry.version); launch.release();
+});
+
+test('stable catalogs ignore prereleases from network and disk even on direct install requests', async t => {
+  const f = fixture(t, { version: '1.0.0-beta.1' });
+  const entries = {
+    [ID]: f.entry,
+    other: { ...f.entry, id: 'other', package: 'other', version: '1.1.0-rc.1' },
+  };
+  fs.writeFileSync(path.join(f.rootDir, 'subapp-index.json'), JSON.stringify(entries));
+
+  for (const strategy of ['cache-only', 'network-first']) {
+    const state = await f.manager.list({ strategy });
+    assert.deepEqual(state.apps, []);
+    await assert.rejects(f.manager.install({ id: ID }), /not present/);
+    await assert.rejects(f.manager.downloadUpdate({ id: ID }), /not present/);
+  }
+  assert.deepEqual(f.downloads, []);
+});
+
+test('Chat opt-in is scoped, preserves the shared selection and safely returns to stable', async t => {
+  const current = compatibleChatArchive('1.0.0');
+  const next = compatibleChatArchive('1.1.0-beta.1');
+  const f = fixture(t, { version: '1.0.0', archive: current.archive });
+  await f.manager.install({ id: ID });
+
+  const other = { ...f.entry, id: 'other', package: '@aily-project/other' };
+  const beta = catalogEntry('1.1.0-beta.1', next.archive);
+  const requests = [];
+  let running;
+  const options = {
+    ...f.managerOptions,
+    env: { AILY_NPM_REGISTRY: 'https://registry.example.test' },
+    requireBlocklyChatCompatibility: true,
+    getRunningSubappConfig: id => id === ID ? running : null,
+    fetchImpl: async url => {
+      if (url === f.managerOptions.indexUrl) return Response.json({ [ID]: f.entry, other });
+      const name = decodeURIComponent(new URL(url).pathname.slice(1));
+      requests.push(name);
+      return Response.json({ name, 'dist-tags': { beta: beta.version }, versions: { [beta.version]: beta } });
+    },
+    downloadFile: async (_url, destination) => fs.writeFileSync(destination, next.archive),
+  };
+
+  const host = createSubappManager(options);
+  const load = async chatUpdate => {
+    const launch = await host.prepareLaunch({ id: ID, chatUpdate });
+    const unlock = await launch.lockForDispatch();
+    unlock();
+    launch.release();
+    return launch.config;
+  };
+
+  await host.list({ refresh: true });
+  running = await load();
+  assert.equal(running.version, '1.0.0');
+  assert.deepEqual(requests, []);
+
+  await host.setChatBetaAccess(true);
+  await host.downloadUpdate({ id: ID });
+  assert.deepEqual(requests, [PACKAGE]);
+  running = await load({ from: running.version, to: beta.version, packagePath: running.packagePath });
+  assert.equal(running.version, beta.version);
+  assert.equal(versions.readSelection(f.rootDir, f.entry).version, f.entry.version);
+
+  await host.setChatBetaAccess(false);
+  await assert.rejects(load({ from: running.version, to: '0.1.0', packagePath: running.packagePath }),
+    { code: 'CHAT_UPDATE_UNAVAILABLE' });
+  running = await load({ from: running.version, to: f.entry.version, packagePath: running.packagePath });
+  assert.equal(running.version, f.entry.version);
+
+  const preview = createSubappManager({ ...options, betaHost: true });
+  const state = await preview.list({ refresh: true });
+  assert.equal(state.apps.find(app => app.id === 'other').availableVersion, beta.version);
+  assert.equal(state.apps.find(app => app.id === 'other').updatePolicy, undefined);
+  const stable = await createSubappManager(options).list({ strategy: 'cache-only' });
+  assert.deepEqual(stable.apps.map(app => app.availableVersion), ['1.0.0', '1.0.0']);
+});
+
+test('a late registry response after Chat opt-out cannot stage or expose Beta', async t => {
+  const f = fixture(t);
+  await f.manager.install({ id: ID });
+
+  const entered = Promise.withResolvers();
+  const reply = Promise.withResolvers();
+  const preview = catalogEntry('1.0.0-beta.1', f.archive);
+  const host = createSubappManager({
+    ...f.managerOptions,
+    env: { AILY_NPM_REGISTRY: 'https://registry.example.test' },
+    requireBlocklyChatCompatibility: true,
+    fetchImpl: async url => {
+      if (url === f.managerOptions.indexUrl) return Response.json({ [ID]: f.entry });
+      entered.resolve();
+      return reply.promise;
+    },
+  });
+
+  const checking = host.setChatBetaAccess(true);
+  await entered.promise;
+  await host.setChatBetaAccess(false);
+  reply.resolve(Response.json({
+    name: PACKAGE, 'dist-tags': { beta: preview.version }, versions: { [preview.version]: preview },
+  }));
+  await checking;
+
+  const state = await host.list({ strategy: 'cache-only' });
+  assert.equal(state.apps[0].availableVersion, f.entry.version);
+  assert.equal(state.apps[0].updateAvailable, false);
+  assert.deepEqual(f.downloads, [f.entry.dist.tarball]);
+});
+
+test('a lagging Beta tag skips a redundant Chat download only for a newer verified package', async t => {
+  const current = compatibleChatArchive('1.0.0');
+  const f = fixture(t, { version: '1.0.0', archive: current.archive });
+  await f.manager.install({ id: ID });
+
+  const newest = compatibleChatArchive('1.2.0-beta.1');
+  const older = compatibleChatArchive('1.1.0-beta.2');
+  let offered = catalogEntry('1.2.0-beta.1', newest.archive);
+  const downloads = [];
+  const host = createSubappManager({
+    ...f.managerOptions,
+    betaHost: true,
+    requireBlocklyChatCompatibility: true,
+    env: { AILY_NPM_REGISTRY: 'https://registry.example.test' },
+    fetchImpl: async url => url === f.managerOptions.indexUrl
+      ? Response.json({ [ID]: f.entry })
+      : Response.json({ name: PACKAGE, 'dist-tags': { beta: offered.version }, versions: { [offered.version]: offered } }),
+    downloadFile: async (url, destination) => {
+      downloads.push(url);
+      fs.writeFileSync(destination, downloads.length === 1 ? newest.archive : older.archive);
+    },
+  });
+
+  await host.list({ refresh: true });
+  await host.downloadUpdate({ id: ID });
+  const prepared = versions.readPrepared(f.rootDir, offered);
+  offered = catalogEntry('1.1.0-beta.2', older.archive);
+  const state = await host.list({ refresh: true });
+  assert.equal(state.apps[0].availableVersion, prepared.version);
+  assert.equal(state.apps[0].updateStatus.state, 'ready');
+  assert.equal(downloads.length, 1);
+
+  fs.writeFileSync(path.join(prepared.packagePath, 'server/index.js'), 'broken');
+  const fallback = await host.list({ refresh: true });
+  assert.equal(fallback.apps[0].availableVersion, offered.version);
+  await host.downloadUpdate({ id: ID });
+  assert.equal(downloads.length, 2);
+});
+
+test('a Beta-only installation requests a stable package once, unlike a never-installed or removed app', async t => {
+  const f = fixture(t, { version: '1.0.0' });
+  const betaVersion = '1.1.0-beta.1';
+  const archive = portableSubappTarball({ packageName: PACKAGE, version: betaVersion, id: ID });
+  const beta = createSubappManager({
+    ...f.managerOptions,
+    betaHost: true,
+    fetchImpl: async () => Response.json({ [ID]: catalogEntry(betaVersion, archive) }),
+    downloadFile: async (_, destination) => fs.writeFileSync(destination, archive),
+  });
+
+  const stableState = async () => (await f.manager.list({ refresh: true })).apps[0];
+  assert.equal((await stableState()).app.autoInstall, false);
+  await beta.list({ refresh: true });
+  await beta.install({ id: ID });
+  const item = await stableState();
+  assert.equal(item.installed, false);
+  assert.equal(item.app.autoInstall, true);
+  assert.equal(item.availableVersion, f.entry.version);
+
+  await f.manager.install({ id: ID });
+  assert.equal((await stableState()).installedVersion, f.entry.version);
+  assert.equal((await stableState()).app.autoInstall, false);
+  await f.manager.uninstall({ id: ID });
+  assert.equal((await stableState()).app.autoInstall, false);
+});
+
+test('rollback prepares stable Chat without touching the live Beta and removes the newer previous locator', async t => {
+  const current = compatibleChatArchive('1.0.0');
+  const next = compatibleChatArchive('1.1.0-beta.1');
+  const f = fixture(t, { version: '1.0.0', archive: current.archive });
+  const beta = catalogEntry('1.1.0-beta.1', next.archive);
+  let corrupt = true;
+  const host = createSubappManager({
+    ...f.managerOptions,
+    betaHost: true,
+    fetchImpl: async () => Response.json({ [ID]: beta }),
+    downloadFile: async (url, destination) => {
+      const bytes = url === beta.dist.tarball || corrupt ? next.archive : current.archive;
+      fs.writeFileSync(destination, bytes);
+    },
+  });
+  await host.list({ refresh: true });
+  await host.install({ id: ID });
+  await f.manager.list({ refresh: true });
+
+  await assert.rejects(host.prepareStableSubapps(), /integrity/);
+  assert.equal(versions.readSelection(f.rootDir, f.entry).version, beta.version);
+
+  corrupt = false;
+  const commit = await host.prepareStableSubapps();
+  assert.equal(versions.readSelection(f.rootDir, f.entry).version, beta.version);
+  await commit();
+  assert.equal(versions.readSelection(f.rootDir, f.entry).version, f.entry.version);
+  assert.equal(versions.readActiveManifest(f.rootDir, f.entry).previous, null);
+  assert.ok(versions.readPrepared(f.rootDir, beta));
+});
+
+test('rollback reuses a local stable package and rejects a changed selection before switching', async t => {
+  const stable = compatibleChatArchive('1.0.0');
+  const f = fixture(t, { version: '1.0.0', archive: stable.archive });
+  await f.manager.install({ id: ID });
+  const next = compatibleChatArchive('1.1.0-beta.1');
+  const beta = catalogEntry('1.1.0-beta.1', next.archive);
+  const host = createSubappManager({
+    ...f.managerOptions,
+    betaHost: true,
+    fetchImpl: async () => Response.json({ [ID]: beta }),
+    downloadFile: async (url, destination) => {
+      assert.equal(url, beta.dist.tarball);
+      fs.writeFileSync(destination, next.archive);
+    },
+  });
+  await host.list({ refresh: true });
+  await host.update({ id: ID });
+  await f.manager.list({ refresh: true });
+  assert.equal(versions.readSelection(f.rootDir, f.entry).version, beta.version);
+
+  const commit = await host.prepareStableSubapps();
+  versions.beginUninstall(f.rootDir, f.entry);
+  await assert.rejects(commit(), /uninstall/i);
+  versions.finishUninstall(f.rootDir, f.entry);
+  assert.equal(versions.readSelection(f.rootDir, f.entry).version, beta.version);
+
+  const retry = await host.prepareStableSubapps();
+  await retry();
+  assert.equal(versions.readSelection(f.rootDir, f.entry).version, f.entry.version);
+  assert.equal(versions.readActiveManifest(f.rootDir, f.entry).previous, null);
+  assert.deepEqual(f.downloads, [f.entry.dist.tarball]);
+});
+
+test('a change to the second app restores the first selector and preserves the concurrent change', async t => {
+  const f = fixture(t);
+  const entries = {};
+  for (const id of ['alpha', 'bravo']) {
+    const entry = { ...f.entry, id, package: '@aily-project/' + id, version: '1.0.0', dist: undefined };
+    entries[id] = entry;
+    for (const version of [entry.version, '1.1.0-beta.1']) {
+      const target = { ...entry, version };
+      const candidate = versions.createCandidate(f.rootDir, target);
+      writeRunnablePackage(candidate.source, version, { id, name: entry.package });
+      const ready = await versions.publishCandidate(f.rootDir, target, candidate, { installMode: 'portable' });
+      versions.activate(f.rootDir, entry, ready);
+    }
+  }
+
+  const host = createSubappManager({
+    ...f.managerOptions,
+    betaHost: true,
+    fetchImpl: async () => Response.json(entries),
+  });
+  const original = versions.readActiveManifest(f.rootDir, entries.alpha);
+  const commit = await host.prepareStableSubapps();
+  const stable = versions.readPrepared(f.rootDir, entries.bravo);
+  versions.activate(f.rootDir, entries.bravo, stable, { mode: 'pinned' });
+  const concurrent = versions.readActiveManifest(f.rootDir, entries.bravo);
+  await assert.rejects(commit(), /changed during rollback: bravo/);
+
+  assert.deepEqual(versions.readActiveManifest(f.rootDir, entries.alpha), original);
+  assert.deepEqual(versions.readActiveManifest(f.rootDir, entries.bravo), concurrent);
+  assert.deepEqual(f.downloads, []);
+});
+
+test('Coder and Blockly can independently preview Chat, including manual install and revocation during launch', async t => {
+  const current = compatibleChatArchive('1.0.0');
+  const next = compatibleChatArchive('1.1.0-beta.1');
+  const beta = catalogEntry('1.1.0-beta.1', next.archive);
+  const f = fixture(t, { version: '1.0.0', archive: current.archive });
+  await f.manager.install({ id: ID });
+  const active = () => fs.readFileSync(versions.activePath(f.rootDir, f.entry), 'utf8');
+  const original = active();
+  const manager = buildProduct => createSubappManager({
+    ...f.managerOptions, buildProduct, requireBlocklyChatCompatibility: buildProduct === 'blockly',
+    env: { AILY_NPM_REGISTRY: 'https://registry.example.test' },
+    fetchImpl: async url => url === f.managerOptions.indexUrl
+      ? Response.json({ [ID]: f.entry })
+      : Response.json({ name: PACKAGE, 'dist-tags': { beta: beta.version }, versions: { [beta.version]: beta } }),
+    downloadFile: async (_, destination) => fs.writeFileSync(destination, next.archive),
+  });
+  const coder = manager('coder');
+  const blockly = manager('blockly');
+  const launch = async host => {
+    const prepared = await host.prepareLaunch({ id: ID });
+    const unlock = await prepared.lockForDispatch();
+    unlock(); prepared.release();
+    return prepared.config;
+  };
+
+  await coder.setChatBetaAccess(true);
+  await coder.downloadUpdate({ id: ID });
+  await coder.installUpdate({ id: ID });
+  assert.equal((await launch(coder)).version, beta.version);
+  assert.equal((await launch(coder)).env.AILY_SUBAPP_SOURCE, 'beta');
+  assert.equal((await launch(blockly)).version, f.entry.version);
+  assert.equal(active(), original);
+
+  await blockly.setChatBetaAccess(true);
+  const pending = await coder.prepareLaunch({ id: ID });
+  assert.equal(pending.config.version, beta.version);
+  await coder.setChatBetaAccess(false);
+  await assert.rejects(pending.lockForDispatch(), { code: 'SUBAPP_LAUNCH_CHANGED' });
+  pending.release();
+  assert.equal((await launch(coder)).version, f.entry.version);
+  const preview = await launch(blockly);
+  assert.equal(preview.version, beta.version);
+  assert.ok(preview.blocklyChatFingerprint);
+
+  await coder.setChatBetaAccess(true);
+  await blockly.setChatBetaAccess(false);
+  assert.equal((await launch(blockly)).version, f.entry.version);
+  assert.equal((await launch(coder)).version, beta.version);
+  assert.equal(active(), original);
+});
+
+test('product Beta editor selections survive the other product updating and rolling back in either order', async t => {
+  const f = fixture(t);
+  const id = 'aily-coder-editor';
+  const packageName = '@aily-project/subapp-aily-coder-editor';
+  const releases = new Map();
+  const build = version => {
+    const archive = portableSubappTarball({ packageName, version, id });
+    const entry = catalogEntry(version, archive, { id, package: packageName });
+    releases.set(entry.dist.tarball, archive);
+    return entry;
+  };
+  const stable = build('1.0.0');
+  const products = { blockly: build('1.1.0-beta.1'), coder: build('1.2.0-beta.1') };
+  const manager = (buildProduct, betaHost = true) => createSubappManager({
+    ...f.managerOptions, buildProduct, betaHost,
+    env: { AILY_NPM_REGISTRY: 'https://registry.example.test' },
+    fetchImpl: async url => {
+      if (url === f.managerOptions.indexUrl) return Response.json({ [id]: stable });
+      const beta = products[buildProduct];
+      return Response.json({ name: packageName, 'dist-tags': { beta: beta.version }, versions: { [beta.version]: beta } });
+    },
+    downloadFile: async (url, destination) => fs.writeFileSync(destination, releases.get(url)),
+  });
+  const launch = async host => {
+    const prepared = await host.prepareLaunch({ id });
+    prepared.release();
+    return prepared.config.version;
+  };
+  await manager('coder', false).install({ id });
+  const shared = () => fs.readFileSync(versions.activePath(f.rootDir, stable), 'utf8');
+  const original = shared();
+  for (const [first, second] of [['blockly', 'coder'], ['coder', 'blockly']]) {
+    for (const product of [first, second]) {
+      const host = manager(product);
+      await host.list({ refresh: true });
+      await host.update({ id });
+      assert.equal(await launch(host), products[product].version);
+      assert.equal(await launch(manager(product, false)), stable.version);
+      assert.equal(shared(), original);
+    }
+    const references = versions.referencedVersions(f.rootDir, stable);
+    for (const product of [first, second]) assert.ok(references.has(products[product].version));
+    const firstHost = manager(first);
+    const commit = await firstHost.prepareStableSubapps();
+    assert.equal(await launch(firstHost), products[first].version);
+    await commit();
+    assert.equal(await launch(manager(first)), stable.version);
+    assert.equal(await launch(manager(second)), products[second].version);
+    await (await manager(second).prepareStableSubapps())();
+    assert.equal(await launch(manager(second)), stable.version);
+    assert.equal(shared(), original);
+  }
+});
+
+test('each Beta host cold-starts its own prepared Chat and ignores previews staged only by the other product', async t => {
+  const f = fixture(t, { version: '1.0.0', archive: compatibleChatArchive('1.0.0').archive });
+  await f.manager.install({ id: ID });
+  const previews = {
+    '1.1.0-beta.1': compatibleChatArchive('1.1.0-beta.1').archive,
+    '1.2.0-beta.1': compatibleChatArchive('1.2.0-beta.1').archive,
+  };
+  const manager = (buildProduct, version = buildProduct === 'coder' ? '1.2.0-beta.1' : '1.1.0-beta.1') => {
+    const archive = previews[version];
+    const beta = catalogEntry(version, archive);
+    return createSubappManager({
+      ...f.managerOptions, buildProduct, betaHost: true, requireBlocklyChatCompatibility: buildProduct === 'blockly',
+      env: { AILY_NPM_REGISTRY: 'https://registry.example.test' },
+      fetchImpl: async url => url === f.managerOptions.indexUrl
+        ? Response.json({ [ID]: f.entry })
+        : Response.json({ name: PACKAGE, 'dist-tags': { beta: version }, versions: { [version]: beta } }),
+      downloadFile: async (_, destination) => fs.writeFileSync(destination, archive),
+    });
+  };
+  const launch = async product => {
+    const prepared = await manager(product).prepareLaunch({ id: ID });
+    prepared.release();
+    return prepared.config.version;
+  };
+  const coder = manager('coder');
+  await coder.list({ refresh: true });
+  await coder.downloadUpdate({ id: ID });
+  assert.equal(await launch('coder'), '1.2.0-beta.1');
+  assert.equal(await launch('blockly'), '1.0.0');
+
+  const blockly = manager('blockly');
+  const state = await blockly.list({ refresh: true });
+  assert.equal(state.apps[0].availableVersion, '1.1.0-beta.1');
+  await blockly.downloadUpdate({ id: ID });
+  assert.equal(await launch('blockly'), '1.1.0-beta.1');
+  assert.equal(await launch('coder'), '1.2.0-beta.1');
+
+  // When both products now offer the same preview, reusing its shared package
+  // must leave both products able to start that preview with no network.
+  const shared = await manager('blockly', '1.2.0-beta.1').list({ refresh: true });
+  assert.equal(shared.apps[0].updateStatus.state, 'ready');
+  assert.equal(await launch('blockly'), '1.2.0-beta.1');
+  assert.equal(versions.readSelection(f.rootDir, f.entry).version, '1.0.0');
+});
+
+test('Coder rollback preserves the legacy Blockly preview and both products continue to prefer a development link', async t => {
+  const f = fixture(t);
+  const id = 'alpha';
+  const entry = { ...f.entry, id, package: '@aily-project/alpha', version: '1.0.0', dist: undefined };
+  const activate = async (version, installMode = 'portable') => {
+    const target = { ...entry, version };
+    const candidate = versions.createCandidate(f.rootDir, target);
+    writeRunnablePackage(candidate.source, version, { id, name: entry.package });
+    const ready = await versions.publishCandidate(f.rootDir, target, candidate, { installMode });
+    versions.activate(f.rootDir, entry, ready, { mode: installMode === 'development' ? 'pinned' : 'auto' });
+  };
+  const manager = buildProduct => createSubappManager({
+    ...f.managerOptions, buildProduct, betaHost: true, fetchImpl: async () => Response.json({ [id]: entry }),
+  });
+  const launch = async product => {
+    const prepared = await manager(product).prepareLaunch({ id });
+    prepared.release();
+    return prepared.config.version;
+  };
+  await activate(entry.version);
+  await activate('1.1.0-beta.1');
+  assert.equal(await launch('coder'), entry.version);
+  assert.equal(await launch('blockly'), '1.1.0-beta.1');
+  await (await manager('coder').prepareStableSubapps())();
+  assert.equal(versions.readSelection(f.rootDir, entry).version, entry.version);
+  assert.equal(versions.readActiveManifest(f.rootDir, entry).previous, null);
+  assert.equal(await launch('blockly'), '1.1.0-beta.1');
+
+  await activate('1.0.0-dev', 'development');
+  for (const product of ['blockly', 'coder']) {
+    assert.equal(await launch(product), '1.0.0-dev');
+    await (await manager(product).prepareStableSubapps())();
+    assert.equal(await launch(product), '1.0.0-dev');
+  }
 });

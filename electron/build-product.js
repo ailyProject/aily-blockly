@@ -12,6 +12,10 @@ function normalizeBuildProduct(product) {
     : DEFAULT_BUILD_PRODUCT;
 }
 
+function getProductUpdateChannel(product) {
+  return normalizeBuildProduct(product) === 'coder' ? 'latest-coder' : 'latest';
+}
+
 function resolveBuildProduct({ environment = {}, packagedProduct, argv = [] } = {}) {
   const prefix = '--aily-build-product=';
   const launchProduct = argv.find(arg => typeof arg === 'string' && arg.startsWith(prefix))?.slice(prefix.length);
@@ -38,6 +42,7 @@ function isProductProtocolUrl(product, url) {
 
 module.exports = {
   getProductAppId,
+  getProductUpdateChannel,
   createDevelopmentProtocolArgs,
   isProductProtocolUrl,
   getProductAuthConfig,

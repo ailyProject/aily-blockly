@@ -11,6 +11,7 @@
     "../src/app/integrations/blockly/abs/abs-project-conflict.spec.ts",
     "../src/app/integrations/blockly/abs/abs-project-runtime-rebuild.spec.ts",
     "../src/app/editors/blockly-editor/blockly-editor-load.spec.ts",
+    "../src/app/editors/blockly-editor/components/lib-manager/lib-manager.component.spec.ts",
     "../src/**/*.d.ts"
   ],
   "exclude": []

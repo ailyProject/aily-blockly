@@ -66,6 +66,9 @@ import { captureAbsBlockCapabilities } from './abs-block-capabilities';
 import { describeFixedBlockConfiguration, readAbsBlockConfiguration, type AbsBlockConfiguration } from './abs-configured-block';
 import { captureAbsCustomFunctions } from './abs-custom-functions';
 import { captureAbsVariableDeclarations } from './abs-declaration-intents';
+import { planDuplicateRetirement } from './abs-duplicate-models';
+import { reconcileRebuiltDeclarations } from './abs-rebuild-renames';
+import { preserveRebuiltState, rebuildProjection } from './abs-rebuild';
 import { prepareAbsNativeReconciliation, type AbsNativeExecutor } from './abs-native-reconciliation';
 import { createAbsReconcilerFactory, type AbsReconcileOptions } from './abs-reconciler';
 import type { AbsNativeInstance } from './abs-native-binding';
@@ -1917,7 +1920,7 @@ export class AbsWorkspaceSyncService {
   validateGeneration(source: string, request: AbsGenerationCandidateRequest, allowNativeRecovery = true,
     changes?: AbsChangeCapture, check = new AbsCheckRun()): Promise<AbsGenerationValidation & { syntaxAdvice: ReturnType<typeof describePreparedAbsSyntax> }> {
     assertAbsChangeBinding(request.changeEvidenceHash, changes);
-    if (['preparedModels', 'preparedVariables', 'retiredModels', 'workspaceRevision'].some(key => Object.hasOwn(request, key))) {
+    if (['preparedModels', 'preparedVariables', 'retiredModels', 'rebuildVariableCount', 'workspaceRevision'].some(key => Object.hasOwn(request, key))) {
       return Promise.reject(new AbsSyncError('ABS_REQUEST_INVALID', 'Preparation evidence is host output, not candidate input.'));
     }
     request = JSON.parse(absJson(request));
@@ -1944,6 +1947,7 @@ export class AbsWorkspaceSyncService {
         : this.prepareGeneration(context, lease, store, source, request.base.generation, request, { allowNativeRecovery, changes, check }));
       check.assertActive();
       const result = { ...request, workspaceRevision: prepared.before.revision,
+        ...(request.replacement?.rebuild ? { rebuildVariableCount: prepared.rebuildVariableCount } : {}),
         ...(prepared.preparedModels.length ? { preparedModels: prepared.preparedModels } : {}),
         ...(prepared.candidate.retiredModels.length ? { retiredModels: prepared.candidate.retiredModels } : {}),
         syntaxAdvice: describePreparedAbsSyntax(prepared.candidate.workspace, prepared.candidate.contracts, prepared.candidate.identities),
@@ -1963,7 +1967,13 @@ export class AbsWorkspaceSyncService {
       await check.stage('baseline', assertScope);
       assertAbsChangeBinding(binding?.changeEvidenceHash, changes);
       const replacement = nativeReplacement ?? binding?.replacement;
-      if (changes?.evidence.review && (!binding?.workingCandidate || replacement || probeOnly)) staleMergeReview();
+      const rebuild = replacement?.rebuild === true;
+      if (rebuild && (!binding?.workingCandidate || nativeReplacement || changes?.evidence.version !== 2
+        || changes.evidence.steps.length !== 1 || changes.evidence.steps[0].kind !== 'replace'
+        || splitAbsState(source).state !== null)) {
+        throw new AbsSyncError('ABS_REQUEST_INVALID', 'Rebuild requires a native whole-program proposal without embedded workspace state.');
+      }
+      if (changes?.evidence.review && (!binding?.workingCandidate || replacement && !rebuild || probeOnly)) staleMergeReview();
       // Reuse only in detached preparation. Live field capture still checks
       // each registered type around callbacks on the actual block instances.
       const shapes = captureAbsDeclarativeContracts(context.definitions, { reuseStaticShapes: true });
@@ -2036,7 +2046,9 @@ export class AbsWorkspaceSyncService {
         const currentVersion = await this.replacementVersion(context, port!, compact, before.revision, expected, published?.pointerHash ?? null);
         assertPreparing();
         if (replacement.workingVersion !== currentVersion || candidatePageId !== context.scope.pageId
-          || fixed && !sameAbsProgram(compact, fixed.baseline.document)) throw this.staleReplacement();
+          // A verified rebuild merges the original author base against this
+          // exact live version. Plain replacements still require identical data.
+          || fixed && !rebuild && !sameAbsProgram(compact, fixed.baseline.document)) throw this.staleReplacement();
         if (!native && expected.abs !== null && expected.abs !== committed?.abs
           && !(published?.workspaceMode === 'project-v1' && published.authorSource?.disposition === 'accepted'
             && published.authorSource.hash === await hashAbsText(expected.abs))) {
@@ -2086,13 +2098,19 @@ export class AbsWorkspaceSyncService {
       } else assertAbsContractsCompatible(baseline.contracts, rollback.contracts, rollback.state);
       assertPreparing();
       await checkpoint();
-      const functionSyntax = readDefinitions(() => custom.syntax(source, baseline.workspace));
+      const unusedDuplicates = native && fixed && !probeOnly && (!replacement || rebuild)
+        ? planDuplicateRetirement(baseline, compact, rollback.contracts) : undefined;
+      const importBase = rebuild ? await rebuildProjection(baseline) : baseline;
+      assertPreparing();
+      const functionSyntax = readDefinitions(() => custom.syntax(source, importBase.workspace));
       const reconcileOptions: AbsReconcileOptions = {
         withSynchronousRead: readDefinitions, checkpoint,
-        sourceEdits: fixed?.sourceEdits ?? binding?.sourceEdits,
-        sourceEditOrigin: fixed?.sourceEditOrigin,
+        sourceEdits: rebuild ? undefined : fixed?.sourceEdits ?? binding?.sourceEdits,
+        sourceEditOrigin: rebuild ? undefined : fixed?.sourceEditOrigin,
         ...(fixed?.readonlyStateOrigin !== undefined ? { readonlyStateOrigin: fixed.readonlyStateOrigin } : {}),
         requireDeletionEvidence: !!binding && !replacement,
+        unusedDuplicates, keepRebuildModels: rebuild,
+        recoverOwners: native && !!fixed && !probeOnly && !replacement,
         prepareExtraState: functionSyntax.prepareExtraState,
         declaration: captureAbsVariableDeclarations(context.definitions, shapes.get),
         argumentOrder: (type, extra, fields) => functionSyntax.argumentOrder?.(type, extra, fields) ?? shapes.get(type, extra, fields)?.argumentOrder,
@@ -2117,7 +2135,7 @@ export class AbsWorkspaceSyncService {
         return context.definitions.procedure?.(type)?.role === 'definition' ? {} : undefined;
       });
       await checkpoint();
-      const reconciler = this.reconcile(baseline, source, absJson({
+      const reconciler = this.reconcile(importBase, source, absJson({
         runtimeRevision: context.runtimeRevision, session: context.session, contracts: rollback.contracts,
       }));
       let candidate: Awaited<ReturnType<typeof prepareAbsReconciledResources>>;
@@ -2228,6 +2246,11 @@ export class AbsWorkspaceSyncService {
       if (binding && 'workspaceRevision' in binding && absJson(binding.retiredModels ?? []) !== absJson(candidate.retiredModels)) {
         throw new AbsSyncError('ABS_MODEL_DECLARATION_CHANGED', 'Retired model evidence changed after validation. Validate the same candidate again.');
       }
+      if (rebuild) {
+        const aligned = !reconcileOptions.variableCreation && !preparedModels.length && reconcileOptions.declaration
+          ? readDefinitions(() => reconcileRebuiltDeclarations(baseline, candidate, reconcileOptions.declaration!)) : undefined;
+        instances = preserveRebuiltState(baseline.workspace, candidate, source, instances, aligned, compact);
+      }
       await check.stage('merge', assertScope);
       // A probe has no deletion intent, even if its source has a tracked edit.
       if (probeOnly) assertAbsDeletionIntent(baseline, source, candidate.removed);
@@ -2248,9 +2271,10 @@ export class AbsWorkspaceSyncService {
         if (committed && expected.abs !== null && observedAuthorHash && !acceptedAuthor && !fixed?.sourceHashes.has(observedAuthorHash)) {
           const draftBase = splitAbsState(expected.abs).state === splitAbsState(baseline.abs).state ? baseline : committed;
           if (draftBase.map.scope.pageId !== candidatePageId) throw new AbsSyncError('ABS_DOCUMENT_MERGE_CONFLICT',
-            'A retained public draft belongs to another page; both immutable sources are preserved.', undefined, [], { reason: 'public-draft-page-identity', field: '/pages' });
+            'A retained public draft does not match this canvas. Both immutable sources are preserved.', undefined, [], { reason: 'public-draft-page-identity', field: '/pages' });
           const draft = await this.reconcile(draftBase, expected.abs, absJson({ runtimeRevision: context.runtimeRevision, session: context.session }))
-            .draft({ ...reconcileOptions, sourceEdits: undefined, sourceEditOrigin: undefined,
+            .draft({ ...reconcileOptions, unusedDuplicates: undefined, keepRebuildModels: undefined, recoverOwners: false,
+              sourceEdits: undefined, sourceEditOrigin: undefined,
               readonlyStateOrigin: undefined, requireDeletionEvidence: false });
           const user = await prepareAbsReconciledResources(expected.abs, draft, assertPreparing);
           currentWorkspace = mergeAbsRequestWorkspace(draftBase.workspace, currentWorkspace, user.workspace);
@@ -2274,9 +2298,10 @@ export class AbsWorkspaceSyncService {
         const targetDocument = replaceBlocklyPageWorkspace(baseline.document as BlocklyProjectDocument, candidatePageId,
           candidate.workspace, block => candidate.contracts.procedures?.[block.id]?.role);
         const computation = this.importWorker(baseline.map.nodes.length, context.scope, assertScope);
-        const collectConflicts = changes?.evidence.version === 2 && !!binding?.workingCandidate && !replacement && !probeOnly;
+        const collectConflicts = changes?.evidence.version === 2 && !!binding?.workingCandidate && (!replacement || rebuild) && !probeOnly;
         const merge = (resolutions?: AbsMergeChoice[]) => {
           const mergeOptions = { collectConflicts, referenceContracts: { [candidatePageId]: candidate.contracts },
+            reuseMatchingInsertions: changes?.evidence.version === 2 && !!binding?.workingCandidate && !replacement,
             ...(resolutions ? { resolutions: resolutions.map(({ field, reason, choice }) => ({ field, reason, choice })) } : {}) };
           return computation
             ? computation.merge(baseline.document as BlocklyProjectDocument, userDocument, targetDocument, mergeOptions)
@@ -2290,6 +2315,7 @@ export class AbsWorkspaceSyncService {
                 // Preserve the identity of every surviving original call.
                 const added = new Set(candidate.added);
                 return { pageId: candidatePageId, text: splitAbsState(source).program,
+                  ...(rebuild && { rebuild: true }),
                   retained: candidate.identities.filter(item => !added.has(item.id)).map(item => [item.start, item.id]),
                   removed: candidate.removed, retired: candidate.retiredModels ?? [] };
               },
@@ -2311,7 +2337,7 @@ export class AbsWorkspaceSyncService {
         assertPreparing();
       }
       // Persistence composes shared definitions before page-local roots. Apply the
-      // same stable partition before loading, so save/page switch/reopen cannot
+      // same stable partition before loading, so save/reopen cannot
       // change the live root order. Only captured/prepared ownership is authority.
       await checkpoint();
       orderAbsSharedRoots(materialized, before.document, candidate.contracts);
@@ -2354,13 +2380,18 @@ export class AbsWorkspaceSyncService {
       }
       await check.stage('finalize', assertScope);
       await this.assertDisk(store, expected, assertPreparing, native);
+      const variables = materialized['variables'];
+      const rebuildVariableCount = Array.isArray(variables) ? variables.length : 0;
+      if (rebuild && binding && 'workspaceRevision' in binding && binding.rebuildVariableCount !== rebuildVariableCount)
+        throw this.staleReplacement();
       return { expected, expectedPublished: published?.pointerHash ?? null, baselineSource: baseline.abs, baselineGeneration: baseline.map.generation,
+        rebuildVariableCount,
         before: current, rollback, candidate, materialized, fullDocument, preparedModels, assertRuntimeCurrent, historyBase, mergedAuthor, mergedCandidate };
   }
 
   private validationKey(value: AbsGenerationValidation): string {
     const keys = ['version', 'requestId', 'base', 'candidate', 'workspaceRevision', 'sourceEdits',
-      'createVariables', 'preparedVariables', 'preparedModels', 'retiredModels', 'concurrentEdits', 'intentGeneration', 'workingCandidate', 'replacement', 'changeEvidenceHash'];
+      'createVariables', 'preparedVariables', 'preparedModels', 'retiredModels', 'rebuildVariableCount', 'concurrentEdits', 'intentGeneration', 'workingCandidate', 'replacement', 'changeEvidenceHash'];
     return absJson(Object.fromEntries(keys.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]])));
   }
 

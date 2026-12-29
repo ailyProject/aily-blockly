@@ -7,6 +7,7 @@ import { ConfigService } from '@core/preferences/public-api';
 import { MetricsService } from '@core/metrics/public-api';
 import { SerialService } from './serial.service';
 import { captureSerialUploadDevice, inspectUploadSerialPort, readSerialUploadConflict, serialUploadConflict } from './serial-upload-conflict';
+import { captureNonSerialTarget, retryFirmwareChanged, SerialUploadRetry, uploadBuildIdentity } from './upload-dispatch';
 import { throwIfUploadCancelled } from './upload-cancellation';
 import type { UploadRecoveryPolicy } from './policies/upload-recovery-policy';
 import { ProjectService, CODER_EXECUTION_PORT, CODER_BOARD_REQUIRED_MESSAGE, type CoderExecutionPort } from '@domain/project/public-api';
@@ -35,6 +36,7 @@ export class UploaderService {
 
   private uploadOperationSequence = 0;
   private activeUpload?: AbortController;
+  private serialRetry?: SerialUploadRetry;
 
   constructor(
     @Inject(DEVICE_APPLICATION_PORT)
@@ -191,11 +193,12 @@ export class UploaderService {
     const port = this.serialService.currentPort;
     const selected = this.serialService.currentPortInfo;
     const record = window['uploader']?.manualReceipt;
-    if (!record || !project || !port || this.projectService.isAilyCodeProject(project) || this.isPythonProject()) {
+    if (!record || !project || !port || this.isPythonProject()) {
       return this.upload();
     }
 
     const projectCurrent = this.projectService.captureCurrentProjectGuard();
+    const nonSerial = this.projectService.isAilyCodeProject(project) ? captureNonSerialTarget(this.serialService) : undefined;
     const device = {
       name: port, type: selected?.type, serialNumber: selected?.serialNumber,
       vendorId: selected?.vendorId, productId: selected?.productId, pnpId: selected?.pnpId,
@@ -206,7 +209,9 @@ export class UploaderService {
       : undefined;
     const current = () => {
       const active = this.serialService.currentPortInfo;
-      return projectCurrent() && this.serialService.currentPort === port && active?.serialNumber === device.serialNumber
+      return projectCurrent() && this.serialService.currentPort === port
+        && (!nonSerial || nonSerial.matches(this.serialService))
+        && active?.serialNumber === device.serialNumber
         && active?.vendorId === device.vendorId && active?.productId === device.productId && active?.pnpId === device.pnpId;
     };
     try {
@@ -216,37 +221,47 @@ export class UploaderService {
     } catch (error: any) {
       await finish({ state: error?.state ?? 'error', notStarted: error?.uploadStarted === false,
         ...(error?.code ? { code: error.code } : {}),
-        ...(error?.uploadOutcome === 'failed' ? { uploadOutcome: 'failed', uploadStarted: error.uploadStarted } : {}) });
+        ...(error?.uploadOutcome === 'unknown' || error?.uploadOutcome === 'failed'
+          ? { uploadOutcome: error.uploadOutcome, uploadStarted: error.uploadStarted } : {}) });
       throw error;
     }
   }
 
   async upload(projectPath = this.projectService.currentProjectPath, port?: string, firmware?: FirmwareUploadOptions,
-    manualTargetCurrent?: () => boolean, requestSignal?: AbortSignal) {
+    manualTargetCurrent?: () => boolean, requestSignal?: AbortSignal, serialRetryDevice?: unknown) {
     throwIfUploadCancelled(requestSignal);
+    const initialTarget = !manualTargetCurrent && this.coderExecution && projectPath === this.projectService.currentProjectPath
+      && this.projectService.isAilyCodeProject(projectPath) ? captureNonSerialTarget(this.serialService, port) : undefined;
     if (this.configService.isCoderProduct() && !await this.projectService.ensureCoderBoardSelected(projectPath)) {
       return { state: 'warn', text: CODER_BOARD_REQUIRED_MESSAGE, buildOutcome: 'not-started' };
     }
     const projectCurrent = firmware ? this.projectService.captureCurrentProjectGuard() : undefined;
     const assertUploadCurrent = () => {
       throwIfUploadCancelled(requestSignal);
-      if (manualTargetCurrent && !manualTargetCurrent()) {
-        throw Object.assign(new Error(this.translate.instant('SERIAL.SELECT_PORT_FIRST')), { uploadStarted: false });
+      if ((manualTargetCurrent && !manualTargetCurrent()) || (initialTarget && !initialTarget.matches(this.serialService))) {
+        throw Object.assign(new Error(this.translate.instant('SERIAL.SELECT_PORT_FIRST')), { uploadStarted: false, uploadOutcome: 'not-started' });
       }
       if (firmware && (this.projectService.isAilyCodeProject(projectPath) || this.isPythonProject()
         || !projectCurrent?.() || this.projectService.currentProjectPath !== projectPath
         || this.serialService.currentPort !== port)) {
         throw Object.assign(new Error('Prepared firmware upload no longer owns the requested project and port.'),
-          { code: 'PREPARED_FIRMWARE_UNAVAILABLE' });
+          { code: 'PREPARED_FIRMWARE_UNAVAILABLE', uploadStarted: false, uploadOutcome: 'not-started' });
       }
     };
     assertUploadCurrent();
     if (this.coderExecution && this.projectService.isAilyCodeProject(projectPath) && !this.projectService.isCoderProjectContext) {
-      return requestSignal ? this.coderExecution.upload(projectPath, port, requestSignal) : this.coderExecution.upload(projectPath, port);
+      return this.coderExecution.upload(projectPath, port, requestSignal, serialRetryDevice, manualTargetCurrent);
     }
-    if (this.configService.isCoderProduct()) await this.npmService.assertCoderDependenciesReady(projectPath, 'firmware-upload');
+    if (this.configService.isCoderProduct()) {
+      try { await this.npmService.assertCoderDependenciesReady(projectPath, 'firmware-upload'); }
+      catch (error) { throw Object.assign(error, { uploadStarted: false, uploadOutcome: 'not-started' }); }
+    }
     assertUploadCurrent();
-    if (this.activeUpload) throw { state: 'warn', text: this.translate.instant('BLOCKLY_EDITOR.UPLOAD.BUSY_UPLOADING') };
+    if (this.activeUpload) throw { state: 'warn', text: this.translate.instant('BLOCKLY_EDITOR.UPLOAD.BUSY_UPLOADING'),
+      uploadStarted: false, uploadOutcome: 'not-started' };
+    const retry = (this.serialRetry ??= new SerialUploadRetry()).take(projectPath, serialRetryDevice, () =>
+      captureSerialUploadDevice(this.serialService.currentPort, this.serialService.currentPortInfo));
+    retry?.();
     const upload = new AbortController();
     const signal = requestSignal ? AbortSignal.any([requestSignal, upload.signal]) : upload.signal;
     this.activeUpload = upload;
@@ -255,14 +270,16 @@ export class UploaderService {
       return await this.uploadCurrentProject(firmware, () => {
         throwIfUploadCancelled(signal);
         assertUploadCurrent();
-      }, signal);
+        retry?.();
+      }, signal, !!retry, manualTargetCurrent);
     } finally {
       this.activeUpload = undefined;
       finish();
     }
   }
 
-  private async uploadCurrentProject(firmware: FirmwareUploadOptions | undefined, assertUploadCurrent: () => void, signal?: AbortSignal) {
+  private async uploadCurrentProject(firmware: FirmwareUploadOptions | undefined, assertUploadCurrent: () => void,
+    signal?: AbortSignal, retry = false, originalTargetCurrent?: () => boolean) {
     // Python 将 main.py 交给 Linux connector 同步并运行；其余项目保留原 Arduino 固件上传流程。
     if (this.isPythonProject()) {
       const pythonRoute = this.currentLinuxBoardRoute();
@@ -279,6 +296,29 @@ export class UploaderService {
       ? captureSerialUploadDevice(uploadPort, this.serialService.currentPortInfo) : undefined;
     const projectPath = this.projectService.currentProjectPath;
     const operationId = this.createUploadOperationId('firmware-upload', uploadPort);
+    const projectCurrent = this.projectService.captureCurrentProjectGuard?.();
+    const settings = this.configService.getCompileSettingsKey?.();
+    let selectedBuild = uploadBuildIdentity(projectPath);
+    const dispatchGuard = {
+      assertCurrent: assertUploadCurrent, retry,
+      selectFirmware: (backend: 'local' | 'cloud', requestId?: string) => {
+        selectedBuild = uploadBuildIdentity(projectPath, backend, requestId);
+        if (retry && !selectedBuild) throw retryFirmwareChanged();
+      },
+    };
+    // Use the selection made before the command started. A concurrent build or
+    // project switch while diagnosing a failure must never become its retry.
+    const retryDevice = () => {
+      if (!uploadDevice || retry || !selectedBuild || !projectCurrent || !this.isSerialPortType(uploadPortType)) return;
+      const current = () => {
+        try {
+          return projectCurrent() && settings === this.configService.getCompileSettingsKey?.()
+            && (!originalTargetCurrent || originalTargetCurrent());
+        } catch { return false; }
+      };
+      return this.serialRetry?.issue(projectPath, current, uploadDevice, selectedBuild);
+    };
+    let enteredEditor = false;
     let uploadOutcome = 'failed';
     let resourceRecovery: UploadRecoveryPolicy | undefined;
     let restoreSerial = true;
@@ -312,11 +352,13 @@ export class UploaderService {
         // Coder 路由不挂载 BlocklyEditorComponent，因此没有 upload-begin 监听器。
         // 直接进入共享上传器，避免等待五分钟超时；共享上传器只在构建入口和
         // buildPath 上区分 Coder，串口、板卡命令、进度与恢复语义保持一致。
-        uploadResult = await this.application.uploadFromBlocklyEditor(signal);
+        enteredEditor = true;
+        uploadResult = await this.application.uploadFromBlocklyEditor(signal, dispatchGuard);
       } else if (uploadDispatchMode === 'blockly-action') {
         const payload = firmware ? { ...firmware, projectPath, port: uploadPort } : {};
+        enteredEditor = true;
         const feedback = await this.application.dispatchActionWithFeedback('upload-begin',
-          { ...payload, signal }, 0);
+          { ...payload, signal, dispatchGuard }, 0);
         uploadResult = feedback?.data?.result;
         uploadFeedbackError = feedback?.error || '';
         uploadFeedbackSuccess = feedback?.success !== false && feedback?.data?.success !== false;
@@ -335,7 +377,7 @@ export class UploaderService {
         const error: any = new Error(uploadResult?.text || uploadFeedbackError || '上传失败');
         error.state = uploadResult?.state || 'error';
         error.text = uploadResult?.text || uploadFeedbackError || '上传失败';
-        if ((firmware || signal?.aborted || uploadResult?.code === 'BUILD_BOOT_ID_UNAVAILABLE') && uploadResult?.code) error.code = uploadResult.code;
+        if (uploadResult?.code) error.code = uploadResult.code;
         if (typeof uploadResult?.uploadStarted === 'boolean') error.uploadStarted = uploadResult.uploadStarted;
         if (uploadResult?.uploadOutcome) error.uploadOutcome = uploadResult.uploadOutcome;
         if (uploadResult?.cleanupConfirmed === false) error.cleanupConfirmed = false;
@@ -357,12 +399,21 @@ export class UploaderService {
         const diagnosed = conflict.serialPortConflict.owner || !conflict.detail || typeof uploadPort !== 'string'
           ? conflict
           : serialUploadConflict(uploadPort, await inspectUploadSerialPort(uploadPort), conflict.text, conflict.detail, uploadDevice);
+        const device = retryDevice();
+        if (device) diagnosed.serialPortConflict.device = device;
         this.application.publishUploadFailure(this.translate.instant('BLOCKLY_EDITOR.UPLOAD.FAILED_TITLE'),
           diagnosed.text, diagnosed.detail);
         throw diagnosed;
       }
       if (!this.electronService.isWindowFocused()) {
         this.electronService.notify('上传', error?.text || error?.message || '上传失败');
+      }
+      if (error?.uploadStarted === true && uploadDevice) {
+        const retryable = error.uploadOutcome === 'failed' && !signal?.aborted && !error.code && error.cleanupConfirmed !== false;
+        error.selectedPort = (retryable && retryDevice()) || uploadDevice;
+      }
+      if (!enteredEditor && error && typeof error === 'object') {
+        Object.assign(error, { uploadStarted: false, uploadOutcome: 'not-started' });
       }
       throw error;
     } finally {

@@ -194,6 +194,7 @@
           },
           "configurations": {
             "abs-sync": {
+              "karmaConfig": "tests/karma.abs-sync.conf.cjs",
               "tsConfig": "tests/tsconfig.abs-sync.spec.json",
               "include": [
                 "src/app/services/shared/project-recovery-files.spec.ts",

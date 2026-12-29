@@ -1,4 +1,5 @@
 import * as Blockly from 'blockly';
+import { blocklyOverviewPath } from './blockly-viewport-rows';
 import { drawMinimapShape, prepareMinimapCanvas, type MinimapScene, type MinimapShape } from './minimap-scene';
 import {isBlocklyWorkspaceInteracting} from './blockly-performance';
 
@@ -204,7 +205,7 @@ export class WorkspaceMinimap {
         if (!block) break;
         if (block.isDisposed() || block.getSvgRoot().style.display === 'none') continue;
         const point = block.getRelativeToSurfaceXY();
-        shapes.push({id: block.id, path: block.pathObject.svgPath.getAttribute('d') || '',
+        shapes.push({id: block.id, path: blocklyOverviewPath(block),
           colour: block.getColour(), x: point.x, y: point.y, opacity: block.isEnabled() ? 1 : 0.45});
         const children = block.getChildren(false);
         for (let i = children.length - 1; i >= 0; i--) pending.push(children[i]);

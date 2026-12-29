@@ -503,6 +503,43 @@ describe('dependency-only persistence around library edits', () => {
     } finally {f.restore();}
   });
 
+  for (const conflict of [false, true]) it(`restores only the recorded local import after a failed runtime (external change: ${conflict})`, async () => {
+    const f = fixture();
+    let quarantined = false;
+    const restore = jasmine.createSpy('restore').and.callFake(async () => {
+      if (conflict) throw new Error('newer dependencies');
+      return { dirty: false };
+    });
+    Object.assign(window['libraryDependencies'], { historyRestore: restore, mutate: async () => ({ dirty: false }) });
+    Object.assign(f.service, {
+      configService: { getNpmRegistryForProject: () => '' },
+      getProjectMode: () => 'blockly',
+      acceptLibraryStatus: () => {},
+      ensureBlocklyLibraryRuntimeReady: async () => {
+        expect(f.calls).toContain('commit');
+        quarantined = true;
+        throw Object.assign(new Error('failed generator'), { code: 'BLOCKLY_RUNTIME_RECOVERY_REQUIRED' });
+      },
+      recoverBlocklyRuntimeInPlace: jasmine.createSpy('runtime').and.callFake(async () => {
+        quarantined = false;
+        return { ready: true };
+      }),
+    });
+    f.application.hasBlocklyRuntimeRecovery = () => quarantined;
+    try {
+      const operation = f.service.changeLibraries('install', ['@aily-project/lib-test@file:local-libraries/test'],
+        { '@aily-project/lib-test': '/external' });
+      await expectAsync(operation).toBeRejectedWith(jasmine.objectContaining({
+        code: conflict ? 'BLOCKLY_RUNTIME_RECOVERY_REQUIRED' : 'BLOCKLY_LIBRARY_IMPORT_REVERTED',
+      }));
+      expect(restore).toHaveBeenCalledOnceWith('/project', { token: 'test-token', forward: false });
+      expect(f.service.recoverBlocklyRuntimeInPlace).toHaveBeenCalledTimes(conflict ? 0 : 1);
+      expect(quarantined).toBe(conflict);
+      expect(f.lifecycleRelease).toHaveBeenCalledTimes(1);
+      expect(f.release).toHaveBeenCalledTimes(1);
+    } finally { f.restore(); }
+  });
+
   it('native redo restores the latest canvas from immediately before undo, including later AI edits', async () => {
     const f = fixture();
     let current = { pages: ['user-before-ai'] };

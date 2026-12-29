@@ -86,7 +86,7 @@ describe('CloudService Coder category isolation', () => {
     expect(body.get('pid')).toBe('cloud-id');
     expect(body.has('expectedArchiveSha256')).toBeFalse();
     expect(body.has('expectedArchiveRevision')).toBeFalse();
-    expect(options.context).toBeUndefined();
+    expect(options.context.get(SKIP_CONNECTIVITY_RETRY)).toBeTrue();
     expect(JSON.parse(body.get('projectData'))).toEqual(projectData);
     expect(Object.keys(projectData)).toEqual(['name', 'type', 'entry']);
   });

@@ -171,10 +171,24 @@ export function commitNativeProject(port: AbsSyncStoragePort, input: {
     if (await access.read('operation.json') !== operation || await access.read(HEAD) !== previous
       || await access.read('project.abi') !== current.abi) throw conflict('The original project changed during preparation.');
     if (!await access.replace(PENDING, null, text)) throw conflict('Another native project publication is in progress.');
-    guard();
-    if (!await access.replace('project.abi', current.abiHash, input.abi)) {
-      await access.replace(PENDING, await hashAbsText(text), null);
-      throw conflict('The saved project changed during publication.');
+    try {
+      guard();
+      if (!await access.replace('project.abi', current.abiHash, input.abi))
+        throw conflict('The saved project changed during publication.');
+    } catch (error) {
+      // A failed temporary-file open leaves the source intact. Release only
+      // our own intent, under the original lock, before the outer journal
+      // proves non-commit. A changed/ambiguous source must remain recoverable.
+      guard();
+      const knownFailure = ['EACCES', 'EPERM', 'EROFS', 'ENOSPC', 'EDQUOT'].includes(String((error as { code?: string })?.code));
+      if (current.abi !== input.abi && knownFailure
+        && await access.read('operation.json') === operation && await access.read(HEAD) === previous
+        && await access.read('project.abi') === current.abi && await access.read(PENDING) === text
+        && await access.read(await proofKey(input.requestId)) === null) {
+        guard();
+        await access.replace(PENDING, await hashAbsText(text), null);
+      }
+      throw error;
     }
     await finish(access, text, guard);
     if (await access.read(HEAD) !== text || await access.read('project.abi') !== input.abi)

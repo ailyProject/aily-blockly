@@ -1,4 +1,13 @@
-<app-base-dialog [title]="'FEEDBACK_DIALOG.TITLE' | translate" [buttons]="buttons" [showCloseButton]="true" [showFooter]="true"
+@if (useMacWindow) {
+    <app-sub-window [title]="'FEEDBACK_DIALOG.TITLE' | translate" [winBtns]="[]" (closeEvent)="onCloseDialog()">
+        <ng-container *ngTemplateOutlet="dialog"></ng-container>
+    </app-sub-window>
+} @else {
+    <ng-container *ngTemplateOutlet="dialog"></ng-container>
+}
+
+<ng-template #dialog>
+<app-base-dialog [showHeader]="!useMacWindow" [title]="'FEEDBACK_DIALOG.TITLE' | translate" [buttons]="buttons" [showCloseButton]="true" [showFooter]="true"
     [loading]="isSubmitting" customClass="dialog-scrollable" [showMinimizeButton]="standalone"
     [minimizeButtonLabel]="'FEEDBACK_DIALOG.MINIMIZE' | translate" (minimizeDialog)="minimize()"
     (closeDialog)="onCloseDialog()" (buttonClick)="onButtonClick($event)">
@@ -79,3 +88,4 @@
     </div>
 
 </app-base-dialog>
+</ng-template>

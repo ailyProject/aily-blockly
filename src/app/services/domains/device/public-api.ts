@@ -5,4 +5,5 @@ export * from './serial/serial-port-selection';
 export * from './serial-upload-conflict';
 export * from './uploader-ble.service';
 export * from './upload-cancellation';
+export * from './upload-dispatch';
 export * from './uploader.service';

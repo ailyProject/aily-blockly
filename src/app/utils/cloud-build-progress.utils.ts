@@ -244,7 +244,7 @@ export async function runCloudBuildWithProgress(
   try {
     unsubscribe = bridge.onProgress(event => {
       if (event?.requestId === request.requestId && typeof event.log === 'string') {
-        logs.push(event.log);
+        if (!switching && callbacks.isCurrent()) logs.push(event.log);
         callbacks.rawLog?.(event.log, event.stream === 'stderr' ? 'stderr' : 'stdout');
       }
       if (event?.requestId === request.requestId && !switching) {

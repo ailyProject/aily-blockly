@@ -112,7 +112,7 @@ function retirePreprocessInputs(store, id) {
     } catch { /* Retain ambiguous or busy executions and retry on a future build. */ }
 }
 
-const executionFiles = new Set(['config.json', 'execution.json', 'outcome.json', 'transition.guard', 'outcome.guard']);
+const executionFiles = new Set(['config.json', 'execution.json', 'outcome.json', 'transition.guard', 'outcome.guard', 'sketch.ino']);
 const uploadRequestFile = /^upload-request-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.json$/;
 
 // A request UUID is never reused. Detach the finished directory before
@@ -432,14 +432,22 @@ function recordFor(config) {
 
 /** Keep the generated source for the exact request after the shared sketch is superseded. */
 function retainSharedBuildSource(config, materialized) {
-    if (config.execution?.layout !== SHARED || config.execution.storage === 'cache') return;
+    if (config.execution?.layout !== SHARED) return;
+    const cached = config.execution.storage === 'cache';
+    // Cache only foreground compiler input, bounded by the diagnostic reader's size limit.
+    if (cached && (config.execution.operation !== 'compile' || Buffer.byteLength(config.code, 'utf8') > 8 * 1024 * 1024)) return;
     const { folder, root, record } = recordFor(config);
     const source = Buffer.from(config.code, 'utf8');
     if (materialized?.path !== path.join(root, '.temp', 'sketch', 'sketch.ino')
         || materialized.sha256 !== record.sourceCapture?.sourceSha256 || hash(source) !== materialized.sha256) {
         fail('Historical source does not match the captured shared input.');
     }
-    fs.writeFileSync(path.join(folder, 'sketch.ino'), source, { flag: 'wx', mode: 0o600 });
+    try {
+        fs.writeFileSync(path.join(folder, 'sketch.ino'), source, { flag: 'wx', mode: 0o600 });
+    } catch (error) {
+        // Cache diagnostics are optional. A partial file cannot pass the request digest check.
+        if (!cached) throw error;
+    }
 }
 
 function validateSharedBuildLaunch(configPath, expectedProject, operation) {

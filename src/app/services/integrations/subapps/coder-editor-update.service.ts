@@ -9,6 +9,7 @@ import {
 } from 'rxjs';
 
 import { AILY_CODER_EDITOR_SUBAPP_ID } from '../../../configs/required-subapp.config';
+import { subappNeedsRestart } from './models/subapp-runtime-version';
 import {
   ChildToolProcessService,
   type ChildToolRuntimeSnapshot,
@@ -61,13 +62,7 @@ export function resolveCoderEditorUpdateState(
   const installedVersion = version(item.installedVersion);
   const availableVersion = version(item.availableVersion);
   const runningVersion = runtime.running ? version(runtime.version) : '';
-  const preparedVersion = item.updateStatus.ready === true || item.updateStatus.state === 'ready'
-    ? availableVersion
-    : '';
-  const restartRequired = !!runningVersion
-    && (preparedVersion
-      ? runningVersion !== preparedVersion
-      : !!installedVersion && runningVersion !== installedVersion);
+  const restartRequired = subappNeedsRestart(item, runningVersion, runtime.hostInfo?.runtimeConfig ?? item.config);
   const matchingProgress = progress?.id === item.id ? progress : null;
   const progressBusy = matchingProgress != null
     && matchingProgress.phase !== 'complete'

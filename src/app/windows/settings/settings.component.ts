@@ -171,6 +171,129 @@ export class SettingsComponent implements OnDestroy {
   blocklySaveState: 'idle' | 'saving' | 'saved' | 'error' = 'idle';
   private blocklySaveRevision = 0;
 
+  betaHost = false;
+  betaChecking = false;
+  betaSaving = false;
+  private betaRevision = 0;
+
+  get betaEnabled(): boolean {
+    return this.configService.betaUpdatesEnabled;
+  }
+
+  async saveBetaUpdates(enabled: boolean, fromRollback = false): Promise<boolean> {
+    if (this.betaSaving) return false;
+    this.betaSaving = true;
+    if (!enabled) {
+      this.betaRevision++;
+      this.betaChecking = false;
+    }
+
+    try {
+      await this.configService.saveBetaUpdates(enabled);
+    } catch {
+      if (!this.destroyed) this.message.error(this.translateService.instant('UPDATE_DIALOG.BETA_SAVE_FAILED'));
+      return false;
+    } finally {
+      this.betaSaving = false;
+      if (!this.destroyed) this.cdr.markForCheck();
+    }
+
+    if (this.destroyed || this.betaEnabled !== enabled) return false;
+    if (enabled) void this.checkBetaUpdates();
+    else if (!fromRollback) this.offerStableRollback();
+    return true;
+  }
+
+  async checkBetaUpdates() {
+    if (!this.betaEnabled || this.betaChecking || this.betaSaving) return;
+
+    const revision = ++this.betaRevision;
+    this.betaChecking = true;
+    try {
+      const { status, version } = await window['iWindow'].send({
+        to: 'main',
+        data: { action: 'check-beta-updates' },
+        timeout: 30_000,
+      });
+      if (this.destroyed || revision !== this.betaRevision || !this.betaEnabled || status === 'disabled') return;
+
+      if (status === 'available') {
+        this.offerBetaUpdate(version);
+        return;
+      }
+
+      const messages = {
+        login: 'BETA_LOGIN',
+        denied: 'BETA_DENIED',
+        current: 'BETA_CURRENT',
+        busy: 'BETA_BUSY',
+        packaged: 'BETA_PACKAGED',
+      };
+      this.message.info(this.translateService.instant('UPDATE_DIALOG.' + (messages[status] || 'BETA_ERROR'), {
+        product: this.configService.productLabel,
+      }));
+    } catch {
+      if (revision === this.betaRevision) this.message.error(this.translateService.instant('UPDATE_DIALOG.BETA_ERROR'));
+    } finally {
+      if (revision === this.betaRevision) this.betaChecking = false;
+      if (!this.destroyed) this.cdr.markForCheck();
+    }
+  }
+
+  private offerBetaUpdate(version: string) {
+    const t = (key: string) => this.translateService.instant('UPDATE_DIALOG.' + key, { version });
+    this.modal.confirm({
+      nzClassName: 'subapp-service-confirm-modal',
+      nzCentered: true,
+      nzTitle: t('TITLE_NEW_VERSION'),
+      nzContent: t('BETA_CONFIRM'),
+      nzOkText: t('UPDATE_NOW'),
+      nzCancelText: t('REMIND_LATER'),
+      nzMaskClosable: false,
+      nzOnOk: async () => {
+        const status = await window['iWindow'].send({
+          to: 'main',
+          data: { action: 'start-beta-update', version },
+        });
+
+        if (status === 'started') this.uiService.closeWindow();
+        else this.message.error(t(status === 'busy' ? 'BETA_BUSY' : 'BETA_ERROR'));
+      },
+    });
+  }
+
+  offerStableRollback() {
+    if (!this.betaHost || this.destroyed || this.betaSaving || this.betaChecking) return;
+
+    const t = (key: string) => this.translateService.instant('UPDATE_DIALOG.' + key, { product: this.configService.productLabel });
+    this.modal.confirm({
+      nzClassName: 'subapp-service-confirm-modal',
+      nzCentered: true,
+      nzTitle: t('ROLLBACK_CONFIRM'),
+      nzContent: t('ROLLBACK_DESCRIPTION'),
+      nzOkText: t('ROLLBACK_NOW'),
+      nzCancelText: this.translateService.instant('COMMON.CANCEL'),
+      nzMaskClosable: false,
+      nzOnOk: async () => {
+        // A direct rollback leaves the switch untouched until the user confirms.
+        if (this.betaEnabled && !await this.saveBetaUpdates(false, true)) return false;
+
+        const status = await window['iWindow'].send({
+          to: 'main',
+          data: { action: 'rollback-to-stable' },
+          timeout: 30_000,
+        });
+        if (status === 'started') {
+          this.uiService.closeWindow();
+          return;
+        }
+
+        this.message.error(t(status === 'busy' ? 'BETA_BUSY' : 'ROLLBACK_ERROR'));
+        return false;
+      },
+    });
+  }
+
   async saveBlocklyPreference(key: 'renderer' | 'autoSave' | 'minimap' | 'sounds', value: string | boolean) {
     const revision = ++this.blocklySaveRevision;
     this.blocklySaveState = 'saving';
@@ -635,6 +758,8 @@ export class SettingsComponent implements OnDestroy {
         }
         void this.refreshCloudCompilationAccess();
       });
+      this.betaHost = await window['updater']?.isBetaHost?.() === true;
+      this.cdr.markForCheck();
       await this.refreshCloudCompilationAccess();
     }
   }

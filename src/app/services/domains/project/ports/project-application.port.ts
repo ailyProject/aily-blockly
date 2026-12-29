@@ -28,6 +28,8 @@ export interface ProjectOperationFailure {
 
 /** A retained editor revision. Writing a copy must never acknowledge/save the source. */
 export interface ProjectCopySnapshot {
+  /** Root Coder manifest is merged by Save As before reserving the destination. */
+  readonly coderManifestText?: string;
   write(targetPath: string): Promise<void>;
   assertCurrent(): Promise<void>;
   complete?(): Promise<void>;
@@ -51,7 +53,10 @@ export interface BlocklyLibraryRuntimeRebuildInput {
  * depending on application presentation or sibling domains.
  */
 export interface ProjectApplicationPort {
-  readonly operationFailures?: { report(failure: ProjectOperationFailure): void };
+  readonly operationFailures?: {
+    report(failure: ProjectOperationFailure): void;
+    captureProjectResolution?(operation: string, stage: string, projectPath: string): (() => void) | undefined;
+  };
   openCoderBoardSelector(projectPath: string): Promise<void>;
   updateFooterState(state: ProjectFooterState): void;
   closeTerminal(): void;
@@ -89,7 +94,7 @@ export interface ProjectApplicationPort {
   /** File equality alone is not evidence that a failed Realm became ready. */
   isBlocklyLibraryRuntimeReady?(projectPath: string): boolean;
   hasBlocklyRuntimeRecovery?(projectPath: string): boolean;
-  recoverBlocklyRuntimeInPlace?(projectPath: string, signal?: AbortSignal): Promise<{ ready: boolean; cancelled?: boolean; code?: string; message?: string }>;
+  recoverBlocklyRuntimeInPlace?(projectPath: string, signal?: AbortSignal, restoration?: 'dependencies-restored'): Promise<{ ready: boolean; cancelled?: boolean; code?: string; message?: string }>;
   acknowledgeBlocklyRecoveryDiscard?(projectPath: string): Promise<void>;
   prepareBlocklyRecoveryDiscard?(projectPath: string, mode?: 'discard' | 'reload'): Promise<{
     commit(): Promise<void>; dispose(): void; preserveRecovery?: true;

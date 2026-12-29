@@ -1249,10 +1249,26 @@ describe('Coder Save As preserves the saved source', () => {
     });
   }
   it('preserves B identity even when its package.json had an unsaved buffer', async () => {
-    snapshot.write.and.callFake(async path => files.set(`${path}/package.json`, '{"name":"A","cloudId":"old","description":"dirty","path":"/projects/A"}'));
+    snapshot.coderManifestText = '{"name":"A","cloudId":"old","description":"dirty","path":"/projects/A"}';
     await service.saveAs(target);
     expect(JSON.parse(files.get(`${target}/package.json`)!)).toEqual({ name: 'b', nickname: 'B', description: 'dirty', path: target });
   });
+  for (const dirty of ['int main() {}', 'null', '[]', '{"dependencies":[]}', '{"devDependencies":{"lib":1}}', '{"type":"blockly"}']) {
+    it(`rejects invalid dirty package.json (${dirty}) before publication and allows a same-path retry`, async () => {
+      const original = [...files];
+      snapshot.coderManifestText = dirty;
+      await expectAsync(service.saveAs(target)).toBeRejectedWithError(/package\.json/);
+      expect(fsp.mkdir).not.toHaveBeenCalled();
+      expect(snapshot.write).not.toHaveBeenCalled();
+      expect(snapshot.complete).not.toHaveBeenCalled();
+      expect(snapshot.release).toHaveBeenCalled();
+      expect([...files]).toEqual(original);
+      expect(service.currentProjectPath).toBe(source);
+      snapshot.coderManifestText = '{"type":"coder","description":"fixed"}';
+      await service.saveAs(target);
+      expect(JSON.parse(files.get(`${target}/package.json`)!).description).toBe('fixed');
+    });
+  }
   it('includes pending dependency edits without saving the original manifest', async () => {
     service.libraryChanges.set(source.toLowerCase(), { name: 'A', type: 'coder', dependencies: { local: '2' } });
     const before = files.get(`${source}/package.json`);
@@ -1268,7 +1284,7 @@ describe('Coder Save As preserves the saved source', () => {
   });
   it('preserves pending libraries and dirty manifest editor content together', async () => {
     service.libraryChanges.set(source.toLowerCase(), { name: 'A', dependencies: { local: '2' } });
-    snapshot.write.and.callFake(async path => files.set(`${path}/package.json`, '{"name":"A","description":"unsaved","dependencies":{"local":"1"}}'));
+    snapshot.coderManifestText = '{"name":"A","description":"unsaved","dependencies":{"local":"1"}}';
     await service.saveAs(target);
     const copy = JSON.parse(files.get(`${target}/package.json`)!);
     expect(copy.description).toBe('unsaved'); expect(copy.dependencies).toEqual({ local: '2' });

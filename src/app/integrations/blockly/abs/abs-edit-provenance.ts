@@ -55,6 +55,33 @@ function removesStandaloneCall(source: string, edit: AbsSourceEdit, start: numbe
   return children.every(line => line.startsWith(indent) && /^[ \t]+\S/.test(line.slice(indent.length)));
 }
 
+/** Several whole statements can be removed in one splice. Require the exact
+ * lines of consecutive calls in one parsed next chain. Inputs, headings,
+ * partial lines and unrelated roots are never part of this proof. */
+function markDeletedRuns(source: string, batch: AbsSourceEdit[],
+  anchors: Array<{ node: AbsSyntaxNode; start: number; callEnd?: number; alive: boolean }>,
+  deleted: Set<AbsSyntaxNode>) {
+  if (!batch.some(edit => !edit.text && edit.start < edit.end)) return;
+  const byStart = new Map(anchors.filter(anchor => anchor.alive).map(anchor => [anchor.start, anchor]));
+  for (const edit of batch) {
+    if (edit.text || (edit.start && source[edit.start - 1] !== '\n')) continue;
+    const run: AbsSyntaxNode[] = [];
+    let cursor = edit.start;
+    while (cursor < edit.end) {
+      const newline = source.indexOf('\n', cursor);
+      const next = newline === -1 ? source.length : newline + 1;
+      if (next > edit.end) break;
+      const indent = /^[ \t]*/.exec(source.slice(cursor, next))![0].length;
+      const call = byStart.get(cursor + indent);
+      if (call?.callEnd === undefined || call.callEnd > next || source.slice(call.callEnd, next).trim()
+        || (run.length && run[run.length - 1].next !== call.node)) break;
+      run.push(call.node);
+      cursor = next;
+    }
+    if (cursor === edit.end && run.length > 1) for (const call of run) deleted.add(call);
+  }
+}
+
 /** Only unchanged call tokens (or verified literal tokens) carry identity. Diagnostics share the same
  * exact replay used for matching, not a second heuristic. */
 export function inspectAbsSourceEdits(before: string, after: string, original: AbsSyntaxNode[], edited: AbsSyntaxNode[],
@@ -82,6 +109,7 @@ export function inspectAbsSourceEdits(before: string, after: string, original: A
   });
   for (const batch of batches ?? []) {
     if (batch.some(edit => edit.end > source.length)) throw new AbsSyncError('ABS_SOURCE_EDITS_INVALID', 'ABS edit range exceeds its source.');
+    markDeletedRuns(source, batch, anchors, deleted);
     for (const anchor of anchors) {
       if (!anchor.alive) continue;
       let shift = 0;

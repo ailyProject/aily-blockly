@@ -2,8 +2,18 @@
 // Layout: store/<package-basename>/<version>/source and store/<package-basename>/active.json.
 const fs = require('fs');
 const path = require('path');
-const { randomUUID } = require('crypto');
+const { createHash, randomUUID } = require('crypto');
 const semver = require('semver');
+
+// Keep immutable releases shared. Each product may opt into its own preview
+// without changing the active.json used by stable hosts and the external CLI.
+const BETA_SELECTOR = Symbol('betaSelector');
+const BETA_SELECTORS = Object.freeze({ blockly: 'active.blockly-beta.json', coder: 'active.coder-beta.json' });
+
+function betaSelector(entry, product) {
+  if (!Object.hasOwn(BETA_SELECTORS, product)) throw new Error('Invalid Beta product');
+  return { ...entry, [BETA_SELECTOR]: BETA_SELECTORS[product] };
+}
 
 const SCHEMA_VERSION = 2;
 const READY_FILE = 'ready.json';
@@ -210,6 +220,33 @@ function inspectVersion(rootDir, entry, locator, generation = locator.version) {
   };
 }
 
+function isStagingDirectory(name) {
+  const match = /^\.staging-(.+)-(.{36})$/.exec(name);
+  return Boolean(match && GENERATION_TOKEN.test(match[2]) && semver.valid(match[1]));
+}
+
+// The package install lock covers both the shared partial file and the private extraction tree.
+async function prepareDownload(candidate, entry, integrity) {
+  const parent = path.dirname(candidate.project);
+  const key = createHash('sha256').update(JSON.stringify([entry.package, entry.version, integrity])).digest('hex');
+  const filename = `.download-${key}.part`;
+
+  for (const item of await fs.promises.readdir(parent, { withFileTypes: true })) {
+    const obsolete = item.isFile() && /^\.download-[a-f0-9]{64}\.part$/.test(item.name) && item.name !== filename;
+    const interrupted = item.isDirectory() && isStagingDirectory(item.name) && item.name !== candidate.token;
+
+    if (obsolete || interrupted) {
+      // A failed preparation can still be disposing its private tree after
+      // releasing the install lock. Allow transient handle contention to clear.
+      await fs.promises.rm(path.join(parent, item.name), {
+        recursive: interrupted, force: true, maxRetries: 3, retryDelay: 100,
+      });
+    }
+  }
+
+  return path.join(parent, filename);
+}
+
 function createCandidate(rootDir, entry) {
   validateEntry(entry);
   const parent = storeRoot(rootDir, entry, { create: true });
@@ -283,15 +320,12 @@ async function renameDirectory(source, destination, options = {}) {
 }
 
 function versionIsReferenced(rootDir, entry) {
-  let manifest;
   try {
-    manifest = readActiveManifest(rootDir, entry);
+    return referencedVersions(rootDir, entry).has(entry.version);
   } catch {
     // A corrupt selector must not be used as permission to move the live directory.
     return true;
   }
-  if (!manifest) return false;
-  return manifest.selected.version === entry.version || manifest.previous?.version === entry.version;
 }
 
 function discardStaging(candidate) {
@@ -437,7 +471,7 @@ function readPrepared(rootDir, entry) {
 
 function activePath(rootDir, entry, create = false) {
   const parent = storeRoot(rootDir, entry, { create, optional: !create });
-  return parent ? path.join(parent, 'active.json') : null;
+  return parent ? path.join(parent, entry[BETA_SELECTOR] || 'active.json') : null;
 }
 
 function readActiveManifest(rootDir, entry) {
@@ -498,6 +532,7 @@ function referencedVersions(rootDir, entry) {
   if (!parent) return protectedVersions;
   for (const [filename, missingFlag] of [
     ['active.json'],
+    ...Object.values(BETA_SELECTORS).map(name => [name]),
     ['active.json.aily-dev-backup', 'devActiveOriginallyMissing'],
     ['active.json.aily-next-backup', 'nextActiveOriginallyMissing'],
   ]) {
@@ -576,7 +611,8 @@ function activate(rootDir, entry, prepared, options = {}) {
   const selected = inspectVersion(rootDir, entry, validateLocator(prepared, entry));
   let previous = null;
   try {
-    const active = readActiveManifest(rootDir, entry);
+    // Older hosts compare both locators and would reactivate a higher Beta.
+    const active = options.resetHistory ? null : readActiveManifest(rootDir, entry);
     if (active) {
       if (active.selected.version === selected.version && active.selected.path === selected.path
         && (active.selected.integrity || null) === (selected.integrity || null)
@@ -584,7 +620,11 @@ function activate(rootDir, entry, prepared, options = {}) {
         clearManualUninstall(rootDir, entry);
         return selected;
       }
-      previous = active.selected;
+      // Stable hosts share this selector but cannot launch a Beta predecessor.
+      const keepStable = semver.prerelease(selected.version)?.[0] === 'beta'
+        && semver.prerelease(active.selected.version)?.[0] === 'beta'
+        && active.previous && !semver.prerelease(active.previous.version);
+      previous = keepStable ? active.previous : active.selected;
     }
   } catch {
     // A verified version repairs an invalid selector without retaining the corrupt locator.
@@ -673,10 +713,13 @@ function finishUninstall(rootDir, entry) {
 module.exports = {
   SCHEMA_VERSION,
   activePath,
+  betaSelector,
   activate,
   beginUninstall,
   collectObsoleteVersions,
   createCandidate,
+  prepareDownload,
+  isStagingDirectory,
   finishUninstall,
   isManuallyUninstalled,
   isUninstalling,

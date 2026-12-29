@@ -8,8 +8,8 @@ import { AbsSyncError } from './abs-state';
 /** Workspace v1 carries the captured projection and the actual changes.
  * Session, fork, object-store and branch bookkeeping stays with the caller. */
 export interface AbsChangeEvidence {
-  /** v2 contains one composed patch against the original snapshot. Never an
-   * Agent history, and never authority to publish project.abs or its map. */
+  /** v2 contains a net patch. A deletion and later insertion at that exact
+   * location may be separate, without sending any intermediate draft. */
   version: 1 | 2;
   review?: AbsMergeReview;
   base: {
@@ -30,6 +30,42 @@ function exact(value: unknown, keys: string[]) {
 
 const invalid = (): never => { throw new AbsSyncError('ABS_REQUEST_INVALID', 'Invalid workspace change evidence.'); };
 
+/** A second v2 batch is allowed only to distinguish deleting a call then
+ * inserting at that gap from overwriting the call. The second batch uses the
+ * shortened source's UTF-16 coordinates. Recover the single net patch for
+ * ordinary source verification without admitting a private intermediate text. */
+export function splitDeletionPatch({ version, base, steps }: AbsChangeEvidence) {
+  if (version !== 2 || steps.length <= 1) return;
+  if (steps.length !== 2 || base.published !== null) invalid();
+  const batch = (step: AbsChangeEvidence['steps'][number], length: number) => {
+    if (step.kind !== 'splices' || !step.edits.length) return invalid();
+    const edits = [...step.edits].sort((a, b) => a.start - b.start);
+    let end = -1;
+    for (const edit of edits) {
+      if (!Number.isSafeInteger(edit.start) || !Number.isSafeInteger(edit.end) || edit.start <= end
+        || edit.end < edit.start || edit.end > length || typeof edit.text !== 'string') invalid();
+      end = edit.end;
+    }
+    return edits;
+  };
+  const deletions = batch(steps[0], base.abs.length);
+  if (deletions.some(edit => edit.start === edit.end || edit.text !== '')) invalid();
+  const remaining = deletions.reduce((length, edit) => length - (edit.end - edit.start), base.abs.length);
+  const changes = batch(steps[1], remaining);
+  let index = 0, offset = 0;
+  const net = changes.map(edit => {
+    const deletion = deletions[index], start = edit.start + offset;
+    if (deletion && start === deletion.start) {
+      if (edit.start !== edit.end || !edit.text) invalid();
+      index++;
+      offset += deletion.end - deletion.start;
+    } else if (deletion && edit.end + offset >= deletion.start) invalid();
+    return { start, end: edit.end + offset, text: edit.text };
+  });
+  if (index !== deletions.length) invalid();
+  return { net, batches: [deletions, changes] };
+}
+
 function checkPublished(value: AbsGenerationBinding | null) {
   if (value === null) return;
   const hash = (item: unknown) => typeof item === 'string' && /^sha256:[a-f0-9]{64}$/.test(item);
@@ -48,7 +84,7 @@ export async function captureAbsChanges(value: unknown): Promise<AbsChangeCaptur
   const { base, steps } = evidence;
   if (Object.hasOwn(evidence, 'review') && (evidence.version !== 2 || !validMergeReview(evidence.review!))) invalid();
   if (![1, 2].includes(evidence.version) || !Array.isArray(steps)
-    || evidence.version === 2 && (steps.length > 1 || base?.published !== null)
+    || evidence.version === 2 && (steps.length > 2 || base?.published !== null)
     || !exact(base, ['document', 'abs', 'map', 'contracts', 'scope', 'attachment', 'published'])
     || typeof base.document !== 'string' || typeof base.abs !== 'string' || typeof base.map !== 'string'
     || typeof base.contracts !== 'string' || !base.attachment) invalid();
@@ -66,6 +102,7 @@ export async function captureAbsChanges(value: unknown): Promise<AbsChangeCaptur
       || !Array.isArray(step.edits)
       || step.edits.some(edit => !exact(edit, ['start', 'end', 'text']))) invalid();
   }
+  splitDeletionPatch(evidence);
   return { evidence, hash: await hashAbsText(text) };
 }
 

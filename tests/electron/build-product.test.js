@@ -90,3 +90,25 @@ test('Coder macOS packages include the ARM64 app in DMG and updater ZIP targets'
     { target: 'zip', arch: ['arm64'] },
   ]);
 });
+
+test('only the product’s own preview branch or explicit --beta tags its build', () => {
+  const config = require('../../electron/config/config.json');
+  const original = process.env.GITHUB_REF_NAME;
+  try {
+    for (const product of ['blockly', 'coder']) {
+      for (const branch of ['deploy', 'deploy-coder', 'beta', 'beta-coder']) {
+        process.env.GITHUB_REF_NAME = branch;
+        for (const explicit of [true, false]) {
+          const args = ['--product', product, ...(explicit ? ['--beta'] : [])];
+          const plan = createBuildPlan(args, config);
+          const beta = explicit || branch === (product === 'coder' ? 'beta-coder' : 'beta');
+          assert.equal(plan.builderArgs.includes('-c.extraMetadata.ailyBuildChannel=beta'), beta);
+          assert.equal(createBuilderConfig(plan, {}).extraMetadata.ailyBuildChannel, beta ? 'beta' : undefined);
+        }
+      }
+    }
+  } finally {
+    if (original === undefined) delete process.env.GITHUB_REF_NAME;
+    else process.env.GITHUB_REF_NAME = original;
+  }
+});

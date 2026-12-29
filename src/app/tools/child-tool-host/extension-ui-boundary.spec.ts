@@ -166,6 +166,7 @@ describe('Extension service UI boundary', () => {
 
   it('rejects a direct child-tool route before acquiring the extension runtime', async () => {
     const host = Object.create(ChildToolHostComponent.prototype) as any;
+    host.initialized = true;
     host.subappManager = { initialize: async () => {} };
     host.resolveToolId = () => 'aily-coder-editor';
     host.route = { snapshot: { paramMap: { get: () => 'aily-coder-editor' } } };
@@ -178,6 +179,7 @@ describe('Extension service UI boundary', () => {
     expect(host.showConfigError).toHaveBeenCalledWith(jasmine.stringMatching('扩展服务'));
     expect(host.startServer).not.toHaveBeenCalled();
     expect(host.registerHostController).not.toHaveBeenCalled();
+    expect(host.isStandalone).toBeTrue();
   });
 
   for (const presentUi of [undefined, 'embedded', 'window']) {

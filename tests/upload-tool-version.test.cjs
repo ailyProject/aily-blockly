@@ -177,12 +177,20 @@ test(`${process.platform} upload entry executes the pinned native launcher from 
         boardModule, appDataPath: path.join(root, 'appdata'), toolsPath: path.join(root, 'tools'),
         preprocessPath, serialPort: 'NO_DEVICE', use_1200bps_touch: false, wait_for_upload: false,
     });
-    const result = spawnSync(process.execPath, [path.resolve(__dirname, '../child/scripts/upload.js'), config], {
+    const run = () => spawnSync(process.execPath, [path.resolve(__dirname, '../child/scripts/upload.js'), config], {
         env: { ...process.env, AILY_TOOLS_PATH: path.join(root, 'tools'), AILY_SDK_PATH: path.join(root, 'sdk'), AILY_COMPILERS_PATH: path.join(root, 'compiler') },
         encoding: 'utf8', timeout: 15000, windowsHide: true,
     });
+    const result = run();
     assert.equal(result.status, 0, `${result.error || ''}\n${result.stdout}\n${result.stderr}`);
     assert.deepEqual(JSON.parse(fs.readFileSync(capture, 'utf8')), {
         platform: process.platform, args: ['--port', 'NO_DEVICE', '--baud', '115200', 'write_flash', '0x0', firmware],
     });
+
+    if (process.platform !== 'win32') {
+        fs.writeFileSync(script, "process.kill(process.pid, 'SIGTERM');");
+        const stopped = run();
+        assert.notEqual(stopped.status, 0);
+        assert.match(stopped.stderr, /UPLOAD_TOOL_INTERRUPTED/);
+    }
 });
