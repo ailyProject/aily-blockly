@@ -40,7 +40,9 @@ test('cold observation recovers only the exact compilation source and log, indep
   const f = fixture(t);
   f.window.builder = { inspectBuildExecution: execution.inspectBuildExecution };
   const { ProjectBuildReceipts, readNativeBuildReceipt } =
-    production('src/app/services/integrations/automation/project-build-receipts.ts', f.window);
+    production('src/app/services/integrations/automation/project-build-receipts.ts', f.window, {
+      '../../../utils/cloud-build-progress.utils': production('src/app/utils/cloud-build-progress.utils.ts', f.window),
+    });
   const write = (root, relative, content) => {
     const filename = path.join(root, relative);
     fs.mkdirSync(path.dirname(filename), { recursive: true });
@@ -138,9 +140,11 @@ test('parallel requests in one project cannot capture or overwrite one another',
   const a = await f.create(f.root, 'A'), b = await f.create(f.root, 'B');
   a.append('owned-a\n'); b.append('owned-b\n'); a.append('still-a\n');
   const [first, second] = await Promise.all([a.run(async () => ({ state: 'done' })), b.run(async () => ({ state: 'error' }))]);
-  assert(fs.readFileSync(first.buildLog.path, 'utf8').includes('owned-a\nstill-a'));
-  assert(!fs.readFileSync(first.buildLog.path, 'utf8').includes('owned-b'));
-  assert(!fs.readFileSync(second.buildLog.path, 'utf8').includes('owned-a'));
+
+  assert.equal(fs.readFileSync(first.buildLog.path, 'utf8'),
+    `Build request: A\nProject: ${f.root}\n\nowned-a\nstill-a\n\nBuild finished: done \n`);
+  assert.equal(fs.readFileSync(second.buildLog.path, 'utf8'),
+    `Build request: B\nProject: ${f.root}\n\nowned-b\n\nBuild finished: error \n`);
 });
 
 test('re-executing a used ID fails log creation without changing the prior immutable log or compilation result', async t => {
