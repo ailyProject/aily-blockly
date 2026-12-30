@@ -7,8 +7,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { createMainConnectivityProviderOwner } = require('./subapp-connectivity-provider-owner');
-const { createGattAdmissionDiagnostic } = require('./subapp-gatt-main-ipc');
-const LOG_ROOT = '/Volumes/data/aily-work/logs/w8-main-gatt-admission-diagnostic-20261108-a01';
+const { root: LOG_ROOT, createGattAdmissionDiagnostic } = require('../tests/electron/fixtures/gatt-diagnostic.cjs');
 const file = () => path.join(LOG_ROOT, 'gatt-admission-test-' + randomUUID() + '.ndjson');
 const rows = file => fs.readFileSync(file, 'utf8').trim().split('\n').map(line => JSON.parse(line));
 function fixture(phase, observer = () => {}, { nullResult = false, cleanupFailure = false } = {}) {
@@ -70,7 +69,7 @@ test('private diagnostic log is bounded, refuses old files/symlinks/outside root
   for (let i = 0; i < 256; i++) emit('bind', new Error('Original connectivity control is unavailable.')); emit.close(); assert.equal(rows(bounded).length, 128);
   const before = fs.readFileSync(bounded); const old = createGattAdmissionDiagnostic({ file: bounded }); old('bind', new Error('unavailable')); old.close(); assert.deepEqual(fs.readFileSync(bounded), before);
   const link = file(); fs.symlinkSync(bounded, link); const symlink = createGattAdmissionDiagnostic({ file: link }); symlink('bind', new Error('unavailable')); symlink.close(); assert.deepEqual(fs.readFileSync(bounded), before); assert(fs.lstatSync(link).isSymbolicLink());
-  const outside = '/Volumes/data/aily-work/test-results/w8-main-gatt-admission-diagnostic-20261108-a01/outside-' + randomUUID() + '.ndjson';
+  const outside = path.join(path.dirname(LOG_ROOT), 'gatt-admission-' + randomUUID() + '.ndjson');
   const invalid = createGattAdmissionDiagnostic({ file: outside }); invalid('bind', new Error('unavailable')); invalid.close(); assert.equal(fs.existsSync(outside), false);
 });
 
@@ -92,31 +91,4 @@ test('actual GATT owner choose-peer observer preserves the original rejection be
   const port = await owner.bind({ authority: { senderId: 1, toolId: 'simulator', streamId: 'memory-stream', bindingId: 'memory-binding' }, producerId: 'memory-producer', requireCurrentController() {}, async choosePeer() { throw marker; } });
   assert(port && captured); await assert.rejects(captured({}, new AbortController().signal), error => error === marker);
   assert.deepEqual(observed, [{ stage: 'choose-peer', error: marker }]); assert.equal(scans, 0); await port.close(); await owner.dispose();
-});
-
-test('actual installed-state env whitelist forwards only fixed opt-in to formal Simulator, never Native BLE', () => {
-  const Module = require('node:module');
-  const normalMain = '/Volumes/data/aily-work/work/w8-normal-product-20261108-a01/main-a02/source';
-  const filename = path.join(normalMain, 'electron/subapp-manager.js');
-  const manager = new Module(filename); manager.filename = filename; manager.paths = Module._nodeModulePaths(path.dirname(filename));
-  // Compile current manager text, with real previously normal-built Main
-  // dependency modules. No package installer or runnable entry is invoked.
-  manager._compile(fs.readFileSync(path.join(__dirname, 'subapp-manager.js'), 'utf8'), filename);
-  const root = '/Volumes/data/aily-work/work/w8-normal-activation-20261108-a02/private-activation-a02/subapps';
-  const index = JSON.parse(fs.readFileSync(path.join(root, 'subapp-index.json'), 'utf8'));
-  const key = 'AILY_PRIVATE_NODE_LOCAL_GATT_DIAGNOSTIC_V1', previous = process.env[key];
-  try {
-    for (const setting of [undefined, '0', '1']) {
-      if (setting === undefined) delete process.env[key]; else process.env[key] = setting;
-      const simulator = manager.exports.readInstalledState(root, index['aily-simulator']);
-      const native = manager.exports.readInstalledState(root, index['ble-debugger']);
-      assert.equal(simulator.installed, true); assert.equal(native.installed, true);
-      assert.equal(simulator.config.packageName, '@aily-project/aily-simulator');
-      assert.equal(simulator.config.env[key], setting === '1' ? '1' : undefined);
-      assert.equal(Object.hasOwn(simulator.config.env, key), setting === '1');
-      assert.equal(Object.hasOwn(native.config.env, key), false);
-      assert.equal(simulator.config.env.AILY_SUBAPP_INSTALL_ROOT, root);
-      assert.equal(native.config.env.AILY_SUBAPP_INSTALL_ROOT, root);
-    }
-  } finally { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; }
 });

@@ -1,8 +1,9 @@
+import { isAbsolute } from 'node:path';
 // Real MessageChannel, actual shared provider/ledger/client/server and Main owner;
 // injected name resolver/lwIP/control only. No OS network, Main, UI or MCU.
 import test from 'node:test';import assert from 'node:assert/strict';import {EventEmitter} from 'node:events';import {MessageChannel} from 'node:worker_threads';import {createRequire} from 'node:module';import {pathToFileURL} from 'node:url';
 const require=createRequire(import.meta.url),{createMainNetworkProviderOwner}=require('./subapp-network-provider-owner.js'),{adaptMainNetworkMessagePort}=require('./subapp-network-installed-backend.js');
-const root=process.env.AILY_D16_SIMULATOR_SOURCE_ROOT;assert(root?.startsWith('/Volumes/data/aily-work/'),'Set actual D16 Simulator source root; no source fallback');
+const root=process.env.AILY_D16_SIMULATOR_SOURCE_ROOT ?? process.env.AILY_SIMULATOR_SOURCE_ROOT;assert(root && isAbsolute(root),'Set actual D16 Simulator source root; no source fallback');
 const api=process.env.AILY_D16_BACKEND_BUNDLE?require(process.env.AILY_D16_BACKEND_BUNDLE):await import(pathToFileURL(root+'/packages/simulator-connectivity-node/dist/local-network-backend.js'));
 const common=await import(pathToFileURL(root+'/packages/simulator-connectivity/dist/index.js'));
 const {createHostNetworkGuestService}=await import(pathToFileURL(root+'/packages/simulator-engine-qemu/dist/wasm/wireless/host-network-guest-service.js'));

@@ -38,18 +38,18 @@ const ownData = (value, key) => {
 /** Explicit local opt-in only. A new private file is created lazily on the first
  * failure; old logs, symlinks and files outside the task log root are refused.
  * It never serializes arbitrary error properties or request/result values. */
-function createGattAdmissionDiagnostic({ file } = {}) {
+function createGattAdmissionDiagnostic({ file } = {}, root = '/Volumes/data/aily-work/logs') {
     if (!file) return Object.assign(() => {}, { close() {} });
-    const fs = require('node:fs'), path = require('node:path'), root = '/Volumes/data/aily-work/logs';
+    const fs = require('node:fs'), path = require('node:path');
     let fd = null, ended = false, records = 0;
     const valid = typeof file === 'string' && path.isAbsolute(file) && path.resolve(file) === file
-        && file.startsWith(root + '/') && /^gatt-admission[-a-z0-9]*\.ndjson$/u.test(path.basename(file));
+        && file.startsWith(root + path.sep) && /^gatt-admission[-a-z0-9]*\.ndjson$/u.test(path.basename(file));
     const write = (stage, error) => {
         if (ended || !valid || !diagnosticStages.has(stage) || records >= 128) return;
         try {
             if (fd === null) {
                 let parent = root;
-                for (const part of path.relative(root, path.dirname(file)).split('/').filter(Boolean)) {
+                for (const part of path.relative(root, path.dirname(file)).split(path.sep).filter(Boolean)) {
                     const existing = fs.lstatSync(parent); if (!existing.isDirectory() || existing.isSymbolicLink()) throw new Error();
                     parent = path.join(parent, part);
                     try { fs.mkdirSync(parent, { mode: 0o700 }); } catch (error) { if (error.code !== 'EEXIST') throw error; }

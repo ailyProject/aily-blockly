@@ -196,3 +196,22 @@ test('failed acquisition before any Native connection lets original owner dispos
     const h = owner(f); assert.equal(await h.value.bind(h.input), null);
     await h.value.dispose(); f.unlocked();
 });
+
+test('actual installed-state env whitelist forwards only fixed opt-in to formal Simulator, never Native BLE', async t => {
+  const { rootDir: root, entries: index } = await fixture(t);
+  const key = 'AILY_PRIVATE_NODE_LOCAL_GATT_DIAGNOSTIC_V1', previous = process.env[key];
+  try {
+    for (const setting of [undefined, '0', '1']) {
+      if (setting === undefined) delete process.env[key]; else process.env[key] = setting;
+      const simulator = readInstalledState(root, index['aily-simulator']);
+      const native = readInstalledState(root, index['ble-debugger']);
+      assert.equal(simulator.installed, true); assert.equal(native.installed, true);
+      assert.equal(simulator.config.packageName, '@aily-project/aily-simulator');
+      assert.equal(simulator.config.env[key], setting === '1' ? '1' : undefined);
+      assert.equal(Object.hasOwn(simulator.config.env, key), setting === '1');
+      assert.equal(Object.hasOwn(native.config.env, key), false);
+      assert.equal(simulator.config.env.AILY_SUBAPP_INSTALL_ROOT, root);
+      assert.equal(native.config.env.AILY_SUBAPP_INSTALL_ROOT, root);
+    }
+  } finally { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; }
+});

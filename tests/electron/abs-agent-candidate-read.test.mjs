@@ -32,8 +32,9 @@ test('owned SDK ABS reads stay read-only without a Host and never grant private 
       } })
     await harness.settle()
     await harness.beginTurn('Inspect the existing program without granting unavailable Host or private History authority.')
-    assert.equal(harness.history.hasCandidateOwner, true, 'Ownership comes from the real persistent SDK user branch')
+    assert.equal(harness.history.hasActiveTurn, false)
     assert.equal((await harness.readText(abs)), original)
+    assert.equal(harness.history.hasCandidateOwner, true, 'Ownership comes from the real persistent SDK user branch')
     assert.equal(harness.history.candidateRef('project.abs'), undefined, 'No physical Working capture was returned by a Host')
     // Before the composition fix this ordinary Core edit succeeded in the
     // private view. The real candidate capability keeps compatibility reads

@@ -22,6 +22,7 @@ function load(relative) {
   }).outputText;
   const resolve = (name) => {
     if (
+      name === "@domain/project/project-document-json" ||
       name === "@domain/project/public-api" ||
       name === "@domain/project/project-document/public-api"
     ) {
@@ -34,7 +35,7 @@ function load(relative) {
           "services/domains/project/project-data/project-data-payloads.ts",
         ),
       };
-    if (name === "@shared/public-api")
+    if (name === "@shared/public-api" || name === "@shared/abs/abs-json-tokens")
       return load("services/shared/abs/abs-json-tokens.ts");
     if (name.startsWith("."))
       return load(
@@ -105,6 +106,9 @@ function actualApplyReadback() {
       const { layoutAbsNewRoots, sameAbsProgram, cloneBlocklyJson, absJson, replaceBlocklyPageWorkspace,
         assertAbsWorkspaceReadback, assertProjectLoadPreserved, captureAbsWorkspaceState } = ports;
       return async function({context,lease,options,candidate,materialized,fullDocument,before,rollback}) {
+        const scope = () => { context.assertCurrent(); lease.assertCurrent(); };
+        const checkpoint = async () => scope();
+
         ${body}
         return { materialized, fullDocument, applied };
       };
@@ -221,7 +225,7 @@ function fixture(unexpectedMove) {
         assertCurrent() {},
         definitions: {},
       },
-      lease: {},
+      lease: { assertCurrent() {} },
       options: {},
       candidate: { added: ["on_error"], contracts: {} },
       materialized,

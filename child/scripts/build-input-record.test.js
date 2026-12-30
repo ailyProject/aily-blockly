@@ -83,8 +83,10 @@ function graphFixture(t, graph = `aily_sketch_inputs_digest = ${'e'.repeat(64)}\
 test('private source identity binds the actual final linking graph without public record extensions', async t => {
     const f = graphFixture(t);
     assert.equal(readBuildInputRecordBinding(f.root, f.reference, f.expected), hash(fs.readFileSync(f.file)));
-    const frozen = '/Volumes/data/aily-work/work/sim-wireless-20261101/w5-c6/verified-byte-cache-product-a02/isolated/aily-simulator-browser-workspaces/7d0c9925c25dfd20/wireless-verified-byte-cache-product-a02/source/packages/simulator-protocol/dist/build-input-record.js';
-    const { validateBuildInputRecord } = await import(pathToFileURL(frozen).href);
+    const root = process.env.AILY_SIMULATOR_SOURCE_ROOT || path.resolve(__dirname, '../../../aily-simulator');
+    const protocol = path.join(root, 'packages/simulator-protocol/dist/build-input-record.js');
+    const { validateBuildInputRecord } = await import(pathToFileURL(protocol).href);
+
     const record = JSON.parse(fs.readFileSync(f.file, 'utf8'));
     assert.deepEqual(validateBuildInputRecord(record), record);
     const incompatible = { ...record, sketchInputs: { schemaVersion: 1, scope: 'arduino-sketch-inputs', files: [], digest: f.expected.digest } };

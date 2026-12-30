@@ -92,6 +92,7 @@ export async function createRecoveredAgentHarness(options) {
   stage('tools-created')
   const services = { cwd: sourceProject, agentDir: profileRoot, workspaceBinding: binding, absWorkflow: guard, workspaceHistory: history,
     permissionMode, blocklyTools, contextCache: new ContextCacheRuntime(), assets: {
+      readOnlyPaths() { return [] },
       observeReadOnlyPaths(listener) { listener([]); return () => {} },
       async promoteImagesTo() { throw new Error('This acceptance has no image assets to promote') }
     } }
@@ -302,7 +303,8 @@ export async function createRecoveredAgentHarness(options) {
           contextFiles: [], skills: []
         })
         assert.deepEqual(errors, [], 'Actual turn-start hooks must complete cleanly')
-        assert.equal(history.hasActiveTurn, true)
+        // Blockly defers clean turns until a tool actually needs the workspace.
+        assert.ok(sessionManager.getLeafId(), 'The SDK must retain the user branch before tool admission')
         return { actualSdkBeforeAgentStart: true, actualProviderPrompt: false, messages: structuredClone(started.messages),
           projectControl: structuredClone(services.contextCache.currentControl('blockly-abi-check')) }
       },

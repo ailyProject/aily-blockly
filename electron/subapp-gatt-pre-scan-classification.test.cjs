@@ -1,8 +1,8 @@
 'use strict';
 const test = require('node:test'), assert = require('node:assert/strict');
 const fs = require('node:fs'), path = require('node:path'), { randomUUID } = require('node:crypto');
-const { createGattAdmissionDiagnostic } = require('./subapp-gatt-main-ipc');
-const file = () => path.join('/Volumes/data/aily-work/logs/w8-gatt-pre-scan-classification-20261108-a01', `gatt-admission-test-${randomUUID()}.ndjson`);
+const { root: LOG_ROOT, createGattAdmissionDiagnostic } = require('../tests/electron/fixtures/gatt-diagnostic.cjs');
+const file = () => path.join(LOG_ROOT, `gatt-admission-test-${randomUUID()}.ndjson`);
 const read = file => fs.readFileSync(file, 'utf8').trim().split('\n').map(line => JSON.parse(line));
 const codes = ['backend-ended', 'invalid-signal', 'cancelled', 'invalid-scan', 'scan-owned'];
 const messages = ['Original GATT chooser authority is required', 'A local Bluetooth selection is already open',

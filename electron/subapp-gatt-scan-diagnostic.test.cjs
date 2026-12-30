@@ -1,9 +1,9 @@
 'use strict';
 const test = require('node:test'), assert = require('node:assert/strict');
 const fs = require('node:fs'), path = require('node:path'), { randomUUID } = require('node:crypto');
-const { createGattAdmissionDiagnostic } = require('./subapp-gatt-main-ipc');
+const { root: LOG_ROOT, createGattAdmissionDiagnostic } = require('../tests/electron/fixtures/gatt-diagnostic.cjs');
 const { createMainGattProviderOwner } = require('./subapp-gatt-provider-owner');
-const logFile = () => path.join('/Volumes/data/aily-work/logs/w8-native-scan-diagnostic-20261108-a01', `gatt-admission-test-${randomUUID()}.ndjson`);
+const logFile = () => path.join(LOG_ROOT, `gatt-admission-test-${randomUUID()}.ndjson`);
 const read = file => fs.readFileSync(file, 'utf8').trim().split('\n').map(line => JSON.parse(line));
 
 test('existing private sink stores only closed Native scan stage/category and never reads raw failure fields', () => {

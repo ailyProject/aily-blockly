@@ -6,7 +6,16 @@ const { createBuildDebugPreview, resolvePreviewConfiguration, registerBuildDebug
 const { SubappOwnerSupervisor } = require('../../electron/subapp-owner-supervisor');
 const { acquireInstallLock } = require('../../electron/subapp-install-lock');
 const { selectionLockPath } = require('../../electron/subapp-version-store');
+// The Node harness has no Electron app. Keep the real owner and child-process registry.
+const electron = require.resolve('electron');
+const previous = require.cache[electron];
+require.cache[electron] = { exports: { app: { isPackaged: true } } };
+
 const { forceStopChildToolByCatalogId, listChildToolHoldersForCatalogId } = require('../../electron/window');
+
+if (previous) require.cache[electron] = previous;
+else delete require.cache[electron];
+
 const cmd = require('../../electron/cmd');
 const debuggerRoot = process.env.AILY_TEST_DEBUGGER_ROOT || path.resolve(__dirname, '../../../aily-subapp/packages/simulator-debugger');
 const { connectHostPeer } = require(path.join(debuggerRoot, 'index'));

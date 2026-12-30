@@ -78,7 +78,9 @@ test('R4 Agent harness retains real permissions, private-file fences and persist
     await harness.settle()
     const started = await harness.beginTurn('Observe the existing notes without changing the project.')
     assert.equal(started.actualSdkBeforeAgentStart, true)
-    assert.equal(harness.history.hasCandidateOwner, true, 'Current candidates require a genuine SDK user branch')
+    assert.equal(harness.history.hasActiveTurn, false)
+    assert.equal((await harness.readText(notes)).trim(), 'edited')
+    assert.equal(harness.history.hasCandidateOwner, false, 'Reading ordinary notes must not open a project candidate')
     const sessionFile = harness.sessionFile(), snapshot = harness.sessionSnapshot(), sessionId = snapshot[0].id
     assert.ok(path.isAbsolute(sessionFile))
     assert.ok((await readFile(sessionFile, 'utf8')).includes('Observe the existing notes'))
