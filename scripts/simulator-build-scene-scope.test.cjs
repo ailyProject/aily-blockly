@@ -1,13 +1,17 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const { stripTypeScriptTypes } = require('node:module');
 const { test } = require('node:test');
 
 // Product orchestration source with explicit callback doubles only. No project
 // files, Builder CLI, account, Runtime, Worker, or MCU is started here.
-const source = fs.readFileSync(path.resolve(__dirname,
-  '../src/app/integrations/simulator/simulator-build-execution-port.ts'), 'utf8');
+const filename = path.resolve(__dirname, '../src/app/integrations/simulator/simulator-build-execution-port.ts');
+const cancellation = '../../services/domains/build/build-cancellation';
+const dependency = pathToFileURL(path.resolve(path.dirname(filename), cancellation + '.ts'));
+const source = fs.readFileSync(filename, 'utf8').replace(cancellation, dependency.href);
+
 const subject = import('data:text/javascript;base64,' + Buffer.from(
   stripTypeScriptTypes(source, { mode: 'transform' })).toString('base64'));
 const revision = 'a'.repeat(64);

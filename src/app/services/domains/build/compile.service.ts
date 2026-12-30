@@ -838,7 +838,7 @@ export class CompileService {
               this.publishBuildLog(root, text, 'stdout', 'warn', this.t('CANCELLED_TITLE'));
               this.updateCancelledNotice(text);
 
-              return { success: false, result: { state: 'warn', text } };
+              return { success: false, result: buildCancelledResult(text) };
             }
 
             if (pre.exitCode !== 0) {
@@ -915,7 +915,7 @@ export class CompileService {
             this.publishBuildLog(root, text, 'stdout', 'warn', this.t('CANCELLED_TITLE'));
             this.updateCancelledNotice(text);
 
-            return { success: false, result: { state: 'warn', text } };
+            return { success: false, result: buildCancelledResult(text) };
           }
 
           if (cmp.exitCode !== 0) {

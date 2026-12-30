@@ -5,6 +5,8 @@ const path = require('node:path');
 const esbuild = require('esbuild');
 const fs = require('node:fs');
 const ts = require('typescript');
+const { EventEmitter } = require('node:events');
+const { SubappOwnerSupervisor } = require('./subapp-owner-supervisor');
 
 // Explicit unit ports. Real BrowserProject/MCU acceptance remains a separate
 // product run; these tests exercise the original Main lease and View sources.
@@ -16,7 +18,7 @@ const loaded = esbuild.build({
     "export { MainUiAutomationService } from './src/app/services/integrations/automation/main-ui-automation.service.ts';",
     "export { AutomationUiAdapter } from './src/app/integrations/automation/automation-ui.adapter.ts';",
     "export { SubappAutomationAdapter } from './src/app/integrations/subapps/subapp-automation.adapter.ts';",
-    "export { replaceChildToolConfigs, getChildToolConfig } from './src/app/configs/tool.config.ts';",
+    "export { replaceChildToolConfigs, getChildToolConfig, usesProjectToolView } from './src/app/configs/tool.config.ts';",
   ].join('\n'), resolveDir: path.resolve(__dirname, '..'), loader: 'ts' },
   bundle: true, platform: 'node', format: 'cjs', write: false,
   plugins: [{ name: 'explicit-unit-ports', setup(build) {
@@ -42,13 +44,15 @@ const runtimeId = '11111111-1111-4111-8111-111111111111';
 const connectionId = '22222222-2222-4222-8222-222222222222';
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
 
-function actualUiService(getChildToolConfig, childHosts) {
+async function actualUiService(getChildToolConfig, childHosts) {
+  const { usesProjectToolView } = await loaded;
   const filename = path.resolve(__dirname, '../src/app/services/core/app-shell/ui.service.ts');
   const javascript = ts.transpileModule(fs.readFileSync(filename, 'utf8'), { compilerOptions: {
     target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, experimentalDecorators: true,
   } }).outputText;
   const ignoredInjectedPorts = new Set(['@core/platform/public-api', '../../../tools/terminal/terminal.service',
-    '@angular/router', '../../../components/feedback-dialog/feedback-dialog.component', 'ng-zorro-antd/modal',
+    '@angular/router', '../../../components/feedback-dialog/feedback-dialog.component',
+    '../../../components/feedback-dialog/feedback-diagnostics.utils', 'ng-zorro-antd/modal',
     'ng-zorro-antd/message', '../../../components/project-setting-dialog/project-setting-dialog.component',
     '@core/preferences/public-api', '../../../main-window/components/board-selector-dialog/board-selector-dialog.component',
     '@integration/subapps/public-api', './project-window-lifecycle', './workflow.service']);
@@ -57,7 +61,7 @@ function actualUiService(getChildToolConfig, childHosts) {
     if (name === '@angular/core') return { Injectable: () => value => value };
     if (name === 'rxjs') return require('rxjs');
     if (name === '@core/auth/public-api') return { isAuthRequiredTool: () => false };
-    if (name === '../../../configs/tool.config') return { getChildToolConfig };
+    if (name === '../../../configs/tool.config') return { getChildToolConfig, usesProjectToolView };
     if (ignoredInjectedPorts.has(name)) return {};
     throw Error('Unexpected UI unit port: ' + name);
   }, module, module.exports);
@@ -83,9 +87,24 @@ async function fixture(t, options = {}) {
     close() { this.readyState = 3; queueMicrotask(() => this.dispatchEvent(new Event('close'))); }
   }
   global.WebSocket = Socket;
+  const sender = Object.assign(new EventEmitter(), { id: 9, getOSProcessId: () => 109, isDestroyed: () => false });
+  const supervisor = new SubappOwnerSupervisor({ resolveRuntime: () => null });
+
   global.window = { electronAPI: { childToolSession: {
-    async superviseOwner(input) { calls.push({ kind: 'supervisor', ...input });
-      return { ok: true, generation: 'fixture-generation', tracked: true, handled: true }; },
+    async superviseOwner(input) {
+      calls.push({ kind: 'supervisor', ...input });
+
+      switch (input.action) {
+        case 'connect': return supervisor.connect(sender);
+        case 'agent-acquire': return supervisor.acquireAgentOwner(sender, input);
+        case 'agent-inspect': return supervisor.inspectAgentOwner(sender, input);
+        case 'agent-renew': return supervisor.renewAgentOwner(sender, input);
+        case 'agent-retire': return supervisor.retireAgentOwner(sender, input);
+        case 'track': return { ok: true, tracked: true };
+        case 'release': return { ok: true, handled: true };
+        default: throw Error('Unexpected supervisor operation: ' + input.action);
+      }
+    },
     async browserExecution(input) { calls.push({ kind: 'browser', ...input });
       const override = await options.browser?.(input); if (override !== undefined) return override;
       if (input.action === 'bindProcess') return { endpoint: { kind: 'browser-message-port', runtimeId }, connectionId };
@@ -103,7 +122,7 @@ async function fixture(t, options = {}) {
   const mountErrors = [];
   if (options.mountLifecycle) {
     const hosts = { ensureInitialized() {}, has: () => false };
-    ui = actualUiService(getChildToolConfig, hosts);
+    ui = await actualUiService(getChildToolConfig, hosts);
     const complete = ui.completeToolPresentationClose.bind(ui);
     ui.completeToolPresentationClose = (tool, grant) => { options.completeMount?.(); complete(tool, grant); };
     ui.actionSubject.subscribe(action => {
@@ -198,9 +217,10 @@ test('a Browser declaration requires the verified Agent lease before any runtime
 
 test('foreign and expired Agent leases cannot auto-open a Browser execution View', async t => {
   const h = await fixture(t, { presentation: automaticFullPresentation }), lease = await h.acquire('chat-auto');
+  const before = h.calls.length;
   assert.equal((await h.execute({ ...lease, sessionId: 'foreign-chat' })).errorCode, 'SUBAPP_OWNER_MISMATCH');
   h.bridge.ownerLeases.leases.get(lease.ownerLeaseId).expiresAt = 0;
-  assert.equal((await h.execute(lease)).errorCode, 'SUBAPP_OWNER_EXPIRED'); assert.equal(h.calls.length, 0);
+  assert.equal((await h.execute(lease)).errorCode, 'SUBAPP_OWNER_EXPIRED'); assert.equal(h.calls.length, before);
 });
 
 test('explicit presentation suppression still runs the original Browser execution RPC without opening a View', async t => {
@@ -368,8 +388,8 @@ test('missing, foreign and expired leases cannot present; an acquired lease must
   const h = await fixture(t), lease = await h.acquire('chat-a');
   assert.equal((await h.present(lease)).errorCode, 'SUBAPP_OWNER_TOOL_REQUIRED');
   await h.execute(lease);
-  assert.equal((await h.present({ ...lease, sessionId: 'chat-b' })).errorCode, 'SUBAPP_OWNER_MISMATCH');
-  assert.equal((await h.present({ ...lease, ownerLeaseId: 'owner-forged' })).errorCode, 'SUBAPP_OWNER_EXPIRED');
+  assert.equal((await h.present({ ...lease, sessionId: 'chat-b' })).errorCode, 'SUBAPP_OWNER_CONTROL_INVALID');
+  assert.equal((await h.present({ ...lease, ownerLeaseId: 'owner-forged' })).errorCode, 'SUBAPP_OWNER_CONTROL_INVALID');
   h.bridge.ownerLeases.leases.get(lease.ownerLeaseId).expiresAt = 0;
   assert.equal((await h.present(lease)).errorCode, 'SUBAPP_OWNER_EXPIRED');
   assert.equal(h.handles.length, 0);
@@ -492,7 +512,9 @@ test('post-ACK UI completion failure retains the exact record for explicit owner
   assert.equal((await h.bridge.releaseSession(lease.ownerLeaseId, lease.sessionId)).ok, true);
   assert.deepEqual(h.ui.openToolList, []); assert.equal(h.registry.active.size, 0);
   assert.equal(h.calls.filter(value => value.action === 'closeView').length, 1);
-  assert.equal((await h.release(lease)).ok, false); // Original sticky receipt is historical.
+  const retried = await h.release(lease);
+  assert.equal(retried.ok, true);
+  assert.equal(h.calls.filter(value => value.action === 'closeView').length, 1, 'Retirement must not close a detached View again');
 });
 
 test('lease expiry removes only its own mounted UI and never retains an expired grant', async t => {
@@ -516,7 +538,7 @@ test('cancellation before the UI mounts clears its pending shell and its old gra
 });
 
 test('ordinary UI completion clears an old mount marker without closing a newer or unrelated grant', async () => {
-  const { getChildToolConfig } = await loaded, ui = actualUiService(getChildToolConfig, {});
+  const { getChildToolConfig } = await loaded, ui = await actualUiService(getChildToolConfig, {});
   ui.openToolList = ['fixture', 'other']; ui.toolPresentationIds['fixture'] = 'current'; ui.toolPresentationIds['other'] = 'other-grant';
   ui.completeToolPresentationClose('fixture', 'old'); assert.deepEqual(ui.openToolList, ['fixture', 'other']);
   ui.completeToolClose('fixture'); assert.deepEqual(ui.openToolList, ['other']);
@@ -536,7 +558,7 @@ function actualHostClass() {
   // ports needed to exercise the original admission/completion methods.
   new Function('require', 'module', 'exports', javascript)(name => {
     assert.equal(imports.has(name), true);
-    return name === '@angular/core' ? { Component: () => value => value, Input: () => () => {}, ViewChild: () => () => {} } : {};
+    return name === '@angular/core' ? { Component: () => value => value, Input: () => () => {}, ViewChild: () => () => {}, Output: () => () => {} } : {};
   }, module, module.exports);
   return module.exports.ChildToolHostComponent;
 }
@@ -549,7 +571,8 @@ test('a borrowed Host rejects detach before invoking any window or Runtime port'
 
 test('a delayed old Host close completes its captured grant, never a newer input identity', async () => {
   const entered = deferred(), resume = deferred(), completions = [];
-  const host = { closing: false, presentationId: 'old-grant', resolvedToolId: 'fixture', isBrowserExecution: true, isStandalone: false,
+  const host = { isAilyChatTool: actualHostClass().prototype.isAilyChatTool,
+    closing: false, presentationId: 'old-grant', resolvedToolId: 'fixture', isBrowserExecution: true, isStandalone: false,
     browserSurface: { async close() { entered.resolve(); await resume.promise; } },
     uiService: { completeToolPresentationClose: (...args) => completions.push(args), completeToolClose: () => assert.fail('Exact grant required') } };
   const closing = actualHostClass().prototype.close.call(host); await entered.promise;

@@ -29,7 +29,7 @@ function compile(relative, dependencies) {
 }
 
 function fixture(t, { pending = false } = {}) {
-  const angular = { Component: () => value => value, Injectable: () => value => value, Input: () => () => {}, Output: () => () => {}, EventEmitter: rxjs.Subject };
+  const angular = { Component: () => value => value, Injectable: () => value => value, Input: () => () => {}, ViewChild: () => () => {}, Output: () => () => {}, EventEmitter: rxjs.Subject };
   const registry = compile('src/app/configs/tool.config.ts', () => ({}));
   const activityModule = compile('src/app/services/integrations/subapps/subapp-activity.service.ts', name => {
     if (name === '@angular/core') return angular;
@@ -56,14 +56,15 @@ function fixture(t, { pending = false } = {}) {
   } };
   const subject = () => new rxjs.Subject();
   const ports = {
-    projectService: { currentProjectPath$: subject(), coderWorkspace$: subject() },
+    projectService: { currentProjectPath$: subject(), coderWorkspace$: subject(), projectOpeningChanged$: subject() },
+    workspaceHostProviders: { readyWorkspaceChanges$: subject() },
     serialService: { selectedPort$: subject() },
     blocklyService: { selectedBlockIdsSubject: subject(), blockCodeMapSubject: subject(), aiOperationWriting$: subject(), workspaceRecoveryRequired$: subject() },
     authService: { isLoggedIn$: subject(), authChanged$: subject() },
     configService: { getCurrentApiServer: () => '', configReloaded$: subject() },
     themeService: { themeChanged$: theme }, translate, toolI18n: loader,
     subappActivityService: activity, subappManager: { state$: catalog, progress$: subject() },
-    uiService: { actionSubject: subject() }, cdr: { markForCheck() {} }, platformService: { isWindows: () => false },
+    uiService: { actionSubject: subject() }, cdr: { markForCheck() {} }, platformService: { isWindows: () => false, isMac: () => false },
   };
   const host = new ChildToolHostComponent(...parameters.map(name => ports[name] || {}));
   host.resolvedToolId = 'aily-chat'; host.ailyChatSessionId = 'chat';

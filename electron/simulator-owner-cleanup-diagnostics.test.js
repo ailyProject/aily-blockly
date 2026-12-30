@@ -72,7 +72,7 @@ function commandFixture({ throws = false } = {}) {
     let destroyed = false;
     const sender = { id: 1, mainFrame: {}, isDestroyed: () => destroyed,
         send: (channel, payload) => messages.push({ channel, payload }) };
-    const context = { module: { exports: {} }, process, setTimeout, clearTimeout,
+    const context = { module: { exports: {} }, process, AbortController, AbortSignal, setTimeout, clearTimeout,
         console: { log() {}, info() {}, error() {}, warn(value) { if (throws) throw Error('Main logger failed'); warnings.push(value); } },
         require: name => {
             if (name === 'electron') return { ipcMain: { handle: (key, handler) => handlers.set(key, handler) } };
@@ -82,7 +82,7 @@ function commandFixture({ throws = false } = {}) {
                 return { ...original, normalizeProcessMessagePortConfig: value => original.normalizeProcessMessagePortConfig(
                     value == null ? value : JSON.parse(JSON.stringify(value))) };
             }
-            if (name === 'child_process') return { spawn() {
+            if (name === './owned-process') return { ...require(name), spawn() {
                 const pipes = [new EventEmitter(), new EventEmitter(), new EventEmitter()];
                 const child = Object.assign(new EventEmitter(), { pid: 12345 + children.length, connected: true, send() {},
                     stdio: pipes, stdin: pipes[0], stdout: pipes[1], stderr: pipes[2] });

@@ -204,7 +204,7 @@ setInterval(() => {}, 1000);
   const { process: child } = manager.executeCommand({
     command: process.execPath, streamId, buildWorkspace: project, shellProfile: false,
     args: ['-e', script, require.resolve('../../child/scripts/build-workspace-lease')],
-  }, undefined, { admission, config: { execution: {} } });
+  }, { admission, config: { execution: {} } });
   const closed = once(child, 'close');
   f.stop(async () => { await owned.stopOwnedProcess(child); await closed; });
   const [line] = await once(child.stdout, 'data');

@@ -15,10 +15,10 @@ for (const variant of ['normal', 'no-reply', 'disconnected', 'send-error', 'over
             stdout: new EventEmitter(), stderr: new EventEmitter(), send(message, done) {
                 sent.push(message); done(variant === 'send-error' ? new Error('closed') : null);
             } });
-        const context = { module: { exports: {} }, process, __dirname, setTimeout, clearTimeout,
+        const context = { module: { exports: {} }, process, AbortController, AbortSignal, __dirname, setTimeout, clearTimeout,
             console: { info() {}, log() {}, warn() {}, error() {} }, require(name) {
                 if (name === 'electron') return { ipcMain: { handle: (name, handler) => handlers.set(name, handler) } };
-                if (name === 'child_process') return { spawn: () => child };
+                if (name === './owned-process') return { ...localRequire(name), spawn: () => child };
                 if (name === './platform') return { isLinux: true };
                 if (name === './build-workspace-supervisor') return { createBuildWorkspaceSupervisor: () => undefined };
                 if (name === './child-process-message-port') {

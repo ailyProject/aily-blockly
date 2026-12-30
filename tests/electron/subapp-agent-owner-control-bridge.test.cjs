@@ -10,7 +10,7 @@ const loaded = esbuild.build({ stdin: { contents: "export { SubappAgentBridgeSer
     plugins: [{ name: 'angular-decorator-only', setup(build) {
         build.onResolve({ filter: /^@angular\/core$/ }, () => ({ path: 'angular', namespace: 'stub' }));
         build.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ contents:
-            'export const Injectable = () => target => target; export const Inject = () => () => {}; export class InjectionToken {}', loader: 'js' }));
+            'export const Injectable = () => target => target; export const Inject = () => () => {}; export const Optional = () => () => {}; export class InjectionToken {}', loader: 'js' }));
     } }] }).then(result => {
         const record = { exports: {} };
         new Function('require', 'module', 'exports', result.outputFiles[0].text)(require, record, record.exports);

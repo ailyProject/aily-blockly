@@ -144,6 +144,7 @@ export class _BuilderService {
   private cloudCancelPromise: Promise<unknown> | null = null;
   private localSwitchAction?: () => void;
   private localStopPending: Promise<unknown> = Promise.resolve();
+  private simulationProcessReleased?: Promise<void>;
   private buildCompleted = false;
   private isErrored = false; // 标识是否为错误状态
   private buildStartTime: number = 0; // 编译开始时间
@@ -1835,6 +1836,9 @@ export class _BuilderService {
     this.activeBuildRequestId = requestId ?? null;
     this.localSwitchAction = undefined;
     this.localStopPending = Promise.resolve();
+
+    this.simulationProcessReleased = undefined;
+
     this.passed = false;
     this.buildCompleted = false;
     this.isErrored = false;
@@ -2494,12 +2498,21 @@ export class _BuilderService {
                 const streamId = `blockly_build_${crypto.randomUUID()}`;
                 this.streamId = streamId;
 
+                let confirmRelease: (() => void) | undefined;
+                if (simulation) {
+                  this.simulationProcessReleased = new Promise<void>(resolve => { confirmRelease = resolve; });
+                }
+
                 const command = this.cmdService.spawn('node', [compileScriptPath, configFilePath], {
                   ...this.projectService.getProjectDependencySession?.(projectPath),
                   cwd: executionConfig.currentProjectPath,
                   shellProfile: false,
                   buildWorkspace: executionConfig.currentProjectPath,
                   observeExit: true,
+                  requireOwnershipRelease: simulation,
+                  onOutput: output => {
+                    if (output.ownershipReleased === true) confirmRelease?.();
+                  },
                   ...(buildConfig.recordProjectDelivery ? { buildDeliveryRequest: configFilePath } : {}),
                   streamId,
                 }, true); // This build owns its diagnostic log; suppress CmdService's close-tail replay.
@@ -3023,6 +3036,7 @@ export class _BuilderService {
       if (this.buildCancellation === cancellation) {
         this.buildCancellation = null;
         this.activeBuildRequestId = null;
+        this.simulationProcessReleased = undefined;
         this.activeCloudRequestId = null;
         this.cloudCancelPromise = null;
       }
@@ -3712,52 +3726,44 @@ export class _BuilderService {
     const buildEndTime = Date.now();
     const buildDuration = this.buildStartTime > 0 ? ((buildEndTime - this.buildStartTime) / 1000).toFixed(2) : '0.00';
 
-    // 1. 先 unsubscribe 订阅（立即停止接收数据）
-    if (this.buildSubscription) {
+    const subscription = this.buildSubscription;
+    const streamId = this.streamId;
+    const released = !privateExecution && streamId ? this.simulationProcessReleased : undefined;
+
+    // Shared simulator builds must keep the workspace until Main confirms
+    // termination or reports ownership release on the original command.
+    const unsubscribe = () => {
       try {
-        this.buildSubscription.unsubscribe();
-        console.log('已取消订阅');
-      } catch (err) {
-        console.error('取消订阅失败:', err);
+        subscription?.unsubscribe();
+      } catch (error) {
+        console.error('取消订阅失败:', error);
       }
+    };
+
+    if (!released) unsubscribe();
+
+    if (streamId) {
+      const stop = this.cmdService.kill(streamId, privateExecution ? 3000 : undefined, !!released)
+        .catch(error => {
+          console.warn('Compiler termination remains unconfirmed:', error);
+
+          return false;
+        });
+
+      this.localStopPending = Promise.all([this.localStopPending, stop.then(async stopped => {
+        if (!released) return;
+
+        if (!stopped) await released;
+        unsubscribe();
+      })]);
     }
 
-    // 2. 尝试 kill streamId（如果已经获取到）
-    const killPromises: Promise<any>[] = [];
-
-    if (this.streamId) {
-      console.log('通过 streamId 终止进程:', this.streamId);
-
-      const stop = privateExecution ? this.cmdService.kill(this.streamId, 3000) : this.cmdService.kill(this.streamId);
-
-      killPromises.push(
-        stop
-          .then(success => {
-            console.log('通过 streamId 终止成功:', success);
-
-            return success;
-          })
-          .catch(err => {
-            console.error('通过 streamId 终止失败:', err);
-
-            return false;
-          })
-      );
-    }
-
-    // 等待已登记的终止操作完成
-    this.localStopPending = Promise.all([this.localStopPending, ...killPromises]);
-
-    this.localStopPending.then(() => {
-      console.log('所有终止操作已完成');
-    });
-
-    // 4. 立即更新 UI 状态
+    // 立即更新 UI 状态
     this.updateCancelledNotice(buildDuration);
 
     // The build scope finishes workflow after pending preparation has settled.
     
-    // 6. 处理 Promise（如果还有效）
+    // 处理尚未结束的编译
     if (this.buildPromiseReject) {
       console.log('执行 Promise reject');
 
@@ -3776,7 +3782,7 @@ export class _BuilderService {
       this.buildSubscription = null;
     }
 
-    // 7. 确保最终状态显示正确（防止异步回调覆盖）
+    // 确保最终状态显示正确（防止异步回调覆盖）
     this.ensureCancelState(buildDuration);
     console.log('取消编译流程完成');
   }

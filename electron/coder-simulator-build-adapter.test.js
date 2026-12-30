@@ -46,9 +46,18 @@ async function compilerFixture() {
   const publications = await load('src/app/utils/build-publication.utils.ts', {}, window);
   const progress = await load('src/app/utils/aily-builder-progress.utils.ts');
   const gpio = await load('src/app/integrations/simulator/simulator-scene-gpio-build-metadata.ts', {
-    '@aily-project/simulator-host-sdk': { inferArduinoGpioConfigurations: () => [], inferArduinoHardwareHints: () => [] },
+    '@aily-project/simulator-host-sdk/providers': { inferArduinoGpioConfigurations: () => [], inferArduinoHardwareHints: () => [] },
   });
+  const capabilities = await load('src/app/integrations/simulator/board-capability-check.ts', {
+    '../../configs/tool.config': { getChildToolConfig: () => undefined },
+  }, window);
+  const retry = await load('src/app/utils/cloud-build-local-retry.utils.ts');
   const { CompileService } = await load('src/app/services/domains/build/compile.service.ts', {
+    '../../../utils/cloud-build-local-retry.utils': retry,
+    '../../../integrations/simulator/board-capability-check': capabilities,
+    './project-build-log': await load('src/app/services/domains/build/project-build-log.ts', {}, window),
+    './build-input': await load('src/app/services/domains/build/build-input.ts'),
+    './build-cancellation': await load('src/app/services/domains/build/build-cancellation.ts'),
     '@core/platform/public-api': { isCmdTerminalOutput: output => ['close', 'exit'].includes(output.type) },
     '@domain/project/public-api': { coderSourceDirectory: manifest => manifest.arduinoSketch ? '' : 'sketch' },
     '../../../utils/build-request.utils': requests,
@@ -59,15 +68,21 @@ async function compilerFixture() {
   }, window);
   const subject = new rx.Subject();
   let busy = false;
-  const service = new CompileService({ currentProjectPath: root, isAilyCodeProject: () => true, getProjectDependencyBlockMessage: () => null },
+  const service = new CompileService({ currentProjectPath: root, isAilyCodeProject: () => true, getProjectDependencyBlockMessage: () => null,
+      ensureCoderBoardSelected: async () => true, getRuntimeBoardModule: () => '@aily-project/board-test', isCloudBuild: () => false,
+      requireBoardBuildAccess: async () => {}, ensureCustomPartitionFile: async () => {},
+      getProjectDependencySession: projectPath => ({ projectPath, projectSessionId: 'coder-session' }),
+      captureCurrentProjectGuard: () => () => true, getProjectDependencyStatus: () => 'ready',
+      beginBuildBackendOperation: () => ({ local: true, useLocal() {}, release() {} }) },
     { spawn(command, args, options) { commands.push({ command, args, options }); spawned.resolve(); return subject; },
       async kill(id) { killCalls.push(id); const result = await stop.promise; if (result === true) subject.complete(); return result; } },
     { createDirectory: async () => {} }, { pathJoin: (...parts) => path.posix.join(...parts) },
     { startBuild() { if (busy) return false; busy = true; return true; }, finishBuild(...args) { finishes.push(args); busy = false; }, updateNotice() {} },
-    { za7: '/7z' }, { data: {}, isCoderProduct: () => true }, { warning() {}, error() {} },
+    { za7: '/7z' }, { data: {}, isCoderProduct: () => true,
+      getCompileBackend: () => 'local', getCompileSettingsKey: () => JSON.stringify({ backend: 'local' }) }, { warning() {}, error() {} },
     { triggerAfterSuccessfulCompile() {} }, { update() {} }, { instant: key => key },
     { updateCodeHash: async () => 'captured', saveBuildInfo: async (...args) => metadata.push(args) },
-    { assertCoderDependenciesReady: async () => {} });
+    { prepareCompileBackend: async () => {}, ensureLocalCompilerDependencies: async () => {}, assertCoderDependenciesReady: async () => {} }, { record() {} });
   return { service, files, commands, finishes, captures, metadata, killCalls, spawned, stop, subject, get busy() { return busy; } };
 }
 
@@ -104,7 +119,8 @@ test('original signal cancellation keeps the build busy until physical tree-stop
   assert.deepEqual(f.killCalls, [f.commands[0].options.streamId]);
   assert.equal(f.finishes.length, 0); assert.equal(f.metadata.length, 0); assert.equal(f.busy, true);
   f.stop.resolve(true); const result = await pending;
-  assert.equal(result.success, false); assert.equal(result.result.errorCode, 'build-cancelled');
+  assert.equal(result.success, false); assert.equal(result.result.code, 'BUILD_CANCELLED');
+  assert.equal(result.result.buildOutcome, 'cancelled');
   assert.equal(f.finishes.length, 1); assert.equal(f.metadata[0][2], 'cancelled'); assert.equal(f.busy, false);
 });
 
@@ -126,7 +142,7 @@ async function builderFixture({ save = deferred() } = {}) {
   });
   const service = new BuilderService({ dispatchWithFeedback() { saved.resolve(); return rx.from(save.promise); } },
     { currentProjectPath: root, isCoderProjectContext: true, isAilyCodeProject: () => true,
-      coderProjects: [{ path: root }], boardChangeSubject: new rx.Subject() }, {}, {}, {},
+      coderProjects: [{ path: root }], boardChangeSubject: new rx.Subject() }, {}, {}, { isWindowFocused: () => true },
     { async runCompileFromDisk(input) { calls.push(input); return { success: true, result: { state: 'done' } }; } });
   return { service, save, saved, calls };
 }

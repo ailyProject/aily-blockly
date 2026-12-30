@@ -12,7 +12,7 @@ function fixture({ real = false, workspace, deliveryThrows = false } = {}) {
   let destroyed = false;
   const sender = { id: 1, mainFrame: {}, isDestroyed: () => destroyed,
     send: (channel, payload) => messages.push({ channel, payload }) };
-  const context = { module: { exports: {} }, process, setTimeout, clearTimeout,
+  const context = { module: { exports: {} }, process, AbortController, AbortSignal, setTimeout, clearTimeout,
     console: { log() {}, info() {}, warn() {}, error() {} }, require: name => {
       if (name === 'electron') return { ipcMain: { handle: (name, handler) => handlers.set(name, handler) } };
       if (name === './platform') return { isLinux: true };
@@ -25,7 +25,7 @@ function fixture({ real = false, workspace, deliveryThrows = false } = {}) {
         return { ...original, normalizeProcessMessagePortConfig: value =>
           original.normalizeProcessMessagePortConfig(value == null ? value : JSON.parse(JSON.stringify(value))) };
       }
-      if (name === 'child_process') return { spawn: (...args) => {
+      if (name === './owned-process') return { ...require(name), spawn: (...args) => {
         const child = real ? spawn(...args) : Object.assign(new EventEmitter(), { pid: 12345 + children.length,
           connected: true, send() {}, stdio: [new EventEmitter(), new EventEmitter(), new EventEmitter()] });
         if (!real) [child.stdin, child.stdout, child.stderr] = child.stdio;
@@ -69,6 +69,7 @@ test('registered Renderer fallback uses the sole command observer and preserves 
 test('real close retains legacy type and fallback cannot notify a different or reused stream', async () => {
   const f = fixture(); await f.run({ streamId: 'one' }); await f.run({ streamId: 'two' });
   f.children[0].emit('close', 0, null);
+  await tick();
   assert.equal(f.terminals('one')[0].payload.type, 'close');
   assert.equal(f.terminals('one')[0].payload.terminal.closeObserved, true);
   assert.equal(f.terminals('two').length, 0);
