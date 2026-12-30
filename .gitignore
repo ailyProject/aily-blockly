@@ -7,6 +7,7 @@
 /bazel-out
 /out
 /build/simulator-runtime
+/.build/aily-workspace.lock
 
 # Node
 /node_modules
