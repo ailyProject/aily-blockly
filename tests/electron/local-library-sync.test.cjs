@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { posix: path, resolve } = require('node:path');
 const vm = require('node:vm');
+const crypto = require('node:crypto');
 const { setImmediate: flush } = require('node:timers/promises');
 const { transformSync } = require('esbuild');
 
@@ -15,24 +16,42 @@ const source = root => `/external${root}`;
 const target = root => path.join(root, 'local-libraries', name);
 
 function fixture() {
-  const module = { exports: {} }, polls = new Set(), timers = new Set(), calls = [], times = new Map();
+  const module = { exports: {} }, polls = new Set(), timers = new Set(), calls = [];
+  const contents = new Map([project, other].flatMap(root => [[source(root), 'initial'], [target(root), 'initial']]));
+
+  const files = {
+    readdirSync: () => ['generator.js'],
+    lstatSync: () => ({ _isFile: true }),
+    fileContentDigestSync: file => crypto.createHash('sha256').update(contents.get(path.dirname(file))).digest('hex'),
+    renameSync(from, to) {
+      assert.ok(contents.has(from));
+      assert.equal(contents.has(to), false);
+      contents.set(to, contents.get(from));
+      contents.delete(from);
+    },
+    rmSync: folder => contents.delete(folder),
+  };
+
   const commands = {
-    async removeItem(dest) { calls.push(['remove', dest]); },
     async createDirectory() {},
-    async copyItem(src, dest) { calls.push(['copy', src, dest]); },
+    async copyItem(src, dest) {
+      assert.ok(dest.startsWith(target(src.slice('/external'.length)) + '.incoming-'));
+      calls.push(['stage', src]);
+      contents.set(dest, contents.get(src));
+    },
   };
   const electron = {
-    exists: () => true, pathJoin: path.join,
+    exists: file => contents.has(file) || [project, other].some(root => file === root || file === path.join(root, 'package.json')),
+    pathJoin: path.join,
     readFile: file => JSON.stringify({ ailyLocalLibrarySources: { [name]: source(path.dirname(file)) } }),
   };
   vm.runInNewContext(code, {
-    module, exports: module.exports, console,
+    module, exports: module.exports, console, crypto,
     require: id => ({
       '@angular/core': { Injectable: () => subject => subject },
       '@shared/public-api': { isAilyLibraryPackageName: value => value === name },
     })[id],
-    window: { path, fs: { readdirSync: () => ['generator.js'],
-      statSync: file => ({ size: 42, mtime: times.get(path.dirname(file)) || 'initial' }) } },
+    window: { path, fs: files },
     setInterval: callback => { polls.add(callback); return callback; },
     clearInterval: callback => polls.delete(callback),
     setTimeout: callback => { timers.add(callback); return callback; },
@@ -44,64 +63,69 @@ function fixture() {
     for (const timer of [...timers]) { timers.delete(timer); timer(); }
     await flush();
   };
-  return { service, commands, calls, times, tick, polls };
+  return { service, commands, calls, contents, tick, polls };
 }
 
-test('manual import waits for both halves of an in-flight sync and skips the freshly copied destination', async () => {
-  const { service, commands, calls, times, tick, polls } = fixture();
-  const remove = Promise.withResolvers(), copy = Promise.withResolvers();
-  commands.removeItem = () => { calls.push('remove'); return remove.promise; };
-  commands.copyItem = () => { calls.push('copy'); return copy.promise; };
-  times.set(target(project), 'older copy');
-  service.start(project);
+test('manual import waits for an in-flight staged copy without publishing the stale destination', async () => {
+  const { service, commands, calls, contents, tick, polls } = fixture();
+  const pending = Promise.withResolvers(), copy = commands.copyItem;
+  commands.copyItem = async (src, dest) => { await pending.promise; await copy(src, dest); };
+  contents.set(target(project), 'older copy');
+
+  const initial = service.start(project);
   const importing = service.withManualImport(project, source(project), () => true, async () => {
+    assert.equal(contents.get(target(project)), 'older copy');
     calls.push('manual');
-    times.set(target(project), 'new copy with different mtime');
+    contents.set(target(project), contents.get(source(project)));
   });
+
   await flush();
-  assert.deepEqual(calls, ['remove']);
+  assert.deepEqual(calls, []);
   await assert.rejects(service.withManualImport(project, source(project), () => true, async () => calls.push('duplicate')));
-  remove.resolve();
-  await flush();
-  assert.deepEqual(calls, ['remove', 'copy']);
-  copy.resolve();
-  await importing;
+  pending.resolve();
+  await Promise.all([initial, importing]);
   await tick();
-  assert.deepEqual(calls, ['remove', 'copy', 'manual']);
+  assert.deepEqual(calls, [['stage', source(project)], 'manual']);
   assert.equal(polls.size, 1);
-  times.set(source(project), 'later source edit');
+
+  contents.set(source(project), 'later source edit');
   await tick();
-  assert.deepEqual(calls, ['remove', 'copy', 'manual', 'remove', 'copy']);
+  assert.equal(contents.get(target(project)), 'later source edit');
+  assert.equal(contents.size, 4);
 });
 
 test('a source edit during manual import is picked up as soon as monitoring resumes', async () => {
-  const { service, times, calls, tick } = fixture();
+  const { service, contents, calls, tick } = fixture();
   await service.withManualImport(project, source(project), () => true, async () => {
-    times.set(source(project), 'edited while rebuilding');
+    contents.set(source(project), 'edited while rebuilding');
   });
   await flush();
   await tick();
-  assert.deepEqual(calls, [['remove', target(project)], ['copy', source(project), target(project)]]);
+  assert.deepEqual(calls, [['stage', source(project)]]);
+  assert.equal(contents.get(target(project)), contents.get(source(project)));
+  assert.equal(contents.size, 4);
 });
 
 test('an import failure returns the original error and resumes the existing project watcher', async () => {
-  const { service, times, calls, tick, polls } = fixture();
+  const { service, contents, calls, tick, polls } = fixture();
   service.start(project);
   const error = new Error('dependency change failed');
   await assert.rejects(service.withManualImport(project, source(project), () => true, async () => {
     assert.equal(polls.size, 0);
     throw error;
   }), e => e === error);
-  times.set(source(project), 'edited after failure');
+  contents.set(source(project), 'edited after failure');
   await tick();
-  assert.deepEqual(calls, [['remove', target(project)], ['copy', source(project), target(project)]]);
+  assert.deepEqual(calls, [['stage', source(project)]]);
+  assert.equal(contents.get(target(project)), contents.get(source(project)));
+  assert.equal(contents.size, 4);
 });
 
 test('switching projects while a copy is pending cancels the old import and preserves the new watcher', async () => {
-  const { service, commands, calls, times, tick, polls } = fixture();
+  const { service, commands, calls, contents, tick, polls } = fixture();
   const pending = Promise.withResolvers(), copy = commands.copyItem;
   commands.copyItem = async (src, dest) => { await pending.promise; await copy(src, dest); };
-  times.set(source(project), 'original project edit');
+  contents.set(source(project), 'original project edit');
   service.start(project);
   await flush();
   const importing = service.withManualImport(project, source(project), () => true, async () => calls.push('stale import'));
@@ -109,10 +133,12 @@ test('switching projects while a copy is pending cancels the old import and pres
   pending.resolve();
   await importing;
   assert.equal(polls.size, 1);
-  times.set(source(other), 'new project edit');
+  contents.set(source(other), 'new project edit');
   await tick();
   assert.deepEqual(calls, [
-    ['remove', target(project)], ['copy', source(project), target(project)],
-    ['remove', target(other)], ['copy', source(other), target(other)],
+    ['stage', source(project)], ['stage', source(other)],
   ]);
+  assert.equal(contents.get(target(project)), 'initial');
+  assert.equal(contents.get(target(other)), 'new project edit');
+  assert.equal(contents.size, 4);
 });

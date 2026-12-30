@@ -54,6 +54,7 @@ function creationFixture(t, templateDirectory = templates.CODER_TEMPLATE_DIRECTO
   const window = { fs: fsApi, path: pathApi };
   const Project = sourceClass(`${domain}/project.service.ts`, 'ProjectService', {
     ...templates,
+    ...readPureModule(`${domain}/blockly-project-template.ts`),
     window,
     ...readPureModule(`${domain}/aily-cloud-ignore-file.ts`, { window }),
     ...readPureModule(`${domain}/project-recovery-request.ts`, { require: () => ({}) }),
@@ -65,7 +66,8 @@ function creationFixture(t, templateDirectory = templates.CODER_TEMPLATE_DIRECTO
   }, ['projectNew', 'projectNewWithResult', 'buildProjectPath', 'buildNpmPackageSpec',
     'normalizeAilyBoardPackageName', 'updateNewProjectPackageJson', 'normalizeAilyCodeBoardDepRange',
     'projectNewFromTemplate', 'importProjectDirectory', 'getProjectMode', 'projectOpenInternal',
-    'backfillProjectCloudIgnore', 'projectDirectoryMatches']);
+    'backfillProjectCloudIgnore', 'projectDirectoryMatches', 'setActiveProjectPath',
+    'assertProjectDirectory', 'assertActiveProjectDirectory']);
   const service = new Project();
   const calls = { commands: [], opened: [] };
   service.assertProjectCreationMode = async () => {};
@@ -188,6 +190,9 @@ for (const native of [false, true]) {
     } };
     Object.assign(f.service, {
       currentProjectPath: '',
+      currentProjectPathSubject: { next: value => { f.service.currentProjectPath = value; } },
+      publishCoderWorkspaceContext() {},
+      publishCoderOperations() {},
       coderProjects: [],
       isSameProjectPath: (a, b) => a === b,
       ensureProjectModeAllowed: async (project) => f.service.getProjectMode(project) === 'coder',
