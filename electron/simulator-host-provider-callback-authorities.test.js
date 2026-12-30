@@ -1982,7 +1982,7 @@ test('Simulator Scene request becomes an ordinary main-Agent message with bounde
   assert.match(message, new RegExp(rebuild.requestId, 'u'));
   assert.match(message, new RegExp(rebuild.sceneRevision, 'u'));
   assert.match(resources[1].content, /主 Agent/u);
-  assert.match(resources[1].content, /不要调用任何 subagent/u);
+  assert.match(resources[1].content, /不要委派子智能体/u);
   assert.equal(scene.requestId, rebuild.requestId);
   assert.equal(scene.graphSemanticRevision, rebuild.sceneRevision);
   assert.equal(scene.sourcePath, '.aily/simulator/scene-network-v2.json');
@@ -3347,7 +3347,7 @@ async function loadHostProductService({ digest, onComposition }) {
     '@angular/core': { Injectable: () => value => value },
     'rxjs': { lastValueFrom: async value => value },
     '@core/platform/public-api': {},
-    '@aily-project/simulator-host-sdk': {
+    '@aily-project/simulator-host-sdk/providers': {
       SimulatorHostProviderOperationError: ProviderError,
       createSimulatorHostProviderDispatcherAdapterBundle: () => ({ adapters: [], close() {} }),
     },
@@ -3466,7 +3466,8 @@ async function createCodeSyncFixture(options = {}) {
   }, { filename, timeout: 10_000 });
 
   const service = new module.exports.AilyChatDemandSessionService({ currentProjectPath: projectPath.value, currentProjectPath$: projectPath }, process,
-    { async openAilyChatSession(sessionId) { openedSessions.push(sessionId); return true; } });
+    { async openAilyChatSession(sessionId) { openedSessions.push(sessionId); return true; } },
+    { isElectron: false });
 
   return { service, timers, listeners, sent, cancelled, openedSessions, get acquires() { return counts.acquires; }, get releases() { return counts.releases; },
     get generation() { return generation; }, get runtimeBindings() { return [...runtimeListeners.values()].reduce((count, values) => count + values.size, 0); },

@@ -1,9 +1,8 @@
 import { Injectable } from '@angular/core';
-import { buildProjectHardwareIntentSnapshot } from '@aily-project/simulator-host-sdk';
+import { buildProjectHardwareIntentSnapshot } from '@aily-project/simulator-host-sdk/providers';
 import { PROJECT_SCENE_GENERATION_LIMITS, type ProjectHardwareIntentSnapshotV1 } from '@aily-project/simulator-protocol/scene';
 import { BlocklyService } from '../../editors/blockly-editor/services/blockly.service';
 import { ProjectService } from '@domain/project/public-api';
-import { createAlignedSimulatorProjectFirmwareEvidenceSource } from './simulator-project-firmware-evidence-source';
 import { resolveProjectHardwareIntentBoard } from './project-hardware-intent-board';
 import { readProjectHardwareBoardPinmap } from './project-hardware-intent-pinmap';
 import { ProjectCompilerConfigurationService } from '../build/project-compiler-configuration.service';
@@ -52,6 +51,8 @@ export class ProjectHardwareIntentProviderService {
       }
 
       stage = 'firmware-evidence';
+
+      const { createAlignedSimulatorProjectFirmwareEvidenceSource } = await import('./simulator-project-firmware-evidence-source');
 
       const sourceText =
         await createAlignedSimulatorProjectFirmwareEvidenceSource({

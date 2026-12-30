@@ -15,7 +15,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 const deferred = () => Promise.withResolvers();
 const protocol = require(sim + '/packages/simulator-protocol/dist/public/host.js');
 const TYPES = protocol.SIMULATOR_SUBAPP_HOST_PROVIDER_TRANSPORT_MESSAGE_TYPES;
-const sdk = require(main + '/node_modules/@aily-project/simulator-host-sdk/dist/index.js');
+const sdk = require(main + '/node_modules/@aily-project/simulator-host-sdk/dist/providers.js');
 function transpile(file) { return ts.transpileModule(fs.readFileSync(file,'utf8'), {compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,experimentalDecorators:true}}).outputText; }
 const loaded = new Map();
 function pureTs(relative) {
@@ -34,7 +34,7 @@ const dispatcher=pureTs('src/app/services/integrations/subapps/host-provider/sub
 const productFile=path.join(main,'src/app/integrations/simulator/simulator-host-provider-product.service.ts');
 const pm=new Module(productFile,module);pm.filename=productFile;pm.paths=Module._nodeModulePaths(main);
 pm.require=name=> name==='@angular/core'?{Injectable:()=>value=>value,NgZone:class{}}:
- name==='@integration/subapps/public-api'?dispatcher:name==='@aily-project/simulator-host-sdk'?sdk:
+ name==='@integration/subapps/public-api'?dispatcher:name==='@aily-project/simulator-host-sdk/providers'?sdk:
  new Proxy({}, {get:()=>function inertProductConstructorDependency(){}});
 pm._compile(transpile(productFile),productFile);
 const {SimulatorSubappHostProviderParentIpc}=require(sim+'/packages/simulator-gateway/dist/simulator-subapp-host-provider-parent-ipc.js');

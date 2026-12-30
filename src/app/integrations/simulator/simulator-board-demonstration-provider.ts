@@ -1,4 +1,4 @@
-import { SimulatorHostProviderOperationError } from '@aily-project/simulator-host-sdk';
+import { SimulatorHostProviderOperationError } from '@aily-project/simulator-host-sdk/providers';
 import { validateSceneDemonstrationScript, splitDemonstrationCircuits } from '@aily-project/simulator-protocol/scene';
 import { verifySceneEditorDocumentV2Revisions } from '@aily-project/scene-model';
 

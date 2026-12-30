@@ -1,4 +1,4 @@
-import { inferArduinoGpioConfigurations, inferArduinoHardwareHints } from '@aily-project/simulator-host-sdk';
+import { inferArduinoGpioConfigurations, inferArduinoHardwareHints } from '@aily-project/simulator-host-sdk/providers';
 import type { ProjectHardwareIntentHintV1 } from '@aily-project/simulator-protocol/scene';
 
 export interface SimulatorSceneGpioBuildMetadata {

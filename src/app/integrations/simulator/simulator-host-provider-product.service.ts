@@ -12,7 +12,7 @@ import {
   createSimulatorNetworkHostProviderAdapter,
   createSimulatorGattHostProviderAdapter,
   type SimulatorProjectHostProviderAdapterOptions,
-} from '@aily-project/simulator-host-sdk';
+} from '@aily-project/simulator-host-sdk/providers';
 
 import type {
   SimulatorSubappHostProjectDebugConfigurationReadV1,

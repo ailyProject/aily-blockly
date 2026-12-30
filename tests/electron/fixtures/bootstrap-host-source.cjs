@@ -140,6 +140,7 @@ function bridgeFixture(sourceProject = '', generation = 7, testPorts = {}) {
   domain.dependencyLifecycle = { isStopping: () => false };
   domain.application = { hasActiveProjectMutation: () => false };
   domain.getProjectMode = () => 'blockly';
+  domain.getPreferredCompileBackend = () => 'local';
   domain.isCloudBuild = () => false;
   domain.coderProjects = [];
   domain.isSameProjectPath = (left, right) => left === right;

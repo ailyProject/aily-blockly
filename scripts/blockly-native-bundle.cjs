@@ -5,7 +5,8 @@ const { createHash } = require('node:crypto');
 
 const root = path.resolve(__dirname, '..');
 // Use the compiler already installed with Angular, not a second version/dependency.
-const esbuild = createRequire(require.resolve('@angular/build/package.json'))('esbuild');
+const angular = createRequire(require.resolve('@angular-devkit/build-angular/package.json'));
+const esbuild = createRequire(angular.resolve('@angular/build/package.json'))('esbuild');
 const outfile = path.join(root, '.generated/blockly-runtime/native-candidate.js');
 
 function assertIndependentBundle(result) {

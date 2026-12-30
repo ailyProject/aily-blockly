@@ -9,7 +9,7 @@ import type {
 import type { SimulatorCapturedProjectActivation } from './simulator-web-project-activation';
 import type { SimulationArtifact } from '@aily-project/simulator-protocol/artifact';
 import type { SimulatorSubappHostArtifactDescriptorV1, SimulatorSubappHostProjectContextSnapshotV1 } from '@aily-project/simulator-protocol/host';
-import { SimulatorHostProviderOperationError } from '@aily-project/simulator-host-sdk';
+import { SimulatorHostProviderOperationError } from '@aily-project/simulator-host-sdk/providers';
 
 /** Local project-read capability. This is never serialized or accepted from a
  * Shell; its TTL is captured from the original Host reference map. */

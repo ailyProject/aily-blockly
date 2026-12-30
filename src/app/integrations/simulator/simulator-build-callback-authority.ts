@@ -2,7 +2,7 @@ import {
   SimulatorHostProviderOperationError,
   type SimulatorBuildHostProviderAdapterOptions,
   type SimulatorBuildProgressSubscription,
-} from '@aily-project/simulator-host-sdk';
+} from '@aily-project/simulator-host-sdk/providers';
 import {
   validateSimulatorSubappHostArtifactDescriptorV1,
   type SimulatorSubappHostArtifactDescriptorV1,

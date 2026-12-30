@@ -20,7 +20,7 @@ async function loadService() {
     '@angular/core': { Injectable: () => value => value },
     'rxjs': { lastValueFrom: async value => value },
     '@core/platform/public-api': {},
-    '@aily-project/simulator-host-sdk': {
+    '@aily-project/simulator-host-sdk/providers': {
       SimulatorHostProviderOperationError: class extends Error {},
       createSimulatorHostProviderDispatcherAdapterBundle: () => ({ adapters: [], close() {} }),
     },
@@ -41,6 +41,10 @@ async function loadService() {
     './simulator-blockly-editor-callback-authority': { SimulatorBlocklyEditorCallbackAuthority: CallbackAuthority },
     './simulator-entitlement-callback-authority': { SimulatorEntitlementCallbackAuthority: CallbackAuthority },
     './simulator-current-project-scope': {},
+    './simulator-local-serial-host-provider': {},
+    './simulator-coder-build-execution-port': {},
+    './simulator-coder-source-reader': {},
+    './simulator-coder-editor-callback-authority': {},
     './simulator-electron-project-artifact-file-port': { createSimulatorElectronProjectArtifactFilePort: () => ({}) },
   };
   const module = { exports: {} };
@@ -77,7 +81,7 @@ async function fixture(t) {
     captureCurrentProjectActivation: () => ({ path: 'D:\\project', projectSessionId: 'original-generation',
       signal: activation.signal, requireCurrent() { activation.signal.throwIfAborted(); } }),
   };
-  const service = new Service({}, project, {}, {}, {}, {}, {}, {}, {}, {}, commands);
+  const service = new Service({}, project, {}, {}, {}, {}, {}, {}, {}, commands);
   const scope = await service.openCurrentProjectScope();
   t.after(async () => { acknowledge = true; killError = null; await scope.close(); });
   return {

@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const sdkRoot = process.env.AILY_CAPABILITY_ALIAS_SDK_ROOT || root;
 const { build, transform } = createRequire(path.join(sdkRoot, 'package.json'))('esbuild');
-const sdk = await import(pathToFileURL(sdkRoot + '/node_modules/@aily-project/simulator-host-sdk/dist/index.js'));
+const sdk = await import(pathToFileURL(sdkRoot + '/node_modules/@aily-project/simulator-host-sdk/dist/providers.js'));
 const protocol = await import(pathToFileURL(sdkRoot + '/node_modules/@aily-project/simulator-protocol/dist/public/host.js'));
 const dispatcherFile = root + '/src/app/services/integrations/subapps/host-provider/subapp-host-provider-dispatcher.ts';
 const compiled = await build({ entryPoints: [dispatcherFile], bundle: true, write: false, format: 'esm', platform: 'node', logLevel: 'silent' });
@@ -20,7 +20,7 @@ const productFile = root + '/src/app/integrations/simulator/simulator-host-provi
 const transformed = await transform(await readFile(productFile, 'utf8'), { loader: 'ts', format: 'cjs', target: 'es2022', tsconfigRaw: { compilerOptions: { experimentalDecorators: true } } });
 const product = new Module(productFile); product.filename = productFile; product.paths = Module._nodeModulePaths(root);
 product.require = name => name === '@angular/core' ? { Injectable: () => value => value, NgZone: class {} }
-  : name === '@integration/subapps/public-api' ? dispatcher : name === '@aily-project/simulator-host-sdk' ? sdk
+  : name === '@integration/subapps/public-api' ? dispatcher : name === '@aily-project/simulator-host-sdk/providers' ? sdk
   : new Proxy({}, { get: () => function inertApplicationConstructorDependency() {} });
 product._compile(transformed.code, productFile);
 const tick = () => new Promise(resolve => setImmediate(resolve));

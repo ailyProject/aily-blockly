@@ -61,7 +61,7 @@ function workspaceRecord(value) {
     const files = value.savedProjectFiles;
 
     if (files !== undefined) {
-        if (!Array.isArray(files) || ![1, 3].includes(files.length)) fail('Invalid saved workspace file boundary.');
+        if (!Array.isArray(files) || ![1, 2, 3].includes(files.length)) fail('Invalid saved workspace file boundary.');
 
         let sizeBytes = 0;
 
@@ -89,11 +89,11 @@ function confirmSavedWorkspace(root, workspace) {
 
     const hasAbs = present('project.abs'), hasMap = present('project.abs.map.json');
 
-    if (hasAbs !== hasMap) fail('Saved ABS and its map must be present together.');
+    if (hasMap && !hasAbs) fail('Saved ABS map requires its source.');
 
     let remaining = MAX_WORKSPACE_BYTES;
 
-    const current = SAVED_PROJECT_FILES.slice(0, hasAbs ? 3 : 1).map(relative => {
+    const current = SAVED_PROJECT_FILES.slice(0, hasMap ? 3 : hasAbs ? 2 : 1).map(relative => {
         let bytes;
 
         try { bytes = read(root, relative, remaining); }

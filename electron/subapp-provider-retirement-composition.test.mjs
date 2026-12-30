@@ -14,7 +14,7 @@ const require = createRequire(import.meta.url);
 const { createMainNetworkHostBoundary } = require(root + '/electron/subapp-network-host-boundary.js');
 const { createMainNetworkEndpointSelection } = require(root + '/electron/subapp-network-endpoint-selection.js');
 const leases = require(root + '/electron/child-tool-session-leases.js');
-const sdk = await import(pathToFileURL(path.join(root, 'node_modules/@aily-project/simulator-host-sdk/dist/index.js')));
+const sdk = await import(pathToFileURL(path.join(root, 'node_modules/@aily-project/simulator-host-sdk/dist/providers.js')));
 const protocol = { ...await import(pathToFileURL(path.join(root, 'node_modules/@aily-project/simulator-protocol/dist/connectivity-network-provider.js'))),
   ...await import(pathToFileURL(path.join(root, 'node_modules/@aily-project/simulator-protocol/dist/connectivity-host.js'))) };
 async function loadPureTs(relative) {
@@ -34,7 +34,7 @@ productModule.paths = Module._nodeModulePaths(root);
 productModule.require = name => {
   if (name === '@angular/core') return { Injectable: () => value => value, NgZone: class {} };
   if (name === '@integration/subapps/public-api') return dispatcher;
-  if (name === '@aily-project/simulator-host-sdk') return sdk;
+  if (name === '@aily-project/simulator-host-sdk/providers') return sdk;
   return new Proxy({}, { get: () => function inertApplicationDependency() {} });
 };
 productModule._compile(transformed.code, productFile);

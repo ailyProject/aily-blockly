@@ -165,7 +165,7 @@ export class BuildSourceQueryService {
         sha256: Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('') });
     }
 
-    if (facts.length === 3) {
+    if (facts.length > 1) {
       const inspection = await this.injector.get(AbsWorkspaceSyncService).inspectGeneration();
       const diagnostics = inspection.diagnostics;
       // Native projects compile from the ABI. Legacy ABS files still belong to
@@ -175,6 +175,8 @@ export class BuildSourceQueryService {
 
       const workspaceMatches = 'workspace' in diagnostics && diagnostics.workspace?.changedFromBaseline === false
         && diagnostics.workspace.savedChangedFromBaseline === false;
+
+      if (!nativeProject && facts.length !== 3) throw new Error('Saved ABS source requires its map.');
 
       const sourceMatches = nativeProject
         ? diagnostics.hashes.abi === `sha256:${facts[0].sha256}`
@@ -230,10 +232,14 @@ export class BuildSourceQueryService {
 
     const filename = (relative: string) => window['path'].join(projectPath, relative);
     const hasAbs = files.existsSync(filename('project.abs'));
+    const hasMap = files.existsSync(filename('project.abs.map.json'));
 
-    if (hasAbs !== files.existsSync(filename('project.abs.map.json'))) throw new Error('Saved ABS source and map must be present together.');
+    if (hasMap && !hasAbs) throw new Error('Saved ABS map requires its source.');
 
-    const names: SavedProjectBuildFileFact['path'][] = ['project.abi', ...(hasAbs ? ['project.abs', 'project.abs.map.json'] as const : [])];
+    const names: SavedProjectBuildFileFact['path'][] = ['project.abi'];
+    if (hasAbs) names.push('project.abs');
+    if (hasMap) names.push('project.abs.map.json');
+
     let total = 0;
 
     // Check the complete budget before asking the existing bridge to allocate

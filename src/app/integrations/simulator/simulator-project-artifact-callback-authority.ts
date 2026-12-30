@@ -1,4 +1,3 @@
-import { readSimulatorLegacyCircuit } from './simulator-legacy-circuit-reader';
 
 import {
   SimulatorHostArtifactChunkError,
@@ -6,7 +5,7 @@ import {
   createPortableRandomId,
   type SimulatorHostArtifactChunk,
   type SimulatorProjectHostProviderAdapterOptions,
-} from '@aily-project/simulator-host-sdk';
+} from '@aily-project/simulator-host-sdk/providers';
 
 import {
   createProjectSceneHeadV1,
@@ -569,6 +568,8 @@ export class SimulatorProjectArtifactCallbackAuthority {
 
     if (!bytes) {
       if (!importLegacy) return null;
+
+      const { readSimulatorLegacyCircuit } = await import('./simulator-legacy-circuit-reader');
 
       const document = await readSimulatorLegacyCircuit({
         projectRoot: this.projectRoot, sceneId: this.sceneId, files: this.files,
