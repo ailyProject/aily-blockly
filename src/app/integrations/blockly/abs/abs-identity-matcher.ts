@@ -23,7 +23,8 @@ export async function matchAbsIdentities(beforeText: string, afterText: string,
   original: Node[], edited: Node[], sourceEdits?: AbsSourceEdits,
   requiresIdentity: (node: Node) => boolean = () => false,
   fingerprint: typeof fingerprintAbsNodeGroups = fingerprintAbsNodeGroups,
-  sourceEditOrigin?: AbsSourceEditOrigin, fixedCallTarget?: (original: Node) => string | undefined): Promise<ReadonlyMap<Node, Node>> {
+  sourceEditOrigin?: AbsSourceEditOrigin, fixedCallTarget?: (original: Node) => string | undefined,
+  recoverOwners = false): Promise<ReadonlyMap<Node, Node>> {
   const groups = [indexAbsSyntax(original), indexAbsSyntax(edited)];
   const [oldNodes, newNodes] = groups.map(entries => entries.map(entry => entry.node));
   const signatures = new Map<Node, string>();
@@ -109,6 +110,16 @@ export async function matchAbsIdentities(beforeText: string, afterText: string,
       }
     }
   };
+  // A whole-draft rewrite can change the bodies of several handlers of
+  // one type. A unique, unchanged set of owner fields in the SAME stack
+  // disambiguates them before global relocation can steal their children.
+  const ownerKeys = new Map<Node, string>();
+  if (recoverOwners) for (const node of [...oldNodes, ...newNodes]) {
+    if (!Object.keys(node.fields).length || !Object.keys(node.inputs).length) continue;
+    ownerKeys.set(node, absJson([node.type, node.disabled, node.extraState ?? null,
+      Object.fromEntries(Object.entries(node.fields).map(([key, token]) => [key, token.value]))]));
+  }
+  const ownerKey = (node: Node) => ownerKeys.get(node)!;
   // Owner-local edits take precedence over relocation. After matching a moved
   // parent, settle its children before considering unrelated global leaf matches.
   while (true) {
@@ -117,6 +128,14 @@ export async function matchAbsIdentities(beforeText: string, afterText: string,
       size = matches.size;
       for (const [before, after] of pairs()) exact(before, after, true);
       for (const pair of pairs()) {
+        if (ownerKeys.size && pair[0].length > 1 && pair[1].length > 1) {
+          const [oldOwners, newOwners] = pair.map(list => group(list.filter(node => ownerKeys.has(node)), ownerKey));
+          for (const [key, next] of newOwners) {
+            const prior = oldOwners.get(key);
+            if (prior?.length === 1 && next.length === 1 && !used.has(prior[0]) && !matches.has(next[0])
+              && !evidence.deleted.has(prior[0])) match(prior[0], next[0]);
+          }
+        }
         const [before, after] = pending(...pair), old = group(before, node => node.type), current = group(after, node => node.type);
         for (const [type, nodes] of current) {
           const previous = old.get(type);

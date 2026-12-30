@@ -1,3 +1,4 @@
+import { AbsWorkspaceSyncService } from './abs-workspace-sync.service';
 import { prepareBlocklySave, commitPreparedBlocklySave, PreparedBlocklySave } from '../../../editors/blockly-editor/services/prepared-project-save';
 import { _ProjectService } from '../../../editors/blockly-editor/services/project.service';
 import { projectDataRuntime, ProjectDataStore, materializeGenericProjectDataValues } from '@domain/project/public-api';
@@ -16,6 +17,8 @@ describe('prepared Blockly save boundary', () => {
   beforeEach(() => {
     disk = new Map([['D:/project/project.abi', 'original']]);
     files = {
+      projectProgramPublicationVersion: 1, nativeSaveReceiptVersion: 2, projectSyncStorageVersion: 2,
+      openProjectSyncStorage: jasmine.createSpy('openStorage').and.throwError('Unexpected native storage call'),
       existsSync: path => disk.has(path), readFileSync: path => disk.get(path),
       writeFileSync: jasmine.createSpy('write').and.callFake((path, content) => disk.set(path, content)),
       replaceProjectText: jasmine.createSpy('publish').and.callFake(async (request, assertCurrent) => {
@@ -107,6 +110,7 @@ describe('prepared Blockly save boundary', () => {
   describe('current product save entry', () => {
     let service: _ProjectService;
     let editor: any;
+    let records: Map<string, string>;
     let source: ReturnType<typeof document>;
     let oldFiles: unknown;
     let oldBuilder: unknown;
@@ -119,7 +123,30 @@ describe('prepared Blockly save boundary', () => {
       const operations = new SerialOperationQueue();
       const gate = new BlocklyWorkspaceEditGate();
       const revision = new BlocklyProjectRevision();
-      editor = { workspace: {}, getActivePageId: () => source.activePageId,
+      records = new Map<string, string>();
+      disk.set('D:/project/project.abi', JSON.stringify(source));
+      files.openProjectSyncStorage.and.callFake(async (project: string, guard: () => void) => {
+        const read = async (key: string) => key === 'project.abi' ? disk.get(project + '/' + key) ?? null : records.get(key) ?? null;
+        const replace = async (key: string, expected: string | null, content: string | null) => {
+          guard();
+          if (key === 'project.abi') {
+            const response = await files.replaceProjectText({ projectPath: project, fileName: key, expectedHash: expected, content }, guard);
+            if (response.status === 'UNKNOWN') throw Object.assign(new Error(response.error), { uncertain: true });
+            return response.status === 'COMMITTED';
+          }
+          const old = await read(key);
+          if ((old === null ? null : await hashAbsText(old)) !== expected) return false;
+          if (content === null) records.delete(key); else records.set(key, content);
+          return true;
+        };
+        return { nativeProjectVersion: 1,
+          attachment: { version: 1, root: project, identity: { dev: '1', ino: '2', birthtimeNs: '3' } },
+          executor: { version: 1, hostPid: 101, storagePid: 102, instanceId: 'test', processIdentity: 'test-process', bootId: 'test-boot' },
+          read, withLock: (operation: any) => new Promise((resolve, reject) =>
+          operation({ read, replace }, (result: any) => result.ok ? resolve(result.value) :
+            reject(Object.assign(new Error(result.error.message), result.error)))) };
+      });
+      editor = { workspace: {}, captureDeclarativeBlockDefinitions: () => ({ assertCurrent() {} }), getActivePageId: () => source.activePageId,
         prepareProjectCode: jasmine.createSpy('prepareCode').and.resolveTo(null),
         runProjectOperation: operation => operations.run(() => { gate.assertAvailable(); return operation(); }),
         acquireWorkspaceEditLease: () => gate.acquire(), isWorkspaceEditBlocked: () => gate.blocked,
@@ -128,6 +155,7 @@ describe('prepared Blockly save boundary', () => {
         normalizeProjectAbi: value => value };
       service = new _ProjectService(editor, {} as any, {} as any);
       service.currentProjectPath = 'D:/project';
+      new AbsWorkspaceSyncService(editor, service);
       spyOn(projectDataRuntime, 'flushPending').and.resolveTo();
       spyOn(service, 'prepareSave').and.callFake(async value => ({ abiText: JSON.stringify(value), documentText: JSON.stringify(value) }));
       spyOn(service, 'syncUsedLibraryManifest').and.returnValue(false);
@@ -155,13 +183,13 @@ describe('prepared Blockly save boundary', () => {
       });
       await service.save('D:/project');
       expect(JSON.parse(disk.get('D:/project/project.abi')!).sharedModel.variables).toEqual(source.sharedModel['variables']);
-      expect((service as any).publishPreparedCode).toHaveBeenCalledOnceWith('D:/project', generated, jasmine.any(Function), {});
+      expect((service as any).publishPreparedCode).toHaveBeenCalledOnceWith('D:/project', generated, jasmine.any(Function), jasmine.objectContaining({ publishPreview: jasmine.any(Function) }));
       expect(editor.prepareProjectCode).toHaveBeenCalledTimes(1);
       expect(editor.isWorkspaceEditBlocked()).toBeFalse();
     });
     it('stops before ABI publication and releases ownership after a preparation conflict', async () => {
       editor.prepareProjectCode.and.rejectWith(new Error('stale generation'));
-      await expectAsync(service.save('D:/project')).toBeRejectedWithError('stale generation');
+      expect(await service.save('D:/project')).toEqual(jasmine.objectContaining({ projectSaved: false, error: 'stale generation' }));
       expect(files.replaceProjectText).not.toHaveBeenCalled();
       expect(editor.isWorkspaceEditBlocked()).toBeFalse();
     });
@@ -178,7 +206,7 @@ describe('prepared Blockly save boundary', () => {
         queueMicrotask(() => { source.pages[1].title = 'late edit'; });
         return { code: 'old code', artifacts: null, blockCodeMapText: null, revision };
       });
-      await expectAsync(service.save('D:/project')).toBeRejectedWithError(/changed after code preparation/);
+      await expectAsync(service.save('D:/project')).toBeRejectedWithError(/Prepared code no longer belongs/);
       expect(files.replaceProjectText).not.toHaveBeenCalled();
       expect(editor.isWorkspaceEditBlocked()).toBeFalse();
     });
@@ -198,7 +226,7 @@ describe('prepared Blockly save boundary', () => {
         error: 'unfinished code', revision: editor.captureProjectSnapshot().revision });
       (service as any).publishPreparedCode.and.callThrough();
       expect(await service.save('D:/project')).toEqual(jasmine.objectContaining({ projectSaved: true,
-        generatedCodePublished: false, partial: true, code: 'PROJECT_CODE_NOT_PUBLISHED', error: 'unfinished code' }));
+        generatedCodePublished: false, partial: true, code: 'PROJECT_CODE_GENERATION_FAILED', error: 'unfinished code' }));
       expect(JSON.parse(disk.get('D:/project/project.abi')!)).toEqual(source);
       expect(editor.prepareProjectCode).toHaveBeenCalledTimes(1);
     });
@@ -213,15 +241,17 @@ describe('prepared Blockly save boundary', () => {
       expect((service as any).publishPreparedCode).not.toHaveBeenCalled();
     });
     it('reports required build recovery after saving ABI, without losing the committed document', async () => {
+      editor.prepareProjectCode.and.resolveTo({ code: 'prepared', revision: editor.captureProjectSnapshot().revision });
       (service as any).publishPreparedCode.and.rejectWith(new Error('BUILD_WORKSPACE_RECOVERY_REQUIRED: Restart the computer, then reopen.'));
       expect(await service.save('D:/project')).toEqual(jasmine.objectContaining({ projectSaved: true,
-        generatedCodePublished: false, partial: true, code: 'BUILD_WORKSPACE_RECOVERY_REQUIRED',
-        error: jasmine.stringMatching(/Project file saved, but generated code could not be updated.*Restart the computer/) }));
+        generatedCodePublished: false, partial: true, code: 'PROJECT_DERIVED_OUTPUT_PENDING',
+        error: jasmine.stringMatching(/BUILD_WORKSPACE_RECOVERY_REQUIRED: Restart the computer/) }));
       expect(JSON.parse(disk.get('D:/project/project.abi')!)).toEqual(source);
       expect(files.replaceProjectText).toHaveBeenCalledTimes(1);
       expect(editor.isWorkspaceEditBlocked()).toBeFalse();
     });
     it('reports ordinary build contention as partial without denying the ABI commit', async () => {
+      editor.prepareProjectCode.and.resolveTo({ code: 'prepared', revision: editor.captureProjectSnapshot().revision });
       (service as any).publishPreparedCode.and.rejectWith(new Error('BUILD_WORKSPACE_BUSY: compilation in progress'));
       expect(await service.save('D:/project')).toEqual(jasmine.objectContaining({ projectSaved: true,
         generatedCodePublished: false, partial: true, code: 'BUILD_WORKSPACE_BUSY' }));
@@ -312,7 +342,7 @@ describe('prepared Blockly save boundary', () => {
     });
     it('serializes normal saves and continues after a failed preparation', async () => {
       (service.prepareSave as jasmine.Spy).and.rejectWith(new Error('preflight failed'));
-      await expectAsync(service.save('D:/project')).toBeRejectedWithError('preflight failed');
+      expect(await service.save('D:/project')).toEqual(jasmine.objectContaining({ projectSaved: false, error: 'preflight failed' }));
       (service.prepareSave as jasmine.Spy).and.callFake(async value => ({ abiText: JSON.stringify(value), documentText: JSON.stringify(value) }));
       await Promise.all([service.save('D:/project'), service.save('D:/project')]);
       expect(files.replaceProjectText).toHaveBeenCalledTimes(2);
@@ -329,22 +359,31 @@ describe('prepared Blockly save boundary', () => {
     });
     it('does not report the committed ABI as rolled back when context changes immediately after commit', async () => {
       files.writeFileSync.and.callFake((path, content) => { disk.set(path, content); source.activePageId = 'other'; });
-      await expectAsync(service.save('D:/project')).toBeResolved();
+      await expectAsync(service.save('D:/project')).toBeRejectedWithError(/stale project/);
       expect(JSON.parse(disk.get('D:/project/project.abi')!).activePageId).toBe('main');
       expect(service.syncUsedLibraryManifest).not.toHaveBeenCalled();
     });
-    it('quarantines the current workspace after an uncertain ABI publication', async () => {
+    it('keeps the original recovery journal and blocks another save after an uncertain ABI publication', async () => {
       files.replaceProjectText.and.resolveTo({ status: 'UNKNOWN', error: 'lost acknowledgement' });
-      await expectAsync(service.save('D:/project')).toBeRejectedWith(jasmine.objectContaining({ uncertain: true }));
-      expect(editor.isWorkspaceEditBlocked()).toBeTrue();
+      await expectAsync(service.save('D:/project')).toBeRejectedWithError('lost acknowledgement');
+      expect(files.replaceProjectText).toHaveBeenCalledTimes(1);
+      const pending = records.get('native-prepared.json');
+      expect(pending).toBeDefined();
+      expect(JSON.parse(records.get('operation.json')!).state).toBe('pending');
       expect(service.syncUsedLibraryManifest).not.toHaveBeenCalled();
       await expectAsync(service.save('D:/project')).toBeRejected();
+      expect(files.replaceProjectText).toHaveBeenCalledTimes(1);
+      // A writer may finish the inner preparation from the unchanged input.
+      // The outer operation must still prevent a second publication.
+      expect(records.has('native-prepared.json')).toBeFalse();
+      expect(JSON.parse(records.get('operation.json')!).state).toBe('pending');
     });
     it('retains the uncertain result without quarantining a new page', async () => {
       files.replaceProjectText.and.callFake(async () => {
         source.activePageId = 'other'; return { status: 'UNKNOWN', error: 'lost acknowledgement' };
       });
-      await expectAsync(service.save('D:/project')).toBeRejectedWith(jasmine.objectContaining({ uncertain: true }));
+      await expectAsync(service.save('D:/project')).toBeRejectedWithError(/stale project/);
+      expect(files.replaceProjectText).toHaveBeenCalledTimes(1);
       expect(editor.isWorkspaceEditBlocked()).toBeFalse();
       expect(service.syncUsedLibraryManifest).not.toHaveBeenCalled();
     });

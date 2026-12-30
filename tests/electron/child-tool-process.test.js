@@ -212,6 +212,62 @@ for (const reportsReady of [false, true]) {
   });
 }
 
+test('an owned pending dispatch can outlast startup timing and still receive its full ready window', { timeout: 5000 }, async () => {
+  const processModule = await processModulePromise, originalWindow = global.window;
+  const harness = createHarness({ ready: false });
+  const config = { ...fixtureConfig(60), catalogId: 'fixture' };
+  let checks = 0, acknowledge;
+  harness.window.electronAPI = { subapps: {
+    async prepareLaunch() { return { config, token: 'pending-publication' }; },
+    async finishLaunch() {},
+  } };
+  harness.window.cmd.run = input => new Promise(resolve => {
+    harness.runCalls.push(input);
+    acknowledge = resolve;
+  });
+  harness.window.cmd.status = async streamId => {
+    assert.equal(streamId, harness.runCalls[0].streamId);
+    if (++checks === 2) {
+      acknowledge({ success: true, streamId });
+      setTimeout(() => harness.emitCaptured(streamId, readyOutput(4100)), 10);
+    }
+    return { streamId, state: 'starting', ownershipReleased: false };
+  };
+  global.window = harness.window;
+  processModule.replaceChildToolConfigs([config]);
+  const service = createService(processModule);
+  try {
+    assert.equal((await service.acquire('fixture')).port, 4100);
+    assert.equal(checks, 2);
+    assert.equal(harness.runCalls.length, 1);
+    assert.deepEqual(harness.killCalls, []);
+  } finally { await service.stop('fixture'); global.window = originalWindow; }
+});
+
+for (const state of ['lost', 'foreign', 'released']) {
+  test(`a ${state} dispatch observation cannot keep a missing acknowledgement alive`, { timeout: 5000 }, async () => {
+    const processModule = await processModulePromise, originalWindow = global.window;
+    const harness = createHarness({ ready: false });
+    const config = { ...fixtureConfig(20), catalogId: 'fixture' };
+    harness.window.electronAPI = { subapps: {
+      async prepareLaunch() { return { config, token: 'launch-token' }; },
+      async finishLaunch() {},
+    } };
+    harness.window.cmd.run = input => { harness.runCalls.push(input); return new Promise(() => {}); };
+    harness.window.cmd.status = async streamId => state === 'lost' ? new Promise(() => {}) : ({
+      streamId: state === 'foreign' ? 'other' : streamId, state: 'starting', ownershipReleased: state === 'released',
+    });
+    global.window = harness.window;
+    processModule.replaceChildToolConfigs([config]);
+    const service = createService(processModule);
+    try {
+      await assert.rejects(service.acquire('fixture'), /server did not report ready/);
+      assert.deepEqual(harness.killCalls, [harness.runCalls[0].streamId]);
+      assert.equal(harness.registerCalls.length, 0);
+    } finally { await service.stop('fixture'); global.window = originalWindow; }
+  });
+}
+
 test('UI acquisition rejects headless packages before borrowing or spawning a runtime', async () => {
   const processModule = await processModulePromise, originalWindow = global.window;
   const harness = createHarness({ ready: true }); global.window = harness.window;

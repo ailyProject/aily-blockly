@@ -19,6 +19,30 @@ describe('batch ABS text-edit identity', () => {
   const apply = (source: string, edits: AbsSourceEdits) => edits.reduce((value, batch) => [...batch].reverse()
     .reduce((value, e) => value.slice(0, e.start) + e.text + value.slice(e.end), value), source);
 
+  it('recovery of native owners keeps unique names through body changes but never guesses for twins', async () => {
+    const handler = (id: string, event: string, value: string) => ({ type: 'handler', id,
+      fields: { EVENT: event }, icons: { comment: { text: id } },
+      inputs: { BODY: { block: { type: 'call', id: id + '-body', fields: { ARG: value } } } } });
+    for (const twin of [false, true]) {
+      const base = await project({ blocks: { blocks: [
+        handler('first', 'begin', 'one'), handler('second', twin ? 'begin' : 'end', 'two'),
+      ] } });
+      const source = base.abs.replace('"one"', '"changed first"').replace('"two"', '"changed second"');
+      const result = reconcileAbs(base, source, { recoverOwners: true, requireDeletionEvidence: true });
+      if (twin) {
+        await expectAsync(result).toBeRejectedWith(jasmine.objectContaining({ code: 'ABS_IDENTITY_AMBIGUOUS' }));
+        continue;
+      }
+      const merged = await result;
+      expect(merged.added).toEqual([]); expect(merged.removed).toEqual([]);
+      for (const id of ['first', 'second']) {
+        const nodes = indexAbsAbi(merged.workspace);
+        expect(nodes.get(id)!['icons']).toEqual({ comment: { text: id } });
+        expect(nodes.get(id + '-body')!.fields!['ARG']).toBe('changed ' + id);
+      }
+    }
+  });
+
   it('updates repeated calls in one reconciliation without leaking IDs into ABS', async () => {
     const base = await setup();
     const sourceEdits = [[edit(base.abs, '"one"', '"first changed 😀"'), edit(base.abs, '"two"', '"second changed"')]];
@@ -139,6 +163,28 @@ describe('batch ABS text-edit identity', () => {
     expect(inspect(start, end + 1).size).toBe(0);
     expect(inspect(start, end, 'when(KEY="h")' + eol).size).toBe(0);
     expect(inspect(0, end).size).toBe(0);
+  });
+
+  for (const eol of ['\n', '\r\n']) it('recognizes a complete run of deleted statements on one chain with ' + JSON.stringify(eol), () => {
+    const header = ['# ABS Schema: 2', 'owner()', '    @DO:', ''].join(eol);
+    const group = ['        first()', '        style(SIZE=num(NUM=2))', '        emit(X=num(NUM=10))', ''].join(eol);
+    const source = header + group + '        tail()' + eol;
+    const original = parseAbsSyntax(source);
+    const first = original[0].inputs['DO']!, style = first.next!, emit = style.next!;
+    const inspect = (start: number, end: number, text = '') => {
+      const batches = [[{ start, end, text }]];
+      return [...inspectAbsSourceEdits(source, apply(source, batches), original, [], batches).deleted];
+    };
+    const start = header.length, end = start + group.length;
+    expect(inspect(start, end)).toEqual([first, style, emit]);
+    expect(inspect(start, end + 1)).toEqual([]);
+    expect(inspect(start + 1, end)).toEqual([]);
+    expect(inspect(start, end - 1)).toEqual([]);
+    expect(inspect(start, end, '        changed()' + eol)).toEqual([]);
+    expect(inspect(source.indexOf('    @DO:'), end)).toEqual([]);
+    const roots = '# ABS Schema: 2' + eol + 'a()' + eol + 'b()' + eol;
+    const remove = [[{ start: roots.indexOf('a()'), end: roots.length, text: '' }]];
+    expect(inspectAbsSourceEdits(roots, apply(roots, remove), parseAbsSyntax(roots), [], remove).deleted.size).toBe(0);
   });
 
   it('retains an exact moved call across a tracked line deletion and insertion', async () => {

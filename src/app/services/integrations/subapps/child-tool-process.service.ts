@@ -1088,9 +1088,33 @@ export class ChildToolProcessService implements OnDestroy {
     });
 
     let timeout: ReturnType<typeof setTimeout> | undefined;
+    let waitingForDispatch = true;
     try {
       let rejectStartup!: (reason: Error) => void;
       const startupDeadline = new Promise<never>((_resolve, reject) => { rejectStartup = reject; });
+      const interval = config.startupTimeoutMs || 8000;
+      const expire = () => {
+        const detail = reportedReady ? 'server startup was not acknowledged' : 'server did not report ready';
+        const reason = `${config.id} ${detail}${this.formatBufferedStderr(session)}`;
+        this.logError(config, 'startup timeout', reason);
+        rejectStartup(new Error(reason));
+      };
+      const checkDispatch = async () => {
+        if (reportedReady || !subappLaunchToken || !cmd.status) return expire();
+        // A same-package publication may legitimately hold dispatch. Only
+        // renew while the host still owns this exact, not-yet-spawned stream.
+        // A lost status reply must not leave the launch waiting forever either.
+        timeout = setTimeout(expire, interval);
+        try {
+          const status = await cmd.status(streamId);
+          if (!waitingForDispatch || reportedReady) return;
+          if (status?.streamId === streamId && status.state === 'starting' && status.ownershipReleased === false) {
+            clearTimeout(timeout);
+            timeout = setTimeout(checkDispatch, interval);
+          }
+        } catch { /* Keep the acknowledgement deadline. */ }
+      };
+      timeout = setTimeout(checkDispatch, interval);
       const launch = Promise.resolve(cmd.run({
         command: 'node',
         args: [scriptPath, 'serve', '--host', '127.0.0.1', '--port', '0'],
@@ -1111,6 +1135,9 @@ export class ChildToolProcessService implements OnDestroy {
           ...(hostApiServer ? { AILY_API_SERVER: hostApiServer } : {})
         }
       })).then(result => {
+        if (!waitingForDispatch) return;
+        waitingForDispatch = false;
+        clearTimeout(timeout);
         if (!result?.success) {
           if (result?.code === 'CHAT_UPDATE_BUSY') throw new Error('CHAT_UPDATE_BUSY');
           const message = result?.error || `Failed to start ${config.id} server`;
@@ -1119,12 +1146,7 @@ export class ChildToolProcessService implements OnDestroy {
         }
         // Measure runtime readiness from host dispatch. Installation or a
         // same-package publication has its own lifecycle and never spends this budget.
-        timeout = setTimeout(() => {
-          const detail = reportedReady ? 'server startup was not acknowledged' : 'server did not report ready';
-          const reason = `${config.id} ${detail}${this.formatBufferedStderr(session)}`;
-          this.logError(config, 'startup timeout', reason);
-          rejectStartup(new Error(reason));
-        }, config.startupTimeoutMs || 8000);
+        timeout = setTimeout(expire, interval);
       });
       const [hostInfo] = await Promise.race([Promise.all([readyPromise, launch]), startupDeadline]);
       clearTimeout(timeout);
@@ -1160,6 +1182,8 @@ export class ChildToolProcessService implements OnDestroy {
       this.log(config, 'server ready promise resolved', this.sanitizeHostInfo(registeredHostInfo));
       return registeredHostInfo;
     } catch (error) {
+      waitingForDispatch = false;
+      clearTimeout(timeout);
       this.rejectReady(session, error);
       await readyPromise.catch(() => undefined);
       await this.cleanupFailedStart(config, session, streamId);

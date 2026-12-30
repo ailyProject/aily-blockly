@@ -164,7 +164,8 @@ describe('failed-load recovery source isolation', () => {
       const result = await bridge.execute({ operation: 'abs_recovery', params: request });
       expect(result.ok).toBeTrue(); expect(result.diagnostics.loadRecovery.source).toBe('saved-document');
       expect(calls).toEqual([]);
-      const save = await bridge.execute({ operation: 'project_save', params: {} });
+      const save = await bridge.executeAdmittedOperation({ operation: 'project_save', path: source, params: {} },
+        { version: 2, requestId: 'pub2-00000000-0000-4000-8000-000000000001', operation: 'project_save' });
       expect(save.reason).toBe('project_load_failed');
       expect(save.nextAction).toEqual({ tool: 'project_recover', input: { project: source, action: 'inspect' } });
       bridge.absApplyInProgress = true;

@@ -44,7 +44,9 @@ export async function openEditProject(info: TestInfo, role: 'source' | 'target' 
       const saved = JSON.parse(await disk());
       const setup = saved.pages.find(p => p.id === main).content.blocks.blocks.find(b => b.id === 'setup');
       expect(setup.inputs.ARDUINO_SETUP.block.inputs.DELAY_TIME.shadow.fields.NUM, name).toBe(role === 'source' ? 137 : 263);
-      if (saved.activePageId === main) expect(code, name).toContain(marker);
+      expect(saved.pages, name).toHaveLength(1);
+      expect(saved.activePageId, name).toEqual(main);
+      expect(code, name).toContain(marker);
       expect(errors, name).toEqual([]);
       return code;
     };
@@ -133,35 +135,22 @@ export async function openEditProject(info: TestInfo, role: 'source' | 'target' 
           abi: sha256(await disk()), renderer: win.url(), clipboard: 'isolated-text' }, null, 2));
       } finally { await launch.close(); }
     };
-    return { project, main, win, roots, action, copy, paste, verify, reopen, disk, snapshot, close };
+    return { project, win, roots, action, copy, paste, verify, reopen, disk, snapshot, close };
   } catch (error) { await launch.close(); throw error; }
 }
 
-export async function changePage(editor: Editor, name: string, method: 'createPage' | 'switchPage' | 'openPage' | 'closePage' | 'renamePage',
-  id: string, title?: string) {
-  const active = await editor.win.evaluate(async ({ method, id, title }) => {
-    const svc = (window as any).ng.getComponent(document.querySelector('blockly-main')).blocklyService;
-    const ws = svc.workspace, oldPage = svc.getActivePageId();
-    // A page activation dispatches FinishedLoading after the host debounce.
-    // Function and variable libraries reconcile their symbols in that event.
-    let done: () => void;
-    const loaded = new Promise<void>(resolve => { done = resolve; });
-    const listener = event => { if (event.type === (window as any).Blockly.Events.FINISHED_LOADING) done(); };
-    ws.addChangeListener(listener);
-    let timer: ReturnType<typeof setTimeout>;
-    try {
-      svc[method](id, title);
-      if (oldPage !== svc.getActivePageId()) await Promise.race([loaded, new Promise<void>((_, reject) => {
-        timer = setTimeout(() => reject(Error('Page did not finish loading')), 10000);
-      })]);
-    } finally {
-      clearTimeout(timer!);
-      ws.removeChangeListener(listener);
+// Keep the board template in the same workspace while testing select-all.
+export async function protectTemplate(editor: Editor) {
+  const template = await editor.win.evaluate(() => {
+    const roots = (window as any).blocklyWorkspace.getTopBlocks(false);
+    for (const block of roots) {
+      block.setDeletable(false);
+      block.setMovable(false);
     }
-    return svc.getActivePageId() as string;
-  }, { method, id, title });
-  await editor.verify(name);
-  return active;
+    return roots.map(block => block.id as string) as string[];
+  });
+  await editor.verify('protect-template');
+  return template;
 }
 
 export async function removeRoots(editor: Editor, name: string, ids: string[]) {

@@ -35,7 +35,7 @@ export function inspectBlockInstance(workspace: Blockly.Workspace, input: Record
   const id = input['blockId'];
   if (input['version'] !== 1 || Object.keys(input).some(key => key !== 'version' && key !== 'blockId')
     || typeof id !== 'string' || !id.trim() || id.length > 256) {
-    throw new AbsSyncError('ABS_REQUEST_INVALID', 'Provide exactly one existing blockId on the current page.');
+    throw new AbsSyncError('ABS_REQUEST_INVALID', 'Provide exactly one existing blockId on the current canvas.');
   }
   const block = workspace.getBlockById(id);
   if (!block || block.isInsertionMarker() || block.isDisposed()) return null;

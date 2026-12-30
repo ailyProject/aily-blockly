@@ -900,6 +900,14 @@ export class AppStoreComponent implements OnInit, AfterViewInit, OnDestroy {
         return;
       }
 
+      if (!refreshedApp.subapp.updatePolicy && refreshedApp.subapp.updateAvailable) {
+        this.message.info(this.translate.instant('APP_STORE.UPDATE_HINT', {
+          current: this.getSubappDisplayVersion(refreshedApp),
+          available: refreshedApp.subapp.availableVersion,
+        }));
+        return;
+      }
+
       if (updateStatus.state === 'ready' || updateStatus.ready === true) {
         await this.refreshSubappActiveVersion(refreshedApp);
         if (this.isSubappRestartRequired(refreshedApp)) {

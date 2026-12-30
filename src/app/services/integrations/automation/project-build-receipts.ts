@@ -68,7 +68,8 @@ export class ProjectBuildReceipts {
     private readonly readCurrentSimulation?: (project: string, requestId: string, retained: Record<string, any>) => Promise<PersistedBuild | undefined>) {}
 
   start(project: string, request: ProjectBuildRequest, signature: string,
-    run: (control: BuildLocalFallbackControl) => Promise<Record<string, any>>, fallbackFromRequestId?: string): Promise<ProjectBuildReceiptResponse> {
+    run: (control: BuildLocalFallbackControl) => Promise<Record<string, any>>, fallbackFromRequestId?: string,
+    operation?: 'compile' | 'preprocess'): Promise<ProjectBuildReceiptResponse> {
     this.prune();
     let entry = this.find(project, request.requestId);
     if (entry && entry.signature !== signature) throw fault('Build request ID already belongs to different compile options.');
@@ -118,6 +119,7 @@ export class ProjectBuildReceipts {
         },
       ).then(() => {
         owned.completedAt = Date.now();
+        if (operation === 'compile') rememberCompletion(project, request.requestId, owned.result, owned.completedAt);
         for (const finish of [...owned.waiters]) finish();
         this.prune();
       });
@@ -186,7 +188,8 @@ export class ProjectBuildReceipts {
 /** Project routing is checked by the caller. Native inspection binds the execution and current artifact separately. */
 export function readNativeBuildReceipt(project: string, requestId: string): PersistedBuild | undefined {
   const value = window['builder']?.inspectBuildExecution?.(project, requestId);
-  if (value?.version !== 1 || value.buildRequestId !== requestId) return undefined;
+  if (value == null) return readCompletion(project, requestId);
+  if (value.version !== 1 || value.buildRequestId !== requestId) return undefined;
   if (value.status === 'running' && value.ownerState === 'live') return { state: 'running' };
   const simulation = isProjectSimulationMode(value.simulation) ? value.simulation : undefined;
   if (!['completed', 'failed', 'cancelled', 'not-started'].includes(value.status)) {
@@ -205,9 +208,62 @@ export function readNativeBuildReceipt(project: string, requestId: string): Pers
     ...(artifactManifest ? { artifacts: { artifactManifest } } : {}),
     ...(value.status === 'completed' && !simulationUnavailable && value.result && value.buildInput ? { buildInput: value.buildInput } : {}),
     ...(value.buildSnapshot ? { buildSnapshot: value.buildSnapshot } : {}),
+    ...(value.buildHistory?.buildRequestId === requestId && value.buildHistory.operation === 'compile'
+      ? { buildProvenance: { version: 1, buildRequestId: requestId, backend: 'local',
+        ...(value.buildHistory.sourceSha256 ? { sourceSha256: value.buildHistory.sourceSha256 } : {}) } } : {}),
     ...(value.buildHistory ? { buildHistory: value.buildHistory } : {}),
     ...(value.buildLog ? { buildLog: value.buildLog } : {}),
     ...(value.status === 'not-started' ? { buildOutcome: 'not-started', code: value.code, message: value.message } : {}),
     ...(value.status === 'failed' ? { buildOutcome: 'failed', message: `原${operationName}失败。` } : {}),
     ...(value.status === 'cancelled' ? { buildOutcome: 'cancelled', code: 'BUILD_CANCELLED', message: `原${operationName}已取消。` } : {}) } };
+}
+
+/** Some compilers have no native execution index. Retain the exact terminal
+ * observation in this application profile, independently of latest-result.
+ * Never retain code, error text, firmware paths or permission to upload. */
+const completionKey = 'aily.compile.completions.v1';
+
+function validCompletion(item: any): boolean {
+  return item?.version === 1 && typeof item.project === 'string' && typeof item.requestId === 'string'
+    && Number.isSafeInteger(item.finishedAt) && item.finishedAt > Date.now() - 86400000 && item.finishedAt <= Date.now()
+    && typeof item.success === 'boolean' && typeof item.sourceSha256 === 'string' && /^[a-f0-9]{64}$/.test(item.sourceSha256)
+    && typeof item.logPath === 'string' && item.logPath.length > 0 && item.logPath.length <= 4096;
+}
+
+function completions(): any[] {
+  const data = JSON.parse(localStorage.getItem(completionKey) || '[]');
+  return Array.isArray(data) ? data.filter(validCompletion).slice(-32) : [];
+}
+
+function rememberCompletion(project: string, requestId: string, result: Record<string, any> | undefined, finishedAt: number) {
+  const log = result?.['buildLog'], source = result?.['buildProvenance'];
+  if (result?.['operation'] !== 'project_build' || result['project'] !== project || result['buildInput']
+    || result['result']?.buildInput || result['buildHistory'] || result['cancelled'] || result['code'] === 'BUILD_CANCELLED'
+    || result['result']?.state !== (result['ok'] ? 'done' : 'error')
+    || (result['buildOutcome'] !== undefined && (result['ok'] || result['buildOutcome'] !== 'failed'))
+    || source?.version !== 1 || source.buildRequestId !== requestId || log?.version !== 1
+    || log.requestId !== requestId || log.project !== project || log.complete !== true) return;
+  const item = { version: 1, project, requestId, finishedAt, success: result['ok'],
+    sourceSha256: source.sourceSha256, logPath: log.path };
+  if (!validCompletion(item)) return;
+  try {
+    const items = completions();
+    if (!items.some(previous => previous.requestId === requestId)) {
+      localStorage.setItem(completionKey, JSON.stringify([...items.slice(-31), item]));
+    }
+  } catch { /* Storage unavailable. Live receipts remain authoritative. */ }
+}
+
+function readCompletion(project: string, requestId: string): PersistedBuild | undefined {
+  try {
+    const matches = completions().filter(item => item.requestId === requestId);
+    if (matches.length !== 1 || matches[0].project !== project) return undefined;
+    const { success, finishedAt, sourceSha256, logPath } = matches[0];
+    return { state: 'completed', result: {
+      ok: success, operation: 'project_build', project, buildExecutionKind: 'compilation',
+      buildCompletion: { version: 1, buildRequestId: requestId, sourceSha256, finishedAt, success },
+      buildLog: { version: 1, project, requestId, complete: true, path: logPath },
+      ...(success ? {} : { buildOutcome: 'failed' }),
+    } };
+  } catch { return undefined; }
 }

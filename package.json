@@ -161,6 +161,7 @@
     "rebuild:windows-process": "node scripts/build-windows-process-runtime.cjs --rebuild",
     "ng": "node scripts/run-angular.cjs",
     "start": "node scripts/run-angular.cjs serve",
+    "start:beta-server": "node scripts/beta-server.cjs",
     "watch": "node scripts/run-angular.cjs build --watch --configuration development",
     "prepare:blockly-native": "node scripts/blockly-native-bundle.cjs",
     "guard:aily-chat-mainline": "node tests/architecture/guard-aily-chat-mainline.js",

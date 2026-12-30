@@ -167,6 +167,7 @@ function fixture(t) {
     isAilyCodeProject: () => false,
     beginCoderOperation: () => () => {},
     ensureBlocklyLibraryRuntimeReady: async () => {},
+    async requireBoardBuildAccess() {},
     captureCurrentProjectGuard() {
       const current = this.currentProjectPath;
 
@@ -218,6 +219,9 @@ function fixture(t) {
     yieldForNoticePaint: async () => {},
     isUnsupportedCloudBuild: cloudProgress.isUnsupportedCloudBuild,
     createCloudBuildLocalRetry,
+    ...load('src/app/utils/cloud-build-progress.utils.ts'),
+    yieldForNoticePaint: async () => {},
+    ...load('src/app/editors/blockly-editor/services/blockly-build-source.ts'),
     createProjectBuildLog: async (target, requestId) => {
       assert.equal(target, project);
 
@@ -236,6 +240,7 @@ function fixture(t) {
     electronService: { pathJoin: path.join },
     configService: { getCompileBackend: () => 'local' },
     npmService: { ensureLocalCompilerDependencies: async () => {} },
+    noticeService: { update() {} },
     metrics: { record: () => {} },
     noticeService: { update: () => {} },
     message: { warning: () => {} },

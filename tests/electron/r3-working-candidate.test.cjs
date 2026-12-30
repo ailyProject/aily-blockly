@@ -12,7 +12,10 @@ fs.writeFileSync(path.join(output, 'abs-working-candidate-source.ts'),
   fs.readFileSync(path.join(repo, 'src/app/integrations/blockly/abs/abs-working-candidate.ts')), { flag: 'wx' });
 const bundle = path.join(output, 'candidate.cjs');
 buildSync({ absWorkingDir: repo, stdin: {
-  contents: "export * from './src/app/integrations/blockly/abs/abs-working-candidate';\nexport {createAbsProjection,absJson} from './src/app/integrations/blockly/abs/abs-identity-map';\nexport {composeBlocklyPage} from './src/app/editors/blockly-editor/services/blockly-project-model';\nexport {mergeAbsStrictDocument} from './src/app/integrations/blockly/abs/abs-strict-document-merge';",
+  contents: "export * from './src/app/integrations/blockly/abs/abs-working-candidate';\nexport {createAbsProjection,absJson} from './src/app/integrations/blockly/abs/abs-identity-map';\nexport {composeBlocklyPage} from './src/app/editors/blockly-editor/services/blockly-project-model';\nexport {mergeAbsStrictDocument} from './src/app/integrations/blockly/abs/abs-strict-document-merge';\n" +
+    "export {captureAbsChanges} from './src/app/integrations/blockly/abs/abs-change-evidence';\n" +
+    "export {parseAbsSyntax} from './src/app/integrations/blockly/abs/abs-syntax';\n" +
+    "export {matchAbsIdentities} from './src/app/integrations/blockly/abs/abs-identity-matcher';",
   resolveDir: repo, sourcefile: 'r3-working-candidate-entry.ts', loader: 'ts',
 }, bundle: true,
   platform: 'node', format: 'cjs', outfile: bundle, logLevel: 'silent', alias: {
@@ -93,6 +96,69 @@ async function fixture() {
   return { project, physical, disk, working, port: trackedPort, scope, projection, capture, captured,
     put, putRecord, objectFile, revision, edit, reads };
 }
+
+function nativePatch(f, ...batches) {
+  const { document, abs, map, contracts } = f.projection;
+  return { version: 2, base: { document: kernel.absJson(document), abs, map: kernel.absJson(map),
+    contracts: kernel.absJson(contracts), attachment: f.port.attachment, scope: f.capture.scope, published: null },
+    steps: batches.map(edits => ({ kind: 'splices', edits })) };
+}
+
+test('native deletion then insertion preserves the deletion proof without exposing the intermediate draft', async () => {
+  const f = await fixture(), before = f.projection.abs;
+  const start = before.indexOf('merge_number(NUM=201)'), end = before.indexOf('\n', start) + 1;
+  assert.ok(start > 0 && end > start);
+  const text = 'merge_number(NUM=250)\n', source = before.slice(0, start) + text + before.slice(end);
+  const batches = [[{ start, end, text: '' }], [{ start, end: start, text }]];
+  const split = await kernel.captureAbsChanges(nativePatch(f, ...batches));
+  const single = await kernel.captureAbsChanges(nativePatch(f, [{ start, end, text }]));
+  assert.notEqual(split.hash, single.hash);
+  const verify = (proof, expected = source) => kernel.verifyWorkspaceChanges(proof.evidence, f.port.attachment, f.scope, expected);
+  const actual = await verify(split);
+  assert.deepEqual(actual.sourceEdits, batches);
+  assert.deepEqual(actual.sourceHashes, new Set([before, source].map(s => 'sha256:' + sha(s))));
+  const original = kernel.parseAbsSyntax(before), edited = kernel.parseAbsSyntax(source);
+  const matched = proof => kernel.matchAbsIdentities(before, source, original, edited, proof.sourceEdits);
+  assert.equal((await matched(actual)).has(edited[1]), false);
+  assert.equal((await matched(await verify(single))).get(edited[1]), original[1]);
+  await assert.rejects(verify(split, before), { code: 'ABS_CANDIDATE_OBJECT_INVALID' });
+  await assert.rejects(verify(split, source + 'changed'), { code: 'ABS_CANDIDATE_OBJECT_INVALID' });
+});
+
+test('native split deletions pair at shortened UTF-16 offsets alongside independent edits', async () => {
+  const f = await fixture(), before = f.projection.abs;
+  const del = (start, end) => ({ start, end, text: '' });
+  const insert = (start, text) => ({ start, end: start, text });
+  const batches = [[del(5, 8), del(15, 17)], [insert(1, '😀'), insert(5, '1'),
+    { start: 8, end: 9, text: 'X' }, insert(12, '2'), del(13, 15)]];
+  const apply = (source, changes) => changes.toReversed().reduce((s, e) => s.slice(0, e.start) + e.text + s.slice(e.end), source);
+  const source = batches.reduce(apply, before);
+  const { evidence } = await kernel.captureAbsChanges(nativePatch(f, ...batches.map(batch => batch.toReversed())));
+  const actual = await kernel.verifyWorkspaceChanges(evidence, f.port.attachment, f.scope, source);
+  assert.deepEqual(actual.sourceEdits, batches);
+});
+
+test('v2 refuses arbitrary two-step history, malformed gaps and overlapping or missing insertions', async () => {
+  const f = await fixture(), del = { start: 4, end: 7, text: '' }, add = { start: 4, end: 4, text: 'a' };
+  const patch = (a, b) => nativePatch(f, a, b);
+  const replace = { kind: 'replace', source: 'private draft' };
+  const valid = patch([del], [add]);
+  for (const invalid of [
+    patch([], [add]), patch([del], []), patch([add], [add]), patch([del], [del]),
+    patch([{ ...del, text: 'private draft' }], [add]), patch([{ ...del, end: 4 }], [add]),
+    patch([{ ...del, start: -1 }], [add]), patch([{ ...del, end: 6.5 }], [add]),
+    patch([{ ...del, end: f.projection.abs.length + 1 }], [add]), patch([del], [{ ...add, text: '' }]),
+    patch([del], [{ ...add, end: 5 }]), patch([del], [{ ...add, start: 5, end: 5 }]),
+    patch([del, del], [add]), patch([del], [add, add]), patch([del, { ...del, start: 6, end: 10 }], [add]),
+    patch([del], [{ start: 1, end: 4, text: 'overlap' }, add]), patch([del], [{ ...add, start: 1, end: 9 }]),
+    patch([del, { ...del, start: 9, end: 11 }], [add]), patch([del], [add, { ...del, start: 9, end: f.projection.abs.length }]),
+    { ...valid, steps: [replace, valid.steps[1]] }, { ...valid, steps: [valid.steps[0], replace] },
+    { ...valid, steps: [{ ...valid.steps[0], source: 'private draft' }, valid.steps[1]] },
+    { ...valid, steps: [...valid.steps, valid.steps[1]] },
+  ]) await assert.rejects(kernel.captureAbsChanges(invalid), { code: 'ABS_REQUEST_INVALID' });
+  await kernel.captureAbsChanges({ ...valid, version: 1, steps: [replace, valid.steps[1]] });
+  await kernel.captureAbsChanges({ ...valid, steps: [replace] });
+});
 
 test('actual projection freezes complete dirty Working C rather than reading the older disk document', async () => {
   const f = await fixture(), changed = f.edit();

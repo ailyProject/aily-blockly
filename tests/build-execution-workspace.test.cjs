@@ -156,6 +156,27 @@ test('shared build uses project caches and captures the live canvas without chan
     assert.equal(fs.readFileSync(historicalSketch, 'utf8'), captured.code);
 });
 
+test('shared cache keeps the original sketch through the next compile and retires it with the execution', async t => {
+    const f = sharedFixture(t);
+    const first = f.prepare('first-source');
+    const sketch = await prepareCompileSource(first);
+    const original = captureBlocklyCompileSource(first, sketch);
+    api.retainSharedBuildSource(first, original);
+    const saved = path.join(path.dirname(first.configFilePath), 'sketch.ino');
+    assert.equal(fs.readFileSync(saved, 'utf8'), first.code);
+    assert.throws(() => api.retainSharedBuildSource(first, { ...original, sha256: '0'.repeat(64) }));
+    complete(first);
+    f.config.code = 'void setup() {}\nvoid loop() { delay(42); }\n';
+    const next = f.prepare('next-source');
+    await prepareCompileSource(next);
+    complete(next);
+    assert.equal(fs.readFileSync(sketch, 'utf8'), next.code);
+    assert.equal(fs.readFileSync(saved, 'utf8'), first.code);
+    assert.equal(api.clearSharedBuildCache(f.root).cleared, true);
+    assert.equal(fs.existsSync(saved), false);
+    assert.equal(api.inspectBuildExecution(f.root, 'first-source').status, 'completed');
+});
+
 test('a later shared preparation retires only its pending original without changing current firmware', t => {
     const f = sharedFixture(t);
     const completed = f.prepare('compiled');
@@ -905,6 +926,31 @@ test('upload verification checks live inputs in a worker and keeps the exact bui
     f.put('node_modules/@aily-project/lib-test/src/library.h', 'changed library');
     assert.equal(await bridge.canReuseBlocklyUpload(f.config), false);
     assert.equal((await bridge.inspectBuildExecutionInWorker(f.root, 'upload-live')).result, undefined);
+});
+
+test('upload verification drains a worker receipt delivered after exit but before IPC close', async t => {
+    const { resolveBuildExecutionInWorker } = require('../electron/build-workspace-publication');
+    const replies = [
+        { ok: true, checkedLiveInputs: true, execution: { buildRequestId: 'verified' } },
+        { ok: false, code: 'BUILD_ARTIFACT_STALE', error: 'changed inputs' },
+        undefined,
+    ];
+    t.mock.method(require('node:child_process'), 'fork', () => {
+        const worker = new (require('node:events').EventEmitter)();
+        const reply = replies.shift();
+        worker.send = () => {
+            worker.emit('exit', 0);
+            setImmediate(() => {
+                if (reply) worker.emit('message', reply);
+                worker.emit('close', 0);
+            });
+        };
+        return worker;
+    });
+    const lookup = () => resolveBuildExecutionInWorker('/project', { code: 'live' });
+    assert.deepEqual(await lookup(), { buildRequestId: 'verified' });
+    await assert.rejects(lookup(), { code: 'BUILD_ARTIFACT_STALE', message: 'changed inputs' });
+    await assert.rejects(lookup(), /before its receipt \(0\)/);
 });
 
 test('upload verification rejects an older worker that accepted the request but ignored live inputs', async t => {

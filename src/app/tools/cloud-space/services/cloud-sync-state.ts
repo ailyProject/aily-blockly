@@ -116,3 +116,52 @@ export function cloudSourceStamp(projectPath: string, category: 'blockly' | 'cod
   }
   return JSON.stringify(files);
 }
+
+/** Legacy servers do not accept an idempotency key. Keep an exclusive, local
+ * intent until we can account for the exact bytes, even after a cold open. */
+export function legacySyncIntent(projectPath: string, identity: string, scope: string) {
+  const files = window['fs'];
+  const directory = window['path'].join(projectPath, '.aily');
+  const file = window['path'].join(directory, 'cloud-upload-intent.json');
+  const check = () => {
+    if (projectCloudIdentity(projectPath) !== identity) throw new Error('同步来源目录已变化');
+    if (files.existsSync(directory) && !files.lstatSync(directory)._isDirectory) throw new Error('云同步记录目录不可用');
+  };
+  const read = () => {
+    check();
+    if (!files.existsSync(file)) return;
+    if (!files.lstatSync(file)._isFile) throw new Error('云同步记录不可用');
+    const intent = JSON.parse(files.readFileSync(file, 'utf8'));
+    if (intent.identity !== identity || intent.scope !== scope || !archiveHash(intent.sha256)
+      || typeof intent.id !== 'string' || typeof intent.cloudId !== 'string' || typeof intent.before !== 'string')
+      throw new Error('请在原工程和账号下核对上次同步结果');
+    return intent as { id: string; cloudId: string; before: string; sha256: string };
+  };
+  return {
+    read,
+    begin(cloudId: string, before: string, sha256: string) {
+      check();
+      if (!files.existsSync(directory)) files.mkdirSync(directory, { recursive: true });
+      check();
+      const intent = { id: crypto.randomUUID(), identity, scope, cloudId, before, sha256 };
+      files.writeFileSync(file, JSON.stringify(intent), { flag: 'wx', mode: 0o600 });
+      return intent;
+    },
+    clear(id: string) {
+      if (read()?.id !== id) throw new Error('同步记录已变化');
+      files.unlinkSync(file);
+    },
+  };
+}
+
+export async function cloudContentDigest(projectPath: string, category: 'blockly' | 'coder'): Promise<string> {
+  const entries: [string, string][] = [];
+  for (const name of listCloudProjectEntries(projectPath, category).sort()) {
+    if (name.endsWith('/')) continue;
+    const path = window['path'].join(projectPath, name);
+    if (!window['fs'].lstatSync(path)._isFile) throw new Error('工程资源已变化，请重新核对');
+    entries.push([name, (await readLocalCloudArchive(path)).sha256]);
+  }
+  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(entries)));
+  return Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('');
+}

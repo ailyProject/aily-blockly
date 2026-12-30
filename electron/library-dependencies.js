@@ -178,8 +178,8 @@ class LibraryDependencies {
   beginEnvironmentAttempt(project, request, control) {
     return this.queue(project, root => this.locked(root, assertCurrent => {
       control?.assertActive();
-      if (request?.historyTracking === 'coder-install' && !isCoderProject(root))
-        throw fault('CODER_PROJECT_REQUIRED', 'A Coder project is required to record library install history.');
+      if (require('./library-environment-journal').isCoderHistoryRequest(request) && !isCoderProject(root))
+        throw fault('CODER_PROJECT_REQUIRED', 'A Coder project is required to record library dependency history.');
       this.environment.begin(root, request ? { ...request, operation: 'library-change' } : { operation: 'library-edit-session' },
         this.states.get(root), assertCurrent, control?.submission);
       return this.environment.beginAttempt(root, this.states.get(root), assertCurrent);
@@ -218,7 +218,13 @@ class LibraryDependencies {
         // npm --no-save commands prune earlier additions and resurrect removals.
         plan.install = names;
         if (request.localSource && effective.ailyLocalLibrarySources) {
-          delete effective.ailyLocalLibrarySources[request.localSource.packageName];
+          const { packageName, source } = request.localSource;
+          const previous = effective.ailyLocalLibrarySources[packageName];
+          const canonical = path.join(root, 'local-libraries', packageName);
+          // A reimport of the existing mirror or its author directory preserves the user's binding.
+          if (previous && path.resolve(source) !== canonical && path.resolve(source) !== path.resolve(previous)) {
+            delete effective.ailyLocalLibrarySources[packageName];
+          }
           if (!Object.keys(effective.ailyLocalLibrarySources).length) delete effective.ailyLocalLibrarySources;
         }
       } else throw new Error('Invalid library operation');

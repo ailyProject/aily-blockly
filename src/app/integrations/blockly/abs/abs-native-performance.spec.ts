@@ -142,6 +142,10 @@ describe('native candidate performance boundaries', () => {
     expect(nativeCandidateBudget(undefined, 1)).toEqual({ perPassMs: 10000, totalMs: 10000 });
     expect(nativeCandidateBudget(undefined, 2)).toEqual({ perPassMs: 10000, totalMs: 20000 });
     expect(nativeCandidateBudget(3000, 2)).toEqual({ perPassMs: 3000, totalMs: 3000 });
+    expect(nativeCandidateBudget(60000, 2, 30000)).toEqual({ perPassMs: 30000, totalMs: 60000 });
+    expect(nativeCandidateBudget(13000, 2, 30000)).toEqual({ perPassMs: 13000, totalMs: 13000 });
+    expect(nativeCandidateBudget(undefined, 2, 45000)).toEqual({ perPassMs: 45000, totalMs: 60000 });
+    for (const value of [0, -1, NaN, Infinity, 60001]) expect(() => nativeCandidateBudget(30000, 2, value)).toThrowError(/Invalid/);
     for (const value of [0, -1, NaN, Infinity, 60001]) expect(() => nativeCandidateBudget(value, 2)).toThrowError(/Invalid/);
   });
   it('measures completed realm phases without counting message delivery delay as phase execution', () => {

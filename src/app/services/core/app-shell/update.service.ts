@@ -1,5 +1,6 @@
 import { Injectable, Optional } from '@angular/core';
 import { BehaviorSubject } from 'rxjs';
+import { AuthService } from '@core/auth/public-api';
 import { ElectronService } from '@core/platform/public-api';
 // import { NzMessageService } from 'ng-zorro-antd/message';
 import { NzModalRef, NzModalService } from 'ng-zorro-antd/modal';
@@ -33,6 +34,8 @@ export type ApplicationUpdateStatus =
   | 'error';
 
 export interface ApplicationUpdateInfo {
+  beta?: boolean;
+  rollback?: boolean;
   version: string;
   [key: string]: unknown;
 }
@@ -70,6 +73,7 @@ export class UpdateService {
   // private updateInfo: any = null;
   private ailyBuilderUpdateDialogOpen = false;
   private installTask: Promise<boolean> | null = null;
+  private betaCheck: symbol | null = null;
   private updateDialogRef: NzModalRef | null = null;
 
   constructor(
@@ -83,6 +87,7 @@ export class UpdateService {
     private message: NzMessageService,
     private translate: TranslateService,
     private childAppSafety: ChildAppSafetyService,
+    private authService: AuthService,
     @Optional() private operationFailures?: OperationFailureNoticeService,
   ) { }
 
@@ -95,6 +100,18 @@ export class UpdateService {
     window['updater'].onUpdateStatus((status) => {
       // console.log('更新状态:', status);
       switch (status.status) {
+        case 'beta-revoked':
+          this.betaCheck = null;
+          if (status.reason) {
+            this.message.info(this.translate.instant(status.reason === 'login' ? 'UPDATE_DIALOG.BETA_LOGIN' : 'UPDATE_DIALOG.BETA_DENIED'));
+          }
+          if (this.activeUpdateInfo.value?.beta && this.updateStatus.value !== 'preparing-install') {
+            this.updateDialogRef?.close();
+            this.activeUpdateInfo.next(null);
+            this.updateStatus.next('');
+          }
+          break;
+
         case 'checking':
           this.updateStatus.next('checking');
           break;
@@ -144,17 +161,28 @@ export class UpdateService {
           this.updateStatus.next('downloading');
           break;
 
-        case 'downloaded':
-          if (status.info?.version) {
+        case 'downloaded': {
+          const automatic = status.beta || status.rollback;
+          if (automatic && (this.updateStatus.value !== 'downloading'
+            || !!this.activeUpdateInfo.value?.rollback !== !!status.rollback
+            || this.activeUpdateInfo.value?.version !== status.info.version)) break;
+
+          if (status.info?.version && !automatic) {
             this.activeUpdateInfo.next(status.info);
           }
           this.updateProgress.next(100);
           this.updateStatus.next('downloaded');
+          if (automatic) void this.prepareAndInstall();
           break;
+        }
       }
     });
-    // 应用启动时检查更新
-    setTimeout(() => {
+
+    setTimeout(async () => {
+      if (this.configService.betaUpdatesEnabled) {
+        const { status } = await this.checkBetaUpdates(false);
+        if (status === 'available' || status === 'busy') return;
+      }
       this.checkForUpdates(false);
     }, 5000);
     setTimeout(() => {
@@ -175,8 +203,75 @@ export class UpdateService {
     this.openUpdateDialog();
   }
 
+  private get updateBusy(): boolean {
+    return !!this.betaCheck || !!this.updateDialogRef
+      || ['checking', 'downloading', 'downloaded', 'preparing-install'].includes(this.updateStatus.value);
+  }
+
+  async checkBetaUpdates(fromSettings: boolean): Promise<{ status: string; version?: string }> {
+    if (this.updateBusy) return { status: 'busy' };
+
+    const check = Symbol();
+    this.betaCheck = check;
+    try {
+      if (this.authService.getAuthInitializationState() === 'checking') {
+        await this.authService.initializeAuth('identity');
+      }
+
+      if (this.betaCheck !== check) return { status: 'disabled' };
+      const result = await window['updater'].checkForBetaUpdates();
+      if (!this.configService.betaUpdatesEnabled || result.status === 'disabled') return { status: 'disabled' };
+
+      if (result.status === 'available') {
+        if (this.betaCheck !== check) return { status: 'disabled' };
+        const info = { version: result.version, beta: true };
+        this.activeUpdateInfo.next(info);
+        this.updateStatus.next('available');
+        if (!fromSettings) this.openUpdateDialog();
+      } else if (this.activeUpdateInfo.value?.beta) {
+        this.activeUpdateInfo.next(null);
+        this.updateStatus.next('');
+      }
+      return result;
+    } catch {
+      return { status: 'error' };
+    } finally {
+      if (this.betaCheck === check) this.betaCheck = null;
+    }
+  }
+
+  startBetaUpdate(version: string): string {
+    if (this.updateBusy) return 'busy';
+
+    const info = this.activeUpdateInfo.value;
+    if (!this.configService.betaUpdatesEnabled || !info?.beta || info.version !== version) return 'disabled';
+
+    this.downloadUpdate();
+    this.openUpdateDialog();
+    return 'started';
+  }
+
+  async rollbackToStable(): Promise<string> {
+    if (this.updateBusy) return 'busy';
+
+    this.updateStatus.next('checking');
+    try {
+      const result = await window['updater'].checkStableRollback();
+      if (result.status !== 'available') return result.status;
+
+      this.activeUpdateInfo.next({ version: result.version, rollback: true });
+      this.downloadUpdate();
+      this.openUpdateDialog();
+      return 'started';
+    } catch {
+      return 'error';
+    } finally {
+      if (this.updateStatus.value === 'checking') this.updateStatus.next('');
+    }
+  }
+
   checkForUpdates(manual: boolean = false) {
-    if (this.electronService.isElectron) {
+    if (this.electronService.isElectron && !this.updateBusy) {
       window['updater'].checkForUpdates();
       this.checkPackageUpdates(manual);
     }
@@ -186,7 +281,8 @@ export class UpdateService {
     this.updateProgress.next(0);
     this.downloadSourceStatus.next(null);
     this.updateStatus.next('downloading');
-    window['updater'].downloadUpdate();
+    const info = this.activeUpdateInfo.value;
+    window['updater'].downloadUpdate(info?.beta ? info.version : undefined, info?.rollback ? info.version : undefined);
   }
 
   cancelDownload() {
@@ -195,11 +291,12 @@ export class UpdateService {
     }
     this.updateProgress.next(0);
     this.downloadSourceStatus.next(null);
+    if (this.activeUpdateInfo.value?.rollback) this.activeUpdateInfo.next(null);
     this.updateStatus.next(this.activeUpdateInfo.value ? 'available' : '');
   }
 
   quitAndInstall() {
-    window['updater'].quitAndInstall();
+    return window['updater'].quitAndInstall();
   }
 
   registerInstallPreparationHook(id: string, hook: ApplicationUpdatePreparationHook): () => void {
@@ -225,7 +322,8 @@ export class UpdateService {
     const activeChildAppIds = this.childAppSafety.collectActiveChildAppIds(
       this.uiService.openWindowPathList,
     );
-    if (activeChildAppIds.length > 0) {
+    // The rollback confirmation already warns about interrupting child apps.
+    if (activeChildAppIds.length > 0 && !this.activeUpdateInfo.value?.rollback) {
       const confirmed = await this.childAppSafety.confirmInterruption(
         'application-update',
         activeChildAppIds,
@@ -236,8 +334,15 @@ export class UpdateService {
     }
 
     this.updateStatus.next('preparing-install');
+    const rollback = this.activeUpdateInfo.value?.rollback;
+    let preparingSubapps = rollback;
 
     try {
+      if (rollback) {
+        await window['updater'].prepareStableSubapps();
+        preparingSubapps = false;
+      }
+
       const embeddedPreparation = await this.childHostRegistry.prepareAllForApplicationUpdate();
       if (!embeddedPreparation.ok) {
         throw new Error(this.firstPreparationError(embeddedPreparation.results));
@@ -255,14 +360,17 @@ export class UpdateService {
       }
 
       await this.configService.save();
-      this.quitAndInstall();
+      preparingSubapps = rollback;
+      await this.quitAndInstall();
       return true;
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       console.error('[Updater] Install preparation failed:', error);
       this.updateStatus.next('downloaded');
       this.message.error(
-        this.translate.instant('UPDATE_DIALOG.PREPARATION_FAILED', { detail }),
+        this.translate.instant(preparingSubapps ? 'UPDATE_DIALOG.ROLLBACK_APPS_FAILED' : 'UPDATE_DIALOG.PREPARATION_FAILED', {
+          detail, product: this.configService.productLabel,
+        }),
         { nzDuration: 6000 },
       );
       return false;
@@ -426,6 +534,8 @@ export class UpdateService {
       nzContent: UpdateDialogComponent,
       nzData: {
         mode: mode,
+        beta: info.beta,
+        rollback: info.rollback,
         progress: 0,
         version: info.version,
         currentVersion: this.currentVersion,

@@ -11,6 +11,15 @@ export class BoardAuthPromptService {
     private readonly translate: TranslateService,
   ) {}
 
+  async requireForBuild(boardPackage: unknown, current: () => boolean): Promise<void> {
+    if ((boardPackage as { auth?: boolean })?.auth !== true) return;
+    await this.promptIfRequired(boardPackage, current);
+    if (!current() || !this.auth.isLoggedIn) {
+      throw Object.assign(new Error('此开发板需要登录后才能编译或上传。请登录后重试。'),
+        { code: 'BOARD_AUTH_REQUIRED', buildOutcome: 'not-started' });
+    }
+  }
+
   async promptIfRequired(boardPackage: unknown, canPrompt: () => boolean): Promise<void> {
     if (!boardPackage || typeof boardPackage !== 'object'
       || (boardPackage as Record<string, unknown>)['auth'] !== true) return;

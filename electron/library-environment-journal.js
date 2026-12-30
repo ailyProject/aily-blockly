@@ -878,8 +878,8 @@ class LibraryEnvironmentJournal {
     if (!fs.existsSync(path.join(folder, 'result.json'))) return { ...identity, status: 'unknown', requestId, current: false, candidateApplied: false };
     const result = readEnvironmentResult(folder, record, fs.existsSync(path.join(folder, 'restoration.json')) ? 'restoration.json' : 'result.json');
     const actual = inputs(root), expected = result.after ?? record.before;
-    const coderInstall = record.request.operation === 'library-change' && record.request.historyTracking === 'coder-install';
-    const exact = coderInstall || record.request.operation === 'coder-history';
+    const coderChange = record.request.operation === 'library-change' && isCoderHistoryRequest(record.request);
+    const exact = coderChange || record.request.operation === 'coder-history';
     const localSourceRecovery = hasHistoryLocalSources(record.request) && (forRollback || result.status === 'restored');
     const packageInput = localSourceRecovery ? localSourceRecoveryPackage : relevantPackage;
     let current = Object.values(dependencyInputs).every(name => {
@@ -898,11 +898,20 @@ class LibraryEnvironmentJournal {
         ? { mutation: { action: record.request.action, packages: (record.request.packages ?? []).map(spec => {
           const separator = spec.indexOf('@', 1); return separator < 0 ? spec : spec.slice(0, separator);
         }) } } : {}),
+      // Report only trees whose absence was checked against this exact operation.
+      // Include transitive removals, never expose the archived bytes or host paths.
+      ...(record.request.operation === 'library-change' && record.request.action === 'remove' && result.status === 'completed'
+        ? { removedModules: (result.trees ?? []).filter(value => !value.exists
+          && /^node_modules\/@aily-project\/lib-[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value.relative)).map(value => value.relative) } : {}),
       ...(record.request.localSource ? { ownedPaths: (result.trees ?? []).filter(value => value.relative === `local-libraries/${record.request.localSource.packageName}`)
         .map(value => ({ path: value.relative, exists: value.exists, ...(value.exists ? { hash: value.hash } : {}) })) } : {}),
-      ...(coderInstall && result.status === 'completed' ? { beforeHashes: inputHashes(record.before) } : {}),
+      ...(coderChange && result.status === 'completed' ? { beforeHashes: inputHashes(record.before) } : {}),
       hashes: inputHashes(exact ? expected : actual) };
   }
 }
 
-module.exports = { LibraryEnvironmentJournal, librarySubmission, logicalRoot, tree };
+function isCoderHistoryRequest(request) {
+  return request?.historyTracking === 'coder-install' || request?.historyTracking === 'coder-remove';
+}
+
+module.exports = { isCoderHistoryRequest, LibraryEnvironmentJournal, librarySubmission, logicalRoot, tree };

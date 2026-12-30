@@ -8,10 +8,13 @@ export type NativeCandidateProgress = (phase: NativeCandidatePhase, pass?: 'befo
 
 /** One bounded execution per fresh realm. A caller-supplied deadline still
  * bounds the complete evaluation; it is never multiplied by the pass count. */
-export function nativeCandidateBudget(timeoutMs: number | undefined, passes: 1 | 2) {
-  const perPassMs = timeoutMs ?? 10000;
-  if (!Number.isFinite(perPassMs) || perPassMs <= 0 || perPassMs > 60000) throw new Error('Invalid native candidate timeout.');
-  return { perPassMs, totalMs: timeoutMs ?? perPassMs * passes };
+export function nativeCandidateBudget(timeoutMs: number | undefined, passes: 1 | 2, perPassTimeoutMs?: number) {
+  const limit = perPassTimeoutMs ?? timeoutMs ?? 10000;
+  const totalMs = timeoutMs ?? Math.min(limit * passes, 60000);
+  for (const value of [limit, totalMs]) {
+    if (!Number.isFinite(value) || value <= 0 || value > 60000) throw new Error('Invalid native candidate timeout.');
+  }
+  return { perPassMs: Math.min(limit, totalMs), totalMs };
 }
 
 export function nativeCandidateTimeout(phase: NativeCandidatePhase, timeoutMs: number, nativeTiming?: AbsNativeTiming): AbsSyncError {

@@ -2807,7 +2807,7 @@ export class NpmService {
   }
 
   async getAllInstalledLibraries(path: string): Promise<any[]> {
-    return this.blocklyLibraryPackageService.scanInstalledLibraries(path);
+    return this.blocklyLibraryPackageService.scanInstalledLibraries(path, this.prjService.hasCachedLibraryChanges(path));
   }
 }
 

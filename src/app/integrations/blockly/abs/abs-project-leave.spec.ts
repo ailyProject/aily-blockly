@@ -144,6 +144,7 @@ describe('domain save completion and project ownership', () => {
 describe('shared save-as menu', () => {
   for (const mode of ['blockly', 'coder']) it(`guards concurrent selection and reports failures for ${mode}`, async () => {
     const view: any = Object.create(HeaderComponent.prototype);
+    view.configService = { isCoderProduct: () => mode === 'coder' };
     let select: (path: string) => void;
     view.selectSaveAsFolder = jasmine.createSpy('folder').and.callFake(() => new Promise<string>(resolve => { select = resolve; }));
     view.projectService = projectFixture({ getSaveAsBlockMessage: () => undefined, getProjectMode: () => mode,
@@ -161,6 +162,7 @@ describe('shared save-as menu', () => {
   });
   it('does not use an old destination choice for a reopened project at the same path', async () => {
     const view: any = Object.create(HeaderComponent.prototype);
+    view.configService = { isCoderProduct: () => true };
     let select!: (path: string) => void;
     view.selectSaveAsFolder = () => new Promise<string>(resolve => { select = resolve; });
     view.projectService = projectFixture({ getSaveAsBlockMessage: () => undefined, saveAs: jasmine.createSpy('saveAs') });

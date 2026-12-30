@@ -26,7 +26,7 @@ describe('Blockly compile and upload handoff', () => {
   function uploadFixture() {
     const events: string[] = [];
     const prepared = { revision: 1, code: 'compiled code', artifacts: [], projectMacros: [] };
-    const project: any = { beginBuildBackendOperation: () => ({ local: false, release() {} }), isCloudBuild: () => false, captureCurrentProjectGuard: () => () => true,
+    const project: any = { beginBuildBackendOperation: () => ({ local: false, release() {} }), isCloudBuild: () => false, requireBoardBuildAccess: async () => {}, captureCurrentProjectGuard: () => () => true,
       currentProjectPath: '/project', getBoardModule: async () => '@aily-project/board-test',
       getProjectDependencySession: (projectPath: string) => ({ projectPath, projectSessionId: 'build-upload-opening' }),
       isAilyCodeProject: () => false, getBoardJson: async () => ({}), getBuildPath: async () => '/project/.build' };
@@ -34,7 +34,7 @@ describe('Blockly compile and upload handoff', () => {
       // Stop at the device boundary; these tests never flash hardware.
       startUpload: () => { events.push('upload'); return false; }, finishUpload() {} };
     const builder: any = Object.create(_BuilderService.prototype);
-    Object.assign(builder, { projectService: project, passed: true, lastCode: prepared.code, currentProjectPath: '/project',
+    Object.assign(builder, { electronService: { pathJoin: (...parts: string[]) => parts.join('/') }, projectService: project, passed: true, lastCode: prepared.code, currentProjectPath: '/project',
       preprocessRunGeneration: 0, workflowService: workflow,
       configService: { getCompileBackend: () => 'local', getCompileSettingsKey: () => 'local' },
       blocklyService: { workspace: {}, getActivePageId: () => 'page', isWorkspaceEditBlocked: () => false,
@@ -49,7 +49,7 @@ describe('Blockly compile and upload handoff', () => {
       serialService: { currentPort: 'TEST-NO-DEVICE', currentPortInfo: { type: 'serial' } }, workflowService: workflow,
       translate: { instant: (text: string) => text }, noticeService: { update() {} }, message: { warning() {} },
       cmdService: { kill() {} }, hostBuilderService: { build: jasmine.createSpy('coderBuild').and.resolveTo({}) } });
-    window['fs'] = { existsSync: () => true };
+    window['fs'] = { existsSync: () => true, readFileSync: () => '{}' };
     const compiledCode = prepared.code;
     window['builder'] = { canReuseBlocklyUpload: jasmine.createSpy('reuse').and.callFake(config => config.code === compiledCode),
       publishArduinoGeneratedCode: jasmine.createSpy('publish').and.throwError('Upload checks must not publish files') };
@@ -450,7 +450,7 @@ describe('Blockly compile and upload handoff', () => {
     const ensureReady = jasmine.createSpy('ensureReady').and.resolveTo(undefined);
     const bridge = Object.assign(Object.create(BlocklyLiveOperationBridgeService.prototype), {
       projectService: { currentProjectPath: '/project', isCloudBuild: () => false,
-        getProjectMode: () => 'blockly', captureCurrentProjectGuard: () => () => true, ensureBlocklyLibraryRuntimeReady: ensureReady },
+        getProjectMode: () => 'blockly', getPreferredCompileBackend: () => 'local', requireBoardBuildAccess: async () => {}, captureCurrentProjectGuard: () => () => true, ensureBlocklyLibraryRuntimeReady: ensureReady },
       configService: { getCompileSettingsKey: () => 'settings' },
       blocklyEditor: { hasUnsavedBuildChanges: jasmine.createSpy('hasUnsavedBuildChanges').and.resolveTo(false),
         getProjectRevisionSnapshot: jasmine.createSpy('getProjectRevisionSnapshot').and.resolveTo({ changed: true }) },
@@ -459,6 +459,68 @@ describe('Blockly compile and upload handoff', () => {
     });
     return { bridge, selectSerialPort, upload, inspect, ensureReady };
   }
+
+  function queuedUploadBridge() {
+    const fixture = preparedUploadBridge([{ name: 'COM99', type: 'serial' }]);
+    window['path'] = { join: (...segments: string[]) => segments.join('/') };
+    window['fs'].readFileSync = () => JSON.stringify({ version: 1, projectPath: '/project', success: true, buildRequestId: 'original' });
+    return fixture;
+  }
+
+  it('admits one independent request after the first and checks the saved program again', fakeAsync(() => {
+    const f = queuedUploadBridge();
+    let release!: (value: any) => void;
+    f.upload.and.returnValues(new Promise(resolve => release = resolve), Promise.resolve({ state: 'done' }));
+    let second: any, excess: any;
+    f.bridge.executeProjectUpload({ reuseExistingFirmware: true });
+    tick();
+    f.bridge.executeProjectUpload({ reuseExistingFirmware: true }).then(value => second = value);
+    f.bridge.executeProjectUpload({ reuseExistingFirmware: true }).then(value => excess = value);
+    tick();
+    expect(excess).toEqual(jasmine.objectContaining({ code: 'PROJECT_UPLOAD_BUSY', uploadStarted: false }));
+    expect(f.upload).toHaveBeenCalledTimes(1);
+    expect(f.selectSerialPort).toHaveBeenCalledTimes(1);
+    release({ state: 'done' });
+    tick();
+    expect(second.ok).toBeTrue();
+    expect(f.upload).toHaveBeenCalledTimes(2);
+    expect(f.bridge.blocklyEditor.hasUnsavedBuildChanges).toHaveBeenCalledTimes(2);
+  }));
+
+  for (const reason of ['abort', 'timeout', 'replaced', 'device', 'build', 'unknown']) {
+    it('never dispatches a waiting upload after ' + reason, fakeAsync(() => {
+      const f = queuedUploadBridge();
+      let release!: (value: any) => void, fail!: (value: any) => void;
+      f.upload.and.returnValue(new Promise((resolve, reject) => { release = resolve; fail = reject; }));
+      const controller = new AbortController();
+      let second: any;
+      f.bridge.executeProjectUpload({ reuseExistingFirmware: true });
+      tick();
+      f.bridge.executeProjectUpload({ reuseExistingFirmware: true }, controller.signal).then(value => second = value);
+      tick();
+      if (reason === 'abort') controller.abort();
+      if (reason === 'timeout') tick(120001);
+      if (reason === 'build') window['fs'].readFileSync = () => JSON.stringify({
+        version: 1, projectPath: '/project', success: true, buildRequestId: 'replacement',
+      });
+      if (reason === 'device') f.bridge.serialService.getSerialPorts = async () => [{ name: 'COM1', type: 'serial' }];
+      if (reason === 'replaced') f.bridge.projectService.currentProjectPath = '/other';
+      if (reason === 'unknown') fail({ uploadStarted: true, uploadOutcome: 'unknown' });
+      else release({ state: 'done' });
+      tick();
+      expect(second).toEqual(jasmine.objectContaining({ ok: false, uploadStarted: false, uploadOutcome: 'not-started' }));
+      expect(f.upload).toHaveBeenCalledTimes(1);
+      expect(f.selectSerialPort).toHaveBeenCalledTimes(1);
+    }));
+  }
+
+  it('exposes the Coder upload and selected device to the original receipt', async () => {
+    const f = preparedUploadBridge([]);
+    const result = { state: 'done', selectedPort: { name: 'COM99', serialNumber: 'A' } };
+    f.bridge.coderRuntime = { upload: async () => result };
+    expect(await f.bridge.executeCoderProjectOperation('/coder', 'project_upload', {}))
+      .toEqual(jasmine.objectContaining({ ok: true, uploadResult: result, selectedPort: result.selectedPort }));
+  });
 
   it('cancels a pending prepared firmware inspection before admitting the runtime or serial port', fakeAsync(() => {
     const f = preparedUploadBridge([{ name: 'COM99', type: 'serial' }]);
@@ -814,7 +876,7 @@ describe('Blockly compile and upload handoff', () => {
       revision: 1, sourceWorkspace: { documentText: '{}', revision: 1, runtimeRevision: 1, pageId: 'main' } };
     Object.assign(service, {
       metrics: { record: jasmine.createSpy('record') },
-      passed: true, projectService: { captureCurrentProjectGuard: () => () => true, beginBuildBackendOperation: () => ({ release() {} }), currentProjectPath: '/project', currentPackageData: {},
+      passed: true, projectService: { requireBoardBuildAccess: async () => {}, captureCurrentProjectGuard: () => () => true, beginBuildBackendOperation: () => ({ release() {} }), currentProjectPath: '/project', currentPackageData: {},
         getBuildPath: async () => '/project/.build', getBoardModule: async () => '@aily-project/board-test',
         getRuntimeBoardModule: () => '@aily-project/board-test', getBoardJson: async () => ({ name: 'board' }),
         currentBoardConfig: { name: 'board' },
@@ -1613,6 +1675,12 @@ describe('Blockly compile and upload handoff', () => {
       commands[1].next({ type: 'close', code: 0 }); commands[1].complete();
     }
     const completed = await result;
+    if (ending === 'local' || ending === 'cloud') {
+      expect(completed.buildProvenance).toEqual(jasmine.objectContaining({
+        version: 1, buildRequestId: completed.buildLog.requestId, backend: ending,
+        backendSwitch: { from: ending === 'local' ? 'cloud' : 'local', to: ending },
+      }));
+    }
     expect(completed.state).toBe(ending === 'cancel' ? 'warn' : ['unsupported', 'outage'].includes(ending) ? 'error' : 'done');
     expect(f.service.metrics.record.calls.allArgs()).toEqual(['cancel', 'unsupported', 'outage'].includes(ending)
       ? [['compile_attempted']] : [['compile_attempted'], ['build_succeeded']]);

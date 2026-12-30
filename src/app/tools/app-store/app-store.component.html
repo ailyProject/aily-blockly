@@ -191,7 +191,7 @@
                                         [disabled]="isCheckingSubapp(app) || isSubappUpdatePreparing(app)" (click)="runSubappMenuAction(app)">
                                         @if (!app.subapp?.updatePolicy && app.subapp?.updateAvailable) {
                                         <i class="fa-light fa-cloud-arrow-down"></i>
-                                        <span>{{ 'APP_STORE.UPDATE' | translate }}</span>
+                                        <span>{{ 'APP_STORE.UPDATE' | translate }} v{{ app.subapp.availableVersion }}</span>
                                         } @else if (isSubappRestartRequired(app)) {
                                         <i class="fa-light fa-arrow-rotate-right"></i>
                                         <span>{{ (requiresClientRestart(app)

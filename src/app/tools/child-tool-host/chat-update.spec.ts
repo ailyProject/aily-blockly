@@ -181,6 +181,51 @@ describe('automatic Chat update', () => {
     stop();
   }));
 
+  it('reselects Coder Chat on idle opt-in and revocation without promoting a preview to the shared install', fakeAsync(() => {
+    const f = fixture();
+    const originalApi = (window as any).electronAPI;
+    const beta = '0.1.10-beta.1';
+    Object.assign(f.item, { betaAllowed: true, availableVersion: beta });
+    f.item.updateStatus.targetVersion = beta;
+    Object.assign(f.config, { catalogId: id });
+    f.processes.configService = { isCoderProduct: () => true };
+    // Run the Coder acquisition path: only the native process and IPC are simulated.
+    delete f.processes.startSession;
+    (window as any).childToolSession.onStateChanged = () => () => {};
+    const prepareLaunch = jasmine.createSpy().and.callFake(async () => ({
+      token: 'reservation', config: { ...f.config, version: f.item.availableVersion },
+    }));
+    const finishLaunch = jasmine.createSpy().and.resolveTo();
+    (window as any).electronAPI = { subapps: { prepareLaunch, finishLaunch } };
+    f.processes.startServer = async (config, session) => {
+      f.row.streamId = 'stream-' + config.version;
+      f.row.hostInfo = { ...f.old, runtimeConfig: config };
+      Object.assign(session, { running: true, streamId: f.row.streamId, hostInfo: f.row.hostInfo });
+      return session.hostInfo;
+    };
+    const stop = f.watch();
+    try {
+      f.report('running');
+      tick(1500);
+      expect(f.restart).not.toHaveBeenCalled();
+      f.report();
+      tick(5000);
+      expect(f.processes.getRuntimeSnapshot(id).version).toBe(beta);
+      expect(f.item.installedVersion).toBe('0.1.9');
+      expect(prepareLaunch).toHaveBeenCalledOnceWith({ id, deferPreparedUpdate: false });
+      Object.assign(f.item, { betaAllowed: false, availableVersion: f.item.installedVersion });
+      f.item.updateStatus.state = 'current';
+      f.state$.next(f.manager.state);
+      tick(1500);
+      expect(f.processes.getRuntimeSnapshot(id).version).toBe(f.item.installedVersion);
+      expect(f.restart).toHaveBeenCalledTimes(2);
+      expect(finishLaunch).toHaveBeenCalledTimes(2);
+    } finally {
+      stop();
+      (window as any).electronAPI = originalApi;
+    }
+  }));
+
   it('verifies the Blockly update before dispatch and checks idle again when verification finishes', fakeAsync(() => {
     const f = fixture();
     const originalElectronApi = (window as any).electronAPI;

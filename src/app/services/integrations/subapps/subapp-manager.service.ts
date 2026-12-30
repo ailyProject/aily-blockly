@@ -34,6 +34,7 @@ export interface SubappUpdatePolicy {
 }
 
 export interface SubappCatalogItem {
+  betaAllowed?: boolean;
   id: string;
   toolId: string;
   only: string;

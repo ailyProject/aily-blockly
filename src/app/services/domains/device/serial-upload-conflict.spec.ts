@@ -1,3 +1,4 @@
+import { SerialUploadRetry } from './upload-dispatch';
 import { isSerialPortOpenBusy } from './serial-upload-conflict';
 
 describe('serial upload port conflict', () => {
@@ -29,5 +30,33 @@ describe('serial upload port conflict', () => {
     expect(isSerialPortOpenBusy('avrdude: can\'t open device /dev/cu.usbmodem1: Resource busy',
       '/dev/cu.usbmodem1')).toBeTrue();
     expect(isSerialPortOpenBusy('Programming flash: device busy', 'COM4')).toBeFalse();
+  });
+});
+
+describe('serial upload retry ownership', () => {
+  it('binds a single retry to the original device, build inputs and project activation', () => {
+    const original = { fs: window['fs'], path: window['path'] };
+    const retry = new SerialUploadRetry();
+    const device = { name: 'COM7', serialNumber: 'original' };
+    let current = true;
+    const build = { version: 1, projectPath: '/p', success: true, buildRequestId: 'build', buildInput: { inputDigest: 'first' } };
+    try {
+      window['path'] = { join: (...segments: string[]) => segments.join('/') };
+      window['fs'] = { readFileSync: () => JSON.stringify(build) };
+      const offered = retry.issue('/p', () => current, device);
+      expect(offered.uploadRetryId).toBeTruthy();
+      const check = retry.take('/p', offered, () => device)!;
+      expect(check).not.toThrow();
+      expect(() => retry.take('/p', offered, () => device)).toThrow();
+      build.buildInput.inputDigest = 'second';
+      expect(check).toThrow();
+      const next = retry.issue('/p', () => current, device);
+      const verify = retry.take('/p', next, () => device)!;
+      device.serialNumber = 'replacement';
+      expect(verify).toThrow();
+      device.serialNumber = 'original';
+      current = false;
+      expect(verify).toThrow();
+    } finally { Object.assign(window, original); }
   });
 });

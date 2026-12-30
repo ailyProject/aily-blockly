@@ -1,5 +1,6 @@
 import { fakeAsync, flushMicrotasks, TestBed, tick } from '@angular/core/testing';
 import { TranslateService } from '@ngx-translate/core';
+import { ProbeRsService } from '@domain/build/public-api';
 import { Subject } from 'rxjs';
 import { _UploaderService } from './uploader.service';
 
@@ -23,11 +24,12 @@ describe('Uploader command lifecycle during project close', () => {
     output = new Subject();
     TestBed.configureTestingModule({ providers: [
       { provide: TranslateService, useValue: { instant: (key: string) => key } },
+      { provide: ProbeRsService, useValue: { isProbeAvailable: jasmine.createSpy('probe').and.resolveTo(true) } },
     ] });
     service = TestBed.runInInjectionContext(() => Reflect.construct(_UploaderService, []));
     service.projectService = {
       beginBuildBackendOperation: () => ({ local: false, release() {} }),
-      isCloudBuild: () => false, captureCurrentProjectGuard: () => () => true,
+      isCloudBuild: () => false, requireBoardBuildAccess: async () => {}, captureCurrentProjectGuard: () => () => true,
       currentProjectPath: '/project', isProjectTransitionInProgress: () => false,
       getProjectDependencySession: (projectPath: string) => ({ projectPath, projectSessionId: 'upload-opening' }),
       isAilyCodeProject: () => false, getBuildPath: async () => '/project/build',
@@ -115,6 +117,77 @@ describe('Uploader command lifecycle during project close', () => {
         .map(args => args[0].progress).filter(value => value !== undefined).pop(),
     };
   }
+
+  for (const code of [2, null]) {
+    it('retains an unknown result when the process stops after writing with code ' + code, fakeAsync(() => {
+      const f = startProgressUpload();
+      f.emit('Writing at 0x0005446e... (18 %)', 'Hash of data verified.');
+      output.next({ type: 'close', code, signal: code == null ? 'SIGKILL' : undefined, streamId: 'local-upload' });
+      output.complete();
+      flushMicrotasks();
+      expect(f.outcome.rejected).toBeTrue();
+      expect(f.outcome.result).toEqual(jasmine.objectContaining({
+        code: 'PROJECT_UPLOAD_RESULT_UNCONFIRMED', uploadStarted: true, uploadOutcome: 'unknown',
+      }));
+      expect(service.activeUpload).toBeUndefined();
+    }));
+  }
+
+  it('does not log into a replacement project or report validation as a failed compile', async () => {
+    delete service.appendUploadLog;
+    let attached = true;
+    service.projectService.captureCurrentProjectGuard = () => () => attached;
+    service.projectService.isAilyCodeProject = () => true;
+    service.hostBuilderService = { canReuseBuildForUpload: async () => { attached = false; throw new Error('directory changed'); } };
+    window['builder'] = { canReuseCoderUpload: () => true };
+    window['fs'].appendFileSync = jasmine.createSpy('append');
+    await expectAsync(service.upload()).toBeRejectedWith(jasmine.objectContaining({
+      code: 'PROJECT_UPLOAD_CONTEXT_CHANGED', uploadStarted: false, uploadOutcome: 'not-started',
+    }));
+    expect(window['fs'].appendFileSync).not.toHaveBeenCalled();
+    expect(service.noticeService.update.calls.mostRecent().args[0].text).toContain('SOURCE_STALE.project');
+    expect(service.cmdService.spawn).not.toHaveBeenCalled();
+    expect(service.activeUpload).toBeUndefined();
+  });
+
+  it('refuses a confirmed serial retry when the current program needs a new build', async () => {
+    service._builderService.canReuseBuildForUpload = async () => false;
+    service._builderService.build = jasmine.createSpy('newBuild');
+    await expectAsync(service.upload(undefined, undefined, { assertCurrent() {}, retry: true }))
+      .toBeRejectedWith(jasmine.objectContaining({
+        code: 'SERIAL_RETRY_FIRMWARE_CHANGED', uploadStarted: false, uploadOutcome: 'not-started',
+      }));
+    expect(service._builderService.build).not.toHaveBeenCalled();
+    expect(service.cmdService.spawn).not.toHaveBeenCalled();
+  });
+
+  it('checks the serial number again immediately before dispatching a retry', async () => {
+    service.serialService.currentPortInfo.serialNumber = 'original';
+    service.serialService.getSerialPorts = async () => [{ type: 'serial', name: 'COM1', serialNumber: 'replacement' }];
+    await expectAsync(service.upload(undefined, undefined, { assertCurrent() {}, retry: true }))
+      .toBeRejectedWith(jasmine.objectContaining({
+        code: 'SERIAL_RETRY_DEVICE_CHANGED', uploadStarted: false, uploadOutcome: 'not-started',
+      }));
+    expect(service.cmdService.spawn).not.toHaveBeenCalled();
+  });
+
+  it('preserves a known pre-write failure for an explicitly authorized retry', fakeAsync(() => {
+    const f = startProgressUpload();
+    f.emit('Could not connect to device.');
+    output.next({ type: 'close', code: 2, streamId: 'local-upload' });
+    output.complete();
+    flushMicrotasks();
+    expect(f.outcome.result).toEqual(jasmine.objectContaining({ uploadStarted: true, uploadOutcome: 'failed' }));
+  }));
+
+  it('reports an abnormal tool exit reported by the wrapper even without progress output', fakeAsync(() => {
+    const f = startProgressUpload();
+    f.emit('[UPLOAD_TOOL_INTERRUPTED] tool stopped');
+    output.next({ type: 'close', code: 1, streamId: 'local-upload' });
+    output.complete();
+    flushMicrotasks();
+    expect(f.outcome.result).toEqual(jasmine.objectContaining({ uploadStarted: true, uploadOutcome: 'unknown' }));
+  }));
 
   it('reports a boot identity failure before the managed upload starts', fakeAsync(() => {
     const f = startProgressUpload();
@@ -364,7 +437,67 @@ describe('Uploader command lifecycle during project close', () => {
     expect(service.workflowService.finishUpload).toHaveBeenCalledWith(false, jasmine.any(String));
   }));
 
+  it('stops before spawning the Coder upload command when the probe disappears during build', async () => {
+    service.projectService.isAilyCodeProject = () => true;
+    service.projectService.getBoardJson = async () => ({ name: 'board', linkUploadParam: 'probe-rs download' });
+    service.serialService = { currentPort: 'DAP', currentPortInfo: {
+      type: 'debugger', name: 'DAP', probeVidPid: '1234:5678', probeSerial: 'original',
+    } };
+    service.hostBuilderService = { build: async () => {
+      service.probeRs.isProbeAvailable.and.resolveTo(false);
+      return { state: 'done' };
+    } };
+    await expectAsync(service.upload()).toBeRejectedWith(jasmine.objectContaining({
+      code: 'UPLOAD_PROBE_UNAVAILABLE', uploadStarted: false, uploadOutcome: 'not-started',
+    }));
+    expect(service.probeRs.isProbeAvailable).toHaveBeenCalledOnceWith('1234:5678', 'original');
+    expect(service.cmdService.spawn).not.toHaveBeenCalled();
+    expect(service.uploadInProgress).toBeFalse();
+  });
+
   for (const editor of ['Blockly', 'Coder']) {
+    const probe = { type: 'debugger', name: 'CMSIS-DAP', probeVidPid: '1234:5678', probeSerial: 'probe-02' };
+    for (const type of ['serial', 'debugger']) {
+      it(`${editor} passes the selected ${type} device and its board command to the upload script`, fakeAsync(() => {
+        service.projectService.isAilyCodeProject = () => editor === 'Coder';
+        service.projectService.getBoardJson = async () => ({
+          name: 'board', uploadParam: '[--use_1200bps_touch,--wait_for_upload_port] serial-flash',
+          linkUploadParam: 'probe-rs download',
+        });
+        window['builder'] = { canReuseCoderUpload: async () => true };
+        service.hostBuilderService = { canReuseBuildForUpload: async () => true };
+        const debuggerUpload = type === 'debugger';
+        if (debuggerUpload) service.serialService = { currentPort: probe.name, currentPortInfo: probe };
+        const writeConfig = spyOn(window['fs'], 'writeFileSync');
+        const { outcome } = startProgressUpload();
+        output.complete();
+        flushMicrotasks();
+
+        expect(outcome.result?.state).toBe('done');
+        expect(service.cmdService.spawn).toHaveBeenCalledTimes(1);
+        const [configPath, raw] = writeConfig.calls.mostRecent().args;
+        expect(service.probeRs.isProbeAvailable).toHaveBeenCalledTimes(editor === 'Coder' && debuggerUpload ? 1 : 0);
+        expect(service.cmdService.spawn.calls.mostRecent().args[1]).toEqual(['/child/scripts/upload.js', configPath]);
+        expect(JSON.parse(raw as string)).toEqual(jasmine.objectContaining({
+          portType: type, serialPort: debuggerUpload ? probe.name : 'COM1',
+          probeVidPid: debuggerUpload ? probe.probeVidPid : '', probeSerial: debuggerUpload ? probe.probeSerial : '',
+          uploadParam: debuggerUpload ? 'probe-rs download' : 'serial-flash',
+          use_1200bps_touch: !debuggerUpload, wait_for_upload: !debuggerUpload,
+        }));
+      }));
+    }
+
+    it(`${editor} rejects a probe without a board probe command instead of falling back to serial`, async () => {
+      service.projectService.isAilyCodeProject = () => editor === 'Coder';
+      service.serialService = { currentPort: probe.name, currentPortInfo: probe };
+      const writeConfig = spyOn(window['fs'], 'writeFileSync');
+      await expectAsync(service.upload()).toBeRejectedWith(jasmine.objectContaining({
+        text: 'BLOCKLY_EDITOR.UPLOAD.MISSING_DEBUGGER_UPLOAD_PARAM', uploadStarted: false, uploadOutcome: 'not-started',
+      }));
+      expect(writeConfig).not.toHaveBeenCalled();
+      expect(service.cmdService.spawn).not.toHaveBeenCalled();
+    });
+
     for (const [lastBuild, selected, valid] of [
       ['local', 'cloud', true],
       ['cloud', 'local', true],

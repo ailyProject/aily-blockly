@@ -3103,7 +3103,11 @@ export class CodeEditorFrameComponent implements OnInit, OnDestroy, AfterViewIni
 
         return;
       }
-
+      // Individual file writes (including auto-save) may bypass the host's save-all command.
+      if (msg.op === 'nativeFsWriteBinary' || msg.op === 'nativeFsMkdir'
+        || msg.op === 'nativeFsDelete' || msg.op === 'nativeFsRename') {
+        this.projectService.assertActiveProjectDirectory(this.projectPath);
+      }
       switch (msg.op) {
         case 'nativeSearchCapabilities': {
           const searchApi = this.getCoderNativeSearchApi();

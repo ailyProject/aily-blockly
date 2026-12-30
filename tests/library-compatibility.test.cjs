@@ -93,7 +93,13 @@ function componentFixture(board = s31, answer = 'cancel') {
   const service = new LibManagerService();
   const operations = [], prompts = [];
   Object.assign(component, {
-    libManagerService: service, projectService: { currentBoardConfig: board, currentPackageData: {}, currentProjectPath: '/project' },
+    libManagerService: service, projectService: {
+      currentBoardConfig: board, currentPackageData: {}, currentProjectPath: '/project',
+      captureCurrentProjectGuard() {
+        const path = this.currentProjectPath;
+        return () => this.currentProjectPath === path;
+      },
+    },
     libraries: signal([]), resetListScroll() {},
     isLibraryOperationPending: () => false,
     enqueueLibraryOperation: (type, item) => operations.push({ type, item }),
@@ -151,6 +157,15 @@ test('ordinary libraries stay visible while incompatible installation requires a
   await component.installLib(item);
   assert.equal(prompts.length, 1);
   assert.equal(operations.length, 1);
+});
+
+test('confirmation from the previous project cannot enqueue an installation in another project', async () => {
+  const { component, operations, prompts } = componentFixture(s31, 'continue');
+  const pending = component.installLib(library({ spec: false, compatibility: { core: ['arduino:avr'] } }));
+  component.projectService.currentProjectPath = '/other';
+  await pending;
+  assert.equal(prompts.length, 1);
+  assert.deepEqual(operations, []);
 });
 
 test('installation keeps exact Linux types and unconstrained-package behavior', async () => {

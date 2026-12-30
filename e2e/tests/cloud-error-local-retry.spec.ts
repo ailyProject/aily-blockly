@@ -37,12 +37,11 @@ for (const mode of ['blockly', 'coder'] as const) test(`${mode}: click after clo
   for (const name of Object.keys(manifest.dependencies)) await copyPackage(name);
   await writeFile(path.join(project, 'package.json'), JSON.stringify(manifest, null, 2));
   const launch = await launchAilyElectron({ environment: { AILY_BUILD_PRODUCT: mode,
+    ...(mode === 'coder' ? { AILY_E2E_CODER_STORE_SEED: path.join(toolchain!, 'npm-global/app/store/subapp-aily-coder-editor') } : {}),
     AILY_E2E_TOOLCHAIN_SEED: toolchain!, AILY_E2E_TOOLCHAIN_PROJECT: project }, config: {
     selectedLanguage: 'zh_cn', blocklyOnboardingCompleted: true, compile: { backend: 'cloud' }, devmode: { enabled: true, autoSave: false },
   } });
   try {
-    if (mode === 'coder') await cp(path.join(toolchain!, 'npm-global/app/store/subapp-aily-coder-editor'),
-      path.join(launch.userDataDir, 'npm-global/app/store/subapp-aily-coder-editor'), { recursive: true, verbatimSymlinks: true });
     const win = await getMainWindow(launch.app);
     await win.addLocatorHandler(win.locator('app-login .login-close'), button => button.click());
     await expect.poll(() => win.evaluate(() => (window as any).ng.getComponent(document.querySelector('app-main-window'))
@@ -61,9 +60,23 @@ for (const mode of ['blockly', 'coder'] as const) test(`${mode}: click after clo
       const w = window as any, header = w.ng.getComponent(document.querySelector('app-header'));
       // Platform/account eligibility is independent of this retry contract.
       header.configService.getCompileBackend = () => header.configService.data.compile.backend;
-      w.__retryEvidence = { boardLookups: 0 };
+      w.__retryEvidence = { boardLookups: 0, attempts: [], calls: [] };
+      const projectService = header.projectService;
+      const service = header.configService.isCoderProduct()
+        ? projectService.getCoderProjectContext(projectService.currentProjectPath) : projectService;
+      const resolve = service.resolveCompileBackend;
+      service.resolveCompileBackend = function(session: any, refresh = false) {
+        const callers = new Error().stack?.split('\n').slice(2, 9)
+          .map(line => line.trim().split(' (')[0]).filter(line => /^at [\w$.<>]+$/.test(line));
+        const frame = new Error().stack?.match(/(?:chunk-[\w-]+|main)\.js:\d+:\d+/g)?.[1];
+        w.__retryEvidence.attempts.push({ at: Date.now(), project: this.currentProjectPath, refresh, callers, frame,
+          status: this.getProjectDependencyStatus(this.currentProjectPath),
+          isCloud: this.isCloudBuild(this.currentProjectPath), sessionId: session?.id });
+        return resolve.call(this, session, refresh);
+      };
       w.cloudBuild = { ...w.cloudBuild, boardSupport: async (request: any) => {
         w.__retryEvidence.boardLookups++;
+        w.__retryEvidence.calls.push({ at: Date.now(), boardModule: request.boardModule, boardVersion: request.boardVersion });
         return { boardModule: request.boardModule, boardVersion: request.boardVersion,
           supported: false, available: false, reason: 'not_supported' };
       } };
@@ -76,19 +89,24 @@ for (const mode of ['blockly', 'coder'] as const) test(`${mode}: click after clo
     await expect(retry).toBeVisible();
     await expect(win.locator('app-notification .text')).toContainText('云');
     await win.screenshot({ path: info.outputPath(`${mode}-cloud-error.png`) });
-    const prior = JSON.parse(await readFile(path.join(project, 'package.json'), 'utf8'));
-    expect(prior.buildInfo?.lastBuildStatus).not.toBe('success');
+    const readResult = () => readFile(path.join(project, '.log/compile/latest-result.json'), 'utf8')
+      .then(text => JSON.parse(text), error => { if (error.code !== 'ENOENT') throw error; });
+    const prior = await readResult();
+    expect(prior?.success).not.toBe(true);
     // Leave the error idle to detect unwanted fallback without clicking.
     await new Promise(resolve => setTimeout(resolve, 1200));
-    expect(JSON.parse(await readFile(path.join(project, 'package.json'), 'utf8')).buildInfo?.lastBuildStatus).not.toBe('success');
+    expect((await readResult())?.success).not.toBe(true);
     const started = Date.now();
     console.log(`${mode}: click local switch`);
     await retry.click();
     await expect.poll(async () => {
       const notice = await win.locator('app-notification').innerText();
       if (await win.locator('app-notification .error').count()) throw new Error(`Local retry failed: ${notice}`);
-      const pkg = JSON.parse(await readFile(path.join(project, 'package.json'), 'utf8'));
-      return pkg.buildInfo?.lastBuildStatus === 'success' && Date.parse(pkg.buildInfo.lastBuildTime) >= started;
+      const result = await readResult();
+      return result?.success === true && result.state === 'done' && result.source === 'manual'
+        && result.projectPath === project && result.finishedAt >= started && result.buildRequestId
+        && result.buildRequestId !== prior?.buildRequestId && result.buildLog?.complete === true
+        && result.buildLog.requestId === result.buildRequestId && result.buildLog.project === project;
     }, { timeout: 180_000 }).toBe(true);
     await expect(win.locator('app-notification .done')).toBeVisible();
     await win.screenshot({ path: info.outputPath(`${mode}-local-success.png`) });
@@ -104,7 +122,7 @@ for (const mode of ['blockly', 'coder'] as const) test(`${mode}: click after clo
       const h = (window as any).ng.getComponent(document.querySelector('app-header'));
       return h.builderService.coderExecution.getState(h.projectService.currentProjectPath).build;
     })).toBe('done');
-    expect(after.evidence.boardLookups).toBe(1);
+    await writeFile(info.outputPath('support-calls.json'), JSON.stringify({ started, ...after.evidence }, null, 2));
     const firmware: any[] = [];
     async function collect(dir: string) {
       for (const name of await readdir(dir)) {
@@ -118,18 +136,27 @@ for (const mode of ['blockly', 'coder'] as const) test(`${mode}: click after clo
     await collect(project);
     expect(firmware.some(file => file.bytes > 0 && file.modified >= started)).toBe(true);
     const built = JSON.parse(await readFile(path.join(project, 'package.json'), 'utf8'));
-    const latestResult = JSON.parse(await readFile(path.join(project, '.log/compile/latest-result.json'), 'utf8'));
+    const latestResult = await readResult();
+    if (mode === 'blockly') {
+      expect(latestResult.checkpoint.startedAt).toBeGreaterThanOrEqual(started);
+      expect(latestResult.buildInput).toMatchObject({
+        executionId: expect.any(String), inputDigest: expect.stringMatching(/^[a-f0-9]{64}$/i),
+        buildRequestId: latestResult.buildRequestId,
+      });
+    }
     expect(latestResult.success).toBe(true); expect(latestResult.source).toBe('manual');
     expect(latestResult.finishedAt).toBeGreaterThanOrEqual(started);
     // A normal new click must use cloud again; it must not inherit the retry lease.
     console.log(`${mode}: click compile`);
     await compile.click();
     await expect(retry).toBeVisible();
-    expect(await win.evaluate(() => (window as any).__retryEvidence.boardLookups)).toBe(2);
+    const nextClick = await win.evaluate(() => (window as any).__retryEvidence);
     const evidence = JSON.stringify({ mode, pid: launch.app.process().pid,
-      cloudFailure: 'controlled board-support response', started, buildInfo: built.buildInfo, latestResult, before, after, firmware }, null, 2);
+      cloudFailure: 'controlled board-support response', started, buildInfo: built.buildInfo, latestResult, before, after, nextClick, firmware }, null, 2);
     await writeFile(info.outputPath('evidence.json'), evidence);
     await info.attach('local-retry-evidence', { path: info.outputPath('evidence.json'), contentType: 'application/json' });
+    expect(after.evidence.boardLookups).toBe(1);
+    expect(nextClick.boardLookups).toBe(2);
   } finally {
     await launch.close();
     await rm(root, { recursive: true, force: true });

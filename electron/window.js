@@ -2996,7 +2996,16 @@ function registerWindowHandlers(mainWindow, options = {}) {
         });
     });
 
+    function isSettingsWindowSender(sender) {
+        const win = settingsWarmWindow;
+        if (!win || win.isDestroyed() || win.webContents.isDestroyed()
+            || sender !== win.webContents || sender.isDestroyed()) return false;
+        return isAppSettingsWindowUrl(sender.getURL(), resolveSubWindowRouteUrl('settings'));
+    }
+
     ipcMain.handle("window-send", (event, data) => {
+        if (data?.data?.action === 'start-beta-update' && !isSettingsWindowSender(event.sender)) return 'disabled';
+
         const senderWindow = BrowserWindow.fromWebContents(event.sender);
 
         if (data.to == 'main') {
@@ -3099,17 +3108,7 @@ function registerWindowHandlers(mainWindow, options = {}) {
 
     scheduleReplenishSubWindowPool(loadSubWindowBasePage);
 
-    return {
-        isSettingsWindowSender(sender) {
-            // 只有当前设置窗口本人且仍停留在设置路由，才能读取云部署信息和检测连接。
-            const win = settingsWarmWindow;
-
-            if (!win || win.isDestroyed() || win.webContents.isDestroyed()
-                || sender !== win.webContents || sender.isDestroyed()) return false;
-
-            return isAppSettingsWindowUrl(sender.getURL(), resolveSubWindowRouteUrl('settings'));
-        },
-    };
+    return { isSettingsWindowSender };
 }
 
 module.exports = {

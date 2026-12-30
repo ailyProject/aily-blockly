@@ -3,20 +3,21 @@ import { CodeEditorProProjectService } from './code-editor-pro-project.service';
 describe('CodeEditorProProjectService host paths', () => {
   const projectPath = '/Users/Dev/Documents/Coder-Project';
   let service: CodeEditorProProjectService, handlers: Map<string, (action?: any) => any>, project: any, bridge: any;
-  let buildInfo: { updateCodeHash: jasmine.Spy }, failures: { report: jasmine.Spy };
+  let buildInfo: { updateCodeHash: jasmine.Spy }, failures: { report: jasmine.Spy; captureProjectResolution: jasmine.Spy };
 
   beforeEach(() => {
     handlers = new Map();
     const actions = { listen: (name: string, handler: (action?: any) => any) => handlers.set(name, handler), unlisten: () => undefined };
     project = {
       currentProjectPath: projectPath,
+      assertActiveProjectDirectory: jasmine.createSpy('assertDirectory'),
       hasUnsavedLibraryChanges: jasmine.createSpy('libraryStatus').and.resolveTo(false),
       saveLibraryChanges: jasmine.createSpy('librarySave').and.resolveTo(),
       isAilyCodeProject: jasmine.createSpy('isAilyCodeProject').and.returnValue(true),
       captureCurrentProjectGuard: () => () => project.currentProjectPath === projectPath,
     };
     buildInfo = { updateCodeHash: jasmine.createSpy('updateCodeHash').and.resolveTo() };
-    failures = { report: jasmine.createSpy('report') };
+    failures = { report: jasmine.createSpy('report'), captureProjectResolution: jasmine.createSpy('capture') };
     service = new CodeEditorProProjectService(actions as any, project, buildInfo as any, failures as any);
     service.init();
     bridge = { saveAll: jasmine.createSpy('saveAll').and.resolveTo({ ok: true }), hasUnsavedChanges: jasmine.createSpy('dirty').and.resolveTo(false) };
@@ -26,6 +27,18 @@ describe('CodeEditorProProjectService host paths', () => {
   it('checks unsaved libraries with the registered path spelling', async () => {
     expect(await handlers.get('project-check-unsaved')!()).toEqual({ hasUnsavedChanges: false });
     expect(project.hasUnsavedLibraryChanges).toHaveBeenCalledOnceWith(projectPath);
+  });
+
+  it('checks the opening identity even when the tab is inactive and the replacement predates save-all', async () => {
+    project.currentProjectPath = '/another';
+    project.assertActiveProjectDirectory.and.throwError('folder replaced');
+    await expectAsync(service.saveAllOpenProjects()).toBeRejectedWithError('folder replaced');
+    expect(project.assertActiveProjectDirectory).toHaveBeenCalledOnceWith(projectPath);
+    expect(bridge.saveAll).not.toHaveBeenCalled();
+    expect(project.saveLibraryChanges).not.toHaveBeenCalled();
+    project.assertActiveProjectDirectory.and.stub();
+    await service.saveAllOpenProjects();
+    expect(bridge.saveAll).toHaveBeenCalledTimes(1);
   });
 
   it('saves every open project with the registered path spelling', async () => {
@@ -38,6 +51,25 @@ describe('CodeEditorProProjectService host paths', () => {
   it('matches a differently cased request but publishes with the registered path', async () => {
     await service.saveAll(projectPath.toLowerCase() + '/');
     expect(project.saveLibraryChanges).toHaveBeenCalledOnceWith(projectPath);
+  });
+
+  it('resolves the same directory warning after a complete shortcut save, never after a partial save', async () => {
+    project.assertActiveProjectDirectory.and.throwError(Object.assign(new Error('moved'), { code: 'PROJECT_VIEW_ATTACHMENT_CHANGED' }));
+    await expectAsync(service.saveAll()).toBeRejectedWithError('moved');
+    expect(failures.report).toHaveBeenCalledWith(jasmine.objectContaining({
+      stage: 'project-attachment', projectPath, target: undefined,
+    }));
+    expect(bridge.saveAll).not.toHaveBeenCalled();
+    const resolve = jasmine.createSpy('resolve');
+    failures.captureProjectResolution.and.returnValue(resolve);
+    project.assertActiveProjectDirectory.and.stub();
+    buildInfo.updateCodeHash.and.rejectWith(new Error('hash failed'));
+    await expectAsync(service.saveAll()).toBeRejectedWithError('hash failed');
+    expect(resolve).not.toHaveBeenCalled();
+    buildInfo.updateCodeHash.and.resolveTo();
+    await service.saveAll();
+    expect(failures.captureProjectResolution).toHaveBeenCalledWith('project_save', 'project-attachment', projectPath);
+    expect(resolve).toHaveBeenCalledTimes(1);
   });
 
   it('reports unconfirmed editor writes with their native save stage and skips later writes', async () => {
@@ -69,7 +101,7 @@ describe('CodeEditorProProjectService host paths', () => {
 
   it('rejects dirty Coder History buffers before reserving a new project', async () => {
     const previousPath = window['path'];
-    window['path'] = { relative: (from: string, to: string) => to.slice(from.length + 1) };
+    window['path'] = { relative: (from: string, to: string) => to.slice(from.length + 1), isAbsolute: value => value.startsWith('/') };
     bridge.captureCopy = jasmine.createSpy('capture');
     bridge.checkCopy = jasmine.createSpy('check').and.resolveTo();
     try {

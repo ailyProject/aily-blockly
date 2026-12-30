@@ -20,10 +20,10 @@ import { MetricsService } from '@core/metrics/public-api';
 import { CompileValidationService } from './compile-validation.service';
 import { CoderBuildInfoService } from './coder-build-info.service';
 import { persistBuildResult } from './build-result-snapshot';
-import { capturedBuildInput, type BuildInput } from './build-input';
+import { capturedBuildInput, type BuildInput, type BuildProvenance } from './build-input';
 import { createProjectBuildLog, type ProjectBuildLog, type ProjectBuildLogReference } from './project-build-log';
 import { buildCancelledResult } from './build-cancellation';
-import { writeBuildRequest, buildSourceStale, captureBuildRequestGuard } from '../../../utils/build-request.utils';
+import { writeBuildRequest, buildSourceStale, captureBuildRequestGuard, captureUploadInputGuard } from '../../../utils/build-request.utils';
 import { captureBuildSource } from '../../../utils/build-publication.utils';
 import { createSimulatorSceneGpioBuildMetadata } from '../../../integrations/simulator/simulator-scene-gpio-build-metadata';
 import type { CloudBoardProfile } from '../../../utils/cloud-build-settings.utils';
@@ -67,7 +67,7 @@ export interface DiskCompileOptions {
 
 interface DiskCompileResult {
   success: boolean;
-  result: BuildActionState & { fullStdErr?: string; buildLog?: ProjectBuildLogReference; buildOutcome?: string; buildInput?: BuildInput; code?: string;
+  result: BuildActionState & { fullStdErr?: string; buildLog?: ProjectBuildLogReference; buildOutcome?: string; buildInput?: BuildInput; buildProvenance?: BuildProvenance; code?: string;
     details?: { dependencyFailure?: PlatformDependencyFailure } };
 }
 
@@ -88,7 +88,9 @@ interface OneShotCommandResult {
 /** 保存本次 Coder 构建的后端及固定配置身份；用户修改设置后拒绝发布旧结果。 */
 interface DiskCompileContext {
   cloud: boolean;
-
+  executedBackend?: BuildProvenance['backend'];
+  previousBackend?: BuildProvenance['backend'];
+  sourceSha256?: string;
   assertCloudFailureSource?: () => Promise<void>;
   retryLocally?: () => void;
 
@@ -477,9 +479,16 @@ export class CompileService {
     });
 
     const buildInput = capturedBuildInput(this.activeExecutionConfig?.execution, execution.buildLog.requestId);
-
+    const buildProvenance: BuildProvenance | undefined = context.executedBackend
+      && execution.result.buildOutcome !== 'not-started'
+      ? { version: 1, buildRequestId: execution.buildLog.requestId, backend: context.executedBackend,
+        ...(context.previousBackend && context.previousBackend !== context.executedBackend
+          ? { backendSwitch: { from: context.previousBackend, to: context.executedBackend } } : {}),
+        ...(context.sourceSha256 ? { sourceSha256: context.sourceSha256 } : {}) }
+      : undefined;
     return { ...execution, ...(buildInput ? { buildInput } : {}),
-      result: { ...execution.result, buildLog: execution.buildLog, ...(buildInput ? { buildInput } : {}) } };
+      result: { ...execution.result, buildLog: execution.buildLog, ...(buildInput ? { buildInput } : {}),
+        ...(buildProvenance ? { buildProvenance } : {}) } };
     } finally { if (this.activeBuildLog === capture) this.activeBuildLog = undefined; }
   }
 
@@ -624,6 +633,10 @@ export class CompileService {
         return { success: false, result: { state: 'error', text } };
       }
 
+      if (!options.preprocessOnly) {
+        await this.projectService.requireBoardBuildAccess(root, () => root === this.projectService.currentProjectPath, boardModule);
+        assertManifest(); assertCloudContext();
+      }
       const boardName = boardModule.replace('@aily-project/board-', '').replace('@aily-project/coder-', '');
       const action = options.preprocessOnly ? 'analysis' : 'compile';
       let cloudProfile: CloudBoardProfile | undefined;
@@ -702,7 +715,8 @@ export class CompileService {
       });
 
       const sourceCapture = captureBuildSource(buildConfig);
-
+      const sourceHash = (sourceCapture as { sourceSha256?: unknown } | undefined)?.sourceSha256;
+      if (typeof sourceHash === 'string' && /^[a-f0-9]{64}$/.test(sourceHash)) context.sourceSha256 = sourceHash;
       assertManifest();
       assertCloudContext();
 
@@ -731,13 +745,15 @@ export class CompileService {
               assertCloudContext(); assertManifest();
 
               if (this.cancelled) throw new Error('Build cancelled before launch.');
-
+              context.executedBackend = 'cloud';
               result = await this.runCloudCompile(root, { ...buildConfig, sourceCapture }, context.settings!,
                 cloudProfile!, action, boardName, context.settingsKey);
             } catch (error) {
               if (error?.code !== CLOUD_BUILD_LOCAL_REQUESTED) throw error;
 
               assertCloudContext(); assertManifest();
+              context.previousBackend = context.executedBackend;
+              context.executedBackend = undefined;
               await this.switchCloudCompileToLocal(root, context);
               assertCloudContext(); assertManifest();
 
@@ -877,7 +893,7 @@ export class CompileService {
             setTimeout: 0,
             stop: () => this.cancel(),
           });
-
+          context.executedBackend = 'local';
           const cmp = await this.runOneShotCommand({ scriptPath: compileScriptPath, configFilePath, ...projectScope,
             ...(options.recordProjectDelivery === true ? { buildDeliveryRequest: configFilePath } : {}) }, (line) => {
             if (this.consumeBuildProgressLine(line.line, boardName, progressState)) {
@@ -949,7 +965,8 @@ export class CompileService {
           if (this.cancelled) throw new Error('Build cancelled.');
 
           context.backendOperation!.useCloud();
-
+          context.previousBackend = context.executedBackend;
+          context.executedBackend = undefined;
           context.cloud = true;
           context.cloud = await this.npmService.prepareCloudCompileBackend(root, () => this.cancelled);
 
@@ -1073,6 +1090,19 @@ export class CompileService {
     };
   }
 
+  private async captureReusableCoderInputs(root: string, board: string) {
+    const checkBuffer = this.application.captureCoderBuildBuffer?.(root);
+    const assertBoard = captureUploadInputGuard(root, board, (...parts) => this.electronService.pathJoin(...parts));
+    const digest = await this.coderBuildInfo.calculateCodeHash(root);
+    return async () => {
+      if (checkBuffer && !await checkBuffer()) return false;
+      if (digest !== await this.coderBuildInfo.calculateCodeHash(root)) return false;
+      if (checkBuffer && !await checkBuffer()) return false;
+      assertBoard();
+      return true;
+    };
+  }
+
   async canReuseLocalCoderBuildForUpload(root: string, isCancelled: () => boolean): Promise<boolean> {
     const verify = window['builder']?.canReuseCoderUpload;
     const projectCurrent = this.projectService.captureCurrentProjectGuard();
@@ -1087,10 +1117,10 @@ export class CompileService {
       const boardModule = await this.resolveBoardModule(root);
 
       if (!boardModule || !isCurrent()) return false;
-
+      const stillMatches = await this.captureReusableCoderInputs(root, boardModule);
+      if (!isCurrent()) return false;
       const reusable = await verify({ currentProjectPath: root, boardModule, appDataPath: window['path'].getAppDataPath() });
-
-      return reusable === true && isCurrent();
+      return reusable === true && isCurrent() && await stillMatches() && isCurrent();
     } catch { return false; }
   }
 
@@ -1118,7 +1148,8 @@ export class CompileService {
       const boardModule = await this.resolveBoardModule(root);
 
       if (!boardModule || !isCurrent()) return false;
-
+      const stillMatches = await this.captureReusableCoderInputs(root, boardModule);
+      if (!isCurrent()) return false;
       const source = this.readCompileSource(root, manifestPath, true);
 
       if (source.success === false) return false;
@@ -1130,8 +1161,7 @@ export class CompileService {
       const reusable = await window['cloudBuild'].reusable({ config: { ...config, sourceCapture }, forUpload: true });
 
       assertManifest();
-
-      return reusable === true && isCurrent();
+      return reusable === true && isCurrent() && await stillMatches() && isCurrent();
     } catch { return false; }
   }
 

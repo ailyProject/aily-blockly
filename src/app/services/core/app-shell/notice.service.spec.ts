@@ -169,6 +169,20 @@ describe('通知日志关联', () => {
     expect(logs.list.length).toBe(2);
   });
 
+  it('dismisses only the matching original project failure after a successful save retry', () => {
+    const service = new OperationFailureNoticeService(notices, logs, new NgZone({ enableLongStackTrace: false }));
+    const save = { operation: 'project_save', stage: 'project-attachment', error: 'moved' };
+    service.report({ ...save, projectPath: '/b', title: 'Other tab' });
+    service.report({ ...save, projectPath: '/a', title: 'First error' });
+    const earlier = service.captureProjectResolution(save.operation, save.stage, '/a');
+    service.report({ ...save, projectPath: '/a', title: 'New error' });
+    earlier?.();
+    expect(notices.data?.title).toBe('New error');
+    service.captureProjectResolution(save.operation, save.stage, '/a')?.();
+    expect(notices.data?.title).toBe('Other tab');
+    expect(logs.list.length).toBe(3);
+  });
+
   it('does not resurrect a resolved failure behind a busy owner', () => {
     const progress = { state: 'doing', title: 'Other task' };
     notices.updateOwned('busy', progress);

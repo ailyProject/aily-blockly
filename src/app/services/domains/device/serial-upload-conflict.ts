@@ -1,7 +1,7 @@
 import type { PortItem } from './serial.service';
 
 const deviceIdentityFields = ['type', 'serialNumber', 'vendorId', 'productId', 'pnpId'] as const;
-export type SerialUploadDevice = Pick<PortItem, 'name' | typeof deviceIdentityFields[number]>;
+export type SerialUploadDevice = Pick<PortItem, 'name' | typeof deviceIdentityFields[number]> & { uploadRetryId?: string };
 
 export interface SerialPortConflict {
   port: string;

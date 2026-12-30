@@ -55,3 +55,18 @@ export async function writeBuildRequest(projectPath: string, config: unknown, fi
 
   return filename;
 }
+
+/** The worker validates the entire dependency tree. Recheck the decision's
+ * inputs at delivery too, including edits made while the IPC was in flight. */
+export function captureUploadInputGuard(root: string, board: string, join: (...parts: string[]) => string): () => void {
+  const fs = window['fs'];
+  return captureBuildRequestGuard(() => {
+    const lock = join(root, 'package-lock.json');
+    return [
+      buildManifestForGuard(fs.readFileSync(join(root, 'package.json'), 'utf8')),
+      fs.existsSync(lock) ? fs.readFileSync(lock, 'utf8') : null,
+      ...['package.json', 'board.json'].map(file =>
+        fs.readFileSync(join(root, 'node_modules', board, file), 'utf8')),
+    ];
+  });
+}

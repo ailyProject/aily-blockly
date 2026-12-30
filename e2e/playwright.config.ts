@@ -22,9 +22,9 @@ export default defineConfig({
   // Electron 实例串行启动，避免相互干扰。
   fullyParallel: false,
   workers: 1,
-  forbidOnly: !!process.env.CI,
-  retries: process.env.CI ? 1 : 0,
-  reporter: process.env.CI
+  forbidOnly: !!process.env['CI'],
+  retries: process.env['CI'] ? 1 : 0,
+  reporter: process.env['CI']
     ? [['list'], ['html', { open: 'never', outputFolder: './playwright-report' }]]
     : [['list'], ['html', { open: 'never', outputFolder: './playwright-report' }]],
   use: {

@@ -347,7 +347,7 @@ describe('CloudSpace project packaging and sync mode isolation', () => {
     files.set(`${root}/assets/project-data/resource`, 'asset');
     expect(await component.packageProject(root)).toBe(`${root}/project.7z`);
     expect(flush).toHaveBeenCalledTimes(1);
-    expect(validate).toHaveBeenCalledOnceWith([{ blocks: {} }, { resource: 1 }]);
+    expect(validate).toHaveBeenCalledOnceWith([{ blocks: {} }]);
     expect(new Set(packedEntries)).toEqual(new Set([
       'assets/project-data/resource', 'sketch/libraries/Local/Local.h', 'sketch/src/main.cpp',
     ]));
@@ -393,14 +393,20 @@ describe('CloudSpace project packaging and sync mode isolation', () => {
     expect(archiveCommand).not.toHaveBeenCalled();
   });
 
-  it('still refuses malformed Blockly ABI and ABS documents', async () => {
+  it('refuses malformed saved Blockly ABI before packaging', async () => {
     useBlockly();
     files.set(`${root}/project.abi`, 'invalid JSON');
     expect(await component.packageProject(root)).toBeUndefined();
-    files.set(`${root}/project.abi`, '{}');
-    files.set(`${root}/project.abs`, 'field: "@json:unterminated');
-    expect(await component.packageProject(root)).toBeUndefined();
     expect(archiveCommand).not.toHaveBeenCalled();
+  });
+
+  it('excludes a malformed local ABS draft without invalidating a valid saved ABI', async () => {
+    useBlockly();
+    files.set(`${root}/project.abs`, 'field: "@json:unterminated');
+    expect(await component.packageProject(root)).toBe(`${root}/project.7z`);
+    expect(validate).toHaveBeenCalledOnceWith([{ blocks: {} }]);
+    expect(packedEntries).not.toContain('project.abs');
+    expect(files.get(`${root}/project.abs`)).toBe('field: "@json:unterminated');
   });
 
   it('strips local library paths only from the archived manifest', async () => {
@@ -425,7 +431,7 @@ describe('CloudSpace project packaging and sync mode isolation', () => {
     expect(component.cloudService.observeSyncRequest).not.toHaveBeenCalled();
     expect(component.cloudService.syncProject).toHaveBeenCalledOnceWith({
       pid: 'existing-id', projectData: { name: 'demo', type: 'coder', entry: 'src/main.cpp', cloudId: 'existing-id' },
-      archive: jasmine.stringMatching(/^\/tmp\/aily-cloud-legacy-[a-f0-9-]+\/project\.7z$/), category: 'coder',
+      archive: jasmine.stringMatching(/^\/tmp\/aily-cloud-legacy-[a-f0-9-]+\/project\.7z$/), archiveContents: jasmine.any(ArrayBuffer), category: 'coder',
     });
     expect(JSON.parse(files.get(`${root}/package.json`)!).cloudId).toBe('legacy-cloud-id');
     expect(component.message.success).toHaveBeenCalledWith('同步成功');
@@ -441,7 +447,7 @@ describe('CloudSpace project packaging and sync mode isolation', () => {
     expect(component.cloudService.observeSyncRequest).not.toHaveBeenCalled();
     expect(component.cloudService.syncProject).toHaveBeenCalledOnceWith({
       pid: undefined, projectData: { name: 'demo' },
-      archive: jasmine.stringMatching(/^\/tmp\/aily-cloud-legacy-[a-f0-9-]+\/project\.7z$/), category: 'blockly',
+      archive: jasmine.stringMatching(/^\/tmp\/aily-cloud-legacy-[a-f0-9-]+\/project\.7z$/), archiveContents: jasmine.any(ArrayBuffer), category: 'blockly',
     });
     expect(JSON.parse(files.get(`${root}/package.json`)!).cloudId).toBe(42);
     expect(files.has(`${root}/.aily/cloud-sync-state.json`)).toBeFalse();
@@ -469,7 +475,7 @@ describe('CloudSpace project packaging and sync mode isolation', () => {
     expect(window['fs'].readFileSync).not.toHaveBeenCalledWith(statePath, 'utf8');
     expect(component.cloudService.observeSyncRequest).not.toHaveBeenCalled();
     expect(component.cloudService.syncProject).toHaveBeenCalledOnceWith({
-      pid: undefined, projectData: { name: 'demo' }, archive: jasmine.stringMatching(/^\/tmp\/aily-cloud-legacy-[a-f0-9-]+\/project\.7z$/),
+      pid: undefined, projectData: { name: 'demo' }, archiveContents: jasmine.any(ArrayBuffer), archive: jasmine.stringMatching(/^\/tmp\/aily-cloud-legacy-[a-f0-9-]+\/project\.7z$/),
       category: 'blockly',
     });
     const uploadedArchive = component.cloudService.syncProject.calls.mostRecent().args[0].archive;
@@ -515,6 +521,33 @@ describe('CloudSpace project packaging and sync mode isolation', () => {
     expect(component.isSyncing).toBeFalse();
   });
 
+  it('retains an unconfirmed create and never repeats a POST on retry', async () => {
+    component.cloudSyncReceiptsEnabled.and.callThrough();
+    useBlockly();
+    files.set(`${root}/package.json`, '{"name":"demo"}');
+    component.modal = { confirm: jasmine.createSpy('confirm') };
+    component.cloudService.syncProject.and.returnValue(throwError(() => ({ status: 0 })));
+    await component.syncToCloud();
+    const receipt = files.get(`${root}/.aily/cloud-upload-intent.json`);
+    expect(receipt).toBeDefined();
+    await component.syncToCloud();
+    expect(component.cloudService.syncProject).toHaveBeenCalledTimes(1);
+    expect(component.modal.confirm).toHaveBeenCalledTimes(1);
+    expect(files.get(`${root}/.aily/cloud-upload-intent.json`)).toBe(receipt);
+  });
+
+  it('reports unsubmitted changes made in the editor after packaging', async () => {
+    component.cloudSyncReceiptsEnabled.and.callThrough();
+    component.projectService.hasUnsavedChanges = async () => true;
+    component.cloudService.syncProject.and.returnValue(of({ status: 200, data: { id: 2057 } }));
+    useBlockly();
+    files.set(`${root}/package.json`, '{"name":"demo","cloudId":2057}');
+    await component.syncToCloud();
+    expect(component.message.warning).toHaveBeenCalledWith(jasmine.stringMatching(/尚未同步/));
+    expect(component.message.success).not.toHaveBeenCalled();
+    expect(files.has(`${root}/.aily/cloud-upload-intent.json`)).toBeFalse();
+  });
+
   it('syncs an existing Blockly cloud project without a local cloud baseline', async () => {
     component.cloudSyncReceiptsEnabled.and.callThrough();
     component.cloudService.syncProject.and.returnValue(of({ status: 200, data: { id: 2057 } }));
@@ -523,7 +556,7 @@ describe('CloudSpace project packaging and sync mode isolation', () => {
     await component.syncToCloud();
     expect(component.projectService.save).toHaveBeenCalledOnceWith(root);
     expect(component.cloudService.syncProject).toHaveBeenCalledOnceWith({
-      pid: 2057, projectData: { name: 'demo', cloudId: 2057 },
+      pid: 2057, projectData: { name: 'demo', cloudId: 2057 }, archiveContents: jasmine.any(ArrayBuffer),
       archive: jasmine.stringMatching(/^\/tmp\/aily-cloud-legacy-[a-f0-9-]+\/project\.7z$/), category: 'blockly',
     });
     expect(window['fs'].readFileSync).not.toHaveBeenCalledWith(`${root}/.aily/cloud-sync.json`, 'utf8');

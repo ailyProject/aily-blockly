@@ -33,7 +33,11 @@ describe('private baseline recovery diagnosis', () => {
       const before = [...files], beforeWrites = writes;
       const native = new Blockly.Workspace();
       const sync = new AbsWorkspaceSyncService({} as any, {} as any);
-      (sync as any).context = () => ({ scope, workspace: native, assertCurrent() {} });
+      const previous = window['fs'];
+      window['fs'] = { projectSyncStorageVersion: 2, openProjectSyncStorage: async () => ({
+        read, withLock: () => { throw new Error('Diagnosis must not acquire a writer'); }
+      }) };
+      (sync as any).context = () => ({ path: scope.projectKey, scope, workspace: native, assertCurrent() {} });
       (sync as any).store = async () => store;
       try {
         const result: any = await new AbsGenerationToolsService(sync).execute('abs_recovery',
@@ -47,7 +51,7 @@ describe('private baseline recovery diagnosis', () => {
         expect(result.receipt).toBeUndefined(); expect(result.generation).toBeUndefined();
         expect(result.publication).toBeUndefined();
         expect([...files]).toEqual(before); expect(writes).toBe(beforeWrites);
-      } finally { native.dispose(); }
+      } finally { window['fs'] = previous; native.dispose(); }
     });
   }
 

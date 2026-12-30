@@ -81,4 +81,6 @@ export interface NativeCandidateOptions {
   /** Explicit overall deadline; defaults to 10s per independent realm (at most
    * two realms for before/settled verification), not an unbounded retry budget. */
   timeoutMs?: number;
+  /** Limit each disposable realm independently, within the overall deadline. */
+  perPassTimeoutMs?: number;
 }

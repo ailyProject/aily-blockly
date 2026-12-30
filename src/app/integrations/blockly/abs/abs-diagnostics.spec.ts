@@ -1,3 +1,4 @@
+import { failedCurrentPreparation } from './testing/failed-current-preparation';
 import { restoreAbsFailure, serializeAbsFailure } from './abs-diagnostics';
 import { AbsSyncError } from './abs-state';
 import { AbsSymbols } from './abs-symbols';
@@ -7,24 +8,6 @@ import { createAbsProjection, hashAbsText } from './abs-identity-map';
 import { reconcileAbs } from './abs-reconciler';
 import { assertAbsProtectedBlocks } from './abs-import-policy';
 import { parseAbsSyntax } from './abs-syntax';
-
-/** Exercise the current preparation adapter. The coordinator double throws;
- * it never issues candidate authority, a validation receipt or a publication. */
-async function failedCurrentPreparation(requestId: string, prepare: () => unknown, source = '# ABS Schema: 2\n') {
-  const validate = jasmine.createSpy('validateGeneration').and.callFake(prepare);
-  const sync = {
-    bindWorkingCandidate: async (_source: string, request: unknown) => request,
-    validateGeneration: validate,
-    describeNativeCandidateFailure: async () => undefined,
-  };
-  const result = await new AbsGenerationToolsService(sync as any).execute('abs_validate', {
-    version: 2, requestId, abs: source,
-    workingCandidate: { version: 1, id: '12345678-1234-1234-1234-123456789abc', revisionHash: 'a'.repeat(64) },
-    candidate: { hash: await hashAbsText(source), bytes: new TextEncoder().encode(source).length },
-  }, source);
-  expect(validate).toHaveBeenCalledTimes(1);
-  return result as any;
-}
 
 describe('ABS actionable diagnostic contract', () => {
   it('sanitizes runtime resource evidence without losing build hashes or status', () => {

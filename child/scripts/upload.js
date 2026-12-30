@@ -116,6 +116,13 @@ function hasFatalUploadOutput(output) {
     return /\bfatal\b[^\r\n]*\berror\b|\berror\b[^\r\n]*\bfatal\b/i.test(text);
 }
 
+function reportInterruptedTool(code, signal) {
+    // POSIX shells can translate a child's signal into a 128 + signal status.
+    if (signal || code === null || (process.platform !== 'win32' && code > 128 && code < 160)) {
+        logger.error('[UPLOAD_TOOL_INTERRUPTED] 上传工具异常退出。');
+    }
+}
+
 function normalizeUploadExitCode(code, signal, output) {
     if (typeof code === 'number' && code !== 0) {
         return code;
@@ -692,7 +699,10 @@ async function main() {
                             detectPhase(data.toString());
                         });
 
-                        child.on('close', (code) => resolveCmd(code));
+                        child.on('close', (code, signal) => {
+                            reportInterruptedTool(code, signal);
+                            resolveCmd(code);
+                        });
                         child.on('error', (err) => rejectCmd(err));
                     });
 
@@ -849,6 +859,7 @@ async function main() {
             });
         });
 
+        reportInterruptedTool(result.code, result.signal);
         if (result.exitCode !== result.code && hasFatalUploadOutput(result.outputTail)) {
             logger.error('[ERROR] 上传工具报告了致命错误，但返回了退出码 0，已按上传失败处理。');
         }

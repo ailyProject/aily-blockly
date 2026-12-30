@@ -8,14 +8,7 @@ const COMMENT_DEFAULTS = { pinned: false, width: 160, height: 80 };
 /** Explicit state edits never accept identity, type, protection or disabled attributes. */
 export function applyAbsStateEdits(block: AbsAbiBlock, node: AbsSyntaxNode,
   definition: (shadow: AbsAbiBlock, field: string) => AbsFieldDefinition | undefined): void {
-  if (Object.hasOwn(node, 'comment')) {
-    if (block['editable'] === false) throw new AbsSyncError('ABS_STATE_EDIT_FORBIDDEN', 'Cannot edit a locked block comment.', node, [block.id]);
-    const icons = { ...(block['icons'] as Record<string, any> ?? {}) };
-    // Blockly omits an empty comment icon when serializing the workspace.
-    if (node.comment === null || node.comment === '') { delete icons['comment']; delete block['comment']; }
-    else { icons['comment'] = { ...COMMENT_DEFAULTS, ...icons['comment'], text: node.comment }; delete block['comment']; }
-    if (Object.keys(icons).length) block['icons'] = icons; else delete block['icons'];
-  }
+  applyAbsCommentEdit(block, node);
   for (const [inputName, fields] of Object.entries(node.shadowFields ?? {})) {
     const input = Object.hasOwn(block.inputs ?? {}, inputName) ? block.inputs![inputName] : undefined;
     const shadow = input?.shadow;
@@ -29,5 +22,16 @@ export function applyAbsStateEdits(block: AbsAbiBlock, node: AbsSyntaxNode,
       const resolved = resolveAbsFieldValue(readAbsFieldToken(JSON.stringify(value)), contract);
       Object.defineProperty(shadow.fields!, name, { value: resolved, writable: true, enumerable: true, configurable: true });
     }
+  }
+}
+
+export function applyAbsCommentEdit(block: AbsAbiBlock, node: Pick<AbsSyntaxNode, 'start' | 'end' | 'comment'>): void {
+  if (Object.hasOwn(node, 'comment')) {
+    if (block['editable'] === false) throw new AbsSyncError('ABS_STATE_EDIT_FORBIDDEN', 'Cannot edit a locked block comment.', node, [block.id]);
+    const icons = { ...(block['icons'] as Record<string, any> ?? {}) };
+    // Blockly omits an empty comment icon when serializing the workspace.
+    if (node.comment === null || node.comment === '') { delete icons['comment']; delete block['comment']; }
+    else { icons['comment'] = { ...COMMENT_DEFAULTS, ...icons['comment'], text: node.comment }; delete block['comment']; }
+    if (Object.keys(icons).length) block['icons'] = icons; else delete block['icons'];
   }
 }

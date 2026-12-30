@@ -5,7 +5,7 @@ import type { BuildLocalFallbackControl } from '../../../../utils/cloud-build-pr
 export interface CoderExecutionPort {
   build(projectPath: string, options?: { preprocessOnly?: boolean; clearCache?: boolean; requestId?: string;
     backend?: 'local'; localFallback?: BuildLocalFallbackControl }): Promise<any>;
-  upload(projectPath: string, port?: string, signal?: AbortSignal): Promise<any>;
+  upload(projectPath: string, port?: string, signal?: AbortSignal, serialRetryDevice?: unknown, manualTargetCurrent?: () => boolean): Promise<any>;
   cancel(projectPath: string, kind: 'build' | 'upload'): void;
 }
 

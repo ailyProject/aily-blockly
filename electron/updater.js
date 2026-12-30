@@ -1,8 +1,10 @@
 // 管理应用更新检查、下载、取消和安装流程。
 const fs = require("fs");
 const path = require("path");
+const semver = require('semver');
 const { app, BrowserWindow, ipcMain, dialog, screen, shell } = require("electron");
-const { normalizeBuildProduct } = require('./build-product');
+const { authorizeBeta, checkBetaUpdate, authorizeBetaDownload } = require('./beta-update');
+const { normalizeBuildProduct, getProductUpdateChannel } = require('./build-product');
 // 添加autoUpdater引入
 const { autoUpdater, CancellationToken } = require('electron-updater');
 const { GenericProvider } = require('electron-updater/out/providers/GenericProvider');
@@ -194,7 +196,7 @@ function getForcedUpdateManifestSource() {
   return {
     provider: 'generic',
     url: updaterUrl.trim().replace(/\/+$/, ''),
-    ...(buildProduct === 'coder' ? { channel: 'latest-coder' } : {}),
+    ...(buildProduct === 'coder' ? { channel: getProductUpdateChannel(buildProduct) } : {}),
     reason: 'china-timezone-and-zh-cn-language',
   };
 }
@@ -355,7 +357,7 @@ function getDownloadGuardConfig() {
   };
 }
 
-function createMirrorProvider(url) {
+function createMirrorProvider(url, channel) {
   const runtimeOptions = typeof autoUpdater.createProviderRuntimeOptions === 'function'
     ? autoUpdater.createProviderRuntimeOptions()
     : {
@@ -365,7 +367,7 @@ function createMirrorProvider(url) {
       };
 
   return new GenericProvider(
-    { provider: 'generic', url },
+    { provider: 'generic', url, channel },
     autoUpdater,
     {
       ...runtimeOptions,
@@ -695,6 +697,8 @@ async function downloadWithCurrentProvider(mirror, options = {}) {
   cancellationToken = new CancellationToken();
   activeDownloadAttempt = {
     mirror,
+    beta: !!options.beta,
+    rollback: !!options.rollback,
     cancelReason: null,
     cancellationToken,
     requests: new Set(),
@@ -707,6 +711,13 @@ async function downloadWithCurrentProvider(mirror, options = {}) {
     urls: getResolvedDownloadUrls(autoUpdater.updateInfoAndProvider),
   });
   try {
+    if (options.beta) {
+      const controller = new AbortController();
+      cancellationToken.onCancel(() => controller.abort());
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
+      await authorizeBetaDownload(options.beta, options.readIdentity, signal);
+    }
+
     return await autoUpdater.downloadUpdate(cancellationToken);
   } catch (error) {
     const reason = activeDownloadAttempt && activeDownloadAttempt.cancelReason
@@ -821,7 +832,107 @@ function cancelActiveDownload() {
 }
 
 // 添加自动更新处理函数
-function registerUpdaterHandlers(mainWindow) {
+function registerUpdaterHandlers(mainWindow, readIdentity, setChatBetaAccess, betaHost = false, prepareStableSubapps) {
+  let betaUpdate = null;
+  let betaRevision = 0;
+  let stableRollback = null;
+  let downloadedRollback = false;
+  let activateStableSubapps = null;
+
+  const product = getCurrentBuildProduct();
+  const betaEnabled = () => loadMergedConfig()[product]?.betaUpdates === true;
+  ipcMain.handle('is-beta-host', () => betaHost);
+
+  function canRollback(event) {
+    return event.sender === mainWindow.webContents && betaHost && app.isPackaged
+      && !betaEnabled();
+  }
+
+  ipcMain.handle('check-stable-rollback', async event => {
+    if (!canRollback(event)) return { status: 'disabled' };
+    if (cancellationToken || autoUpdater.checkForUpdatesPromise) return { status: 'busy' };
+
+    stableRollback = null;
+
+    try {
+      // Use the packaged stable feed only. Never enable global downgrades or reuse a Beta ticket.
+      const feed = normalizePublishConfig(await autoUpdater.configOnDisk.value);
+      const channel = getProductUpdateChannel(product);
+      if (!feed?.url || (feed.channel && feed.channel !== channel)) throw new Error('Unexpected product update channel');
+      const provider = createMirrorProvider(feed.url, channel);
+      const info = await provider.getLatestVersion();
+      const version = semver.parse(info.version);
+      const files = provider.resolveFiles(info);
+      const extension = process.platform === 'darwin' ? '.zip' : process.platform === 'win32' ? '.exe' : '.AppImage';
+
+      if (!version || version.prerelease.length || info.ailyBuildChannel === 'beta' || info.packages
+        || (info.ailyBuildProduct && info.ailyBuildProduct !== product)
+        || !files.some(file => file.url.pathname.endsWith(extension))
+        || !files.every(file => path.basename(file.url.pathname).startsWith('aily-' + product + '-') && file.info.sha512)
+        || !autoUpdater.isUpdaterActive() || !await autoUpdater.isUpdateSupported(info)
+        || !await autoUpdater.isUserWithinRollout(info)) {
+        throw new Error('Invalid or unavailable stable release');
+      }
+
+      if (!canRollback(event)) return { status: 'disabled' };
+
+      stableRollback = { info, provider };
+
+      return { status: 'available', version: info.version };
+    } catch (error) {
+      logUpdater('Stable rollback check failed', { error: serializeError(error) });
+
+      return { status: 'error' };
+    }
+  });
+
+  function revokeBetaAccess(reason) {
+    betaRevision++;
+    betaUpdate = null;
+    setChatBetaAccess(false);
+    if (activeDownloadAttempt?.beta) cancelActiveDownload();
+    mainWindow.webContents.send('update-status', { status: 'beta-revoked', reason });
+  }
+
+  ipcMain.handle('check-for-beta-updates', async event => {
+    if (event.sender !== mainWindow.webContents) {
+      return { status: 'denied' };
+    }
+
+    const config = loadMergedConfig();
+    if (config[product]?.betaUpdates !== true || cancellationToken) return { status: 'busy' };
+
+    const revision = ++betaRevision;
+    betaUpdate = null;
+    let authorized = false;
+    try {
+      const access = await authorizeBeta(readIdentity, AbortSignal.timeout(10_000), product);
+      if (revision !== betaRevision) return { status: 'disabled' };
+      if (access.status) {
+        revokeBetaAccess();
+        return access;
+      }
+
+      // Chat can update even if the host has no new release for this platform.
+      authorized = true;
+      setChatBetaAccess(true);
+      const result = await checkBetaUpdate(autoUpdater, getCurrentBuildFlavor(config), access);
+      if (revision !== betaRevision) return { status: 'disabled' };
+      if (result.status !== 'available') return result;
+
+      betaUpdate = result;
+      return { status: 'available', version: result.info.version };
+    } catch (error) {
+      if (revision !== betaRevision) return { status: 'disabled' };
+      if (error.statusCode === 403) {
+        revokeBetaAccess();
+        return { status: 'denied' };
+      }
+      if (!authorized) revokeBetaAccess();
+      logUpdater('Beta check failed', { code: error.code || error.name });
+      return { status: 'error' };
+    }
+  });
 
   // 强制使用开发环境配置
   // if (process.env.DEV === 'true' || process.env.DEV === true) {
@@ -842,6 +953,8 @@ function registerUpdaterHandlers(mainWindow) {
 
   // 添加IPC处理程序，允许从渲染进程手动检查更新
   ipcMain.handle('check-for-updates', async () => {
+    if (cancellationToken) return null;
+
     const source = await applyUpdateManifestSourceBeforeCheck();
     if (!source) await logDefaultUpdateCheckUrl();
     const result = await autoUpdater.checkForUpdates();
@@ -849,19 +962,64 @@ function registerUpdaterHandlers(mainWindow) {
     return JSON.parse(JSON.stringify(result))
   });
 
-  // 添加IPC处理程序，允许从渲染进程安装更新
-  ipcMain.on('quit-and-install', () => {
+  ipcMain.handle('prepare-stable-subapps', async event => {
+    if (!downloadedRollback || !canRollback(event)) throw new Error('No stable rollback is ready');
+
+    activateStableSubapps = null;
+    activateStableSubapps = await prepareStableSubapps();
+  });
+
+  ipcMain.handle('quit-and-install', async event => {
+    if (event.sender !== mainWindow.webContents) return;
+
+    if (downloadedRollback) {
+      if (!canRollback(event) || !activateStableSubapps) throw new Error('Stable subapps are not ready');
+
+      // Only switch selectors once the renderer has saved the project and child apps.
+      const activate = activateStableSubapps;
+      activateStableSubapps = null;
+      await activate();
+    }
+
     autoUpdater.quitAndInstall();
   });
 
   // 添加IPC处理程序，手动下载更新
-  ipcMain.handle('start-download', async () => {
+  ipcMain.handle('start-download', async (event, betaVersion, rollbackVersion) => {
     if (!cancellationToken) { // 防止重复下载
       try {
+        if (betaVersion || rollbackVersion) {
+          if (rollbackVersion) {
+            if (betaVersion || !canRollback(event) || stableRollback?.info.version !== rollbackVersion) {
+              throw new Error('Check the stable release before rollback');
+            }
+          } else if (event.sender !== mainWindow.webContents || betaUpdate?.info.version !== betaVersion
+            || !betaEnabled()) {
+            throw new Error('Check for Beta updates first');
+          }
+
+          const target = rollbackVersion ? stableRollback : betaUpdate;
+          const previous = autoUpdater.updateInfoAndProvider;
+
+          autoUpdater.updateInfoAndProvider = { info: target.info, provider: target.provider };
+          autoUpdater.autoInstallOnAppQuit = false;
+          try {
+            return await downloadWithCurrentProvider(null, rollbackVersion
+              ? { rollback: true } : { beta: betaUpdate, readIdentity });
+          } finally {
+            autoUpdater.updateInfoAndProvider = previous;
+          }
+        }
+
+        autoUpdater.autoInstallOnAppQuit = true;
         const result = await downloadWithMirrors(mainWindow);
         console.log('Download finished:', result);
         return result;
       } catch (error) {
+        if (betaVersion && (error.code === 'BETA_ACCESS_REVOKED' || error.statusCode === 403)) {
+          revokeBetaAccess(error.reason || 'denied');
+          return;
+        }
         if (isCancellationError(error)) {
           console.log('Download cancelled by user.');
           mainWindow?.webContents.send('download-cancelled'); // 发送取消事件
@@ -941,14 +1099,17 @@ function registerUpdaterHandlers(mainWindow) {
   });
 
   autoUpdater.on('update-downloaded', (info) => {
+    downloadedRollback = activeDownloadAttempt?.rollback === true;
+    activateStableSubapps = null;
     mainWindow.webContents.send('update-status', {
       status: 'downloaded',
+      beta: activeDownloadAttempt?.beta === true,
+      rollback: downloadedRollback,
       info: info
     });
   });
 
-  // 启动时检查更新
-  // autoUpdater.checkForUpdates();
+  return revokeBetaAccess;
 }
 
 

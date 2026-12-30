@@ -9,6 +9,7 @@ const crypto = require('node:crypto');
 const { CloudBuildBroker } = require('../../electron/cloud-build/broker');
 const { registerCloudBuildHandlers } = require('../../electron/cloud-build/ipc');
 const protocol = require('../../electron/cloud-build/protocol');
+const { captureSnapshot, captureIdentity, SKETCH_SOURCES_INPUT } = require('../../electron/cloud-build/snapshot');
 const { captureBuildSource } = require('../../child/scripts/build-source-capture');
 
 function fixture(t) {
@@ -83,6 +84,82 @@ function uploadActivationFixture(f, mode) {
     : { ok: false, sourceReason: 'project' };
   return f;
 }
+
+test('legacy profiles preserve the complete wire input and capable profiles bind only effective source roots', t => {
+  const f = uploadActivationFixture(fixture(t), 'coder');
+  const capable = { ...f.profile, capabilities: { ...f.profile.capabilities, projectSketchSourcesV1: true } };
+  const put = filename => {
+    const dest = path.join(f.root, 'sketch', filename);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, 'int value;');
+  };
+  const legacy = () => captureSnapshot(f.config, f.profile);
+  const modern = () => captureSnapshot(f.config, capable);
+  const roots = snapshot => JSON.parse(Buffer.from(snapshot.files.find(file => file.path === SKETCH_SOURCES_INPUT).dataBase64, 'base64'));
+  put('src/tests/ignore.cpp'); put('src/examples/ignore.c'); put('src/foo.hpp'); put('src/.cache/out.cpp');
+  put('support/other.cc'); put('support2/other.cxx'); put('unrelated/ignored.cpp');
+  assert.equal(JSON.stringify(legacy()), JSON.stringify(modern()));
+  const before = legacy();
+  f.manifest(pkg => { pkg.sourceRoots = ['support', '/etc', '../', 'src/tests', 'missing', 'support']; });
+  assert.equal(JSON.stringify(legacy()), JSON.stringify(before));
+  assert.deepEqual(roots(modern()), { schemaVersion: 1, roots: ['sketch/src', 'sketch/support'] });
+  const first = modern();
+  assert.equal(first.inputDigest, captureIdentity(f.config, capable).inputDigest);
+  f.manifest(pkg => { pkg.sourceRoots = ['support2']; });
+  assert.notEqual(first.inputDigest, modern().inputDigest);
+  f.manifest(pkg => { pkg.sourceRoots = []; });
+  for (const ext of ['c', 'cc', 'cpp', 'cxx', 's', 'S']) {
+    const filename = 'src/nested/code.' + ext;
+    put(filename);
+    assert.deepEqual(roots(modern()).roots, ['sketch/src']);
+    fs.unlinkSync(path.join(f.root, 'sketch', filename));
+  }
+  put('include/api.hpp');
+  f.manifest(pkg => { pkg.sourceRoots = ['include']; });
+  assert.deepEqual(roots(modern()).roots, ['sketch/include', 'sketch/src']);
+  put('src/a.cpp');
+  f.manifest(pkg => { pkg.sourceRoots = ['.', 'src', 'support']; });
+  assert.deepEqual(roots(modern()).roots, ['sketch', 'sketch/src', 'sketch/support']);
+  f.manifest(pkg => { pkg.entry = 'src/app.ino'; });
+  fs.writeFileSync(path.join(f.root, 'sketch/src/app.ino'), f.config.code);
+  assert.equal(JSON.stringify(legacy()), JSON.stringify(modern()));
+});
+
+test('multi-source jobs negotiate only equivalent capable nodes while a legacy-only fleet remains usable', async t => {
+  const f = uploadActivationFixture(fixture(t), 'coder');
+  fs.writeFileSync(path.join(f.root, 'sketch/src/driver.cpp'), 'int x;');
+  f.capture();
+  f.profile.fqbn = 'test:board:test';
+  const old = f.profile;
+  const capable = { ...old, profileDigest: 'c'.repeat(64), capabilities: { compile: true, projectSketchSourcesV1: true } };
+  const first = await f.run();
+  assert.equal(first.success, true);
+  assert.ok(!f.snapshot.files.some(file => file.path === SKETCH_SOURCES_INPUT));
+  assert.equal(f.events.filter(event => event.log?.includes('工程源码目录')).length, 1);
+  const legacyDigest = f.snapshot.inputDigest;
+  const caps = f.broker.capabilities, request = f.broker.request;
+  f.broker.capabilities = async () => ({ ...await caps(), targetSelection: { version: 1, policy: 'priority-idle-v1', maxCandidates: 64 } });
+  f.broker.targets = async () => ({ profiles: [old, capable] });
+  f.broker.request = async (settings, endpoint, body, ...rest) => {
+    const response = await request(settings, endpoint, body, ...rest);
+    if (endpoint === '/api/v1/build/jobs') {
+      assert.equal(body.profileDigest, capable.profileDigest);
+      assert.deepEqual(body.candidateProfileDigests, [capable.profileDigest]);
+      response.profileDigest = capable.profileDigest;
+      f.profile = capable;
+    }
+    return response;
+  };
+  assert.equal((await f.run()).success, true);
+  assert.notEqual(f.snapshot.inputDigest, legacyDigest);
+  assert.equal(f.jobs, 2);
+  assert.equal((await f.run()).success, true);
+  assert.equal(f.jobs, 2);
+  fs.writeFileSync(path.join(f.root, 'sketch/src/driver.cpp'), 'int y;');
+  f.capture();
+  assert.equal((await f.run()).success, true);
+  assert.equal(f.jobs, 3);
+});
 
 for (const mode of ['blockly', 'coder']) {
   test(`${mode} upload reactivates the original signed firmware after navigating away and back`, async t => {

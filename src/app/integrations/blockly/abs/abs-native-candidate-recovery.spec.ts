@@ -13,13 +13,14 @@ describe('bounded disposable candidate recovery', () => {
     expect(execute.calls.first().args[1].timeoutMs).toBeUndefined();
   });
 
-  it('gives large binding and verification the existing 30s allowance without repeating timed-out work', async () => {
+  it('gives each required large verification pass 30s without repeating timed-out work', async () => {
     const execute = jasmine.createSpy().and.resolveTo(result);
     const run = createNativeCandidateRecovery(execute, () => {});
     await run({ ...request(), abs: '# ABS Schema: 2\n' + 'probe()\n'.repeat(2000) });
     expect(execute.calls.first().args[1].timeoutMs).toBe(30000);
     await run({ ...request(), verify: { state: { blocks: { blocks: Array.from({ length: 2000 }, (_, i) => ({ type: 'probe', id: String(i) })) } }, contracts: { fields: {} }, newRootIds: [] } });
-    expect(execute.calls.mostRecent().args[1].timeoutMs).toBe(30000);
+    expect(execute.calls.mostRecent().args[1].timeoutMs).toBe(60000);
+    expect(execute.calls.mostRecent().args[1].perPassTimeoutMs).toBe(30000);
     const timeout = nativeCandidateTimeout('ui', 30000);
     execute.and.rejectWith(timeout);
     await expectAsync(run(request())).toBeRejectedWith(timeout);
@@ -59,7 +60,9 @@ describe('bounded disposable candidate recovery', () => {
         const execute = jasmine.createSpy().and.resolveTo(result);
         expect(await createNativeCandidateRecovery(execute, () => {})(input)).toBe(result);
         expect(execute).toHaveBeenCalledTimes(1);
-        expect(execute.calls.first().args[1].timeoutMs).toBe(expected);
+        const verify = 'verify' in input && expected !== undefined;
+        expect(execute.calls.first().args[1].timeoutMs).toBe(verify ? 60000 : expected);
+        expect(execute.calls.first().args[1].perPassTimeoutMs).toBe(verify ? expected : undefined);
       }
     }
   });

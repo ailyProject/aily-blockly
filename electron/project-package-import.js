@@ -3,6 +3,7 @@ const path = require('node:path');
 const os = require('node:os');
 const { spawn, execFile } = require('node:child_process');
 const { promisify } = require('node:util');
+const { PassThrough } = require('node:stream');
 const { crc32 } = require('node:zlib');
 const { importProjectDirectory } = require('./project-file-copy');
 const { MAX_PROJECT_FILE_BYTES } = require('./project-file-access');
@@ -104,6 +105,11 @@ async function extractArchive(archivePath, destination, sevenZipPath) {
   const child = spawn(sevenZipPath, ['x', '-so', '-spd', '-y', '-t7z', '--', archivePath], {
     stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true,
   });
+  // Attach immediately. A fast extractor can exit while the first output
+  // file is opening, and Node drains unread child pipes during exit.
+  const output = new PassThrough();
+  child.stdout.on('error', error => output.destroy(error));
+  child.stdout.pipe(output);
   const completion = new Promise((resolve, reject) => {
     child.once('error', reject);
     child.once('close', code => code === 0 ? resolve() : reject(new Error('工程归档已损坏，无法解压。')));
@@ -113,11 +119,13 @@ async function extractArchive(archivePath, destination, sevenZipPath) {
   const checkTime = () => { if (Date.now() >= deadline) throw new Error('工程解压超时。'); };
   const timer = setTimeout(() => child.kill(), 120000);
   try {
-    await writeArchiveEntries(entries, child.stdout, destination, checkTime);
+    await writeArchiveEntries(entries, output, destination, checkTime);
     await completion;
     checkTime();
   } finally {
     clearTimeout(timer);
+    child.stdout.unpipe(output);
+    output.destroy();
     child.stdout.destroy();
     child.kill();
     await completion.catch(() => {});
@@ -127,8 +135,15 @@ async function extractArchive(archivePath, destination, sevenZipPath) {
 function validateProject(directory, product) {
   let root = directory;
   if (!fs.existsSync(path.join(root, 'package.json'))) {
-    const entries = fs.readdirSync(root, { withFileTypes: true });
-    if (entries.length === 1 && entries[0].isDirectory()) root = path.join(root, entries[0].name);
+    const entries = fs.readdirSync(root, { withFileTypes: true })
+      .filter(entry => !['.DS_Store', '__MACOSX'].includes(entry.name));
+    const candidates = entries.filter(entry => entry.isDirectory()
+      && fs.existsSync(path.join(root, entry.name, 'package.json')));
+    if (candidates.length > 1) {
+      const names = candidates.slice(0, 5).map(entry => entry.name.slice(0, 80)).join('、');
+      throw new Error(`压缩包中有多个候选工程目录（${names}），请仅打包需要导入的一个工程。`);
+    }
+    if (candidates.length === 1) root = path.join(root, candidates[0].name);
   }
   const manifestPath = path.join(root, 'package.json');
   if (!fs.existsSync(manifestPath) || !fs.statSync(manifestPath).isFile()

@@ -106,7 +106,7 @@ test('function views preserve full saves, calls, undo and navigation while reduc
       const B = (window as any).Blockly, ws = (window as any).blocklyWorkspace;
       const mini = document.querySelector('.blockly-minimap') as HTMLElement;
       const visible = ws.getAllBlocks(false).filter(block => block.getRootBlock().getSvgRoot().style.display !== 'none');
-      return { total: ws.getAllBlocks(false).length, visible: visible.length, mini: mini?.dataset.minimapReady === 'true' ? Number(mini.dataset.minimapShapes) : -1,
+      return { total: ws.getAllBlocks(false).length, visible: visible.length, mini: mini?.dataset['minimapReady'] === 'true' ? Number(mini.dataset['minimapShapes']) : -1,
         serialized: JSON.stringify(B.serialization.workspaces.save(ws)), undo: ws.getUndoStack().length };
     });
     await selectFunctionView(win, 'function-view-0');

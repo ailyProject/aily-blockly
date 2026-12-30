@@ -4,7 +4,7 @@ const { rootAttachment } = require('./project-file-lock-owner');
 const { createProjectRecoveryReceipts } = require('./project-recovery-receipts');
 
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
-const terminal = new Set(['completed', 'failed', 'not-started']);
+const terminal = new Set(['completed', 'failed', 'not-started', 'unknown']);
 
 function validRequest(value) {
   return value?.version === 1 && typeof value.requestId === 'string' && uuid.test(value.requestId)
@@ -24,6 +24,11 @@ function unknown(project, requestId, state = 'unknown') {
 }
 
 function classify(result) {
+  // The process ended, but a partial or completed write is possible. Retain
+  // that observation separately from a missing renderer reply (still running).
+  if (!result?.transportError && result?.operation === 'project_upload' && result.ok === false
+    && result.code === 'PROJECT_UPLOAD_RESULT_UNCONFIRMED' && result.uploadStarted === true
+    && result.uploadOutcome === 'unknown') return 'unknown';
   if (result?.transportError || result?.uploadOutcome === 'unknown' || result?.code === 'PREPARED_FIRMWARE_UPLOAD_UNCONFIRMED')
     return undefined;
   if (result?.ok === true && result.operation === 'project_upload' && result.uploadResult?.state === 'done') return 'completed';
@@ -124,6 +129,10 @@ function createProjectUploadReceipts(appDataPath) {
       if (!original || projectKey(project) !== projectKey(original.project) || original.rendererGeneration !== rendererGeneration) return;
       pendingManual.delete(request.requestId);
       const { requestId, signature, selectedPort, startedAt } = original;
+      // An exact pre-dispatch refusal can settle the original private receipt
+      // even if the folder was moved. Never publish success for a replacement.
+      const notStarted = raw?.state !== 'done' && raw?.uploadStarted !== true
+        && (raw?.notStarted === true || raw?.uploadOutcome === 'not-started' || raw?.buildOutcome === 'not-started');
       const facts = {
         operation: 'project_upload', selectedPort,
         ok: raw?.state === 'done',
@@ -131,14 +140,14 @@ function createProjectUploadReceipts(appDataPath) {
         ...(typeof raw?.code === 'string' ? { code: raw.code } : {}),
         ...(raw?.state !== 'done' ? { uploadOutcome: raw?.uploadOutcome === 'failed' ? 'failed' : 'unknown' } : {}),
         ...(typeof raw?.uploadStarted === 'boolean' ? { uploadStarted: raw.uploadStarted } : {}),
-        ...(raw?.notStarted === true ? { commandDispatched: false, uploadStarted: false, uploadOutcome: 'not-started' } : {}),
+        ...(notStarted ? { commandDispatched: false, uploadStarted: false, uploadOutcome: 'not-started' } : {}),
         ...(['cloud', 'local'].includes(raw?.firmwareBackend) ? { firmwareBackend: raw.firmwareBackend } : {}),
         ...(typeof raw?.firmwareBuildRequestId === 'string' ? { firmwareBuildRequestId: raw.firmwareBuildRequestId } : {}),
       };
       const state = classify(facts);
       if (!state) return;
       try {
-        if (!matchingAttachment(project, original)) return;
+        if (state !== 'not-started' && !matchingAttachment(project, original)) return;
         receipts.complete(project, requestId, signature,
           uploadResult(project, requestId, facts, state, { source: 'manual', startedAt }));
       } catch { /* Only the original receipt owner can publish an exact outcome. */ }
