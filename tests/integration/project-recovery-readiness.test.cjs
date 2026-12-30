@@ -50,7 +50,13 @@ function fixture(nativeProject) {
       assert.ok(method, 'Actual method exists: ' + name);
       return printer.printNode(ts.EmitHint.Unspecified, method, tree);
     }).join('\n');
-    return compile(`export class ${className} {\n${text}\n}`, file, imports)[className];
+    const constants = tree.statements.filter(node =>
+      (ts.isFunctionDeclaration(node) && node.name?.text === 'observesAbsDisk')
+      || (ts.isVariableStatement(node) && node.declarationList.declarations.some(item =>
+        ['projectLockMaintenance', 'diskRecoveryObservations'].includes(item.name.getText(tree)))))
+      .map(node => printer.printNode(ts.EmitHint.Unspecified, node, tree)).join('\n');
+
+    return compile(`${constants}\nexport class ${className} {\n${text}\n}`, file, imports)[className];
   }
   const attachment = { version: 1, root: project, identity: { dev: '1', ino: '2', birthtimeNs: '3' } };
   globals.window.fs = { projectSyncStorageVersion: 2, openProjectSyncStorage: async (target, guard) => {

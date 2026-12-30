@@ -135,6 +135,8 @@ test('shared project creation records success and preserves existing failure ret
 test('Python and Arduino report actual upload success before auxiliary cleanup, but not failure or cancellation', async () => {
   const records = [];
   const { UploaderService } = load('src/app/services/domains/device/uploader.service.ts', {
+    './upload-dispatch': load('src/app/services/domains/device/upload-dispatch.ts'),
+    './serial-upload-conflict': load('src/app/services/domains/device/serial-upload-conflict.ts'),
     './policies/upload-dispatch-policy': { resolveUploadDispatchMode: () => 'coder-direct' },
   });
   const service = Object.create(UploaderService.prototype);
@@ -145,6 +147,7 @@ test('Python and Arduino report actual upload success before auxiliary cleanup, 
   service.uploadPythonProject = async () => { throw new Error('failed'); };
   await assert.rejects(service.uploadCurrentProject()); assert.equal(records.length, 1);
   service.isPythonProject = () => false;
+  service.configService = { getCompileSettingsKey: () => 'local', getCompileBackend: () => 'local' };
   service.serialService = { currentPort: 'TEST-NO-DEVICE', currentPortInfo: { type: 'serial' } };
   service.createUploadOperationId = () => 'upload';
   service.sendSerialResourceUploadSignal = async signal => { if (signal.endsWith('connect') && !signal.endsWith('disconnect')) throw new Error('cleanup'); };
@@ -160,6 +163,9 @@ test('Python and Arduino report actual upload success before auxiliary cleanup, 
 
 test('disk compilation reports an attempt before local or cloud failure, but not preprocessing or a busy rejection', async () => {
   const { CompileService } = load('src/app/services/domains/build/compile.service.ts', {
+    '../../../utils/cloud-build-progress.utils': load('src/app/utils/cloud-build-progress.utils.ts'),
+    './build-input': load('src/app/services/domains/build/build-input.ts'),
+    './project-build-log': load('src/app/services/domains/build/project-build-log.ts'),
     '../../../utils/cloud-build-local-retry.utils': cloudBuildLocalRetry,
   });
   const records = [];
@@ -167,11 +173,13 @@ test('disk compilation reports an attempt before local or cloud failure, but not
   let backend = 'local', accepted = true;
   Object.assign(service, {
     metrics: { record: event => records.push(event) },
-    projectService: { currentProjectPath: '/project', isCloudBuild: () => backend === 'cloud', captureCurrentProjectGuard: () => () => true,
+    projectService: { currentProjectPath: '/project',
+      getProjectDependencySession: projectPath => ({ projectPath, projectSessionId: 'metrics' }),
+      requireBoardBuildAccess: async () => {}, isCloudBuild: () => backend === 'cloud', captureCurrentProjectGuard: () => () => true,
       getProjectDependencyBlockMessage: () => undefined, beginBuildBackendOperation: () => ({ release() {} }) },
     configService: { getCompileBackend: () => backend, getCompileSettingsKey: () => backend,
       getCloudBuildSettings: () => ({}), isCoderProduct: () => false },
-    npmService: { prepareCompileBackend: async () => {} },
+    npmService: { prepareCompileBackend: async () => {}, ensureLocalCompilerDependencies: async () => {} },
     application: { startBuild: () => accepted, finishBuild() {}, updateNotice() {} },
     message: { warning() {} }, t: key => key, handleFailNotice() {},
     runCompile: async () => { throw new Error('compiler failed'); },
@@ -188,16 +196,25 @@ test('disk compilation reports an attempt before local or cloud failure, but not
 
 test('Blockly compilation reports preparation failure as an attempt, while Python generation and busy actions do not', async () => {
   const { _BuilderService } = load('src/app/editors/blockly-editor/services/builder.service.ts', {
+    '@domain/build/public-api': {
+      ...load('src/app/services/domains/build/project-build-log.ts'),
+      ...load('src/app/services/domains/build/build-input.ts'),
+    },
+    '../../../utils/cloud-build-progress.utils': load('src/app/utils/cloud-build-progress.utils.ts'),
+    './blockly-build-source': load('src/app/editors/blockly-editor/services/blockly-build-source.ts'),
     '@shared/public-api': { resolveLinuxBoardProjectRoute: data => data.devmode === 'python' ? {} : null },
-    '@core/app-shell/public-api': { ProcessState: { BUILDING: 'BUILDING' } },
+    '@core/app-shell/public-api': { ProcessState: { BUILDING: 'BUILDING' }, yieldForNoticePaint: async () => {} },
     '../../../utils/cloud-build-local-retry.utils': cloudBuildLocalRetry,
   });
   const records = [], service = Object.create(_BuilderService.prototype);
   Object.assign(service, {
     metrics: { record: event => records.push(event) },
     configService: { getCompileBackend: () => 'local', getCompileSettingsKey: () => 'local' },
-    projectService: { currentProjectPath: '/project', currentPackageData: {}, captureCurrentProjectGuard: () => () => true,
+    projectService: { currentProjectPath: '/project',
+      getProjectDependencySession: projectPath => ({ projectPath, projectSessionId: 'metrics' }),
+      requireBoardBuildAccess: async () => {}, currentPackageData: {}, captureCurrentProjectGuard: () => () => true,
       beginBuildBackendOperation: () => ({ release() {} }) },
+    noticeService: { update() {} },
     workflowService: { startBuild: () => true, finishBuild() {} },
     clearProgressTimer() {}, handleCompileError() {}, t: key => key,
     generateAndWritePythonEntry: async () => ({ state: 'done' }),

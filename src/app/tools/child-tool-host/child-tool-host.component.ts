@@ -528,12 +528,7 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
     const releaseToolId = this.acquired ? this.resolvedToolId : '';
     this.acquired = false;
     const closeDecision = this.settledCloseForDestroy;
-    const closeAlreadySettled = !!closeDecision
-      && closeDecision.toolId === this.resolvedToolId
-      && closeDecision.presentationId === this.presentationId
-      && closeDecision.connection === this.penpalConnection
-      && closeDecision.remoteWindow === this.penpalRemoteWindow
-      && closeDecision.remoteApi === this.remoteApi;
+    const closeAlreadySettled = !!closeDecision && this.matchesCloseDecision(closeDecision);
     this.settledCloseForDestroy = null;
     const finishDestroy = async () => {
       this.destroyPenpalConnection();
@@ -543,6 +538,14 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
     };
     if (closeAlreadySettled) void finishDestroy();
     else void this.notifyChildBeforeClose('close').then(finishDestroy, finishDestroy);
+  }
+
+  private matchesCloseDecision(decision: NonNullable<ChildToolHostComponent['settledCloseForDestroy']>): boolean {
+    return decision.toolId === (this.resolvedToolId || this.toolId)
+      && decision.presentationId === this.presentationId
+      && decision.connection === this.penpalConnection
+      && decision.remoteWindow === this.penpalRemoteWindow
+      && decision.remoteApi === this.remoteApi;
   }
 
   async close(options: ChildAppLifecycleOptions = {}): Promise<Record<string, unknown>> {
@@ -572,9 +575,21 @@ export class ChildToolHostComponent implements OnInit, OnChanges, OnDestroy {
       return { ok: false, message: '子应用拒绝关闭，可能存在未完成操作。' };
     }
 
-    if (options.strict === true && this.resolvedToolId && !this.isBrowserExecution) {
-      await this.processService.forceStop(this.resolvedToolId);
-      this.acquired = false;
+    // A reply from an old document cannot close a replacement connection.
+    if (!this.isBrowserExecution) {
+      const stale = () => {
+        this.closing = false;
+        return { ok: false, message: '子应用已切换，请重新关闭。' };
+      };
+
+      if (!this.matchesCloseDecision(closeDecision)) return stale();
+
+      if (options.strict === true && this.resolvedToolId) {
+        await this.processService.forceStop(this.resolvedToolId);
+        if (!this.matchesCloseDecision(closeDecision)) return stale();
+
+        this.acquired = false;
+      }
     }
 
     if (this.isAilyChatTool()) {

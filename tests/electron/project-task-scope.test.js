@@ -39,7 +39,7 @@ test('main stop validates its owner, cancels admission first and waits for both 
   const calls = [];
   const source = fs.readFileSync(path.join(__dirname, '../../electron/main.js'), 'utf8');
   const start = source.indexOf("ipcMain.handle('project-commands-stop'");
-  const end = source.indexOf('ipcMain.handle("project-lock-try"', start);
+  const end = source.indexOf('\n});', start) + 4;
   assert.ok(start !== -1 && end > start);
   vm.runInNewContext(source.slice(start, end), {
     ipcMain: { handle: (_name, callback) => { handler = callback; } }, path,

@@ -14,7 +14,11 @@ function load(relative) {
   const filename = path.join(root, relative);
   if (modules.has(filename)) return modules.get(filename).exports;
   const compiled = new Module(filename, module); modules.set(filename, compiled);
-  compiled.require = id => id.endsWith('abs-state') ? load('integrations/blockly/abs/abs-state.ts')
+  compiled.require = id => id.endsWith('blockly-native-budget')
+    ? load('editors/blockly-editor/services/blockly-native-budget.ts')
+    : id.endsWith('blockly-native-ui-budget')
+    ? load('editors/blockly-editor/services/blockly-native-ui-budget.ts')
+    : id.endsWith('abs-state') ? load('integrations/blockly/abs/abs-state.ts')
     : id.endsWith('blockly-native-semantic-diagnostic') ? load('editors/blockly-editor/services/blockly-native-semantic-diagnostic.ts')
       : id.endsWith('abs-json') ? { absJson: JSON.stringify } : {};
   compiled._compile(ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
@@ -102,7 +106,9 @@ test('host yielding does not admit asynchronous callbacks or reset the finite li
   for (let i = 0; i < 512; i++) queue.set(() => { calls++; });
   await queue.drainCooperatively(() => { snapshots++; return '{}'; }, async () => {}, () => {});
   assert.equal(calls, 512); assert.equal(snapshots, 2);
-  assert.throws(() => queue.set(() => {}), { code: 'ABS_LIMIT' });
+  queue.set(() => { calls++; });
+  await assert.rejects(queue.drainCooperatively(() => '{}', hostTurn, () => {}), { code: 'ABS_LIMIT' });
+  assert.equal(calls, 512, 'The extra callback cannot execute.');
 });
 
 test('empty queues do not schedule and synchronous callers compare the complete phase twice', async () => {

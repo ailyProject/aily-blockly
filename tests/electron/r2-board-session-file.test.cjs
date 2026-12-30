@@ -76,7 +76,7 @@ test("the actual E2E runtime rejects session.filePath while its installed observ
   assert.deepEqual(await observer("session.list"), { sessions: [] });
   const unsupported = await runtime.execute({
     protocol: "aily-agent-e2e",
-    version: 4,
+    version: 5,
     method: "session.filePath",
     sessionId: "original-session",
   });
@@ -88,7 +88,7 @@ test("the actual E2E runtime rejects session.filePath while its installed observ
   assert.equal(registryReads, 0);
   const supported = await runtime.execute({
     protocol: "aily-agent-e2e",
-    version: 4,
+    version: 5,
     method: "session.read",
     sessionId: "original-session",
   });
@@ -115,7 +115,7 @@ test("every E2E method used by the actual Board driver belongs to the current ru
   for (const method of methods) {
     const result = await runtime.execute({
       protocol: "aily-agent-e2e",
-      version: 4,
+      version: 5,
       method,
       sessionId: "original-session",
     });

@@ -10,6 +10,11 @@ const helperModule = { exports: {} };
 vm.runInNewContext(buildSync({ entryPoints: ['src/app/services/domains/project/project-board-publication-request.ts'], bundle: true,
   write: false, platform: 'node', format: 'cjs' }).outputFiles[0].text, { module: helperModule, exports: helperModule.exports, crypto, Error });
 
+const templates = { exports: {} };
+vm.runInNewContext(buildSync({ entryPoints: ['src/app/services/domains/project/blockly-project-template.ts'],
+  bundle: true, write: false, platform: 'node', format: 'cjs' }).outputFiles[0].text,
+  { module: templates, exports: templates.exports, require, process });
+
 const moduleValue = { exports: {} };
 vm.runInNewContext(transformSync(fs.readFileSync('src/app/integrations/blockly/board-switch-operation.ts', 'utf8'),
   { loader: 'ts', format: 'cjs', target: 'es2022' }).code, { module: moduleValue, exports: moduleValue.exports, Error });
@@ -97,6 +102,7 @@ test('the actual Domain board path returns its one original native outcome rathe
   vm.runInNewContext(domainCode, { module: subjectModule, exports: subjectModule.exports, console: { log() {}, error() {} },
     window: { fs, path: { ...path, getAppDataPath: () => appData } }, normalizeProjectMode: () => 'arduino',
     isBoardCompatibleWithProjectMode: () => true, isAilyBoardPackageName: value => value.startsWith('@aily-project/board-'),
+    correctLegacyNanoTemplateBoardName: templates.exports.correctLegacyNanoTemplateBoardName,
     boardPublicationRequest: helperModule.exports.boardPublicationRequest });
   const subject = Object.assign(new subjectModule.exports(), { currentProjectPath: path.join(suite, 'project'),
     acquireProjectLifecycle: () => ({ token: 'original-owner', release() {} }), platformService: { getPlatformSeparator: () => path.sep },

@@ -86,7 +86,15 @@ for (const timing of ['none', 'before', 'after']) for (const captured of [false,
           const put=(f,b)=>{fs.mkdirSync(p.dirname(f),{recursive:true});fs.writeFileSync(f,b)};
           Module._load=function(name,parent,...args){
             if(parent?.filename===process.argv[1] && name==='./compile-preprocess')return{runCompilePreprocess:async()=>{put(entry,c.code);put(p.join(root,'.temp/preprocess.json'),JSON.stringify({success:true,envVars:{BUILD_PATH:p.join(root,'.build')},upload:{command:'flash "'+p.join(root,'.build/firmware.bin')+'"'}}))}};
-            if(parent?.filename===process.argv[1] && name==='./builder-capabilities')return{readBuilderCapabilities:()=>{if(timing==='before')put(entry,'changed before Builder spawn');return{}}};
+            if(parent?.filename===process.argv[1] && name==='./builder-capabilities')return{readBuilderCapabilities:()=>({})};
+            if(parent?.filename===process.argv[1] && name==='./blockly-upload-state'){
+              const api=original.call(this,name,parent,...args);
+              return {...api,captureBlocklyUploadInputs(config){
+                const inputs=api.captureBlocklyUploadInputs(config);
+                if(timing==='before')put(entry,'changed before Builder spawn');
+                return inputs;
+              }};
+            }
             if(parent?.filename===process.argv[1] && name==='./builder-archive-recovery')return{...original.call(this,name,parent,...args),compileWithArchiveRecovery:async(_command,args)=>{put(p.join(root,'builder-started'),'yes');put(p.join(root,'.build/firmware.bin'),'firmware');if(timing==='after')put(entry,'changed after Builder close');return{exitCode:0,signal:null,spawnError:null,args,output:[]}}};
             return original.call(this,name,parent,...args)
           };require(process.argv[1]);`;

@@ -22,7 +22,7 @@ export class SubappAgentOwnerLeases {
     pendingRequests: (ownerLeaseId: string) => number = () => 0,
   ) {
     this.recovery = new SubappOwnerRecovery({ active: id => this.leases.get(id),
-      release: (id, session) => this.release(id, session), acquire: session => this.acquire(session),
+      release: (id, session) => this.retryCleanup(id, session), acquire: session => this.acquire(session),
       pending: pendingRequests, now });
   }
 
@@ -120,20 +120,22 @@ export class SubappAgentOwnerLeases {
   sessionId(ownerLeaseId: string): string { return this.leases.get(ownerLeaseId)?.sessionId || ownerLeaseId; }
   hasSession(sessionId: string): boolean { return [...this.leases.values()].some(lease => lease.sessionId === sessionId); }
 
+  retryCleanup(ownerLeaseId: string, sessionId: string): Promise<Record<string, unknown>> {
+    const failed = this.recovery.retryLease(ownerLeaseId, sessionId);
+
+    if (!failed) return this.release(ownerLeaseId, sessionId);
+
+    return this.beginRelease(failed);
+  }
+
   release(ownerLeaseId: string, sessionId?: string): Promise<Record<string, unknown>> {
-    const known = this.leases.get(ownerLeaseId) ?? this.recovery.retryLease(ownerLeaseId, sessionId);
-
-    if (known && sessionId && sessionId !== known.sessionId) {
-      return Promise.reject(this.error('SUBAPP_OWNER_MISMATCH', 'Subapp owner belongs to another session'));
-    }
-
     const pending = this.releasing.get(ownerLeaseId);
 
     if (pending) return sessionId && pending.sessionId !== sessionId
       ? Promise.reject(this.error('SUBAPP_OWNER_MISMATCH', 'Subapp owner belongs to another session'))
       : pending.cleanup;
 
-    const lease = known;
+    const lease = this.leases.get(ownerLeaseId);
 
     if (!lease) return Promise.resolve({ ok: true, released: false });
 
@@ -141,13 +143,25 @@ export class SubappAgentOwnerLeases {
       return Promise.reject(this.error('SUBAPP_OWNER_MISMATCH', 'Subapp owner belongs to another session'));
     }
 
+    return this.beginRelease(lease);
+  }
+
+  private beginRelease(lease: SubappAgentOwnerLease): Promise<Record<string, unknown>> {
+    const { ownerLeaseId } = lease;
+
     // Revoke synchronously, before awaiting any Runtime callback.
     this.leases.delete(ownerLeaseId);
     this.cancellations.delete(ownerLeaseId);
 
     if (!this.leases.size && this.timer) { clearInterval(this.timer); this.timer = undefined; }
 
-    const cleanup = Promise.resolve().then(() => this.onRelease(lease)).finally(() => this.releasing.delete(ownerLeaseId));
+    // Only a positive acknowledgement frees the owner slot. Repeated release
+    // joins the same receipt. An explicit recovery can retry the failed work.
+    const cleanup = Promise.resolve().then(() => this.onRelease(lease)).then(result => {
+      if (result['ok'] === true) this.releasing.delete(ownerLeaseId);
+
+      return result;
+    });
 
     this.releasing.set(ownerLeaseId, { sessionId: lease.sessionId, cleanup });
     this.recovery.remember(lease, cleanup);

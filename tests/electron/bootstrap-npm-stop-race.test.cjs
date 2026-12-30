@@ -36,6 +36,7 @@ function fixture(snapshot) {
       require(name) {
         if (name === "./platform") return { isWin32: true };
         if (name === "./owned-process") return { getOwnedProcessInfo: () => null };
+        if (name === "node:fs") return fs;
         if (name === "node:path") return path;
         if (name === "child_process")
           return {

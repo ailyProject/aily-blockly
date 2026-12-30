@@ -38,7 +38,8 @@ export async function prepareExternalLinkedLibrary(suite, project) {
 }
 
 async function install(suite, project, source) {
-  const npmCli = path.join(path.dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js')
+  const prefix = process.platform === 'win32' ? path.dirname(process.execPath) : path.resolve(path.dirname(process.execPath), '../lib')
+  const npmCli = path.join(prefix, 'node_modules/npm/bin/npm-cli.js')
   await fs.access(npmCli)
   const result = spawnSync(process.execPath, [npmCli, 'install', `file:${source.replaceAll('\\', '/')}`,
     '--install-links=false', '--offline', '--ignore-scripts', '--no-audit', '--no-fund'], {

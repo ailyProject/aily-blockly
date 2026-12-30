@@ -26,7 +26,7 @@ export function createInstalledChatObserver(url, fetchImpl = fetch) {
   return async (method, fields = {}) => {
     assert.ok(!['method', 'protocol', 'version'].some(key => Object.hasOwn(fields, key)),
       'Observer fields cannot override its method or protocol')
-    const body = JSON.stringify({ protocol: 'aily-agent-e2e', version: 4, method, ...fields })
+    const body = JSON.stringify({ protocol: 'aily-agent-e2e', version: 5, method, ...fields })
     // Both attempts share this original deadline, body and identity. A brief
     // observation failure never authorizes a model/tool command to run again.
     const signal = AbortSignal.timeout(15000)

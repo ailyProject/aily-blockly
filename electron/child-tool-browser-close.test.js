@@ -11,7 +11,10 @@ const source = fs.readFileSync(path.join(__dirname, '../src/app/tools/child-tool
 const compiled = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022,
   module: ts.ModuleKind.CommonJS, experimentalDecorators: true } }).outputText;
 const decorator = () => () => undefined;
-const imports = new Proxy({}, { get: () => decorator });
+const { resolveChildCloseDecision } = require('../src/app/services/integrations/subapps/child-close-decision.ts');
+const imports = new Proxy({ resolveChildCloseDecision }, {
+  get: (target, key) => target[key] ?? decorator,
+});
 const output = { exports: {} };
 new Function('require', 'module', 'exports', compiled)(() => imports, output, output.exports);
 const { ChildToolHostComponent } = output.exports;
@@ -48,7 +51,7 @@ test('legacy strict iframe close still respects its beforeClose refusal', async 
 
 const flushLifecycle = async () => { for (let i = 0; i < 40; i++) await Promise.resolve(); };
 
-function legacyFixture({ reply = 'allow', detached = false, beforeDestroy } = {}) {
+function legacyFixture({ reply = 'allow', detached = false, beforeDestroy, toolId = 'legacy' } = {}) {
   const events = [], logs = [], timers = [];
   let response = reply, frameAlive = !detached, settleReply;
   const setTimer = (fire, delay) => { const timer = { fire, delay, cleared: false, fired: false }; timers.push(timer); return timer; };
@@ -61,11 +64,13 @@ function legacyFixture({ reply = 'allow', detached = false, beforeDestroy } = {}
   );
   const instance = Object.create(module.exports.ChildToolHostComponent.prototype);
   Object.assign(instance, {
-    config: {}, resolvedToolId: 'aily-chat', currentUrl: '', closing: false, presentationId: '',
+    projectService: { currentProjectPath: undefined },
+    aiOperationRegistry: { setActive() {} },
+    config: {}, resolvedToolId: toolId, currentUrl: '', closing: false, presentationId: '',
     acquired: true, beforeCloseTask: null, settledCloseForDestroy: null,
     penpalRemoteWindow: {}, pendingExternalInputSignals: [],
     createHostContext: () => ({ toolId: instance.resolvedToolId, workspace: null }),
-    clearAiOperationNotice() {}, setAilyChatOperationActive() {}, async closeNativeWebviewSurface() {},
+    refreshAiOperationNotice() {}, clearAiOperationNotice() {}, setAilyChatOperationActive() {}, async closeNativeWebviewSurface() {},
     penpalConnection: { destroy() { events.push({ type: 'connection-destroyed' }); } },
     processService: {
       async release(toolId) { events.push({ type: 'release', toolId }); },
@@ -162,13 +167,19 @@ test('connection teardown invalidates a previously settled document close decisi
 });
 
 test('an in-flight close is not a settled decision and its old response cannot authorize a new remote document', async () => {
-  const f = legacyFixture({ reply: 'deferred' }), pending = f.instance.close(); await flushLifecycle();
+  const f = legacyFixture({ reply: 'deferred', toolId: 'aily-chat' }), pending = f.instance.close(); await flushLifecycle();
   assert.equal(f.instance.closing, true); assert.equal(f.instance.settledCloseForDestroy, null);
   assert(!f.events.some(e => e.type === 'remove-panel' || e.type === 'release'));
   f.instance.remoteApi = { beforeClose({ reason }) {
     f.events.push({ type: 'beforeClose', reason, newDocument: true }); return Promise.resolve({ canClose: true });
   } };
-  f.settleClose(); assert.equal((await pending).ok, true); await flushLifecycle();
+  f.settleClose();
+  assert.equal((await pending).ok, false);
+  assert.equal(f.instance.acquired, true);
+  assert.deepEqual(f.events.map(event => event.type), ['beforeClose']);
+
+  assert.equal((await f.instance.close()).ok, true);
+  await flushLifecycle();
   assert.equal(f.events.filter(e => e.type === 'beforeClose').length, 2);
   assert.equal(f.events.filter(e => e.newDocument).length, 1);
   assert.equal(f.events.filter(e => e.type === 'release').length, 1);

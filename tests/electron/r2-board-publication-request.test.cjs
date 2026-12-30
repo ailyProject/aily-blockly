@@ -77,8 +77,8 @@ test('a hidden same-value board selection uses the original ordinary-save reques
     ok: true, operation: 'project_save_status', saveReceipt: { ...original, project, state: 'completed' }, result: terminal,
   } : null });
   const domain = subject(methods('src/app/services/domains/project/project.service.ts', 'ProjectService',
-    ['save', 'guardSaveContext', 'applyBoardConfiguration']), { window: { fs: { nativeSaveReceiptVersion: 2 } }, requireProjectProgramPublication() {} });
-  Object.assign(domain, { currentProjectPath: 'D:/board', getProjectMode: () => 'blockly', isCoderProjectContext: false,
+    ['save', 'saveWithPresentation', 'guardSaveContext', 'applyBoardConfiguration']), { window: { fs: { nativeSaveReceiptVersion: 2 } }, requireProjectProgramPublication() {} });
+  Object.assign(domain, { assertActiveProjectDirectory: value => assert.equal(value, 'D:/board'), currentProjectPath: 'D:/board', getProjectMode: () => 'blockly', isCoderProjectContext: false,
     captureCurrentProjectGuard: () => () => true, saveContext: () => [], projectSaveReceipts: receipts,
     getPackageJson: async () => ({ projectConfig: { Mode: '' } }), publishManifestEnvironment: () => { throw Error('No environment change is required'); },
     saveProjectActual: async (_path, original) => { saves.push(original); terminal = { ok: true, projectSaved: true, partial: false,

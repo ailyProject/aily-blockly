@@ -1,7 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const os = require('node:os');
 const fs = require('node:fs');
 const { randomUUID } = require('node:crypto');
 const { createActivationServer, createWindowsToastXml, forwardNotificationActivation, parseActivationUrl, isNotificationActivationUrl } = require('../../electron/notification-activation');
@@ -17,7 +16,7 @@ test('product protocols reject cross-product, malformed and arbitrary forwarding
 });
 
 test('real local transport delivers only the addressed notification and rejects stale owners', async () => {
-  const directory = process.platform === 'win32' ? null : fs.mkdtempSync(path.join(os.tmpdir(), 'aily-notify-'));
+  const directory = process.platform === 'win32' ? null : fs.mkdtempSync(path.join('/tmp', 'aily-notify-'));
   const options = directory ? { makePipePath: (_product, id) => path.join(directory, id + '.sock') } : {};
   const id = randomUUID(), seen = [];
   const server = createActivationServer({ product: 'coder', onActivate(value) { seen.push(value); return value === id; }, ...options });

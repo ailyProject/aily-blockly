@@ -2,8 +2,8 @@ import { cloneProjectJson } from '@domain/project/project-document-json';
 import { absMapJson } from './abs-map-json';
 import { captureAbsAbiRecipe, deriveAbsAbi } from './abs-abi-derivation';
 import { decodeAbsState, splitAbsState } from './abs-full-state';
-import { absJson, assertCurrentAbsProjection, createAbsProjection, reconstructAbsProjection, hashAbsText, validateAbsProjection } from './abs-identity-map';
-import { ABS_PROJECTION_VERSION, AbsIdentityMap, AbsProjection, AbsSyncError } from './abs-state';
+import { absJson, assertCurrentAbsProjection, createAbsProjection, reconstructAbsProjection, hashAbsText, supportsAbsProjectionForEditing, validateAbsProjection } from './abs-identity-map';
+import { AbsIdentityMap, AbsProjection, AbsSyncError } from './abs-state';
 import { readAbsWorkspaceMode, type AbsWorkspaceMode, type AbsAuthorSourceRecord, type AbsAcceptedSourceProof } from './abs-workspace-mode';
 import { generationEvidence, type AbsGenerationEvidence } from './abs-generation-protocol';
 import { sameAbsProgram } from './abs-program-state';
@@ -1287,9 +1287,7 @@ export class AbsBaselineStore {
     if (absJson(pointer) !== absJson(loaded.pointer)) throw new AbsSyncError('ABS_BASELINE_CORRUPT', 'Committed baseline checksum mismatch.');
 
     if (absJson(loaded.record.projection.map.scope) !== absJson(this.scope)
-      || loaded.record.projection.map.projectionVersion !== ABS_PROJECTION_VERSION) return undefined;
-
-    assertCurrentAbsProjection(loaded.record.projection);
+      || !supportsAbsProjectionForEditing(loaded.record.projection.map.projectionVersion)) return undefined;
 
     const hashes = await this.hashDisk(original);
 
@@ -1316,7 +1314,7 @@ export class AbsBaselineStore {
 
     return { record, hashes, archiveKey: `restorations/${id}.json`,
       archive: { id, hashes }, projection: baseline.projection,
-      target: { abi, abs: baseline.projection.abs, map: absJson(baseline.projection.map) } };
+      target: { abi, abs: baseline.projection.abs, map: absMapJson(baseline.projection.map) } };
   }
 
   private async readRestoration(storage: Pick<AbsSyncStorageAccess, 'read'>, text: string) {

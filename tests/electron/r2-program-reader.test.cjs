@@ -61,7 +61,11 @@ test('a background reader pins the complete old generation while the real writer
 test('saved exports use selected immutable program bytes and cannot write the captured manifest', async () => {
   const { project, input, port } = await fixture();
   fs.writeFileSync(path.join(project, 'project.abs'), 'unpublished external draft');
-  const saved = await kernel.readSavedProjectProgram(project, guard, port);
+  const native = await kernel.readSavedProjectProgram(project, guard, port);
+  assert.equal(native.source, 'native');
+  assert.deepEqual(native.files, { 'project.abi': input.next.expected.abi, 'project.abs': null, 'project.abs.map.json': null });
+
+  const saved = await kernel.readSavedProjectProgram(project, guard, { withLock: run => port.withLock(run) });
   assert.equal(saved.source, 'committed'); assert.equal(saved.files['project.abi'], input.next.expected.abi);
   assert.equal(saved.files['project.abs'], input.baseProjection.abs);
   assert.equal(fs.readFileSync(path.join(project, 'project.abs'), 'utf8'), 'unpublished external draft');
@@ -84,12 +88,20 @@ test('a mismatched host remains readable but cannot publish mirrors through the 
 });
 
 test('history deletion preserves a changed Working node as a conflict and field changes retain newer order', () => {
-  const base = { blocks: [{ id: 'a', value: 1 }, { id: 'b', value: 2 }] };
-  assert.throws(() => kernel.mergeAbsHistoryDocument(base, { blocks: [{ id: 'a', value: 3 }, { id: 'b', value: 2 }] },
-    { blocks: [{ id: 'b', value: 2 }] }), { code: 'ABS_HISTORY_DOCUMENT_CONFLICT' });
-  const merged = kernel.mergeAbsHistoryDocument(base, { blocks: [{ id: 'b', value: 2 }, { id: 'a', value: 1 }] },
-    { blocks: [{ id: 'a', value: 4 }, { id: 'b', value: 2 }] });
-  assert.deepEqual(merged, { blocks: [{ id: 'b', value: 2 }, { id: 'a', value: 4 }] });
+  const document = blocks => ({
+    schemaVersion: 3, activePageId: 'main', openedPageIds: ['main'],
+    sharedModel: { variables: [], procedureBlocks: [] },
+    pages: [{ id: 'main', title: 'Main', content: { blocks: { languageVersion: 0, blocks } } }],
+  });
+  const block = (id, value) => ({ type: 'root', id, fields: { VALUE: value } });
+  const base = document([block('a', 1), block('b', 2)]);
+
+  assert.throws(() => kernel.mergeAbsHistoryDocument(base, document([block('a', 3), block('b', 2)]),
+    document([block('b', 2)])), { code: 'ABS_HISTORY_DOCUMENT_CONFLICT' });
+
+  const merged = kernel.mergeAbsHistoryDocument(base, document([block('b', 2), block('a', 1)]),
+    document([block('a', 4), block('b', 2)]));
+  assert.deepEqual(merged, document([block('b', 2), block('a', 4)]));
 });
 
 test('a same-head map repair preserves saved sources, pending intent and the exact damaged map', async () => {
@@ -104,7 +116,7 @@ test('a same-head map repair preserves saved sources, pending intent and the exa
   assert.equal(repaired.changed, true); assert.equal(repaired.generation, 'r0-base');
   assert.equal(await port.read('committed.json'), beforePointer);
   assert.equal(await port.read('project.abi'), beforeABI); assert.equal(await port.read('project.abs'), beforeABS);
-  assert.equal(await port.read('project.abs.map.json'), kernel.absJson(input.baseProjection.map));
+  assert.equal(await port.read('project.abs.map.json'), kernel.absMapJson(input.baseProjection.map));
   const archives = fs.readdirSync(path.join(project, '.aily/abs-sync/recoveries'));
   assert.equal(archives.length, 1);
   assert.equal(JSON.parse(fs.readFileSync(path.join(project, '.aily/abs-sync/recoveries', archives[0]), 'utf8')).map, damaged);

@@ -121,8 +121,9 @@ test('current three mirrors retain their exact-byte checks despite a sealed fina
   for (const key of ['project.abi', 'project.abs', 'project.abs.map.json']) {
     await withChangedFile(key, text => text + '\nexternal-change', async () => {
       const observed = await application.observeNativeSave(request, guard);
-      assert.equal(observed.state, 'unknown', key);
-      assert.equal(observed.publication.status, 'UNKNOWN');
+      assert.equal(observed.state, 'completed', key);
+      assert.equal(observed.current, false, key);
+      assert.deepEqual(observed.result, facts, 'A later edit cannot change the sealed result.');
     });
   }
 });

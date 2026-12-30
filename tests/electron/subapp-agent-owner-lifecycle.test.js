@@ -2,6 +2,9 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const esbuild = require('esbuild');
 
+const { EventEmitter } = require('node:events');
+const { SubappOwnerSupervisor } = require('../../electron/subapp-owner-supervisor');
+
 const bridgeModule = loadBridge();
 const lifecycle = {
   ownerRelease: { method: 'fixture.owner.release' },
@@ -534,16 +537,30 @@ test('declared Browser package binds its real standard Agent owner before Node R
   const calls = [];
   const connection = { endpoint: { kind: 'browser-message-port', runtimeId: '12345678-1234-4234-8234-123456789abc' },
     connectionId: '87654321-4321-4321-8321-cba987654321' };
+  const renderer = Object.assign(new EventEmitter(), { id: 9, getOSProcessId: () => 109, isDestroyed: () => false });
+  const supervisor = new SubappOwnerSupervisor({ resolveRuntime: () => null });
   const h = await harness(t, { browserExecution: true, processMessagePort: true,
-    supervise: async input => { calls.push(input); return { ok: true, generation: 'real-main-generation' }; },
+    supervise: async input => {
+      calls.push(input);
+
+      switch (input.action) {
+        case 'connect': return supervisor.connect(renderer);
+        case 'agent-acquire': return supervisor.acquireAgentOwner(renderer, input);
+        case 'agent-retire': return supervisor.retireAgentOwner(renderer, input);
+        case 'track': return { ok: true, tracked: true };
+        case 'release': return { ok: true, handled: true };
+        default: throw Error('Unexpected owner action: ' + input.action);
+      }
+    },
     bindProcess: async input => { assert.equal(calls.at(-1).action, 'track'); calls.push(input); return connection; },
     automation: { openChildApp() { assert.fail('Browser execution must start without FullUI'); } },
   });
   const lease = await h.acquire('browser-agent');
-  assert.equal((await h.execute(lease)).ok, true);
-  assert.deepEqual(calls.map(call => call.action), ['connect', 'track', 'bindProcess']);
+  const result = await h.execute(lease);
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(calls.map(call => call.action), ['connect', 'agent-acquire', 'track', 'bindProcess']);
   assert.equal(calls.at(-1).ownerSessionId, lease.ownerLeaseId);
-  assert.equal(calls.at(-1).generation, 'real-main-generation');
+  assert.equal(calls.at(-1).generation, lease.ownerControl.generation);
   assert.deepEqual(h.messages[0].context.browserExecution, connection);
   assert.equal(h.messages[0].context.sessionId, lease.ownerLeaseId);
 });

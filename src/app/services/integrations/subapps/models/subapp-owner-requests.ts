@@ -95,7 +95,10 @@ export class SubappOwnerRequests {
       retired.add(requests);
     }
 
-    const joined = [...(requests?.values() || [])].filter(request => request.join);
+    // A repeated release must also observe prior unconfirmed calls. Successful
+    // requests remove themselves from the retiring sets in finish().
+    const joined = [...(this.retiring.get(owner) ?? [])]
+      .flatMap(batch => [...batch.values()].filter(request => request.join));
 
     for (const controller of requests?.keys() || []) controller.abort();
 

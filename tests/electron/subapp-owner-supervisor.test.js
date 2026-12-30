@@ -182,8 +182,8 @@ test('shutdown fences all renderers, joins release acknowledgements and rejects 
     const closing = h.supervisor.shutdown();
     assert.equal(h.supervisor.shutdown(), closing);
     assert.throws(() => h.supervisor.connect(contents(3)), { code: 'SUBAPP_HOST_SHUTTING_DOWN' });
-    assert.throws(guard, { code: 'SUBAPP_RENDERER_EXPIRED' });
-    await assert.rejects(h.supervisor.track(h.renderer, h.binding()), { code: 'SUBAPP_RENDERER_EXPIRED' });
+    assert.throws(guard, { code: 'SUBAPP_HOST_SHUTTING_DOWN' });
+    await assert.rejects(h.supervisor.track(h.renderer, h.binding()), { code: 'SUBAPP_HOST_SHUTTING_DOWN' });
     let finished = false;
     closing.then(() => { finished = true; });
     await new Promise(resolve => setImmediate(resolve));
@@ -191,7 +191,7 @@ test('shutdown fences all renderers, joins release acknowledgements and rejects 
     assert.deepEqual(h.calls.map(call => call.ownerSessionId).sort(), ['owner-a', 'owner-b']);
     held.resolve();
     assert.equal((await releasing).ok, true);
-    assert.deepEqual(await closing, { ok: true, remainingBindings: 0 });
+    assert.deepEqual(await closing, { complete: true, errors: [], pending: 0, timedOut: false });
     assert.deepEqual(h.errors, []);
     h.renderer.emit('destroyed'); other.emit('destroyed');
     await h.supervisor.idle();
@@ -219,7 +219,7 @@ test('shutdown waits for an acquiring lease, revokes it and preserves failed own
     assert.equal(h.calls.length, 1);
     held.resolve();
     await expired;
-    assert.deepEqual(await closing, { ok: false, remainingBindings: 1 });
+    assert.deepEqual(await closing, { complete: false, errors: ['release not acknowledged'], pending: 0, timedOut: false });
     assert.equal(h.calls.filter(call => call.method === 'fixture.release').length, 3);
     assert.equal(h.errors.length, 1);
     assert.equal(h.supervisor.renderers.get(1).bindings.size, 1);
@@ -355,7 +355,11 @@ test('deadline fences a pending lease acquisition and never acknowledges or resu
     assert.equal((await pending).complete, false);
     await h.supervisor.idle();
     assert.equal(h.calls.length, 1); assert.equal(h.calls[0].method, 'fixture.lease');
-    assert.equal(h.supervisor.renderers.get(1).bindings.size, 0);
+    const bindings = [...h.supervisor.renderers.get(1).bindings.values()];
+
+    assert.equal(bindings.length, 1, 'Unconfirmed acquisition stays accounted for.');
+    assert.equal(bindings[0].revoked, true);
+    assert.equal(require('node:fs').existsSync(bindings[0].processLease.leaseFile), false);
 });
 
 test('failed owner acknowledgements remain incomplete even when cleanup work has settled', async () => {

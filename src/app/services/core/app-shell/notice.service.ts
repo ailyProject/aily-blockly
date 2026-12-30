@@ -54,6 +54,10 @@ export class NoticeService {
     private logService: LogService
   ) { }
 
+  get unownedError(): NoticeOptions | undefined {
+    return !this.owner && this.data?.state === 'error' ? this.data : undefined;
+  }
+
   /** Restore live ownership after editor recreation or a temporary error.
    * Completed/legacy notices are not replayed and active tasks keep priority. */
   restoreOwnedPresentation(): boolean {

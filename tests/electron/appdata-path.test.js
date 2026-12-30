@@ -132,7 +132,7 @@ test('npm prefix still follows a custom appdata directory when no prefix is set'
 });
 
 test('main preserves the selected tools root without changing the login data root', () => {
-  const main = fs.readFileSync(path.join(__dirname, 'main.js'), 'utf8');
+  const main = fs.readFileSync(path.join(__dirname, '../../electron/main.js'), 'utf8');
   const assignment = main.match(/process\.env\.AILY_NPM_PREFIX\s*=\s*[^;]+;/)?.[0];
   assert.ok(assignment);
   const appData = path.resolve('normal-profile');

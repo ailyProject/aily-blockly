@@ -29,6 +29,19 @@ const js = ts.transpileModule('class ActualMethods {' + methods.map(n => n.getTe
 const commandOutput = { exports: {} };
 new Function('exports', ts.transpileModule(fs.readFileSync(path.join(root, 'src/app/services/core/platform/cmd-output.ts'), 'utf8'),
     { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText)(commandOutput.exports);
+function noticePredicate(file, name) {
+    const source = parse(file);
+    const predicate = source.statements.find(n => ts.isFunctionDeclaration(n) && n.name?.text === name);
+    const js = ts.transpileModule(predicate.getText(source),
+        { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
+    const exports = {};
+    new Function('exports', 'reportedOperationFailures', js)(exports, new WeakSet());
+    return exports[name];
+}
+
+const hasLoadNotice = noticePredicate('src/app/services/domains/project/project.service.ts', 'hasBlocklyProjectLoadNotice');
+const hasFailureNotice = noticePredicate('src/app/services/core/app-shell/operation-failure-notice.service.ts', 'hasOperationFailureNotice');
+
 const blockly = parse('src/app/editors/blockly-editor/components/blockly/blockly.component.ts');
 const hook = find(blockly, n => ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken && n.left.getText(blockly) === 'console.error');
 assert(hook);
@@ -43,8 +56,8 @@ assert(channelScope && factory && on);
 function chain({ id = 'simulator', stream = 'child_tool_simulator_PURE', enabled = true } = {}) {
     const persisted = [], forwarded = [], project = [], notices = [], order = [];
     const consolePort = { log() {}, info() {}, warn(value) { persisted.push(JSON.parse(value)); }, error() {} };
-    const hookFactory = new Function('console', 'HttpErrorResponse', 'let isHandlingError=false;return (' + hook.right.getText(blockly) + ');');
-    consolePort.error = hookFactory.call({ noticeService: { update: value => notices.push(value) } }, consolePort, class HttpErrorResponse {});
+    const hookFactory = new Function('console', 'HttpErrorResponse', 'hasBlocklyProjectLoadNotice', 'hasOperationFailureNotice', 'let isHandlingError=false;return (' + hook.right.getText(blockly) + ');');
+    consolePort.error = hookFactory.call({ noticeService: { update: value => notices.push(value) } }, consolePort, class HttpErrorResponse {}, hasLoadNotice, hasFailureNotice);
     const module = { exports: {} };
     new Function('module', 'console', 'isCmdTerminalOutput', js)(module, consolePort, commandOutput.exports.isCmdTerminalOutput);
     const service = new module.exports();

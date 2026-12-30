@@ -505,7 +505,7 @@ export class SubappAgentBridgeService implements OnDestroy {
 
           if (observed['state'] === 'active') throw new SubappRpcError('The original main-process owner is still active.', 'SUBAPP_OWNER_ACTIVE');
 
-          const released = await this.ownerLeases.release(ownerLeaseId, sessionId);
+          const released = await this.ownerLeases.retryCleanup(ownerLeaseId, sessionId);
 
           // Registry loss is not absence proof: retire the independently issued
           // main owner and join its actual Runtime/native cleanup as well.
@@ -532,7 +532,7 @@ export class SubappAgentBridgeService implements OnDestroy {
         }
 
         if (action === 'release') {
-          const result = await this.ownerLeases.release(ownerLeaseId, sessionId);
+          const result = await this.ownerLeases.retryCleanup(ownerLeaseId, sessionId);
 
           await this.ownerGuard.agent('retire', ownerLeaseId, sessionId, input['ownerControl']);
 
@@ -549,7 +549,7 @@ export class SubappAgentBridgeService implements OnDestroy {
         return { ok: true, ...result, ttlMs: this.ownerLeases.ttlMs, heartbeatMs: this.ownerLeases.heartbeatMs };
       }
 
-      if (action === 'release') return await this.ownerLeases.release(ownerLeaseId, sessionId);
+      if (action === 'release') return await this.ownerLeases.retryCleanup(ownerLeaseId, sessionId);
       if (action === 'present') return await this.presentOwner(input, ownerLeaseId, sessionId);
 
       if (action === 'cancel') {

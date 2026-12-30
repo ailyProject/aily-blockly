@@ -73,11 +73,21 @@ test('real close retains legacy type and fallback cannot notify a different or r
   assert.equal(f.terminals('one')[0].payload.type, 'close');
   assert.equal(f.terminals('one')[0].payload.terminal.closeObserved, true);
   assert.equal(f.terminals('two').length, 0);
-  await f.run({ streamId: 'one' });
+
+  const reuse = await f.run({ streamId: 'one' });
+  assert.equal(reuse.success, false);
+  assert.match(reuse.error, /already registered/);
+  assert.equal(f.children.length, 2);
+
+  await f.run({ streamId: 'three' });
   f.children[0].emit('close', 1, null);
-  assert.equal(f.terminals('one').length, 1); assert.equal(f.api.getCmdProcess('one'), f.children[2]);
-  f.complete(f.children[1]); f.complete(f.children[2]); await tick();
-  assert.equal(f.terminals('one').length, 2); assert.equal(f.terminals('two').length, 1);
+  assert.equal(f.api.getCmdProcess('three'), f.children[2]);
+  assert.equal(f.terminals('three').length, 0);
+
+  f.complete(f.children[1]);
+  f.complete(f.children[2]);
+  await tick();
+  for (const id of ['one', 'two', 'three']) assert.equal(f.terminals(id).length, 1);
 });
 
 test('missing a real pipe close retains registration and does not broadcast a terminal', async () => {

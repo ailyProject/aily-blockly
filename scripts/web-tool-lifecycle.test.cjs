@@ -1,15 +1,15 @@
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
 const path = require('node:path');
-const { stripTypeScriptTypes } = require('node:module');
+const { buildSync } = require('esbuild');
 const { test } = require('node:test');
 
 // Boundary tests use an explicit registry/host double; no Browser, Worker,
 // account or original business ACK is inferred from these tests.
 function load(relative) {
-  const text = fs.readFileSync(path.join(__dirname, relative), 'utf8');
-  return import('data:text/javascript;base64,' + Buffer.from(
-    stripTypeScriptTypes(text, { mode: 'transform' })).toString('base64'));
+  const { outputFiles } = buildSync({
+    entryPoints: [path.join(__dirname, relative)], bundle: true, write: false, format: 'esm', platform: 'node',
+  });
+  return import('data:text/javascript;base64,' + Buffer.from(outputFiles[0].contents).toString('base64'));
 }
 const subject = load('../src/app/tools/child-tool-presentation/web-tool-lifecycle.ts');
 const lifecycle = load('../src/app/services/integrations/subapps/operations/child-tool-close-lifecycle.ts');

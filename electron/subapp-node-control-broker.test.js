@@ -248,7 +248,7 @@ test('real forked Node IPC drains request/cancel/detach and uses the production 
     const streams = new Map(), delivered = [], methods = new Map(), leases = require('./child-tool-session-leases');
     const portInfo = stream => stream === f.lease.runtimeId && child.connected ? { maxMessageBytes: 1024 * 1024 } : null;
 
-    const context = { childToolSessions: streams, getCmdProcessMessagePortInfo: portInfo, nodeControlBroker: f.broker,
+    const context = { applicationIsQuitting: false, childToolSessions: streams, getCmdProcessMessagePortInfo: portInfo, nodeControlBroker: f.broker,
         browserOwnerBridge: new (require('./subapp-browser-owner-bridge').SubappBrowserOwnerBridge)({ send: async () => ({ success: true }), resolveRuntime: () => null }),
         browserProcessBroker: { handle: () => false }, ailyHostAuthRelay: null, deliverChildToolProcessMessage: (...args) => delivered.push(args), bufferPendingChildToolProcessMessage() {} };
 

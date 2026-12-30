@@ -12,13 +12,14 @@ const { loadInstalledMainGattComposition } = require('./subapp-gatt-installed-ba
 const { createMainGattProviderOwner } = require('./subapp-gatt-provider-owner');
 const providerModule = process.env.AILY_GATT_TEST_PROVIDER_MODULE ||
     '/Volumes/data/aily-work/work/w8-gatt-message-port-20261108-a01/main-module-a01/local-gatt-backend.cjs';
+// Load the manager's real filesystem lock before forbidding native device addons.
+require('../child/scripts/native-file-lock.js');
 const originalNative = Module._extensions['.node'];
 test.before(() => { Module._extensions['.node'] = () => assert.fail('Native addon loading is forbidden in this test'); });
 test.after(() => { Module._extensions['.node'] = originalNative; });
 
-function fixture(t) {
-    const temporary = '/Volumes/data/aily-work/tmp/w8-gatt-composition-selection-20261108-a01';
-    fs.mkdirSync(temporary, { recursive: true });
+async function fixture(t) {
+    const temporary = fs.realpathSync(require('node:os').tmpdir());
     const rootDir = fs.mkdtempSync(path.join(temporary, 'normal-manager-'));
     const entries = {}, roots = {}, selected = [];
     const specs = [
@@ -40,7 +41,8 @@ function fixture(t) {
             : `const value=module.exports={HOST_GATT_NATIVE_BACKEND_API_VERSION:1,constructed:0,disposed:0,failDispose:false,
 createHostGattNativeBackend(){value.constructed++;return {scan(){throw Error('No Native scan in offline test');},
 createDriver(){throw Error('No Native driver');},releaseSelection(){},async dispose(){if(value.failDispose)throw Error('Native cleanup unknown');value.disposed++;}};}};\n`);
-        const published = versions.publishCandidate(rootDir, catalog, candidate); versions.activate(rootDir, catalog, published);
+        const published = await versions.publishCandidate(rootDir, catalog, candidate);
+        versions.activate(rootDir, catalog, published);
         roots[id] = published.packagePath;
     }
     const manager = createSubappManager({ rootDir, updateRootDir: path.join(rootDir, 'updates'),
@@ -49,7 +51,7 @@ createDriver(){throw Error('No Native driver');},releaseSelection(){},async disp
         runNpm: async () => assert.fail('No install or npm process'),
         getRunningSubappConfig: id => ({ ...readInstalledState(rootDir, entries[id]).config }),
     });
-    const lockDir = path.join(rootDir, 'store', '.locks');
+    const lockDir = id => versions.selectionLockPath(rootDir, entries[id]);
     const select = async () => {
         const value = await manager.prepareLaunchSet({ ids: ['aily-simulator', 'ble-debugger'], deferPreparedUpdate: true });
         selected.push(value); return value;
@@ -58,8 +60,17 @@ createDriver(){throw Error('No Native driver');},releaseSelection(){},async disp
         for (const value of selected) value.release();
         fs.rmSync(rootDir, { recursive: true, force: true });
     });
-    function protectedByOriginalLock() { assert.equal(acquireInstallLock(lockDir), null); }
-    function unlocked() { const release = acquireInstallLock(lockDir); assert.equal(typeof release, 'function'); release(); }
+    function protectedByOriginalLock(ids = Object.keys(entries)) {
+        for (const id of ids) assert.equal(acquireInstallLock(lockDir(id)), null, id);
+    }
+
+    function unlocked() {
+        for (const id of Object.keys(entries)) {
+            const release = acquireInstallLock(lockDir(id));
+            assert.equal(typeof release, 'function', id);
+            release();
+        }
+    }
     function alter(id, change) {
         const file = path.join(roots[id], 'package.json'), manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
         change(manifest); fs.writeFileSync(file, JSON.stringify(manifest));
@@ -67,8 +78,8 @@ createDriver(){throw Error('No Native driver');},releaseSelection(){},async disp
     return { rootDir, roots, entries: validateIndex(entries), manager, select, lockDir, protectedByOriginalLock, unlocked, alter };
 }
 
-test('real normal manager selects both version-store packages under one retained lock and preserves complete launch configs', async t => {
-    const f = fixture(t); let calls = 0, selected;
+test('real normal manager selects both version-store packages under retained package locks and preserves complete launch configs', async t => {
+    const f = await fixture(t); let calls = 0, selected;
     const installed = await loadInstalledMainGattComposition(async () => { calls++; selected = await f.select(); return selected; });
     assert.equal(calls, 1); assert.equal(installed.native.module.constructed, 0);
     assert.equal(installed.provider.module.LOCAL_GATT_PROVIDER_API_VERSION, 1);
@@ -80,11 +91,19 @@ test('real normal manager selects both version-store packages under one retained
     }
     f.protectedByOriginalLock(); await installed.release(); await installed.release(); f.unlocked();
     const single = await f.manager.prepareLaunch({ id: 'aily-simulator', deferPreparedUpdate: true });
-    assert.deepEqual(single.config, selected.launches[0].config); f.protectedByOriginalLock(); single.release(); f.unlocked();
+    assert.deepEqual(single.config, selected.launches[0].config);
+    f.unlocked();
+
+    const unlock = await single.lockForDispatch();
+    try { f.protectedByOriginalLock(['aily-simulator']); }
+    finally { unlock(); }
+
+    single.release();
+    f.unlocked();
 });
 
 test('set admission rejects duplicate or nondeferred lists and the public single-launch API cannot take a set', async t => {
-    const f = fixture(t);
+    const f = await fixture(t);
     for (const value of [{ ids: ['aily-simulator', 'aily-simulator'], deferPreparedUpdate: true },
         { ids: ['aily-simulator', 'ble-debugger'], deferPreparedUpdate: false }, { ids: [], deferPreparedUpdate: true }]) {
         await assert.rejects(f.manager.prepareLaunchSet(value)); f.unlocked();
@@ -93,14 +112,14 @@ test('set admission rejects duplicate or nondeferred lists and the public single
 });
 
 test('real normal platform refusal of either member returns no partial set and releases the installation lock', async t => {
-    const f = fixture(t);
+    const f = await fixture(t);
     f.alter('ble-debugger', manifest => { manifest.os = [process.platform === 'darwin' ? 'win32' : 'darwin']; });
     await assert.rejects(f.select(), /does not support/); f.unlocked();
 });
 
 test('whole loader retains exact capability, API and package-entry confinement checks for the second package', async t => {
     for (const invalid of ['capability', 'api', 'external-entry']) {
-        const f = fixture(t), entry = path.join(f.roots['ble-debugger'], 'host-gatt-native-backend.cjs');
+        const f = await fixture(t), entry = path.join(f.roots['ble-debugger'], 'host-gatt-native-backend.cjs');
         if (invalid === 'capability') f.alter('ble-debugger', manifest => { manifest.ailySubapp.runtime.localGattBackend.extra = true; });
         if (invalid === 'api') fs.writeFileSync(entry, 'module.exports={HOST_GATT_NATIVE_BACKEND_API_VERSION:0};');
         if (invalid === 'external-entry') {
@@ -113,7 +132,7 @@ test('whole loader retains exact capability, API and package-entry confinement c
 });
 
 test('validation failure with failed group release retains only the original whole holder for explicit retry', async t => {
-    const f = fixture(t); let failRelease = true, releases = 0;
+    const f = await fixture(t); let failRelease = true, releases = 0;
     fs.writeFileSync(path.join(f.roots['ble-debugger'], 'host-gatt-native-backend.cjs'), 'module.exports={HOST_GATT_NATIVE_BACKEND_API_VERSION:0};');
     let caught;
     try {
@@ -151,7 +170,7 @@ function owner(f, options = {}) {
 }
 
 test('whole composition does not release real manager protection until actual Native cleanup succeeds', async t => {
-    const f = fixture(t), h = owner(f), port = await h.value.bind(h.input);
+    const f = await fixture(t), h = owner(f), port = await h.value.bind(h.input);
     assert(port); f.protectedByOriginalLock();
     const native = require(path.join(f.roots['ble-debugger'], 'host-gatt-native-backend.cjs'));
     assert.equal(native.constructed, 1); native.failDispose = true;
@@ -161,7 +180,7 @@ test('whole composition does not release real manager protection until actual Na
 });
 
 test('late whole acquisition after controller cancellation joins the same group without publishing a binding or Native scan', async t => {
-    const f = fixture(t), gate = Promise.withResolvers(); let installed, entered = Promise.withResolvers(), current = true;
+    const f = await fixture(t), gate = Promise.withResolvers(); let installed, entered = Promise.withResolvers(), current = true;
     const h = owner(f, { loadComposition: async prepare => {
         installed = await loadInstalledMainGattComposition(prepare); entered.resolve(); await gate.promise; return installed;
     } });
@@ -172,7 +191,7 @@ test('late whole acquisition after controller cancellation joins the same group 
 });
 
 test('failed acquisition before any Native connection lets original owner disposal confirm clean retirement', async t => {
-    const f = fixture(t);
+    const f = await fixture(t);
     f.alter('ble-debugger', manifest => { manifest.ailySubapp.runtime.localGattBackend.apiVersion = 0; });
     const h = owner(f); assert.equal(await h.value.bind(h.input), null);
     await h.value.dispose(); f.unlocked();

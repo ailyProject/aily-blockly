@@ -110,7 +110,7 @@ for (const point of ['prepared.json', 'project.abi', 'project.abs', 'project.abs
       assert.equal(inspected.recovery.result.status, 'COMMITTED');
       assert.equal(inspected.after.abi, input.next.abi);
       assert.equal(inspected.after.abs, input.next.projection.abs);
-      assert.deepEqual(JSON.parse(inspected.after.map), input.next.projection.map);
+      assert.deepEqual(require(bundle).decodeAbsMap(JSON.parse(inspected.after.map)), input.next.projection.map);
     }
     assert.equal(inspected.observation.result.publication.status, target ? 'COMMITTED' : 'UNKNOWN');
     if (point === 'project.abi') {
@@ -147,7 +147,7 @@ test('released-lock persisted boundary faults use real kernel abandon/recover, n
       assert.equal(inspected.recovery.result.status, 'COMMITTED');
       assert.equal(inspected.after.abi, input.next.abi);
       assert.equal(inspected.after.abs, input.next.projection.abs);
-      assert.deepEqual(JSON.parse(inspected.after.map), input.next.projection.map);
+      assert.deepEqual(require(bundle).decodeAbsMap(JSON.parse(inspected.after.map)), input.next.projection.map);
       assert.equal(inspected.afterObservation.result.publication.status, 'COMMITTED');
     }
     record(`released-${point.replaceAll('.', '-')}`, { failed, inspected,
@@ -267,10 +267,10 @@ async function assertOriginalSaveSettled({ kernel, port, project, ref, input }) 
 test('prepared recovery contract accepts the live save completing before recovery acquires the lock', async () => {
   const context = await preparedNativeSave('prepared-live-completed');
   const { save, port, project, kernel } = context, storage = recoveryPort(port);
-  let entered = false, unlockedPreparedRead = false;
+  let entered = false, probed = false, checkedUnderLock = false;
   const recovery = { ...storage,
     read(key) {
-      if (!entered && key === 'prepared.json') unlockedPreparedRead = true;
+      if (!entered && key === 'prepared.json') probed = true;
       return storage.read(key);
     },
     async withLock(action) {
@@ -281,12 +281,18 @@ test('prepared recovery contract accepts the live save completing before recover
         assert.equal(result.publication.status, 'COMMITTED');
         assert.equal((await save.closed).code, 0);
       }
-      return storage.withLock(action);
+      return storage.withLock(locked => action({
+        ...locked,
+        read(key) {
+          if (key === 'prepared.json') checkedUnderLock = true;
+          return locked.read(key);
+        },
+      }));
     },
   };
   assert.equal(await kernel.recoverAbsProjectOperation(recovery, project, () => {}), null);
-  assert.equal(entered, true);
-  assert.equal(unlockedPreparedRead, false, 'Recovery admission reads prepared only while holding the project lock');
+  assert.equal(probed, true, 'the initial read observed the live save');
+  assert.equal(checkedUnderLock, true, 'only a fresh read under lock can authorize recovery');
   await assertOriginalSaveSettled(context);
 });
 

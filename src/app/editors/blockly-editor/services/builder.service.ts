@@ -3,6 +3,7 @@ import { TranslateService } from '@ngx-translate/core';
 
 import {
   CmdOutput,
+  isCmdTerminalOutput,
   CmdService,
   CrossPlatformCmdService,
   LogService,
@@ -1095,7 +1096,7 @@ export class _BuilderService {
           true,
         ).subscribe({
           next: (output) => {
-            if (output.type === 'close') ownershipRetained = output.ownershipReleased === false;
+            if (isCmdTerminalOutput(output)) ownershipRetained = output.ownershipReleased === false;
             if (!isCurrent()) return;
 
             // 将预编译普通输出发送到日志（错误信息先收集，最后统一发送）
@@ -1139,7 +1140,7 @@ export class _BuilderService {
             }
 
             // 检查进程退出码
-            if (output.type === 'close' && ((output.code ?? 0) !== 0 || output.signal)) {
+            if (isCmdTerminalOutput(output) && ((output.code ?? 0) !== 0 || output.signal)) {
               if (!this.preprocessError) {
                 this.preprocessError = output.signal
                   ? `预编译进程被信号终止: ${output.signal}`
@@ -2693,7 +2694,7 @@ export class _BuilderService {
 
                     let outputLines: Array<{ line: string; type: 'stdout' | 'stderr' }> = [];
 
-                    if (output.type === 'close') {
+                    if (isCmdTerminalOutput(output)) {
                       if (output.recovered) requestLog.markIncomplete('The original process exit was recovered after its event was lost.');
 
                       processExitCode = output.code ?? (output.signal ? 1 : 0);
@@ -2723,7 +2724,7 @@ export class _BuilderService {
 
                     consumeOutputLines(outputLines);
 
-                    if (output.type === 'close' && (processExitCode !== 0 || processSignal)) {
+                    if (isCmdTerminalOutput(output) && (processExitCode !== 0 || processSignal)) {
                       this.isErrored = true;
 
                       const processErrorMessage = processSignal
@@ -3554,7 +3555,7 @@ export class _BuilderService {
             ...(owner.config.execution.layout === 'shared' ? { shellProfile: false } : {}),
             buildWorkspace: owner.config.currentProjectPath, signal, observeExit: true,
             onOutput: output => { if (output.data) log.append(output.data); },
-          }, true).pipe(filter(output => output.type === 'close' || output.type === 'error')));
+          }, true).pipe(filter(output => isCmdTerminalOutput(output) || output.type === 'error')));
         } catch (error) { commandError = error; }
 
         if (exit?.recovered || !exit) log.markIncomplete('The original process output may be incomplete.');

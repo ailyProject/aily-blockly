@@ -15,6 +15,8 @@ const readOnlyInputs = new Set(['package.json', 'package-lock.json', '.npmrc', '
 const readableFiles = new Set([...mirrors, ...readOnlyInputs]);
 const baseline = /^baselines\/[A-Za-z0-9_-]{1,96}\.json$/;
 const recovery = /^recoveries\/[A-Za-z0-9_-]{1,96}\.json$/;
+const restoration = /^restorations\/restore_[a-f0-9]{64}\.json$/;
+const isImmutableRecord = key => baseline.test(key) || recovery.test(key) || restoration.test(key);
 const rawMirrorArchive = /^recoveries\/(abs|map)-raw-[a-f0-9]{64}\.bin$/;
 const repairableMirror = new Map([['project.abs', 'abs'], ['project.abs.map.json', 'map']]);
 const metadata = new Set(['operation.json', 'lineage.json', 'native-project.json', 'native-prepared.json']);
@@ -101,7 +103,7 @@ async function openProjectSyncStorage(projectPath, assertCurrent, options = {}) 
   };
   const locate = (key, create = false, raw = false) => {
     const objectHash = historyHash(key);
-    if (typeof key !== 'string' || !(objectHash || key === 'history-workspace.json' || readableFiles.has(key) || metadata.has(key) || workspaceMetadata.has(key) || key === 'prepared.json' || key === 'committed.json' || baseline.test(key) || recovery.test(key) || raw && rawMirrorArchive.test(key))) {
+    if (typeof key !== 'string' || !(objectHash || key === 'history-workspace.json' || readableFiles.has(key) || metadata.has(key) || workspaceMetadata.has(key) || key === 'prepared.json' || key === 'committed.json' || isImmutableRecord(key) || raw && rawMirrorArchive.test(key))) {
       throw fault('ABS_STORAGE_KEY_INVALID', 'Unsupported ABS sync storage key.');
     }
     if (objectHash) throw fault('ABS_STORAGE_WRITE_INVALID', 'History objects are read-only through sync storage.');
@@ -113,7 +115,7 @@ async function openProjectSyncStorage(projectPath, assertCurrent, options = {}) 
       catch (error) { if (error.code === 'ENOENT') return null; throw error; }
       return path.join(directory, 'workspace.json');
     }
-    const parents = workspaceMetadata.has(key) ? [directories[0]] : baseline.test(key) || recovery.test(key) || raw && rawMirrorArchive.test(key)
+    const parents = workspaceMetadata.has(key) ? [directories[0]] : isImmutableRecord(key) || raw && rawMirrorArchive.test(key)
       ? [...directories, path.join(directories[1], key.split('/')[0])] : directories;
     for (const directory of parents) {
       if (create) {
@@ -326,7 +328,7 @@ async function openProjectSyncStorage(projectPath, assertCurrent, options = {}) 
         if (key === 'history-workspace.json' || readOnlyInputs.has(key) || workspaceMetadata.has(key) || !(expectedHash === null || isDigest(expectedHash))
           || !(content === null || typeof content === 'string')
           || (content === null && key !== 'prepared.json' && key !== 'operation.json' && key !== 'native-prepared.json')
-          || ((baseline.test(key) || recovery.test(key)) && expectedHash !== null)) {
+          || (isImmutableRecord(key) && expectedHash !== null)) {
           throw fault('ABS_STORAGE_WRITE_INVALID', 'Invalid conditional sync write or immutable baseline mutation.');
         }
         if ((repairableMirror.has(key) || key === 'prepared.json' && content !== null || key === 'committed.json')

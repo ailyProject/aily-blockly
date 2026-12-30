@@ -16,7 +16,8 @@ const helperSource = buildSync({ entryPoints: ['src/app/services/domains/project
 const domainSource = fs.readFileSync('src/app/services/domains/project/project.service.ts', 'utf8');
 const parsed = ts.createSourceFile('project.service.ts', domainSource, ts.ScriptTarget.Latest, true);
 const declaration = parsed.statements.find(node => ts.isClassDeclaration(node) && node.name?.text === 'ProjectService');
-const domainMethods = ['finishLibraryMutation', 'abortLibraryMutation'].map(name => {
+const domainMethods = ['finishLibraryMutation', 'abortLibraryMutation', 'releaseLibraryMutation', 'discardLibraryMutationHistory',
+  'assertActiveProjectDirectory', 'assertProjectDirectory', 'projectDirectoryMatches', 'isSameProjectPath', 'normalizeProjectPath'].map(name => {
   const method = declaration.members.find(node => node.name?.getText(parsed) === name); assert.ok(method); return method.getText(parsed);
 }).join('\n');
 const domainCode = transformSync(`class Domain { ${domainMethods} }; module.exports = Domain`, { loader: 'ts', format: 'cjs', target: 'es2022' }).code;
@@ -72,7 +73,7 @@ function fixture(t) {
   const manager = new LibraryDependencies({ run: (project, request, hooks) => runDependencyWorker(project,
     { ...request, options: { ...request.options, offline: true } }, hooks) });
   return { root, name, canonical, manager, sessions: new LibraryDependencySessions(manager),
-    request: { requestId: 'env1-runtime-completed', action: 'install', packages: [`${name}@file:./local-libraries/${name}`], options: { offline: true, installLinks: false } } };
+    request: { requestId: `env1-${webcrypto.randomUUID()}`, action: 'install', packages: [`${name}@file:./local-libraries/${name}`], options: { offline: true, installLinks: false } } };
 }
 
 test('a new successful unchanged-manifest reconcile completes without detaching the existing internal library junction', async t => {

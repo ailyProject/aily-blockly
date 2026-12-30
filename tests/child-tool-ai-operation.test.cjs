@@ -552,7 +552,7 @@ test('actual host subscriptions turn a settled writer into a recovery warning wi
   };
   const ports = { noticeService: notices, aiOperationRegistry: new AiOperationRegistryService(), blocklyService: blockly,
     projectService: { currentProjectPath: '/A', currentProjectPath$: subject(), coderWorkspace$: subject() },
-    serialService: { selectedPort$: subject() }, platformService: { isWindows: () => false }, translate: { instant: translate(zh), onLangChange: subject() }, themeService: { themeChanged$: subject() },
+    serialService: { selectedPort$: subject() }, platformService: { isWindows: () => false, isMac: () => false }, translate: { instant: translate(zh), onLangChange: subject() }, themeService: { themeChanged$: subject() },
     authService: { isLoggedIn$: subject(), authChanged$: subject() }, configService: { getCurrentApiServer: () => '', configReloaded$: subject() },
   };
   const file = path.join(root, 'src/app/tools/child-tool-host/child-tool-host.component.ts');

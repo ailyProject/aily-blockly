@@ -150,6 +150,14 @@ function subject(f, t) {
     "finishLibraryMutation",
     "saveLibraryChanges",
     "captureCurrentProjectGuard",
+    "projectDirectoryMatches",
+    "isSameProjectPath",
+    "normalizeProjectPath",
+    "releaseLibraryMutation",
+    "discardLibraryMutationHistory",
+    "assertActiveProjectDirectory",
+    "assertProjectDirectory",
+    "releasePendingLibraryMutation",
   ];
   const domainMethods = domainNames.map((name) =>
     projectClass.members

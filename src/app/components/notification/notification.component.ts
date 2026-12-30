@@ -54,8 +54,9 @@ export class NotificationComponent {
     this.noticeSubscription = this.noticeService.stateSubject.subscribe(data => this.showNotice(data));
     // Editor reload replaces this view without changing its operation owner.
     // Restore only its live presentation, without repeating work or logs.
-    if (!this.noticeService.restoreOwnedPresentation() && this.noticeService.data?.state === 'error') {
-      this.showNotice(this.noticeService.data);
+    if (!this.noticeService.restoreOwnedPresentation()) {
+      const error = this.noticeService.unownedError;
+      if (error) this.showNotice(error);
     }
     if (this.workspaceOrigin) {
       this.noticeSubscription.add(this.uiService.projectSettingsOpen$.subscribe(open => {

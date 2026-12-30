@@ -37,7 +37,7 @@ function findCompletion(node) {
 findCompletion(method);
 assert.ok(completion, 'locate the actual production state finalization statements');
 const finalize = new Function('return ' + ts.transpileModule(
-  `async function({ outcome, stateReceipt, applicationJournal, checkpoint, assertCurrent }) { ${completion} }`,
+  `async function({ native, outcome, stateReceipt, applicationJournal, checkpoint, assertCurrent }) { ${completion} }`,
   { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
 ).outputText)();
 
@@ -116,7 +116,7 @@ async function fixture(t, { projectMode = true, derivedFailure = false } = {}) {
       ? { published: false, code: 'CONTROLLED_DERIVED_FAILURE', error: 'controlled derived publication failure' }
       : { published: true } };
   return { project, port, store, application, identity, ref: admitted.ref, outcome, draft,
-    finish: () => finalize({ outcome, stateReceipt: receipt, applicationJournal: application,
+    finish: () => finalize({ native: port.nativeProjectVersion === 1, outcome, stateReceipt: receipt, applicationJournal: application,
       checkpoint: { native: { ref: admitted.ref } }, assertCurrent: guard }) };
 }
 

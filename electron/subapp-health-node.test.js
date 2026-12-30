@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const childProcess = require('node:child_process');
+const childProcess = require('./owned-process');
 
 // Observe actual OS children without replacing their ready/shutdown protocol.
 const children = [];

@@ -447,7 +447,14 @@ test('an unmarked validated writer retires after the exact preimage was saved by
   assert.equal(JSON.parse(index).snapshotHash, await kernel.hashAbsText(snapshot));
   const observer = await openProjectSyncStorage(ctx.project, guard, { timeoutMs: 100 });
   try {
-    assert.equal((await observer.observeExecutor(executor)).state, 'active');
+    const observed = await observer.observeExecutor(executor);
+    if (process.platform === 'darwin') {
+      // macOS ps start times cannot prove lock ownership.
+      assert.equal(observed.state, 'unknown');
+      assert.equal(observed.reason, 'identity-unavailable');
+    } else {
+      assert.equal(observed.state, 'active');
+    }
     assert.equal(await new kernel.AbsOperationJournal(observer, ctx.project)
       .observeApplicationWriterSettlement(requestId, guard, executor.hostPid), null);
   } finally { await ctx.stop(); }
@@ -524,7 +531,14 @@ test('an unmarked index without a reservation retires only its exited writer and
   assert.equal(JSON.parse(indexText).snapshotHash, await kernel.hashAbsText(snapshotText));
   const observer = await openProjectSyncStorage(ctx.project, guard, { timeoutMs: 100 });
   try {
-    assert.equal((await observer.observeExecutor(executor)).state, 'active');
+    const observed = await observer.observeExecutor(executor);
+    if (process.platform === 'darwin') {
+      // macOS ps start times cannot prove lock ownership.
+      assert.equal(observed.state, 'unknown');
+      assert.equal(observed.reason, 'identity-unavailable');
+    } else {
+      assert.equal(observed.state, 'active');
+    }
     assert.equal(await new kernel.AbsOperationJournal(observer, ctx.project)
       .observeApplicationWriterSettlement(requestId, guard, executor.hostPid), null);
   } finally { await ctx.stop(); }

@@ -86,9 +86,9 @@ function commandFixture({ workspace, projectSessionId } = {}) {
         console: { log() {}, warn() {}, error() {}, info() {} },
         require: name => {
             if (name === 'electron') return { ipcMain: {} };
-            if (name === 'child_process') return { spawn: () => f.child };
+            if (name === './owned-process') return { ...require(name), spawn: () => f.child };
             if (name === './platform') return { isLinux: true };
-            if (name === './process-tree') return { killRegisteredProcessTree: async () => { kills++; return false; } };
+            if (name === './process-tree') return { ...require(name), killRegisteredProcessTree: async () => { kills++; return false; } };
             if (name === './build-workspace-supervisor') return { createBuildWorkspaceSupervisor: () => workspace };
             return require(name);
         } };
@@ -121,7 +121,7 @@ for (const protection of ['workspace', 'project']) test(`fallback keeps the orig
     f.complete(protection === 'project' ? null : 0, protection === 'project' ? 'SIGTERM' : null); await tick();
     const entry = f.manager.processes.get('terminal-fixture');
     assert.ok(entry); assert.equal(entry.terminationConfirmed, undefined);
-    assert.equal(entry.terminal.kind, 'exit-and-stdio-closed'); assert.equal(entry.closed, undefined);
+    assert.equal(entry.terminal.kind, 'exit-and-stdio-closed'); assert.equal(entry.closed, true);
     assert.equal(await f.manager.killProcess('terminal-fixture'), false);
     assert.equal(f.kills, 0, 'A terminated PID must not be targeted again');
     f.child.emit('close', 0, null);

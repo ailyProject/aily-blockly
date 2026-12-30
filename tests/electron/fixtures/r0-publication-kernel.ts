@@ -1,3 +1,4 @@
+export { absMapJson, decodeAbsMap } from '../../../src/app/integrations/blockly/abs/abs-map-json';
 // R0 tests bundle the actual pure production kernel into ignored test output.
 // This entry introduces no substitute commit, recovery or receipt implementation.
 export { AbsBaselineStore, absBaselineKey } from '../../../src/app/integrations/blockly/abs/abs-baseline-store';
