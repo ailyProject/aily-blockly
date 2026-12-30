@@ -19,7 +19,11 @@ async function run() {
     }
   };
   try {
-    history.executeTransaction([{ path: 'project.abi', ...state }], new Map([['project.abi', state]]), hold ? { nextSession: {} } : {});
+    // Only the native publisher may write program mirrors. A history
+    // transaction still locks and verifies the real ABI as an observation.
+    const observations = new Map([['project.abi', state]]);
+
+    history.executeTransaction([], new Map(), hold ? { nextSession: {} } : {}, 'rollback', observations);
     process.stdout.write(JSON.stringify({ status: 'COMMITTED' }));
   } catch (error) {
     process.stdout.write(JSON.stringify({ status: 'REJECTED', code: error.code, error: error.message }));
